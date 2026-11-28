@@ -147,13 +147,30 @@ static void flagos_hash_value(uint64_t & hash, const T & value) {
     flagos_hash_bytes(hash, &value, sizeof(value));
 }
 
+// ggml_hash_size (ggml.c): the smallest of its primes that is at least min_sz. ggml-base does not export it
+static size_t flagos_hash_size(size_t min_sz) {
+    static const size_t primes[] = {
+        2, 3, 5, 11, 17, 37, 67, 131, 257, 521, 1031,
+        2053, 4099, 8209, 16411, 32771, 65537, 131101,
+        262147, 524309, 1048583, 2097169, 4194319, 8388617,
+        16777259, 33554467, 67108879, 134217757, 268435459,
+        536870923, 1073741827, 2147483659
+    };
+    for (size_t prime : primes) {
+        if (prime >= min_sz) {
+            return prime;
+        }
+    }
+    return min_sz | 1;
+}
+
 struct flagos_producer_map {
     std::vector<const ggml_tensor *> keys;
     std::vector<int> values;
 
     void rebuild(const ggml_cgraph * cgraph) {
         const size_t minimum_size = std::max<size_t>(1, static_cast<size_t>(cgraph->n_nodes) * 2);
-        const size_t table_size = ggml_hash_size(minimum_size);
+        const size_t table_size = flagos_hash_size(minimum_size);
         if (keys.size() < table_size) {
             keys.resize(table_size);
             values.resize(table_size);
