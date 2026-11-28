@@ -8,7 +8,7 @@
 #   into F32), SCALE (F32, no bias) and GATED_DELTA_NET (F32, the shapes ggml_gated_delta_net builds, state side up
 #   to 256), SILU, SIGMOID, SOFTPLUS, L2_NORM, SSM_CONV, CONCAT along dimension 0, CONT and MUL_MAT on a plain F32
 #   weight (all F32), and the MoE router's SOFT_MAX (no mask, sinks or ALiBi), ARGSORT, SUM_ROWS, CLAMP and DIV (F32,
-#   ARGSORT into I32), and
+#   ARGSORT into I32), DUP (F32, as CONT) and FILL (F32), which the graphs of upstream b12828 add, and
 #   test-backend-ops passes for each and for the multi-op graphs built from them (TOPK_MOE: the router's chain), with
 #   the RVV and with the reference kernels; the benchmark of the check program;
 #   a model run with the provider and with FLAGOS_SPACEMIT_DISABLE=1 (the IME kernels quantize activations differently
@@ -48,12 +48,18 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[6]
 DEVICE = "FlagOS:SpacemiT:0"
+# the upstream release this tree is merged from: change it with the base
+UI_VERSION = "b12828"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # the ops the provider claims (GLU cases are named by their GLU op), and the test-backend-ops graphs that chain them
 OPS = ["ADD", "MUL", "RMS_NORM", "ROPE", "SET_ROWS", "GET_ROWS", "SWIGLU", "MUL_MAT", "FLASH_ATTN_EXT", "CPY", "SCALE",
        "GATED_DELTA_NET", "SILU", "SIGMOID", "SOFTPLUS", "L2_NORM", "SSM_CONV", "CONCAT", "CONT",
-       "MUL_MAT_HADAMARD", "SOFT_MAX", "ARGSORT", "SUM_ROWS", "CLAMP", "DIV", "MUL_MAT_ID"]
+       "MUL_MAT_HADAMARD", "SOFT_MAX", "ARGSORT", "SUM_ROWS", "CLAMP", "DIV", "MUL_MAT_ID", "DUP", "FILL"]
 GRAPHS = ["RMS_NORM_MUL_ADD", "ADD_RMS_NORM", "RMS_NORM_MUL_ROPE", "ROPE_SET_ROWS", "TOPK_MOE"]
+# test-backend-ops cases named apart from the op the support listing asks about: MUL_MAT with precision hints, and
+# CONV_1D_DW, whose output is a RESHAPE (an empty op, which every device takes) of a MUL_MAT
+CASE_OPS = {"MUL_MAT_PREC_SRC1_BF16": "MUL_MAT", "MUL_MAT_PREC_SRC1_BF16_SRC0": "MUL_MAT",
+            "MUL_MAT_PREC_SRC1_F32": "MUL_MAT", "CONV_1D_DW": None}
 results = []
 preload = {}  # LD_PRELOAD for the model runs (--segv)
 summary = None  # <logs>/summary.txt: every line printed by report and info (the terminal's scrollback is short)
@@ -109,10 +115,13 @@ def read_log(log):
 
 def build(bdir, logs, spert_dir):
     cfg = ["cmake", "-S", str(REPO), "-B", str(bdir), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_FLAGOS=ON",
-           "-DGGML_FLAGOS_DENGLIN=OFF", "-DGGML_FLAGOS_AMD=OFF", "-DGGML_FLAGOS_SPACEMIT=ON"]
+           "-DGGML_FLAGOS_DENGLIN=OFF", "-DGGML_FLAGOS_AMD=OFF", "-DGGML_FLAGOS_SPACEMIT=ON", "-DLLAMA_BUILD_UI=OFF"]
     if spert_dir:
         cfg.append(f"-DFLAGOS_SPACEMIT_SPERT_DIR={spert_dir}")
-    rc, out, err = run(cfg, logs / "configure", timeout=600)
+    # the server's page is the base's prebuilt one. HF_UI_VERSION names it at configure time; without it this fork's
+    # commit count would name another release's. LLAMA_BUILD_UI=OFF (upstream's default) because a build directory
+    # configured on the old base holds ON, which builds the page with npm where there is one
+    rc, out, err = run(cfg, logs / "configure", env_extra={"HF_UI_VERSION": UI_VERSION}, timeout=600)
     enabled = next((ln for ln in out.splitlines() if "enabling SpacemiT K3 provider" in ln), "")
     report("configure", rc == 0 and bool(enabled), enabled.replace("-- ", "") if enabled else f"rc={rc}: {last_line(err)}")
     if rc != 0:
@@ -176,7 +185,7 @@ def support(bdir, logs):
     lines = ANSI.sub("", out).splitlines()
     claimed = [ln.strip() for ln in lines if ln.rstrip().endswith(" SUPPORTED") and "NOT SUPPORTED" not in ln]
     n_no = sum("NOT SUPPORTED" in ln for ln in lines)
-    ops = sorted({ln.split("(")[0] for ln in claimed})
+    ops = sorted({CASE_OPS.get(n, n) for n in (ln.split("(")[0] for ln in claimed)} - {None})
     report("test-backend-ops support", rc == 0 and set(ops) == set(OPS),
            f"{len(claimed)} op cases claimed ({', '.join(ops) or 'none'}), {n_no} not claimed (rc={rc})")
 
@@ -248,10 +257,21 @@ def flash_attn_auto(log):
     return "disabled", "; ".join(ln for ln in (why, lines[last]) if ln)
 
 
+# the scheduler's reserve line (src/llama-context.cpp, sched_reserve): "splits = S" when the prompt and the 1-token
+# graphs agree in every count, else "splits = S_pp / S_tg"
+RESERVE_SPLITS = re.compile(r"graph(?: \(pp bs=\d+, tg bs=\d+\))?: nodes = \d+(?: / \d+)?, splits = (\d+)(?: / (\d+))?")
+
+
+def graph_splits(log):
+    """Splits of each reserve in the log, in order: [n] if the prompt graph and the 1-token graph take as many, else
+    [prompt graph's, 1-token graph's]."""
+    return [[int(pp)] if tg in ("", pp) else [int(pp), int(tg)] for pp, tg in RESERVE_SPLITS.findall(log)]
+
+
 def splits_per_token(log):
     """Graph splits of the 1-token graph in the last context the log creates, or None."""
-    found = re.findall(r"graph splits = (\d+)(?: \(with bs=\d+\), (\d+) \(with bs=1\))?", log)
-    return int(found[-1][1] or found[-1][0]) if found else None
+    found = graph_splits(log)
+    return found[-1][-1] if found else None
 
 
 def attention_on_provider(log, rc):
@@ -260,8 +280,8 @@ def attention_on_provider(log, rc):
     model's FLASH_ATTN_EXT and the CPU runs it (the node's device is then its layer's), which splits every layer in two
     (M2c.2: 74 per Qwen3-4B token)."""
     state, fa_lines = flash_attn_auto(log)
-    found = re.findall(r"graph splits = (\d+)(?: \(with bs=\d+\), (\d+) \(with bs=1\))?", log)
-    splits = [int(n) for n in found[-1] if n] if found else []
+    found = graph_splits(log)
+    splits = found[-1] if found else []
     m = re.search(r"print_info: n_layer\s+=\s+(\d+)", log)
     layers = int(m.group(1)) if m else None
     ok = state == "enabled" and bool(splits) and layers is not None and max(splits) < layers
@@ -286,7 +306,7 @@ def model_run(bdir, logs, model):
     placed = [f"{m.group(1)} {m.group(2)} MiB" for m in
               re.finditer(r"FlagOS:SpacemiT\S*\s+(model|KV|compute) buffer size\s*=\s*([0-9.]+)", log_on)
               if float(m.group(2)) > 0]
-    splits = [re.findall(r"graph splits = ([^\n]*)", log) for log in (log_on, log_off)]
+    splits = [["/".join(map(str, s)) for s in graph_splits(log)] for log in (log_on, log_off)]
     speed = [tokens_per_second(log) for log in (log_on, log_off)]
     report("weights placed on the provider", any(p.startswith("model") for p in placed), ", ".join(placed) or "none in use")
     # IGPU (D3): llama.cpp offloads every layer and puts their KV cache in the provider's buffer
@@ -563,8 +583,8 @@ def server_checks(bdir, logs, model, baseline):
     off = re.findall(r"offloaded (\d+)/(\d+) layers", text)
     seq = re.findall(r"llama_context: n_seq_max\s*=\s*(\d+)", text)
     unified = re.findall(r"llama_context: kv_unified\s*=\s*(\w+)", text)
-    splits = re.findall(r"graph splits = (\d+)(?: \(with bs=\d+\), (\d+) \(with bs=1\))?", text)
-    splits = [int(n) for n in splits[-1] if n] if splits else []
+    splits = graph_splits(text)
+    splits = splits[-1] if splits else []
     last_ctx = text[text.rfind("llama_context: n_seq_max"):] if seq else ""
     kv = [(m.group(1), float(m.group(2))) for m in re.finditer(r"(\S+) KV buffer size\s*=\s*([0-9.]+) MiB", last_ctx)]
     ok = (bool(off) and off[-1][0] == off[-1][1] and any(n.startswith("FlagOS:SpacemiT") and v > 0 for n, v in kv) and
@@ -719,8 +739,8 @@ def perplexity(bdir, logs, model, text):
     # attention on the CPU splits every layer in two (74 per Qwen3-4B token, attention_on_provider), so splits at or
     # above the layer count say the op left the provider. Not attention_on_provider itself: under -fa on llama.cpp
     # makes no auto check, and its flash-attention state is None
-    found = re.findall(r"graph splits = (\d+)(?: \(with bs=\d+\), (\d+) \(with bs=1\))?", err)
-    splits = [int(n) for n in found[-1] if n] if found else []
+    found = graph_splits(err)
+    splits = found[-1] if found else []
     m = re.search(r"print_info: n_layer\s+=\s+(\d+)", err)
     layers = int(m.group(1)) if m else None
     m = re.search(r"Final estimate: PPL = ([0-9.]+) \+/- ([0-9.]+)", out + err)
@@ -765,13 +785,14 @@ def kl_divergence(bdir, logs, model, text, base):
 
 def llama_bench(bdir, logs, model, ime_build, tcm_dir, depth):
     # as M0.5 (build.md §7), 3 repetitions
-    args = ["-m", model, "-t", "8", "-p", "128", "-n", "128", "-ub", "128", "-fa", "1", "-mmp", "0", "-r", "3", "-o", "csv"]
+    args = ["-m", model, "-t", "8", "-p", "128", "-n", "128", "-ub", "128", "-fa", "1", "-lm", "none", "-r", "3",
+            "-o", "csv"]
     # --depth: generation against context depth as measured 2026-10-12 (build.md §7), after the runs above
-    depth_args = ["-m", model, "-t", "8", "-p", "0", "-n", "32", "-d", "0,1024,4096", "-fa", "1", "-mmp", "0", "-r", "1",
+    depth_args = ["-m", model, "-t", "8", "-p", "0", "-n", "32", "-d", "0,1024,4096", "-fa", "1", "-lm", "none", "-r", "1",
                   "-o", "csv"]
     depths = [0, 1024, 4096]
     # and prompt processing at depth (plan.md, M2e design), in a run of its own so the tg32 series stays as measured
-    pp_depth_args = ["-m", model, "-t", "8", "-p", "512", "-n", "0", "-d", "4096", "-fa", "1", "-mmp", "0", "-r", "1",
+    pp_depth_args = ["-m", model, "-t", "8", "-p", "512", "-n", "0", "-d", "4096", "-fa", "1", "-lm", "none", "-r", "1",
                      "-o", "csv"]
     modes = [("provider", bdir, {}, ("FLAGOS_SPACEMIT_DISABLE",)), ("cpu", bdir, {"FLAGOS_SPACEMIT_DISABLE": "1"}, ())]
     if ime_build and (Path(ime_build) / "bin" / "llama-bench").is_file():

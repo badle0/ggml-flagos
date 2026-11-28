@@ -335,8 +335,8 @@ def placement(ctx):
     seq = text.rfind("llama_context: n_seq_max")
     last_ctx = text[seq:] if seq >= 0 else text
     kv = [(m.group(1), float(m.group(2))) for m in re.finditer(r"(\S+) KV buffer size\s*=\s*([0-9.]+) MiB", last_ctx)]
-    found = re.findall(r"graph splits = (\d+)(?: \(with bs=\d+\), (\d+) \(with bs=1\))?", text)
-    splits = [int(n) for n in found[-1] if n] if found else []
+    found = sc.graph_splits(text)
+    splits = found[-1] if found else []
     n_ctx = re.findall(r"llama_context: n_ctx\s*=\s*(\d+)", text)
     ok = (bool(off) and off[-1][0] == off[-1][1] and any(n.startswith("FlagOS:SpacemiT") and v > 0 for n, v in kv) and
           bool(splits) and all(n == 1 for n in splits))
@@ -365,7 +365,7 @@ def placement(ctx):
 
 
 def ime_args(ctx):
-    return ["-m", ctx.model, "-t", "8", "-p", "128", "-n", "128", "-ub", "128", "-fa", "1", "-mmp", "0", "-r", "3",
+    return ["-m", ctx.model, "-t", "8", "-p", "128", "-n", "128", "-ub", "128", "-fa", "1", "-lm", "none", "-r", "3",
             "-o", "csv"]
 
 
