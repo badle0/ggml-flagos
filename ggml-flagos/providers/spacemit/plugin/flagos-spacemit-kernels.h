@@ -49,6 +49,10 @@ bool spacemit_kernel_set_rows(const spacemit_tile * tile, ggml_tensor * dst);   
 bool spacemit_kernel_cpy_quant(const spacemit_tile * tile, ggml_tensor * dst);  // F32 into quantized or BF16 rows
 bool spacemit_kernel_cpy_f32(const spacemit_tile * tile, ggml_tensor * dst);    // F32 into F32
 bool spacemit_kernel_scale_f32(const spacemit_tile * tile, ggml_tensor * dst);  // F32 rows, bias 0
+bool spacemit_kernel_fill_f32(const spacemit_tile * tile, ggml_tensor * dst);   // F32 rows, one value
+// a state start's one step (core/flagos-spacemit-ops.h spacemit_state_start), running on build_rs' move CPY: the cell
+// cleared when the gathered row is the cell, else the gathered row copied in; the index read at run time
+bool spacemit_kernel_cpy_f32_state_start(const spacemit_tile * tile, ggml_tensor * dst);
 bool spacemit_kernel_get_rows_f32(const spacemit_tile * tile, ggml_tensor * dst);
 bool spacemit_kernel_get_rows_quant(const spacemit_tile * tile, ggml_tensor * dst);  // quantized rows into F32
 // test-only: the calls of spacemit_kernel_get_rows_quant since the last call (counted by tile 0)

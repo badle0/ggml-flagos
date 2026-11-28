@@ -464,7 +464,7 @@ static int check_contracts(ggml_backend_dev_t dev) {
     std::string  detail;
     REQUIRE(spacemit_ops_bind(table, &ops, &detail));
     CHECK(ops.table == table);
-    CHECK(ops.n_ops == 32);
+    CHECK(ops.n_ops == 34);
     for (uint32_t i = 0; i < ops.n_ops; i++) {
         REQUIRE(ops.ops[i].n_steps >= 1 && ops.ops[i].n_steps <= SPACEMIT_MAX_OP_STEPS);
         for (uint32_t s = 0; s < ops.ops[i].n_steps; s++) {
@@ -627,6 +627,135 @@ static int check_contracts(ggml_backend_dev_t dev) {
         ggml_free(ctx);
     }
 
+    // the node forms of the new base: ROPE with an offset, MUL_MAT and MUL_MAT_ID with a weight or an activation scale
+    // and GATED_DELTA_NET with the replay refused, each beside a control that is taken; the precision declarations by
+    // route: the FP16 route (src1 to F16, F16 partials), the int8 routes (src1 to Q8, any accumulator) and mul_mat.f32
+    // (any), a node the FP16 route refuses going to the int8 route
+    int n_forms = 0, n_forms_ok = 0;
+    {
+        env_override     dense_switch("FLAGOS_SPACEMIT_DENSE_Q4_0", nullptr);  // the FP16 route from 32 rows
+        ggml_init_params params = { ggml_tensor_overhead() * 160, nullptr, true };
+        ggml_context *   ctx    = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        // want: the first step's name, or nullptr for a node supports_op refuses
+        const auto form = [&](ggml_tensor * node, const char * want, const char * what) {
+            const spacemit_op * got = spacemit_find_op(ops, node, buft);
+            const bool          ok  = want == nullptr ? !ggml_backend_dev_supports_op(dev, node) :
+                                                        got != nullptr && got->steps[0] == entry_named(want);
+            n_forms++;
+            n_forms_ok += ok;
+            if (!ok) {
+                std::fprintf(stderr, "FAIL: contracts, %s: %s, expected %s\n", what,
+                             got != nullptr ? got->steps[0]->name : "refused", want != nullptr ? want : "refused");
+                g_failures++;
+            }
+        };
+
+        ggml_tensor * rx   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 8, 4);
+        ggml_tensor * pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
+        const auto    rope = [&] {
+            return ggml_rope_ext(ctx, rx, pos, nullptr, 64, GGML_ROPE_TYPE_NEOX, 4096, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f,
+                                 1.0f);
+        };
+        form(rope(), "rope", "ROPE NEOX of 64 of 128 channels");
+        form(ggml_rope_set_offset(rope(), 32), nullptr, "ROPE with an offset of 32 channels");
+
+        ggml_tensor * wq  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 256, 32);  // an IME layout
+        ggml_tensor * wf  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 32);   // none: mul_mat.f32
+        ggml_tensor * x4  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 4);
+        ggml_tensor * x64 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 64);
+        ggml_tensor * s_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_tensor * s_a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        form(ggml_mul_mat(ctx, wq, x4), "mul_mat.quantize", "MUL_MAT Q4_0 by 4 rows");
+        form(ggml_mul_mat(ctx, wq, x64), "mul_mat.f16.products", "MUL_MAT Q4_0 by 64 rows");
+        form(ggml_mul_mat_ext(ctx, wq, x4, s_w, nullptr), nullptr, "MUL_MAT Q4_0 by 4 rows with a weight scale");
+        form(ggml_mul_mat_ext(ctx, wq, x64, s_w, nullptr), nullptr, "MUL_MAT Q4_0 by 64 rows with a weight scale");
+        form(ggml_mul_mat_ext(ctx, wq, x4, nullptr, s_a), nullptr, "MUL_MAT Q4_0 by 4 rows with an activation scale");
+        form(ggml_mul_mat_ext(ctx, wq, x64, nullptr, s_a), nullptr, "MUL_MAT Q4_0 by 64 rows with an activation scale");
+        form(ggml_mul_mat(ctx, wf, x4), "mul_mat.f32", "MUL_MAT F32");
+        form(ggml_mul_mat_ext(ctx, wf, x4, s_w, nullptr), nullptr, "MUL_MAT F32 with a weight scale");
+        form(ggml_mul_mat_ext(ctx, wf, x4, nullptr, s_a), nullptr, "MUL_MAT F32 with an activation scale");
+
+        const auto prec = [&](ggml_tensor * node, ggml_prec acc, ggml_prec src1) {
+            ggml_prec_set_acc(node, acc);
+            ggml_prec_set_src(node, src1, 1);
+            return node;
+        };
+        const ggml_prec U = GGML_PREC_UNDEFINED;
+        const struct {
+            ggml_tensor * w, * x;
+            ggml_prec     acc, src1;
+            const char *  want;
+            const char *  what;
+        } precs[] = {
+            { wq, x64, U, GGML_PREC_F16, "mul_mat.f16.products", "the FP16 route, src1 F16" },
+            { wq, x64, U, GGML_PREC_Q8, "mul_mat.f16.products", "the FP16 route, src1 Q8" },
+            { wq, x64, U, GGML_PREC_Q4, "mul_mat.f16.products", "the FP16 route, src1 Q4" },
+            { wq, x64, GGML_PREC_F16, U, "mul_mat.f16.products", "the FP16 route, accumulator F16" },
+            { wq, x64, GGML_PREC_F32, U, "mul_mat.quantize", "the FP16 route's node, accumulator F32: the int8 route" },
+            { wq, x64, GGML_PREC_BF16, GGML_PREC_Q8, "mul_mat.quantize",
+              "the FP16 route's node, accumulator BF16, src1 Q8: the int8 route" },
+            { wq, x64, U, GGML_PREC_BF16, nullptr, "the FP16 route's node, src1 BF16" },
+            { wq, x64, U, GGML_PREC_F32, nullptr, "the FP16 route's node, src1 F32" },
+            { wq, x64, GGML_PREC_F32, GGML_PREC_F16, nullptr, "the FP16 route's node, accumulator F32, src1 F16" },
+            { wq, x4, U, GGML_PREC_Q8, "mul_mat.quantize", "the int8 route, src1 Q8" },
+            { wq, x4, U, GGML_PREC_Q4, "mul_mat.quantize", "the int8 route, src1 Q4" },
+            { wq, x4, GGML_PREC_F32, U, "mul_mat.quantize", "the int8 route, accumulator F32" },
+            { wq, x4, GGML_PREC_F16, GGML_PREC_Q8, "mul_mat.quantize", "the int8 route, accumulator F16, src1 Q8" },
+            { wq, x4, U, GGML_PREC_F16, nullptr, "the int8 route, src1 F16" },
+            { wq, x4, U, GGML_PREC_F32, nullptr, "the int8 route, src1 F32" },
+            { wf, x4, GGML_PREC_F32, GGML_PREC_F32, "mul_mat.f32", "mul_mat.f32, accumulator and src1 F32" },
+            { wf, x4, GGML_PREC_F16, GGML_PREC_Q4, "mul_mat.f32", "mul_mat.f32, accumulator F16, src1 Q4" },
+        };
+        for (const auto & p : precs) {
+            form(prec(ggml_mul_mat(ctx, p.w, p.x), p.acc, p.src1), p.want, p.what);
+        }
+
+        ggml_tensor * we  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, 256, 64, 4);
+        ggml_tensor * xe  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, 8);
+        ggml_tensor * ide = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 8);
+        form(ggml_mul_mat_id(ctx, we, xe, ide), "mul_mat_id.quantize", "MUL_MAT_ID Q4_0");
+        form(ggml_mul_mat_id_ext(ctx, we, xe, ide, s_w, nullptr), nullptr, "MUL_MAT_ID with a weight scale");
+        form(ggml_mul_mat_id_ext(ctx, we, xe, ide, nullptr, s_a), nullptr, "MUL_MAT_ID with an activation scale");
+        form(prec(ggml_mul_mat_id(ctx, we, xe, ide), GGML_PREC_F32, GGML_PREC_Q8), "mul_mat_id.quantize",
+             "MUL_MAT_ID, accumulator F32, src1 Q8");
+        form(prec(ggml_mul_mat_id(ctx, we, xe, ide), GGML_PREC_BF16, GGML_PREC_Q4), "mul_mat_id.quantize",
+             "MUL_MAT_ID, accumulator BF16, src1 Q4");
+        form(prec(ggml_mul_mat_id(ctx, we, xe, ide), U, GGML_PREC_F16), nullptr, "MUL_MAT_ID, src1 F16");
+        form(prec(ggml_mul_mat_id(ctx, we, xe, ide), U, GGML_PREC_F32), nullptr, "MUL_MAT_ID, src1 F32");
+
+        // GATED_DELTA_NET [S_v 16, 2 heads, 4 tokens, 1 sequence], and its replay of 3 pending tokens
+        const int64_t S = 16, H = 2, T = 4, P = 3;
+        ggml_tensor * gq  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, T, 1);
+        ggml_tensor * gk  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, T, 1);
+        ggml_tensor * gv  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, T, 1);
+        ggml_tensor * gg  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, T, 1);
+        ggml_tensor * gb  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, T, 1);
+        ggml_tensor * gs  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, 1);
+        ggml_tensor * pk  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, P, 1);
+        ggml_tensor * pv  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, P, 1);
+        ggml_tensor * pgb = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, 2 * P, 1);
+        ggml_tensor * rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        const auto    gdn = [&](bool replay, bool keep) {
+            return replay ? ggml_gated_delta_net_ext(ctx, gq, gk, gv, gg, gb, gs, pk, pv, pgb, rep, keep) :
+                            ggml_gated_delta_net_ext(ctx, gq, gk, gv, gg, gb, gs, nullptr, nullptr, nullptr, nullptr, false);
+        };
+        form(gdn(false, false), "gdn.f32", "GATED_DELTA_NET");
+        form(gdn(true, true), nullptr, "GATED_DELTA_NET with the replay of 3 pending tokens, kept");
+        form(gdn(true, false), nullptr, "GATED_DELTA_NET with the replay of 3 pending tokens");
+        ggml_tensor * sources = gdn(true, false);
+        ggml_set_op_params_i32(sources, 1, 0);
+        form(sources, nullptr, "GATED_DELTA_NET with the replay's sources and n_pend 0");
+        ggml_tensor * pend = gdn(false, false);
+        ggml_set_op_params_i32(pend, 1, 3);
+        form(pend, nullptr, "GATED_DELTA_NET with n_pend 3 and no sources");
+        ggml_free(ctx);
+    }
+    std::printf("contracts the new base's node forms (refused: ROPE with an offset, MUL_MAT on an IME layout and in F32 "
+                "and MUL_MAT_ID with a weight or an activation scale, GATED_DELTA_NET with the replay or n_pend; the "
+                "precision declarations of the FP16 route, the int8 routes and mul_mat.f32, a node the FP16 route "
+                "refuses taken by the int8 route): %d/%d\n",
+                n_forms_ok, n_forms);
     std::printf("contracts %u bound to %u kernels: checked\n", ops.n_ops, n_kernels);
     return 0;
 }
@@ -1858,7 +1987,7 @@ static ggml_tensor * build_flash_attn(ggml_context * ctx, ggml_tensor * q, ggml_
     ggml_tensor * a = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3), ggml_permute(ctx, k, 0, 2, 1, 3),
                                           ggml_permute(ctx, v, 0, 2, 1, 3), mask, 1.0f / std::sqrt((float) d), max_bias,
                                           logit_softcap);
-    ggml_flash_attn_ext_set_prec(a, GGML_PREC_F32);
+    ggml_prec_set_acc(a, GGML_PREC_F32);
     if (sinks != nullptr) {
         ggml_flash_attn_ext_add_sinks(a, sinks);
     }
@@ -2090,7 +2219,7 @@ class log_capture {
 static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
     // claimed exactly: llama.cpp's graph (here before allocation) at head sizes up to 256, without a mask too; not head
     // size 257, F32 or quantized K and V, or K and V of different types
-    ggml_init_params params = { ggml_tensor_overhead() * 256, nullptr, true };
+    ggml_init_params params = { ggml_tensor_overhead() * 512, nullptr, true };
     ggml_context *   ctx    = ggml_init(params);
     REQUIRE(ctx != nullptr);
     const auto fa = [&](int64_t d, ggml_type tk, ggml_type tv, bool with_mask) {
@@ -2111,6 +2240,53 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
     CHECK(!ggml_backend_dev_supports_op(dev, fa(128, GGML_TYPE_F32, GGML_TYPE_F32, true)));
     CHECK(!ggml_backend_dev_supports_op(dev, fa(128, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true)));
     CHECK(!ggml_backend_dev_supports_op(dev, fa(128, GGML_TYPE_F16, GGML_TYPE_Q8_0, true)));
+
+    // the new base's forms: the K/V rows by index (kv_rows), the indexed bias and the accumulators Q8 and Q4 refused;
+    // F32, BF16, F16 and none taken, and a nonzero n_kv_max (those run against the CPU below)
+    int        n_forms = 0, n_forms_ok = 0;
+    const auto form    = [&](bool want, ggml_tensor * node, const char * what) {
+        const bool got = ggml_backend_dev_supports_op(dev, node);
+        n_forms++;
+        n_forms_ok += got == want;
+        if (got != want) {
+            std::fprintf(stderr, "FAIL: attention %s: %s, expected %s\n", what, got ? "claimed" : "refused",
+                         want ? "claimed" : "refused");
+            g_failures++;
+        }
+    };
+    {
+        const auto with_acc = [&](ggml_prec p) {
+            ggml_tensor * a = fa(128, GGML_TYPE_F16, GGML_TYPE_F16, true);
+            ggml_prec_set_acc(a, p);
+            return a;
+        };
+        form(true, with_acc(GGML_PREC_F32), "accumulator F32");
+        form(true, with_acc(GGML_PREC_BF16), "accumulator BF16");
+        form(true, with_acc(GGML_PREC_F16), "accumulator F16");
+        form(true, with_acc(GGML_PREC_UNDEFINED), "accumulator undefined");
+        form(false, with_acc(GGML_PREC_Q8), "accumulator Q8");
+        form(false, with_acc(GGML_PREC_Q4), "accumulator Q4");
+        ggml_tensor * sparse = fa(128, GGML_TYPE_F16, GGML_TYPE_F16, true);
+        ggml_flash_attn_ext_set_n_kv_max(sparse, 64);
+        form(true, sparse, "n_kv_max 64");
+        ggml_tensor * biased = fa(128, GGML_TYPE_F16, GGML_TYPE_F16, true);
+        ggml_flash_attn_ext_add_indexed_bias(biased, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 17, 32, 7, 1),
+                                             ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 256, 7));
+        form(false, biased, "an indexed bias of 17 bins");
+        // ggml_flash_attn_ext_rows: K and V shared by the slices, the mask's columns rows of kv_rows
+        ggml_tensor * kc = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128 * 8, 256);
+        ggml_tensor * vc = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128 * 8, 256);
+        ggml_tensor * k  = ggml_view_4d(ctx, kc, 128, 8, 256, 1, ggml_row_size(kc->type, 128), kc->nb[1], ggml_nbytes(kc), 0);
+        ggml_tensor * v  = ggml_view_4d(ctx, vc, 128, 8, 256, 1, ggml_row_size(vc->type, 128), vc->nb[1], ggml_nbytes(vc), 0);
+        ggml_tensor * q  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 32, 7);
+        ggml_tensor * m  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, 7, 1, 1);
+        ggml_tensor * by_rows = ggml_flash_attn_ext_rows(ctx, ggml_permute(ctx, q, 0, 2, 1, 3), ggml_permute(ctx, k, 0, 2, 1, 3),
+                                                         ggml_permute(ctx, v, 0, 2, 1, 3), m,
+                                                         ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 256, 1),
+                                                         1.0f / std::sqrt(128.0f), 0.0f, 0.0f);
+        ggml_prec_set_acc(by_rows, GGML_PREC_F32);
+        form(false, by_rows, "K and V rows by index (kv_rows)");
+    }
     ggml_free(ctx);
 
     ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
@@ -2165,6 +2341,29 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
     const double     e_none    = attn("probe (b), no mask", all_cells, attn_mask::none, 0.0f, 0.0f, 61);
     const double e_alibi =
         attn("probe (c), ALiBi (max_bias 8) with GQA 4", one_token, attn_mask::alibi, 0.0f, 8.0f, 62);
+
+    // the accumulator declarations taken, each with n_kv_max 128 (a hint the CPU does not read; 108 cells at most are
+    // visible): against the CPU's node as llama.cpp builds it (F32, no n_kv_max) within the cases' bounds
+    const attn_shape forms_shape = { 32, 8, 128, 256, 7, 100 };
+    double           e_forms     = 0.0;
+    const struct {
+        ggml_prec    p;
+        const char * name;
+    } form_precs[] = {
+        { GGML_PREC_F32, "F32" }, { GGML_PREC_BF16, "BF16" }, { GGML_PREC_F16, "F16" }, { GGML_PREC_UNDEFINED, "undefined" },
+    };
+    for (const auto & fp : form_precs) {
+        attn_run   run;
+        attn_error e;
+        if (run.init(dev, forms_shape, attn_mask::causal, 0.0f, 0.0f, 63)) {
+            ggml_prec_set_acc(run.out, fp.p);
+            ggml_flash_attn_ext_set_n_kv_max(run.out, 128);
+            e.all = run.compare(dev, backend, cpu, e.row);
+        }
+        const std::string what = std::string("the new base's forms, accumulator ") + fp.name + ", n_kv_max 128";
+        attn_report(e, what.c_str(), forms_shape);
+        e_forms = e.all < 0.0 ? HUGE_VAL : std::max(e_forms, e.all);
+    }
 
     // M2e.3 round 2 (plan.md; the default since 2026-10-14): one-token calls split over the tiles, with the turns of
     // each pair (the default) and without them (FLAGOS_SPACEMIT_ATTN=split), against the CPU. V summed in F32 and the
@@ -2640,6 +2839,10 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
         sizeof(cases) / sizeof(cases[0]), worst, k_attn_max_nmse, worst_row, k_attn_max_row_nmse, worst_row_tiled,
         k_attn_max_row_nmse_tiled, e_low, e_none, e_alibi,
         reference_label());
+    std::printf("attn     the new base's forms: K and V rows by index, an indexed bias and the accumulators Q8 and Q4 "
+                "refused, F32, BF16, F16, none and n_kv_max taken: %d/%d; the four accumulators with n_kv_max 128 "
+                "(7 tokens at n_kv 256) vs CPU max NMSE %.2e (bound %.0e)\n",
+                n_forms_ok, n_forms, e_forms, k_attn_max_nmse);
     std::printf("attn     split over the tiles (the default; FLAGOS_SPACEMIT_ATTN=split without the turns) on %d "
                 "one-token cases: max NMSE %.2e (bound %.0e), worst row %.2e (bound %.0e); %d/%d outputs differ from "
                 "the one-chunk kernels' (the split ran); with and without the turns identical in %d/%zu cases; one "
@@ -4520,13 +4723,14 @@ static int check_cache_ops(ggml_backend_dev_t dev) {
 
 //
 // the recurrent state's writes (plan.md "Step 1 spec: Qwen3.5-4B loads on the default path"): SCALE by scale.f32 (the
-// clear of a slot) and CPY of F32 into F32 by cpy.f32 (the copies into the state), bit for bit against the CPU
+// clear of a slot until upstream b12828, a FILL since) and CPY of F32 into F32 by cpy.f32 (the copies into the state),
+// bit for bit against the CPU
 //
 
 // what a state_op_run case gave: claimed by the provider; the state's and the op's bytes equal the reference's after
-// the backend's run (8 tiles) and after the kernel entry called directly on 1 and on 8 tiles
+// the backend's run (8 tiles) and after the kernel entry called directly on 1, 3 and 8 tiles
 struct state_op_result {
-    bool claimed = false, same = false, same_1 = false, same_8 = false;
+    bool claimed = false, same = false, same_1 = false, same_3 = false, same_8 = false;
 };
 
 // one op on an F32 state [ne] named cache_r_l0 that holds init: on the provider with the state in its buffer (in a CPU
@@ -4582,7 +4786,7 @@ static state_op_result state_op_run(ggml_backend_dev_t dev, ggml_backend_t backe
         const bool own_node = node[0]->view_src == nullptr;  // compared besides the state
         if (r.claimed && ref_ok && ggml_backend_graph_compute(backend, g_dev) == GGML_STATUS_SUCCESS) {
             r.same = bytes(state[0]) == want_state && (!own_node || expect != nullptr || bytes(node[0]) == want_node);
-            for (uint32_t nth : { 1u, 8u }) {
+            for (uint32_t nth : { 1u, 3u, 8u }) {
                 ggml_backend_tensor_set(state[2], init.data(), 0, ggml_nbytes(state[2]));
                 if (own_node && ggml_nbytes(node[2]) > 0) {
                     const std::vector<uint8_t> junk(ggml_nbytes(node[2]), 0xA5);  // rows a tile skips stay wrong
@@ -4595,7 +4799,7 @@ static state_op_result state_op_run(ggml_backend_dev_t dev, ggml_backend_t backe
                 }
                 const bool same = ok && bytes(state[2]) == want_state &&
                                   (!own_node || expect != nullptr || bytes(node[2]) == want_node);
-                (nth == 1 ? r.same_1 : r.same_8) = same;
+                (nth == 1 ? r.same_1 : nth == 3 ? r.same_3 : r.same_8) = same;
             }
         }
     }
@@ -4626,7 +4830,8 @@ static int check_state_ops(ggml_backend_dev_t dev) {
     };
     const spacemit_plugin_kernel * scale = entry("scale.f32");
     const spacemit_plugin_kernel * copy  = entry("cpy.f32");
-    REQUIRE(scale != nullptr && copy != nullptr);
+    const spacemit_plugin_kernel * fill  = entry("fill.f32");
+    REQUIRE(scale != nullptr && copy != nullptr && fill != nullptr);
     spacemit_ops ops;
     std::string  detail;
     REQUIRE(spacemit_ops_bind(table, &ops, &detail));
@@ -4680,14 +4885,15 @@ static int check_state_ops(ggml_backend_dev_t dev) {
             const state_op_result r =
                 state_op_run(dev, backend, cpu, kernel, host, ne, init, build, expect != nullptr ? &want : nullptr);
             n_cases++;
-            const bool ok = r.claimed && r.same && r.same_1 && r.same_8;
+            const bool ok = r.claimed && r.same && r.same_1 && r.same_3 && r.same_8;
             n_same += ok;
             if (!ok) {
                 std::fprintf(stderr,
                              "FAIL: %s, the state in %s: %s; bytes as the reference: 8 tiles %s, direct 1 tile %s, "
-                             "8 tiles %s\n",
+                             "3 tiles %s, 8 tiles %s\n",
                              what, host ? "a CPU buffer" : "our buffer", r.claimed ? "claimed" : "refused",
-                             r.same ? "yes" : "no", r.same_1 ? "yes" : "no", r.same_8 ? "yes" : "no");
+                             r.same ? "yes" : "no", r.same_1 ? "yes" : "no", r.same_3 ? "yes" : "no",
+                             r.same_8 ? "yes" : "no");
                 g_failures++;
             }
         }
@@ -4769,11 +4975,45 @@ static int check_state_ops(ggml_backend_dev_t dev) {
                                                         24 * st->nb[1], 4 * sizeof(float)));
              });
 
+    // FILL (build_rs' clear of a state row, ggml_fill_inplace on a 1-D view): 0 in place on row 2 of 4 (the other rows'
+    // bytes kept), -2.5 in place on rows 1-2, 1.5 into a new tensor, the empty view of a step that clears none, 3 over
+    // 33 rows of 7, and 0.75 on strided rows [500, 4] of [1000, 4] (a node made by hand: ggml_fill takes contiguous
+    // tensors only, ggml-cpu's kernel any rows)
+    run_case("FILL 0 in place on row 2 of a state [1000, 4]", fill, s_ne, [](ggml_context * ctx, ggml_tensor * st) {
+        return ggml_fill_inplace(ctx, ggml_view_1d(ctx, st, 1000, 2 * st->nb[1]), 0.0f);
+    });
+    run_case("FILL -2.5 in place on rows 1-2", fill, s_ne, [](ggml_context * ctx, ggml_tensor * st) {
+        return ggml_fill_inplace(ctx, ggml_view_2d(ctx, st, 1000, 2, st->nb[1], st->nb[1]), -2.5f);
+    });
+    run_case("FILL 1.5 into a new tensor", fill, s_ne,
+             [](ggml_context * ctx, ggml_tensor * st) { return ggml_fill(ctx, st, 1.5f); });
+    run_case("FILL 0 in place on an empty view", fill, s_ne, [](ggml_context * ctx, ggml_tensor * st) {
+        return ggml_fill_inplace(ctx, ggml_view_1d(ctx, st, 0, 0), 0.0f);
+    });
+    run_case("FILL 3 in place on [7, 33]", fill, { 7, 33, 1, 1 },
+             [](ggml_context * ctx, ggml_tensor * st) { return ggml_fill_inplace(ctx, st, 3.0f); });
+    run_case("FILL 0.75 in place on strided rows [500, 4] of [1000, 4]", fill, s_ne,
+             [](ggml_context * ctx, ggml_tensor * st) {
+                 ggml_tensor * rows_v = ggml_view_2d(ctx, st, 500, 4, st->nb[1], 0);
+                 ggml_tensor * f      = ggml_view_tensor(ctx, rows_v);
+                 f->op                = GGML_OP_FILL;
+                 f->src[0]            = rows_v;
+                 ggml_set_op_params_f32(f, 0, 0.75f);
+                 return f;
+             });
+
+    // DUP (the mixed batch's embeddings, build_inp_embd) by cpy.f32: of a whole state, and of strided rows [500, 4]
+    run_case("DUP of a state [1000, 4]", copy, s_ne,
+             [](ggml_context * ctx, ggml_tensor * st) { return ggml_dup(ctx, st); });
+    run_case("DUP of strided rows [500, 4] of [1000, 4]", copy, s_ne, [](ggml_context * ctx, ggml_tensor * st) {
+        return ggml_dup(ctx, ggml_view_2d(ctx, st, 500, 4, st->nb[1], 0));
+    });
+
     // the contracts each claim takes, and what stays refused: a scale with a bias, F16 scales; CPY of F16 into F16 or
     // F32, of F32 into F16, into a non-contiguous F32 view of another shape or with strided elements, from a transposed
     // source; the same shape into a non-contiguous view is taken
     {
-        ggml_init_params p   = { ggml_tensor_overhead() * 32, nullptr, true };
+        ggml_init_params p   = { ggml_tensor_overhead() * 64, nullptr, true };
         ggml_context *   ctx = ggml_init(p);
         REQUIRE(ctx != nullptr);
         ggml_tensor * st   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 300, 4);
@@ -4799,7 +5039,89 @@ static int check_state_ops(ggml_backend_dev_t dev) {
         ggml_tensor * sq_dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 64);
         CHECK(!ggml_backend_dev_supports_op(dev, ggml_cpy(ctx, ggml_transpose(ctx, sq), sq_dst)));
         CHECK(!ggml_backend_dev_supports_op(dev, ggml_cpy(ctx, sq, ggml_transpose(ctx, sq_dst))));  // nb0 a row
+        // FILL and DUP: F32 taken, in place and not (DUP: not in place); F16 refused, a FILL into the router's IME
+        // layout refused, and DUP in place (a copy onto itself)
+        CHECK(taken(ggml_fill_inplace(ctx, ggml_view_1d(ctx, st, 300, st->nb[1]), 0.0f), fill));
+        CHECK(taken(ggml_fill(ctx, f32, -1.0f), fill));
+        CHECK(taken(ggml_dup(ctx, f32), copy));
+        CHECK(!ggml_backend_dev_supports_op(dev, ggml_fill(ctx, f16, 0.0f)));
+        CHECK(!ggml_backend_dev_supports_op(dev, ggml_fill_inplace(ctx, f16, 0.0f)));
+        CHECK(!ggml_backend_dev_supports_op(dev, ggml_dup(ctx, f16)));
+        CHECK(!ggml_backend_dev_supports_op(dev, ggml_dup_inplace(ctx, f32)));
+        {
+            env_override  router_switch("FLAGOS_SPACEMIT_ROUTER", nullptr);  // the router in q8_0 32x32
+            ggml_tensor * router = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 256);
+            ggml_set_name(router, "blk.0.ffn_gate_inp.weight");
+            CHECK(table->tensor_layout(router) != 0);
+            CHECK(!ggml_backend_dev_supports_op(dev, ggml_fill_inplace(ctx, router, 0.0f)));
+        }
         ggml_free(ctx);
+    }
+
+    // a DUP the graph does not compute (no GGML_TENSOR_FLAG_COMPUTE, as the mixed batch's in a token-only batch)
+    // between two nodes of ours, through the scheduler: claimed, so one split, and not run (2 steps); with
+    // GGML_FLAGOS_DISABLE_OPS=DUP the scheduler puts it on the CPU and the graph has 3 splits. The output both times
+    // the program's (x * w) + w
+    int  dup_splits[2] = { 0, 0 };
+    bool dup_ok        = true;
+    for (int i = 0; i < 2; i++) {
+        env_override          switch_off("GGML_FLAGOS_DISABLE_OPS", i == 1 ? "DUP" : nullptr);
+        ggml_init_params      p     = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
+        ggml_context *        ctx_w = ggml_init(p);
+        ggml_context *        ctx_x = ggml_init(p);
+        ggml_context *        ctx_g = ggml_init(p);
+        ggml_tensor *         w     = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, 64, 4);
+        ggml_tensor *         x     = ggml_new_tensor_2d(ctx_x, GGML_TYPE_F32, 64, 4);
+        ggml_backend_buffer_t bw    = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, buft);
+        ggml_backend_buffer_t bx    = ggml_backend_alloc_ctx_tensors_from_buft(ctx_x, ggml_backend_cpu_buffer_type());
+        REQUIRE(bw != nullptr && bx != nullptr);
+        ggml_backend_buffer_set_usage(bw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        const std::vector<float> wv = random_values(64 * 4, seed++, 1.0f);
+        const std::vector<float> xv = random_values(64 * 4, seed++, 1.0f);
+        ggml_backend_tensor_set(w, wv.data(), 0, ggml_nbytes(w));
+        ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+        ggml_tensor * a = ggml_mul(ctx_g, x, w);
+        ggml_tensor * d = ggml_dup(ctx_g, a);
+        ggml_tensor * b = ggml_add(ctx_g, a, w);
+        ggml_set_output(b);
+        ggml_cgraph * g = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(g, d);
+        ggml_build_forward_expand(g, b);
+        d->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+        ggml_backend_t       both[2] = { backend, cpu };
+        ggml_backend_sched_t sched   = ggml_backend_sched_new(both, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
+        g_steps_take();
+        bool ok = sched != nullptr && ggml_backend_dev_supports_op(dev, d) == (i == 0) &&
+                  ggml_backend_sched_graph_compute(sched, g) == GGML_STATUS_SUCCESS;
+        const uint64_t steps = g_steps_take();
+        if (ok) {
+            dup_splits[i] = ggml_backend_sched_get_n_splits(sched);
+            std::vector<float> out(64 * 4);
+            ggml_backend_tensor_get(b, out.data(), 0, ggml_nbytes(b));
+            for (size_t j = 0; j < out.size() && ok; j++) {
+                const float m = xv[j] * wv[j];
+                const float e = m + wv[j];
+                ok            = std::memcmp(&out[j], &e, sizeof(float)) == 0;
+            }
+            ok = ok && steps == 2 && ggml_backend_sched_get_tensor_backend(sched, d) == (i == 0 ? backend : cpu);
+        }
+        dup_ok = dup_ok && ok;
+        if (sched != nullptr) {
+            ggml_backend_sched_free(sched);
+        }
+        ggml_backend_buffer_free(bw);
+        ggml_backend_buffer_free(bx);
+        ggml_free(ctx_w);
+        ggml_free(ctx_x);
+        ggml_free(ctx_g);
+    }
+    dup_ok = dup_ok && dup_splits[0] == 1 && dup_splits[1] == 3;
+    if (!dup_ok) {
+        std::fprintf(stderr,
+                     "FAIL: a DUP without the compute flag through the scheduler: splits %d (with DUP disabled %d), "
+                     "or its claim, its placement, the step count or the output not as expected\n",
+                     dup_splits[0], dup_splits[1]);
+        g_failures++;
     }
 
     ggml_backend_buffer_free(buf_h);
@@ -4809,10 +5131,15 @@ static int check_state_ops(ggml_backend_dev_t dev) {
     std::printf("state    the recurrent state's writes, F32 in our buffer and in a CPU buffer: SCALE (0 over infinities "
                 "and NaNs, in place on views, empty, into a new tensor, strided rows) and CPY of F32 (3-D strided into "
                 "2-D, contiguous, empty, 4-D every other row, 65536 floats; the same shape into rollback snapshot slots "
-                "and 4-D half rows) %d/%d bit for bit as the CPU on 8 tiles and directly on 1 and 8; a scale with a "
-                "bias, F16 scales and copies, a non-contiguous destination of another shape or with strided "
-                "elements, a transposed source refused: checked\n",
+                "and 4-D half rows), FILL (0 on a row of 4, -2.5 on two rows, into a new tensor, empty, [7, 33], "
+                "strided rows) and DUP of F32 (whole, strided rows) %d/%d bit for bit as the CPU on 8 tiles and "
+                "directly on 1, 3 and 8; a scale with a bias, F16 scales, copies, fills and DUPs, a non-contiguous "
+                "destination of another shape or with strided elements, a transposed source, a FILL into an IME "
+                "layout, DUP in place refused: checked\n",
                 n_same, n_cases);
+    std::printf("state    a DUP without the compute flag between two of our nodes through the scheduler: %d split "
+                "(%d with DUP disabled), not run, the output as the program's: %s\n",
+                dup_splits[0], dup_splits[1], dup_ok ? "checked" : "FAILED");
     return 0;
 }
 
@@ -6367,7 +6694,7 @@ static int check_seq_ops(ggml_backend_dev_t dev) {
             lane_silu.add(xd / (1.0 + std::exp(-xd)), neg_finite, seq_lane_silu(x), x / (1.0f + expf(-x)));
             lane_sigmoid.add(1.0 / (1.0 + std::exp(-xd)), neg_finite, seq_lane_sigmoid(x), 1.0f / (1.0f + expf(-x)));
             lane_softplus.add(xd > 0.0 ? xd + std::log1p(std::exp(-xd)) : std::log1p(std::exp(xd)), true,
-                              seq_lane_softplus(x), x > 20.0f ? x : logf(1.0f + expf(x)));
+                              seq_lane_softplus(x), x > 20.0f ? x : log1pf(expf(x)));
             n_lanes++;
         }
     }
@@ -8532,12 +8859,17 @@ static int check_mul_mat_id_groups(ggml_backend_dev_t dev, bool host) {
     }
     REQUIRE(step_q != nullptr && step_g != nullptr && step_q->workspace_size != nullptr);
 
+    // the ids of -1 a case sets after the shuffle: none, every third id, every id of token 3 (of the only token with
+    // one), every id, or every id of expert 5
+    enum skip_kind { skip_none, skip_third, skip_token, skip_all, skip_expert };
     struct group_case {
         const char *         what;
         ggml_type            type;
         int64_t              k, n, n_used, ne11, n_tok;
         bool                 shuffled;
-        std::vector<int64_t> counts;  // the rows wanted per expert; its size is the expert count
+        std::vector<int64_t> counts;       // the rows wanted per expert; its size is the expert count
+        const char *         expert_q4_0;  // FLAGOS_SPACEMIT_EXPERT_Q4_0 for the case, or nullptr to keep it
+        skip_kind            skip;
     };
     // 10 tokens of 8 ids: 80 pairs over 12 experts, two of them unused. Expert 9's 40 pairs fill several tokens'
     // slots, so an id repeats within a token whatever the order
@@ -8549,16 +8881,45 @@ static int check_mul_mat_id_groups(ggml_backend_dev_t dev, bool host) {
             for (const int64_t ne11 : { (int64_t) 1, (int64_t) 8 }) {
                 for (const bool shuffled : { false, true }) {
                     cases.push_back({ shuffled ? "0-40 rows an expert, the ids shuffled" : "0-40 rows an expert", type,
-                                      256, n, 8, ne11, 10, shuffled, many });
+                                      256, n, 8, ne11, 10, shuffled, many, nullptr, skip_none });
                 }
             }
         }
-        cases.push_back({ "one token", type, 256, 96, 8, 1, 1, false, one });
-        cases.push_back({ "one token, a row per id", type, 256, 32, 8, 8, 1, false, one });
+        cases.push_back({ "one token", type, 256, 96, 8, 1, 1, false, one, nullptr, skip_none });
+        cases.push_back({ "one token, a row per id", type, 256, 32, 8, 8, 1, false, one, nullptr, skip_none });
     }
     // 8 pairs of 9728 values: the slab fits in 384 KiB of TCM (330,752 bytes), an expert's quantized rows do not
     cases.push_back({ "a long row: the rows do not fit beside the slab", GGML_TYPE_Q8_0, 9728, 32, 4, 4, 2, false,
-                      { 0, 1, 2, 0, 1, 0, 3, 1, 0, 0, 0, 0 } });
+                      { 0, 1, 2, 0, 1, 0, 3, 1, 0, 0, 0, 0 }, nullptr, skip_none });
+    // ids of -1 (the slot skipped, its output row zero) on every expert layout: q4_0s (3-D Q4_0 by default, groups of
+    // 8 and 4 with 8 or more rows), plain Q4_0, the Q4_1 min layout, Q8_0 and Q6_K requantized to Q8_0. Expert 0 has
+    // rows, so its list starts after the skipped pairs; expert 5's 40 rows hold groups of 8 while every third id goes
+    const std::vector<int64_t> skip_many = { 5, 0, 3, 9, 1, 40, 0, 4, 8, 2, 7, 1 };
+    const std::vector<int64_t> skip_one  = { 2, 1, 0, 3, 0, 0, 0, 2, 0, 0, 0, 0 };
+    const struct {
+        ggml_type    type;
+        const char * expert_q4_0;
+    } skip_layouts[] = {
+        { GGML_TYPE_Q4_0, nullptr }, { GGML_TYPE_Q4_0, "plain" }, { GGML_TYPE_Q4_1, nullptr },
+        { GGML_TYPE_Q8_0, nullptr }, { GGML_TYPE_Q6_K, nullptr },
+    };
+    for (const auto & l : skip_layouts) {
+        for (const int64_t ne11 : { (int64_t) 1, (int64_t) 8 }) {
+            cases.push_back({ "every third id -1", l.type, 256, 96, 8, ne11, 10, true, skip_many, l.expert_q4_0,
+                              skip_third });
+        }
+        cases.push_back({ "token 3's every id -1", l.type, 256, 32, 8, 8, 10, false, skip_many, l.expert_q4_0,
+                          skip_token });
+        cases.push_back({ "every id -1", l.type, 256, 32, 8, 1, 10, false, skip_many, l.expert_q4_0, skip_all });
+        cases.push_back({ "expert 5's every id -1 (no pair left)", l.type, 256, 96, 8, 1, 10, true, skip_many,
+                          l.expert_q4_0, skip_expert });
+        cases.push_back({ "one token, every third id -1", l.type, 256, 96, 8, 1, 1, false, skip_one, l.expert_q4_0,
+                          skip_third });
+        cases.push_back({ "one token, a row per id, every third id -1", l.type, 256, 32, 8, 8, 1, false, skip_one,
+                          l.expert_q4_0, skip_third });
+        cases.push_back({ "one token, every id -1", l.type, 256, 32, 8, 1, 1, false, skip_one, l.expert_q4_0,
+                          skip_all });
+    }
 
     // the case's ids: each expert e repeated counts[e] times, filling the tokens' slots in order, shuffled first where
     // the case asks (a partial Fisher-Yates with the other checks' generator)
@@ -8574,16 +8935,29 @@ static int check_mul_mat_id_groups(ggml_backend_dev_t dev, bool host) {
                 std::swap(list[i - 1], list[(s >> 8) % i]);
             }
         }
+        const int64_t token = std::min<int64_t>(3, c.n_tok - 1);
+        for (size_t i = 0; i < list.size(); i++) {
+            const bool skip = c.skip == skip_all || (c.skip == skip_third && i % 3 == 1) ||
+                              (c.skip == skip_token && (int64_t) i / c.n_used == token) ||
+                              (c.skip == skip_expert && list[i] == 5);
+            list[i] = skip ? -1 : list[i];
+        }
         return list;
     };
 
-    int      n_cases = 0, n_ok = 0, n_same = 0;
+    int      n_cases = 0, n_ok = 0, n_same = 0, n_skip_cases = 0, n_skip_zero = 0;
     double   worst = 0.0;
     uint32_t seed  = 2600;
     for (const group_case & c : cases) {
+        // the weight's layout is decided when it is made, so inside the case's setting
+        std::unique_ptr<env_override> expert_switch;
+        if (c.expert_q4_0 != nullptr) {
+            expert_switch = std::make_unique<env_override>("FLAGOS_SPACEMIT_EXPERT_Q4_0", c.expert_q4_0);
+        }
         const int64_t              n_mats = (int64_t) c.counts.size();
         const std::vector<int32_t> ids_in = id_list(c, seed);
         REQUIRE((int64_t) ids_in.size() == c.n_used * c.n_tok);
+        const bool any_pair = std::any_of(ids_in.begin(), ids_in.end(), [](int32_t id) { return id >= 0; });
         ggml_init_params pw     = { ggml_tensor_overhead() * 4, nullptr, true };
         ggml_context *   ctx_wd = ggml_init(pw);
         ggml_context *   ctx_wc = ggml_init(pw);
@@ -8669,7 +9043,7 @@ static int check_mul_mat_id_groups(ggml_backend_dev_t dev, bool host) {
             }
             d_out[r].assign((size_t) n_out, NAN);
             ggml_backend_tensor_get(y, d_out[r].data(), 0, ggml_nbytes(y));
-            if (staged && c.n_tok > 1) {  // a staged call copies at least one slab into TCM
+            if (staged && c.n_tok > 1 && any_pair) {  // a staged call copies at least one slab into TCM
                 tcm_used = tcm_used && std::any_of(tcm.begin(), tcm.end(), [](uint8_t b) { return b != 0; });
             }
         }
@@ -8681,20 +9055,34 @@ static int check_mul_mat_id_groups(ggml_backend_dev_t dev, bool host) {
         for (int r = 0; r < 6 && direct && same; r++) {
             same = std::memcmp(out.data(), d_out[r].data(), out_bytes) == 0;
         }
+        // a skipped pair's output row: zero bytes (the other runs' are compared with this one above)
+        bool zero = true;
+        for (size_t i = 0; i < ids_in.size() && ok; i++) {
+            if (ids_in[i] == -1) {
+                const float * row = out.data() + i * (size_t) c.n;
+                zero = zero && std::all_of(row, row + c.n, [](float v) {
+                    uint32_t bits;
+                    std::memcpy(&bits, &v, sizeof(bits));
+                    return bits == 0;
+                });
+            }
+        }
         const double e       = ok ? nmse(out.data(), (const float *) y_ref->data, n_out) : -1.0;
-        const bool   case_ok = ok && same && e >= 0.0 && e <= k_mul_mat_max_nmse;
+        const bool   case_ok = ok && same && zero && e >= 0.0 && e <= k_mul_mat_max_nmse;
         n_cases++;
         n_ok += case_ok;
         n_same += same;
+        n_skip_cases += c.skip != skip_none;
+        n_skip_zero += c.skip != skip_none && ok && zero;
         worst = std::max(worst, e);
         if (!case_ok) {
             std::fprintf(stderr,
-                         "FAIL: MUL_MAT_ID many rows, %s, %s [%lld, %lld, %lld], %lld ids, %lld rows per token, %lld "
-                         "tokens: %s; with TCM, without and the tile counts %s; NMSE %.3e (bound %.0e)%s\n",
-                         c.what, ggml_type_name(c.type), (long long) c.k, (long long) c.n, (long long) n_mats,
-                         (long long) c.n_used, (long long) c.ne11, (long long) c.n_tok, ok ? "ran" : "failed",
-                         same ? "equal" : "differ", e, k_mul_mat_max_nmse,
-                         tcm_used ? "" : ", a staged run left TCM untouched");
+                         "FAIL: MUL_MAT_ID many rows, %s, %s%s [%lld, %lld, %lld], %lld ids, %lld rows per token, %lld "
+                         "tokens: %s; with TCM, without and the tile counts %s; NMSE %.3e (bound %.0e)%s%s\n",
+                         c.what, ggml_type_name(c.type), c.expert_q4_0 != nullptr ? " (plain)" : "", (long long) c.k,
+                         (long long) c.n, (long long) n_mats, (long long) c.n_used, (long long) c.ne11,
+                         (long long) c.n_tok, ok ? "ran" : "failed", same ? "equal" : "differ", e, k_mul_mat_max_nmse,
+                         tcm_used ? "" : ", a staged run left TCM untouched", zero ? "" : ", a skipped row not zero");
             g_failures++;
         }
         ggml_backend_buffer_free(bh);
@@ -8711,11 +9099,13 @@ static int check_mul_mat_id_groups(ggml_backend_dev_t dev, bool host) {
     std::printf("mmid     the many-row path (the pairs grouped by expert, the slabs staged through TCM) at experts of "
                 "0, 1, 2, 3, 4, 5, 7, 8, 9 and 40 rows a node, ids designed and shuffled with repeats within a token, "
                 "Q4_0 and Q8_0, 1 and 3 column slabs, broadcast and a row per id, 10 tokens and 1, a long row whose "
-                "rows do not fit beside the slab: %d/%d cases; with TCM%s and without TCM bit for bit%s in %d/%d; "
+                "rows do not fit beside the slab; ids of -1 (every third, a token's every id, every id, an expert's "
+                "every id; 10 tokens and 1, broadcast and a row per id) on q4_0s, plain Q4_0, Q4_1, Q8_0 and Q6_K: "
+                "%d/%d cases; with TCM%s and without TCM bit for bit%s in %d/%d; the skipped rows zero in %d/%d; "
                 "against the CPU on one thread max NMSE %.2e (bound %.0e)%s\n",
                 n_ok, n_cases, host ? " (tiles in turn and on threads)" : "",
-                direct ? ", with the steps directly on 1, 3 and 8 tiles" : "", n_same, n_cases, worst,
-                k_mul_mat_max_nmse, reference_label());
+                direct ? ", with the steps directly on 1, 3 and 8 tiles" : "", n_same, n_cases, n_skip_zero,
+                n_skip_cases, worst, k_mul_mat_max_nmse, reference_label());
     return 0;
 }
 
@@ -9941,7 +10331,8 @@ static int check_mul_mat_id(ggml_backend_dev_t dev, bool host, bool full) {
         ggml_free(ctx_wc);
     }
 
-    // an id outside the experts (past the last, and -1) fails the graph, and the backend runs the next graph
+    // an id outside the experts (past the last, and below -1, which skips) fails the graph, and the backend runs the
+    // next graph
     int n_bad = 0, n_bad_ok = 0;
     {
         ggml_init_params p     = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
@@ -9960,7 +10351,7 @@ static int check_mul_mat_id(ggml_backend_dev_t dev, bool host, bool full) {
         ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
         ggml_cgraph * g = ggml_new_graph(ctx_w);
         ggml_build_forward_expand(g, y);
-        for (const int32_t bad : { 4, -1, 1000, INT32_MIN }) {
+        for (const int32_t bad : { 4, -2, 1000, INT32_MIN }) {
             const int32_t good[6] = { 0, 1, 2, 3, 1, 2 };
             int32_t       iv[6];
             std::memcpy(iv, good, sizeof(iv));
@@ -10352,72 +10743,90 @@ static int check_gdn(ggml_backend_dev_t dev) {
 }
 
 //
-// The state pass (core/flagos-spacemit-ops.h spacemit_state_pass, plugin/flagos-spacemit-gdn.cpp): a GATED_DELTA_NET
-// with K 1 whose state comes from a GET_ROWS of one row of the persistent state tensor and whose new state one CPY
-// writes back into that tensor runs as one step, gated_delta_net.f32.direct, on the CPY node; the GET_ROWS and the CPY
-// get no steps. The graphs are the model's (src/llama-graph.cpp build_rs with src/models/delta-net-base.cpp
-// build_recurrent_attn, the !keep branch): the states tensor of several rows in its own context and buffer, an I32
-// index input, build_rs' zero-sized SCALE and its empty extra GET_ROWS and CPY, the reshape, the op, a CONT of the
-// attention scores (the layer's next op) and the CPY of the new state into row head.
-// The pass writes neither the row read in nor the op's state region, so an output flag on either, or on a view of
-// either, refuses it; the marked tensor (extra) must then hold the CPU's values. ggml_set_output marks a view's source
-// too, so a marked view of the scores refuses it as well; the model's scores CONT, marked and no view, does not.
+// The state pass and the state start (core/flagos-spacemit-ops.h spacemit_state_pass and spacemit_state_start,
+// plugin/flagos-spacemit-gdn.cpp and flagos-spacemit-kernels.cpp). The graphs are the model's: src/llama-graph.cpp
+// build_rs (the cache reshaped to rows, the FILL of row rs_zero, zero-sized after a sequence's first graph, the gather
+// of the moved rows, none when the states are in place, their move into the cell at head, the readers' view of the
+// cache there, and the extra states' gather view and CPY, empty for one sequence) with src/models/delta-net-base.cpp
+// build_recurrent_attn (the op on the reshape of that view, a CONT of the attention scores as the layer's next op, and
+// the CPY of the new state into the cell). A case with conv > 0 is the convolution state's: the same build_rs nodes,
+// read by a CONT, and no GATED_DELTA_NET.
+// The state pass runs the op as gated_delta_net.f32.direct on the CPY, in place on the cell, and its CPY gets no step;
+// the state start runs build_rs' FILL, gather and move as cpy.f32.state_start on the move, which reads the index at run
+// time (the cell cleared when the index names it, else the gathered row copied in). Each case says which of the two it
+// expects; the counters (spacemit_state_passes_take, spacemit_state_starts_take) and the step names
+// (GGML_FLAGOS_TRACE_LAUNCH) must agree.
 //
-// Through the device against ggml-cpu on one thread: the scores and the written row of the states within check_gdn's
-// bound, the rows the CPY does not write bit for bit the inputs, the pass counted (spacemit_state_passes_take). The
-// step is also called directly on 1, 3 and 8 tiles on a CPU-buffer copy: a row is one tile's whole work, so the three
-// must agree bit for bit and stay within the bound; they equal the device's bytes only where both run the same kernels
-// (the reference ones, or any host but the K3, whose calling core has another vector length - as check_gdn's direct
-// calls).
-// Then one graph through the scheduler (its allocator reusing memory) under the plan cache: a miss, then a trusted hit
-// counting no pass, the same bytes; and two computes in a row with the state carried over, against the CPU doing the
-// same.
+// Through the device against ggml-cpu on one thread: the scores and the cache within check_gdn's bound, every byte of
+// the cache but the cell the op's CPY writes bit for bit the CPU's (a convolution state's cache and its reader all bit
+// for bit). The steps are also called directly on 1, 3 and 8 tiles on a CPU-buffer copy where the passes do the whole
+// graph's work on the cache (the state start's step, then the state pass's): the cell after the start's step bit for
+// bit the program's expectation, the tile counts bit for bit alike, within the bound, and the device's bytes where both
+// run the same kernels (the reference ones, or any host but the K3, whose calling core has another vector length - as
+// check_gdn's direct calls).
+// Then two computes in a row with the state carried over, against the CPU doing the same; and one graph through the
+// scheduler under the plan cache: a miss counting both passes, then the index changed to another cell and a trusted hit
+// counting none, each against the CPU with its index.
 //
-// A case with zrow >= 0 is a sequence's first graph: build_rs' SCALE by 0 really clears row zrow there (clear says
-// how). Where it clears exactly the row the CPY writes, the pass folds it into its step
-// (gated_delta_net.f32.direct.cleared, by the trace's step names, with no scale.f32 of its own); otherwise the SCALE
-// keeps its step and the pass takes the graph all the same, except with a write of the states between the two copies,
-// which refuses it.
-//
+
+// how a case builds build_rs' FILL of row zrow (zrow >= 0)
+enum state_fill {
+    fill_zero = 0,    // the whole row by +0.0, as build_rs has it
+    fill_neg_zero,    // by -0.0
+    fill_half_value,  // by 0.5
+    fill_half_row,    // the first half of the row by +0.0
+    fill_two_rows,    // rows zrow and zrow + 1 by +0.0
+};
+
+// what a case adds to the model's graph or changes in it
+enum state_variant {
+    sv_model = 0,       // as build_rs and build_recurrent_attn build it
+    sv_rows_reader,     // a CONT of the gathered rows, an output
+    sv_two_rows,        // a gather of two rows, the second the extra state build_rs copies into the cell after head
+    sv_writer_before,   // a SCALE by 0.5 in place on another row, between the FILL and the gather
+    sv_reader_before,   // a CONT of the cache, an output, between the FILL and the gather
+    sv_rows_output,     // the gathered rows marked an output
+    sv_idx_range,       // the index one past the last row: the device's step reports it (no CPU run)
+    sv_reader_between,  // a CONT of the cache, an output, between the op and its CPY
+    sv_writer_between,  // a SCALE by 0.5 in place on another row, between the op and its CPY
+    sv_state_reader,    // a CONT of the view of the new state, an output
+    sv_cpy_tensor,      // the new state copied into a tensor of its own
+    sv_cpy_cell,        // the new state copied into another row of the cache
+    sv_st_offset,       // the readers' view 16 floats past the cell's start, and the CPY into the same bytes
+    sv_out_gdn,         // an output flag on the op's result
+    sv_out_st,          // on the op's state (the reshape of build_rs' view; ggml_set_output marks the cache too)
+    sv_out_new_st,      // on the view of the new state
+    sv_out_scores,      // on the view of the attention scores (which marks the op's result too)
+};
+
 struct state_case {
     const char * what;
     int64_t      S_v, H, n_tokens, n_seqs, K;
-    int64_t      slots, idx, head;
-    int          variant;  // 0 the model's graph, 1 a second consumer of the row read in, 2 another view of the new
-                           // state, 3 a read of the states between the two copies, 4 the CPY into another tensor; an
-                           // existing node marked an output: 5 the row read in, 6 its reshape, 7 the op's whole result,
-                           // 8 the view of the new state, 9 the view of the attention scores (ggml_set_output marks
-                           // the op's result too)
-    bool         pass;
-    int64_t      zrow    = -1;     // the row build_rs' SCALE clears; -1 its zero-sized view, as a later graph has it
-    int          clear   = 0;      // how that SCALE is built (state_clear)
-    bool         cleared = false;  // the fold expected: the step clears the row itself and the SCALE emits none
-    bool         wild    = false;  // NaN, infinities, negative values and -0.0 in the cleared row (then bytes, not
-                                   // NMSE, against the CPU: with a NaN in the state every value computed is a NaN)
+    int64_t      slots, head;
+    int64_t      idx;   // the row gathered into head; -1: the states in place (a gather and a move of no rows)
+    int64_t      zrow;  // the row the FILL clears; -1: its zero-sized view
+    int          fill;
+    int          variant;
+    bool         direct;         // the state pass expected
+    bool         start;          // the state start expected
+    bool         wild = false;   // NaN, infinities, negative values and -0.0 in row zrow, which the FILL clears
+    int64_t      conv = 0;       // > 0: the convolution state's graph, rows of conv floats
 };
 
-// how a case builds build_rs' clearing SCALE (zrow >= 0)
-enum state_clear {
-    clear_whole = 0,  // the whole row zrow in place by 0, before the GET_ROWS, as build_rs has it
-    clear_half,       // its first half only
-    clear_two,        // rows zrow and zrow + 1
-    clear_factor,     // the whole row by 0.5
-    clear_reader,     // the whole row, with a read of the states between it and the GET_ROWS
-    clear_late,       // the whole row, between the GET_ROWS and the CPY
-};
-
-// one copy of a case: the persistent states in their own context and buffer, the inputs and the graph in another
+// one copy of a case: the cache in its own context and buffer, the inputs and the graph in another
 struct state_graph {
     ggml_context *        pctx = nullptr, * ctx = nullptr;
     ggml_backend_buffer_t pbuf = nullptr, buf = nullptr;
-    ggml_tensor *         persist = nullptr;  // the states, one row per slot
+    ggml_tensor *         persist = nullptr;  // the cache, one row per cell
     ggml_tensor *         idx     = nullptr;  // build_rs' s_copy
     ggml_tensor *         in[5]   = { nullptr, nullptr, nullptr, nullptr, nullptr };  // q, k, v, the gate, beta
-    ggml_tensor *         rows = nullptr, * gdn = nullptr, * cpy = nullptr;
-    ggml_tensor *         scores = nullptr;  // the CONT of the attention scores
+    ggml_tensor *         fill_t = nullptr, * rows = nullptr, * move = nullptr, * gdn = nullptr, * cpy = nullptr;
+    ggml_tensor *         scores = nullptr;  // the CONT of the attention scores, or of a convolution state's view
     ggml_tensor *         extra  = nullptr;  // a variant's other output
     ggml_cgraph *         g      = nullptr;
-    std::vector<uint8_t>  persist_in;  // the states as the case filled them
+    std::vector<uint8_t>  persist_in;  // the cache as the case filled it
+    size_t                row = 0, wlo = 0, whi = 0;  // a row's bytes; the bytes the op's CPY writes in the cache
+    int64_t               aux = -1;  // a row no other node of the case uses
 
     state_graph() = default;
     state_graph(const state_graph &) = delete;
@@ -10430,110 +10839,143 @@ struct state_graph {
         ggml_free(pctx);
     }
 
-    // with ops_unallocated only the inputs and the states are allocated (the scheduler allocates the rest)
+    // with ops_unallocated only the inputs and the cache are allocated (the scheduler allocates the rest)
     bool init(const state_case & c, ggml_backend_buffer_type_t buft, ggml_backend_buffer_type_t pbuft,
               bool ops_unallocated = false) {
-        ggml_init_params params = { ggml_tensor_overhead() * 48 + ggml_graph_overhead(), nullptr, true };
+        ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
         pctx                    = ggml_init(params);
         ctx                     = ggml_init(params);
         if (pctx == nullptr || ctx == nullptr) {
             return false;
         }
-        const int64_t state_size = c.S_v * c.S_v * c.H;
-        const size_t  row_size   = (size_t) state_size * sizeof(float);
+        const bool    conv       = c.conv > 0;
+        const int64_t state_size = conv ? c.conv : c.S_v * c.S_v * c.H;
+        row                      = (size_t) state_size * sizeof(float);
         persist                  = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, state_size, c.slots);
-        ggml_set_name(persist, "cache_s_l0");  // llama.cpp's name for it
+        ggml_set_name(persist, conv ? "cache_r_l0" : "cache_s_l0");  // llama.cpp's names
         pbuf = ggml_backend_alloc_ctx_tensors_from_buft(pctx, pbuft);
+        for (int64_t r = 0; r < c.slots && aux < 0; r++) {
+            const bool used = r == c.head || (r == c.head + 1 && (c.n_seqs > 1 || c.variant == sv_two_rows)) ||
+                              r == c.idx || r == c.zrow || (r == c.zrow + 1 && c.fill == fill_two_rows) ||
+                              (r == c.slots - 1 && c.variant == sv_two_rows);
+            aux = used ? -1 : r;
+        }
 
-        in[0] = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.S_v, c.H, c.n_tokens, c.n_seqs);
-        in[1] = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.S_v, c.H, c.n_tokens, c.n_seqs);
-        in[2] = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.S_v, c.H, c.n_tokens, c.n_seqs);
-        in[3] = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, c.H, c.n_tokens, c.n_seqs);
-        in[4] = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, c.H, c.n_tokens, c.n_seqs);
-        idx   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, c.n_seqs);
+        if (!conv) {
+            in[0] = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.S_v, c.H, c.n_tokens, c.n_seqs);
+            in[1] = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.S_v, c.H, c.n_tokens, c.n_seqs);
+            in[2] = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, c.S_v, c.H, c.n_tokens, c.n_seqs);
+            in[3] = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, c.H, c.n_tokens, c.n_seqs);
+            in[4] = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, c.H, c.n_tokens, c.n_seqs);
+        }
+        const int64_t n_extra  = c.variant == sv_two_rows ? 1 : 0;
+        const int64_t n_gather = c.idx < 0 ? 0 : c.n_seqs + n_extra;
+        idx                    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, std::max<int64_t>(n_gather, 1));
         ggml_set_input(idx);
-        ggml_tensor * target = c.variant == 4 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state_size, c.n_seqs) : nullptr;
+        ggml_tensor * target = c.variant == sv_cpy_tensor ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state_size, c.n_seqs) :
+                                                            nullptr;
         if (ops_unallocated) {
             buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
         }
 
-        // build_rs: the reshape, the clear of one slot (zero-sized with rs_zero -1, as a generation graph has it; one
-        // row of it at a sequence's start), the row of this sequence, and the extra rows (none here) copied back
+        // build_rs
         ggml_tensor * states = ggml_reshape_2d(ctx, persist, state_size, c.slots);
-        const int64_t zn     = c.zrow < 0            ? 0 :
-                               c.clear == clear_half ? state_size / 2 :
-                               c.clear == clear_two  ? 2 * state_size : state_size;
+        const int64_t zn     = c.zrow < 0                ? 0 :
+                               c.fill == fill_half_row ? state_size / 2 :
+                               c.fill == fill_two_rows ? 2 * state_size : state_size;
         ggml_tensor * zero   = ggml_view_1d(ctx, states, zn, c.zrow < 0 ? 0 : (size_t) c.zrow * states->nb[1]);
-        ggml_tensor * clear  = ggml_scale_inplace(ctx, zero, c.clear == clear_factor ? 0.5f : 0.0f);
-        rows                 = ggml_get_rows(ctx, states, ggml_view_1d(ctx, idx, c.n_seqs, 0));
-        ggml_tensor * rows_x = ggml_get_rows(ctx, states,
-                                             ggml_view_1d(ctx, idx, 0, (size_t) c.n_seqs * ggml_element_size(idx)));
-        ggml_tensor * cpy_x  = ggml_cpy(ctx, rows_x,
-                                        ggml_view_2d(ctx, persist, state_size, 0, persist->nb[1],
-                                                     (size_t) (c.head + c.n_seqs) * row_size));
+        fill_t               = ggml_fill_inplace(ctx, zero, c.fill == fill_neg_zero   ? -0.0f :
+                                                            c.fill == fill_half_value ? 0.5f : 0.0f);
+        rows                 = ggml_get_rows(ctx, states, ggml_view_1d(ctx, idx, n_gather, 0));
+        const int64_t n_move = c.idx < 0 ? 0 : c.n_seqs;
+        move = ggml_cpy(ctx, ggml_view_2d(ctx, rows, state_size, n_move, rows->nb[1], 0),
+                        ggml_view_2d(ctx, states, state_size, n_move, states->nb[1], (size_t) c.head * row));
+        const size_t  st_offs = (size_t) c.head * row + (c.variant == sv_st_offset ? 16 * sizeof(float) : 0);
+        ggml_tensor * output_states = ggml_view_2d(ctx, states, state_size, c.n_seqs, states->nb[1], st_offs);
+        ggml_tensor * cpy_x =
+            ggml_cpy(ctx, ggml_view_2d(ctx, rows, state_size, n_extra, rows->nb[1], n_gather > 0 ? c.n_seqs * row : 0),
+                     ggml_view_2d(ctx, persist, state_size, n_extra, persist->nb[1], (size_t) (c.head + c.n_seqs) * row));
+        ggml_tensor * writer = c.variant == sv_writer_before || c.variant == sv_writer_between ?
+                                   ggml_scale_inplace(ctx, ggml_view_1d(ctx, states, state_size, (size_t) aux * row), 0.5f) :
+                                   nullptr;
 
-        ggml_tensor * state4d = ggml_reshape_4d(ctx, rows, c.S_v, c.S_v, c.H, c.n_seqs);
-        gdn                   = ggml_gated_delta_net(ctx, in[0], in[1], in[2], in[3], in[4], state4d, c.K);
-        const int64_t attn    = c.S_v * c.H * c.n_tokens * c.n_seqs;
-        ggml_tensor * out     = ggml_view_4d(ctx, gdn, c.S_v, c.H, c.n_tokens, c.n_seqs,
-                                             ggml_row_size(gdn->type, c.S_v), ggml_row_size(gdn->type, c.S_v * c.H),
-                                             ggml_row_size(gdn->type, c.S_v * c.H * c.n_tokens), 0);
-        ggml_tensor * new_st  = ggml_view_4d(ctx, gdn, c.S_v, c.S_v, c.H, c.n_seqs,
-                                             ggml_row_size(gdn->type, c.S_v), ggml_row_size(gdn->type, c.S_v * c.S_v),
-                                             ggml_row_size(gdn->type, c.S_v * c.S_v * c.H),
-                                             ggml_row_size(gdn->type, attn));
-        scores                = ggml_cont(ctx, out);
+        ggml_tensor * state4d = nullptr, * out = nullptr, * new_st = nullptr;
+        if (!conv) {
+            // build_recurrent_attn
+            state4d = ggml_reshape_4d(ctx, output_states, c.S_v, c.S_v, c.H, c.n_seqs);
+            gdn = c.K == 1 ? ggml_gated_delta_net_ext(ctx, in[0], in[1], in[2], in[3], in[4], state4d, nullptr, nullptr,
+                                                      nullptr, nullptr, false) :
+                             ggml_gated_delta_net(ctx, in[0], in[1], in[2], in[3], in[4], state4d, c.K);
+            const int64_t attn = c.S_v * c.H * c.n_tokens * c.n_seqs;
+            out    = ggml_view_4d(ctx, gdn, c.S_v, c.H, c.n_tokens, c.n_seqs, ggml_row_size(gdn->type, c.S_v),
+                                  ggml_row_size(gdn->type, c.S_v * c.H), ggml_row_size(gdn->type, c.S_v * c.H * c.n_tokens),
+                                  0);
+            new_st = ggml_view_4d(ctx, gdn, c.S_v, c.S_v, c.H, c.n_seqs, ggml_row_size(gdn->type, c.S_v),
+                                  ggml_row_size(gdn->type, c.S_v * c.S_v), ggml_row_size(gdn->type, c.S_v * c.S_v * c.H),
+                                  ggml_row_size(gdn->type, attn));
+            scores = ggml_cont(ctx, out);
+            wlo    = c.variant == sv_cpy_tensor ? 0 :
+                     c.variant == sv_cpy_cell   ? (size_t) aux * row : st_offs;
+            whi    = c.variant == sv_cpy_tensor ? 0 : wlo + (size_t) c.n_seqs * row;
+            cpy    = ggml_cpy(ctx, new_st,
+                              c.variant == sv_cpy_tensor ? target :
+                                                           ggml_view_2d(ctx, persist, state_size, c.n_seqs, persist->nb[1], wlo));
+        } else {
+            scores = ggml_cont(ctx, output_states);  // the layer's read of the convolution state
+        }
         ggml_set_output(scores);
-        cpy = ggml_cpy(ctx, new_st,
-                       c.variant == 4 ? target :
-                                        ggml_view_2d(ctx, persist, state_size, c.n_seqs, persist->nb[1],
-                                                     (size_t) c.head * row_size));
-        extra = c.variant == 1          ? ggml_cont(ctx, rows) :
-                c.variant == 2          ? ggml_cont(ctx, new_st) :
-                c.variant == 3          ? ggml_cont(ctx, persist) :
-                c.variant == 4          ? target :
-                c.variant == 5          ? rows :
-                c.variant == 6          ? state4d :
-                c.variant == 7          ? gdn :
-                c.variant == 8          ? new_st :
-                c.variant == 9          ? out :
-                c.clear == clear_reader ? ggml_cont(ctx, persist) :
-                                          nullptr;
+        switch (c.variant) {
+            case sv_rows_reader:    extra = ggml_cont(ctx, rows); break;
+            case sv_reader_before:
+            case sv_reader_between: extra = ggml_cont(ctx, persist); break;
+            case sv_state_reader:   extra = ggml_cont(ctx, new_st); break;
+            case sv_cpy_tensor:     extra = target; break;
+            case sv_rows_output:    extra = rows; break;
+            case sv_out_gdn:        extra = gdn; break;
+            case sv_out_st:         extra = state4d; break;
+            case sv_out_new_st:     extra = new_st; break;
+            case sv_out_scores:     extra = out; break;
+            default:                break;
+        }
         if (extra != nullptr) {
             ggml_set_output(extra);
         }
 
         g = ggml_new_graph(ctx);
-        if (c.clear != clear_late) {
-            ggml_build_forward_expand(g, clear);
+        ggml_build_forward_expand(g, fill_t);
+        if (writer != nullptr && c.variant == sv_writer_before) {
+            ggml_build_forward_expand(g, writer);
         }
-        if (c.clear == clear_reader) {
-            ggml_build_forward_expand(g, extra);  // between the clear and the GET_ROWS
+        if (c.variant == sv_reader_before) {
+            ggml_build_forward_expand(g, extra);
         }
-        ggml_build_forward_expand(g, rows);
+        ggml_build_forward_expand(g, move);
+        ggml_build_forward_expand(g, output_states);
         ggml_build_forward_expand(g, cpy_x);
         ggml_build_forward_expand(g, scores);
-        if (c.clear == clear_late) {
-            ggml_build_forward_expand(g, clear);  // a write of the states between the two copies
+        if (c.variant == sv_reader_between) {
+            ggml_build_forward_expand(g, extra);
         }
-        if (c.variant == 3) {
-            ggml_build_forward_expand(g, extra);  // between the op and the CPY: it must read the row as it was
+        if (writer != nullptr && c.variant == sv_writer_between) {
+            ggml_build_forward_expand(g, writer);
         }
-        ggml_build_forward_expand(g, cpy);
-        if (extra != nullptr && c.variant != 3 && c.variant < 5 && c.clear != clear_reader) {  // 5 to 9 are in g
+        if (cpy != nullptr) {
+            ggml_build_forward_expand(g, cpy);
+        }
+        if (c.variant == sv_rows_reader || c.variant == sv_state_reader || c.variant == sv_cpy_tensor) {
             ggml_build_forward_expand(g, extra);
         }
         if (!ops_unallocated) {
             buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
         }
-        return pbuf != nullptr && buf != nullptr;
+        return pbuf != nullptr && buf != nullptr && aux >= 0;
     }
 
     // the model's inputs, as check_gdn's fill_model: q and k L2-normalized per head and token, v in [-1, 1), the gate
-    // (a log decay) in (-2, 0], beta in [0.01, 0.99); every row of the states in [-0.5, 0.5), so a row the CPY must
-    // not touch shows if it changes
+    // (a log decay) in (-2, 0], beta in [0.01, 0.99); every row of the cache in [-0.5, 0.5), so a row no node may
+    // touch shows if it changes
     void fill(const state_case & c, uint32_t seed) {
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 5 && in[i] != nullptr; i++) {
             std::vector<float> v = random_values(ggml_nelements(in[i]), seed + (uint32_t) i, 1.0f);
             if (i <= 1) {
                 const size_t d = (size_t) in[i]->ne[0];
@@ -10558,36 +11000,44 @@ struct state_graph {
         for (float & x : s) {
             x *= 0.5f;
         }
-        if (c.wild) {  // the old state of the row the clear must handle bit for bit
+        if (c.wild) {  // the old state of the row the FILL clears, which no result may depend on
             const float wild[8] = { std::nanf(""),           std::numeric_limits<float>::infinity(),
                                     -std::numeric_limits<float>::infinity(), -0.0f,
                                     -3.5f,                   0.0f,
                                     1e30f,                   -1e-30f };
-            float * row = s.data() + c.zrow * c.S_v * c.S_v * c.H;
-            for (int64_t i = 0; i < c.S_v * c.S_v * c.H; i++) {
-                row[i] = wild[i % 8];
+            const int64_t n = (int64_t) (row / sizeof(float));
+            for (int64_t i = 0; i < n; i++) {
+                s[(size_t) (c.zrow * n + i)] = wild[i % 8];
             }
         }
         ggml_backend_tensor_set(persist, s.data(), 0, ggml_nbytes(persist));
         const uint8_t * p = (const uint8_t *) s.data();
         persist_in.assign(p, p + ggml_nbytes(persist));
-        std::vector<int32_t> iv((size_t) c.n_seqs);
-        for (int64_t i = 0; i < c.n_seqs; i++) {
-            iv[(size_t) i] = (int32_t) (c.idx + i);
+        set_index(c, c.variant == sv_idx_range ? c.slots : c.idx);
+    }
+
+    // the gathered rows: first, then the following ones (2 sequences), then the extra state from the last row
+    void set_index(const state_case & c, int64_t first) const {
+        std::vector<int32_t> iv((size_t) ggml_nelements(idx), 0);
+        for (int64_t i = 0; i < c.n_seqs && i < (int64_t) iv.size(); i++) {
+            iv[(size_t) i] = (int32_t) (first + i);
+        }
+        if (c.variant == sv_two_rows && c.idx >= 0) {
+            iv[(size_t) c.n_seqs] = (int32_t) (c.slots - 1);
         }
         ggml_backend_tensor_set(idx, iv.data(), 0, iv.size() * sizeof(int32_t));
     }
 
-    // before a run: the states back to the case's values, the row read in and the outputs to junk so a missed write
-    // shows
+    // before a run: the gathered rows and the outputs that are no view of the cache to junk, so a missed write shows,
+    // then the cache back to the case's values
     void reset() const {
-        ggml_backend_tensor_set(persist, persist_in.data(), 0, persist_in.size());
         for (ggml_tensor * t : { rows, gdn, scores, extra }) {
-            if (t != nullptr && t->data != nullptr) {
+            if (t != nullptr && t->data != nullptr && t->view_src != persist && t != persist && ggml_nbytes(t) > 0) {
                 const std::vector<uint8_t> j(ggml_nbytes(t), 0xA5);
                 ggml_backend_tensor_set(t, j.data(), 0, j.size());
             }
         }
+        ggml_backend_tensor_set(persist, persist_in.data(), 0, persist_in.size());
     }
 
     static std::vector<float> floats(const ggml_tensor * t) {
@@ -10598,7 +11048,7 @@ struct state_graph {
         return v;
     }
 
-    // the op's attention scores, the only part of its output a state pass writes
+    // the op's attention scores, the only part of its output the state pass writes
     std::vector<float> gdn_scores(const state_case & c) const {
         const std::vector<float> all = floats(gdn);
         const size_t             n   = (size_t) (c.S_v * c.H * c.n_tokens * c.n_seqs);
@@ -10609,6 +11059,21 @@ struct state_graph {
 // the same bytes, so that a NaN counts equal to the same NaN (float == does not) and +0.0 differs from -0.0
 static bool same_bytes(const std::vector<float> & a, const std::vector<float> & b) {
     return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+}
+
+// the bytes of two caches outside [lo, hi) equal
+static bool same_outside(const std::vector<float> & a, const std::vector<float> & b, size_t lo, size_t hi) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    const uint8_t * x = (const uint8_t *) a.data();
+    const uint8_t * y = (const uint8_t *) b.data();
+    for (size_t i = 0; i < a.size() * sizeof(float); i++) {
+        if ((i < lo || i >= hi) && x[i] != y[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static int check_state_pass(ggml_backend_dev_t dev) {
@@ -10622,7 +11087,7 @@ static int check_state_pass(ggml_backend_dev_t dev) {
     uint32_t                       n_kernels = 0;
     const spacemit_plugin_kernel * kernels   = table->kernels(&n_kernels);
     const spacemit_plugin_kernel * k_direct  = nullptr;
-    const spacemit_plugin_kernel * k_cleared = nullptr;
+    const spacemit_plugin_kernel * k_start   = nullptr;
     for (uint32_t k = 0; k < n_kernels; k++) {
         if (kernels[k].name == nullptr) {
             continue;
@@ -10630,12 +11095,12 @@ static int check_state_pass(ggml_backend_dev_t dev) {
         if (std::strcmp(kernels[k].name, "gated_delta_net.f32.direct") == 0) {
             k_direct = &kernels[k];
         }
-        if (std::strcmp(kernels[k].name, "gated_delta_net.f32.direct.cleared") == 0) {
-            k_cleared = &kernels[k];
+        if (std::strcmp(kernels[k].name, "cpy.f32.state_start") == 0) {
+            k_start = &kernels[k];
         }
     }
     REQUIRE(k_direct != nullptr && k_direct->fn != nullptr && k_direct->workspace_size != nullptr);
-    REQUIRE(k_cleared != nullptr && k_cleared->fn != nullptr && k_cleared->workspace_size != nullptr);
+    REQUIRE(k_start != nullptr && k_start->fn != nullptr && k_start->workspace_size == nullptr);
     const ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
     env_override                     plan_default("FLAGOS_SPACEMIT_PLAN", nullptr);
     // the direct calls run on the calling core: its bytes are the device's only where both run the same kernels
@@ -10646,56 +11111,77 @@ static int check_state_pass(ggml_backend_dev_t dev) {
 #endif
 
     const state_case cases[] = {
-  // what,                                           S_v,  H, tok, seq, K, slots, idx, head, variant, pass
-        { "1 token",                                   16,  4,   1,   1, 1,     4,   2,    2,       0, true  },
-        { "1 token, the row read not the row written", 16,  4,   1,   1, 1,     4,   1,    3,       0, true  },
-        { "2 tokens",                                  16,  4,   2,   1, 1,     4,   0,    0,       0, true  },
-        { "33 tokens",                                 16,  4,  33,   1, 1,     3,   1,    1,       0, true  },
-        { "501 tokens",                                16,  4, 501,   1, 1,     3,   2,    0,       0, true  },
-        { "Qwen3.5-4B: S_v 128, 16 heads, 33 tokens", 128, 16,  33,   1, 1,     3,   1,    1,       0, true  },
-        { "S_v 128, 16 heads, 1 token",               128, 16,   1,   1, 1,     3,   0,    2,       0, true  },
-        { "a second consumer of the row read in",      16,  4,   2,   1, 1,     4,   1,    1,       1, false },
-        { "another view of the new state",             16,  4,   2,   1, 1,     4,   1,    1,       2, false },
-        { "2 sequences",                               16,  4,   2,   2, 1,     4,   0,    2,       0, false },
-        { "K 2",                                       16,  4,   2,   1, 2,     4,   1,    1,       0, false },
-        { "a read of the states between the copies",   16,  4,   2,   1, 1,     4,   1,    1,       3, false },
-        { "the CPY into another tensor",               16,  4,   2,   1, 1,     4,   1,    1,       4, false },
-        { "the row read in marked an output",          16,  4,   2,   1, 1,     4,   1,    1,       5, false },
-        { "the reshape of the row read in marked an output",
-                                                       16,  4,   2,   1, 1,     4,   1,    1,       6, false },
-        { "the op's whole result marked an output",    16,  4,   2,   1, 1,     4,   1,    1,       7, false },
-        { "the view of the new state marked an output",
-                                                       16,  4,   2,   1, 1,     4,   1,    1,       8, false },
-        { "the view of the attention scores marked an output",
-                                                       16,  4,   2,   1, 1,     4,   1,    1,       9, false },
-  // a sequence's first graph: the clear folded into the step (zrow the row the CPY writes)
-  // what,                                            S_v,  H, tok, seq, K, slots, idx, head, variant, pass, zrow, clear, cleared, wild
-        { "a sequence's start, 1 token",               16,  4,   1,   1, 1,     4,   2,    2,       0, true,    2, clear_whole,  true  },
-        { "a sequence's start, 2 tokens",              16,  4,   2,   1, 1,     4,   1,    1,       0, true,    1, clear_whole,  true  },
-        { "a sequence's start, 32 tokens",             16,  4,  32,   1, 1,     4,   0,    0,       0, true,    0, clear_whole,  true  },
-        { "a sequence's start, 501 tokens",            16,  4, 501,   1, 1,     4,   3,    3,       0, true,    3, clear_whole,  true  },
-        { "a sequence's start, 3 rows, the cleared row read",
-                                                       16,  4,   2,   1, 1,     3,   1,    1,       0, true,    1, clear_whole,  true  },
-        { "a sequence's start, 3 rows, another row read",
-                                                       16,  4,   2,   1, 1,     3,   0,    2,       0, true,    2, clear_whole,  true  },
-        { "a sequence's start, the old state wild",    16,  4,   2,   1, 1,     3,   1,    1,       0, true,    1, clear_whole,  true, true },
-        { "Qwen3.6-35B: S_v 128, 32 heads, 1 token",  128, 32,   1,   1, 1,     3,   1,    1,       0, true,    1, clear_whole,  true  },
-        { "Qwen3.6-35B: S_v 128, 32 heads, 32 tokens",
-                                                      128, 32,  32,   1, 1,     3,   1,    1,       0, true,    1, clear_whole,  true  },
-  // the pass without the fold: the clear keeps its own step
-        { "a clear by 0.5",                            16,  4,   2,   1, 1,     4,   1,    1,       0, true,    1, clear_factor, false },
-        { "a clear over half a row",                   16,  4,   2,   1, 1,     4,   1,    1,       0, true,    1, clear_half,   false },
-        { "a clear over two rows",                     16,  4,   2,   1, 1,     4,   1,    1,       0, true,    1, clear_two,    false },
-        { "the cleared row not the row written",       16,  4,   2,   1, 1,     4,   1,    1,       0, true,    2, clear_whole,  false },
-        { "a read of the states between the clear and the GET_ROWS",
-                                                       16,  4,   2,   1, 1,     4,   1,    1,       0, true,    1, clear_reader, false },
-  // refused: a write of the states between the two copies
-        { "a write of the states between the copies",  16,  4,   2,   1, 1,     4,   1,    1,       0, false,   2, clear_late,   false },
+  // the state pass in place: the FILL zero-sized, the gather and the move of no rows
+  // what,                                            S_v,  H, tok, seq, K, slots, head, idx, zrow, fill, variant, direct, start
+        { "in place, 1 token",                          16,  4,   1,   1, 1,     4,    2,  -1,   -1, fill_zero, sv_model, true, false },
+        { "in place, 2 tokens",                         16,  4,   2,   1, 1,     4,    0,  -1,   -1, fill_zero, sv_model, true, false },
+        { "in place, 33 tokens",                        16,  4,  33,   1, 1,     3,    1,  -1,   -1, fill_zero, sv_model, true, false },
+        { "in place, 501 tokens",                       16,  4, 501,   1, 1,     3,    2,  -1,   -1, fill_zero, sv_model, true, false },
+        { "in place, S_v 128, 16 heads, 1 token",      128, 16,   1,   1, 1,     3,    0,  -1,   -1, fill_zero, sv_model, true, false },
+        { "in place, S_v 128, 16 heads, 33 tokens",    128, 16,  33,   1, 1,     3,    1,  -1,   -1, fill_zero, sv_model, true, false },
+        { "in place, S_v 128, 32 heads, 1 token",      128, 32,   1,   1, 1,     3,    1,  -1,   -1, fill_zero, sv_model, true, false },
+        { "in place, S_v 128, 32 heads, 32 tokens",    128, 32,  32,   1, 1,     3,    2,  -1,   -1, fill_zero, sv_model, true, false },
+  // the state pass after a gather and a move from another cell, which keep their steps
+        { "a one-row move from another cell",           16,  4,   2,   1, 1,     4,    1,   3,   -1, fill_zero, sv_model, true, false },
+        { "a one-row move from another cell, 33 tokens",
+                                                        16,  4,  33,   1, 1,     4,    2,   0,   -1, fill_zero, sv_model, true, false },
+  // a sequence's start: both, with a wild old state in the cleared cell
+        { "a sequence's start, 1 token",                16,  4,   1,   1, 1,     4,    2,   2,    2, fill_zero, sv_model, true, true, true },
+        { "a sequence's start, 2 tokens",               16,  4,   2,   1, 1,     4,    1,   1,    1, fill_zero, sv_model, true, true, true },
+        { "a sequence's start, 33 tokens",              16,  4,  33,   1, 1,     4,    0,   0,    0, fill_zero, sv_model, true, true, true },
+        { "a sequence's start, 501 tokens",             16,  4, 501,   1, 1,     4,    3,   3,    3, fill_zero, sv_model, true, true, true },
+        { "a sequence's start, S_v 128, 16 heads, 1 token",
+                                                       128, 16,   1,   1, 1,     3,    1,   1,    1, fill_zero, sv_model, true, true, true },
+        { "a sequence's start, S_v 128, 16 heads, 33 tokens",
+                                                       128, 16,  33,   1, 1,     3,    1,   1,    1, fill_zero, sv_model, true, true, true },
+        { "a sequence's start, S_v 128, 32 heads, 1 token",
+                                                       128, 32,   1,   1, 1,     3,    1,   1,    1, fill_zero, sv_model, true, true, true },
+        { "a sequence's start, S_v 128, 32 heads, 32 tokens",
+                                                       128, 32,  32,   1, 1,     3,    2,   2,    2, fill_zero, sv_model, true, true, true },
+        { "a sequence's start, the index naming another cell",
+                                                        16,  4,   2,   1, 1,     4,    1,   3,    1, fill_zero, sv_model, true, true, true },
+  // the convolution state's (no GATED_DELTA_NET): rows of 3 x 64 floats, the cache and its reader bit for bit
+        { "the convolution state's start",               0,  0,   0,   1, 1,     4,    1,   1,    1, fill_zero, sv_model, false, true, true, 192 },
+        { "the convolution state, the index naming another cell",
+                                                         0,  0,   0,   1, 1,     4,    1,   3,    1, fill_zero, sv_model, false, true, true, 192 },
+        { "the convolution state, a FILL of -0.0",       0,  0,   0,   1, 1,     4,    1,   1,    1, fill_neg_zero, sv_model, false, false, true, 192 },
+  // the state start not taken (the FILL, the gather and the move keep their steps), the state pass taken
+        { "a FILL of another cell than the move's",     16,  4,   2,   1, 1,     4,    1,   2,    2, fill_zero, sv_model, true, false },
+        { "a FILL of -0.0",                             16,  4,   2,   1, 1,     4,    1,   1,    1, fill_neg_zero, sv_model, true, false },
+        { "a FILL of 0.5",                              16,  4,   2,   1, 1,     4,    1,   1,    1, fill_half_value, sv_model, true, false },
+        { "a FILL over half a row",                     16,  4,   2,   1, 1,     4,    1,   1,    1, fill_half_row, sv_model, true, false },
+        { "a FILL over two rows",                       16,  4,   2,   1, 1,     4,    1,   1,    1, fill_two_rows, sv_model, true, false },
+        { "a second reader of the gathered row",        16,  4,   2,   1, 1,     4,    1,   1,    1, fill_zero, sv_rows_reader, true, false },
+        { "a two-row gather",                           16,  4,   2,   1, 1,     5,    1,   1,    1, fill_zero, sv_two_rows, true, false },
+        { "another writer of the cache between the FILL and the move",
+                                                        16,  4,   2,   1, 1,     4,    1,   1,    1, fill_zero, sv_writer_before, true, false },
+        { "a reader of the cache between the FILL and the move",
+                                                        16,  4,   2,   1, 1,     4,    1,   1,    1, fill_zero, sv_reader_before, true, false },
+        { "the gathered row marked an output",          16,  4,   2,   1, 1,     4,    1,   1,    1, fill_zero, sv_rows_output, true, false },
+  // the index out of range: the state start taken, its step fails the graph
+        { "the index out of range",                     16,  4,   2,   1, 1,     4,    1,   1,    1, fill_zero, sv_idx_range, true, true },
+  // the state pass refused (gdn.f32 and cpy.f32), the cache in place
+        { "a reader of the cache between the op and its CPY",
+                                                        16,  4,   2,   1, 1,     4,    1,  -1,   -1, fill_zero, sv_reader_between, false, false },
+        { "a writer of the cache between the op and its CPY",
+                                                        16,  4,   2,   1, 1,     4,    1,  -1,   -1, fill_zero, sv_writer_between, false, false },
+        { "a second consumer of the new state",         16,  4,   2,   1, 1,     4,    1,  -1,   -1, fill_zero, sv_state_reader, false, false },
+        { "the CPY into another tensor",                16,  4,   2,   1, 1,     4,    1,  -1,   -1, fill_zero, sv_cpy_tensor, false, false },
+        { "the CPY into another cell",                  16,  4,   2,   1, 1,     4,    1,  -1,   -1, fill_zero, sv_cpy_cell, false, false },
+        { "the state not a whole row",                  16,  4,   2,   1, 1,     4,    1,  -1,   -1, fill_zero, sv_st_offset, false, false },
+        { "2 sequences",                                16,  4,   2,   2, 1,     4,    1,  -1,   -1, fill_zero, sv_model, false, false },
+        { "K 2",                                        16,  4,   2,   1, 2,     4,    1,  -1,   -1, fill_zero, sv_model, false, false },
+        { "the op's result marked an output",           16,  4,   2,   1, 1,     4,    1,  -1,   -1, fill_zero, sv_out_gdn, false, false },
+        { "the op's state marked an output",            16,  4,   2,   1, 1,     4,    1,  -1,   -1, fill_zero, sv_out_st, false, false },
+        { "the view of the new state marked an output", 16,  4,   2,   1, 1,     4,    1,  -1,   -1, fill_zero, sv_out_new_st, false, false },
+        { "the view of the scores marked an output",    16,  4,   2,   1, 1,     4,    1,  -1,   -1, fill_zero, sv_out_scores, false, false },
     };
-    int      n_cases = 0, n_ok = 0, n_passed = 0, n_direct = 0, n_direct_ok = 0;
+    int      n_cases = 0, n_ok = 0, n_passed = 0, n_started = 0, n_direct = 0, n_direct_ok = 0;
     double   worst_nmse = 0.0;
     uint32_t seed       = 1500;
     for (const state_case & c : cases) {
+        n_cases++;
+        const bool conv = c.conv > 0;
         state_graph dv, ref;
         if (!dv.init(c, buft, buft) || !ref.init(c, ggml_backend_cpu_buffer_type(), ggml_backend_cpu_buffer_type())) {
             std::fprintf(stderr, "FAIL: state pass %s: allocation failed\n", c.what);
@@ -10705,192 +11191,219 @@ static int check_state_pass(ggml_backend_dev_t dev) {
         }
         dv.fill(c, seed);
         ref.fill(c, seed);
-        const bool               ref_ok    = ggml_backend_graph_compute(cpu, ref.g) == GGML_STATUS_SUCCESS;
-        const std::vector<float> want      = state_graph::floats(ref.scores);
-        const std::vector<float> want_st   = state_graph::floats(ref.persist);
-        const std::vector<float> want_more = state_graph::floats(ref.extra);
 
         // one device run: the passes it took and its outputs
-        const auto run = [&](uint64_t & passes, std::vector<float> & out, std::vector<float> & st,
-                             std::vector<float> & more) {
+        uint64_t   passes = 0, starts = 0;
+        const auto run = [&](std::vector<float> & out, std::vector<float> & st, std::vector<float> & more) {
             dv.reset();
             spacemit_state_passes_take();  // drops earlier graphs'
+            spacemit_state_starts_take();
             const bool ok = ggml_backend_graph_compute(backend, dv.g) == GGML_STATUS_SUCCESS;
             passes        = spacemit_state_passes_take();
+            starts        = spacemit_state_starts_take();
             out           = state_graph::floats(dv.scores);
             st            = state_graph::floats(dv.persist);
             more          = state_graph::floats(dv.extra);
             return ok;
         };
-        {
-            n_cases++;
-            uint64_t           passes = 0;
+
+        if (c.variant == sv_idx_range) {
+            // no CPU run (ggml-cpu asserts on the index): the device's run fails, its step named, after both passes
+            log_capture        log;
             std::vector<float> out, st, more;
-            const bool         dev_ok = ref_ok && run(passes, out, st, more);
-            std::vector<float> direct_out, direct_st;
-            bool               direct_ok = true;
-            // the scores and the state against ggml-cpu, and the rows the CPY does not write bit for bit the inputs
-            const double e_out = dev_ok && out.size() == want.size() ? nmse(out.data(), want.data(), (int64_t) out.size()) : -1.0;
-            const double e_st  = dev_ok && st.size() == want_st.size() ? nmse(st.data(), want_st.data(), (int64_t) st.size()) : -1.0;
-            const double e_more = dev_ok && more.size() == want_more.size() && !more.empty() ?
-                                      nmse(more.data(), want_more.data(), (int64_t) more.size()) : 0.0;
-            // with a wild old state every value the kernels compute is a NaN (a NaN or an infinity times 0 is one), so
-            // there the bytes must be the CPU's and NMSE says nothing (nmse answers HUGE_VAL on a NaN)
-            const bool wild_ok = !c.wild || (dev_ok && same_bytes(out, want) && same_bytes(st, want_st) &&
-                                             same_bytes(more, want_more));
-            const bool close   = c.wild || (e_out >= 0.0 && e_out <= k_gdn_max_nmse && e_st >= 0.0 &&
-                                          e_st <= k_gdn_max_nmse && e_more <= k_gdn_max_nmse);
-            bool         kept  = dev_ok, clear_ok = dev_ok;
-            {
-                const size_t row = (size_t) (c.S_v * c.S_v * c.H) * sizeof(float);
-                const size_t lo  = c.variant == 4 ? 0 : (size_t) c.head * row;
-                const size_t hi  = c.variant == 4 ? 0 : lo + (size_t) c.n_seqs * row;
-                // what build_rs' clear writes: inside the row the CPY writes, or rows of its own, which must then
-                // hold the CPU's bytes (x * 0 and x * 0.5 are exact on both sides, -0.0 and NaN among them)
-                const size_t zlo = c.zrow < 0 ? 0 : (size_t) c.zrow * row;
-                const size_t zhi = c.zrow < 0 ? 0 :
-                                   zlo + (c.clear == clear_half ? row / 2 : c.clear == clear_two ? 2 * row : row);
-                const uint8_t * got_bytes  = (const uint8_t *) st.data();
-                const uint8_t * want_bytes = (const uint8_t *) want_st.data();
-                const bool      sized      = st.size() * sizeof(float) == dv.persist_in.size() &&
-                                        want_st.size() == st.size();
-                kept = kept && sized;
-                clear_ok = clear_ok && sized;
-                for (size_t i = 0; kept && i < dv.persist_in.size(); i++) {
-                    kept = (i >= lo && i < hi) || (i >= zlo && i < zhi) || got_bytes[i] == dv.persist_in[i];
-                }
-                for (size_t i = zlo; clear_ok && i < zhi; i++) {
-                    clear_ok = (i >= lo && i < hi) || got_bytes[i] == want_bytes[i];
-                }
+            const bool         ran  = run(out, st, more);
+            const std::string  text = log.take();
+            const bool         ok   = !ran && passes == 1 && starts == 1 &&
+                            count_lines_with(text, "cpy.f32.state_start: state row 4 of 4") > 0;
+            n_ok += ok;
+            n_passed += passes == 1;
+            n_started += starts == 1;
+            if (!ok) {
+                std::fprintf(stderr, "FAIL: state pass %s: the run %s, %llu passes and %llu starts (expected 1 and 1), "
+                             "the step's error %s\n", c.what, ran ? "ran" : "failed", (unsigned long long) passes,
+                             (unsigned long long) starts, text.find("cpy.f32.state_start") != std::string::npos ? "logged" : "missing");
+                g_failures++;
             }
-            // the step called directly on 1, 3 and 8 tiles, on a CPU-buffer copy: the folding step where the fold
-            // applies, which clears the row itself, so its result is the CPU's whole graph. Where the clear keeps its
-            // own step it is left out: the step alone does not do that node's work
-            if (dev_ok && c.pass && (c.zrow < 0 || c.cleared)) {
-                const spacemit_plugin_kernel * entry = c.cleared ? k_cleared : k_direct;
-                state_graph                    dir;
-                direct_ok = dir.init(c, ggml_backend_cpu_buffer_type(), ggml_backend_cpu_buffer_type());
-                if (direct_ok) {
-                    dir.fill(c, seed);
-                    const size_t       ws = entry->workspace_size(dir.gdn);
-                    std::vector<float> workspace(ws / sizeof(float) + 1, NAN);
-                    for (uint32_t nth : { 1u, 3u, 8u }) {
-                        n_direct++;
-                        dir.reset();
-                        bool ok = true;
+            seed += 8;
+            continue;
+        }
+
+        const bool               ref_ok    = ggml_backend_graph_compute(cpu, ref.g) == GGML_STATUS_SUCCESS;
+        const std::vector<float> want      = state_graph::floats(ref.scores);
+        const std::vector<float> want_st   = state_graph::floats(ref.persist);
+        const std::vector<float> want_more = state_graph::floats(ref.extra);
+        std::vector<float>       out, st, more;
+        const bool               dev_ok = ref_ok && run(out, st, more);
+        // against ggml-cpu: the scores and the cache within the bound, the cache but the op's cell bit for bit; the
+        // convolution state's all bit for bit
+        const double e_out  = dev_ok && out.size() == want.size() ? nmse(out.data(), want.data(), (int64_t) out.size()) : -1.0;
+        const double e_st   = dev_ok && st.size() == want_st.size() ? nmse(st.data(), want_st.data(), (int64_t) st.size()) : -1.0;
+        const double e_more = dev_ok && more.size() == want_more.size() && !more.empty() ?
+                                  nmse(more.data(), want_more.data(), (int64_t) more.size()) : 0.0;
+        const bool   close  = conv ? dev_ok && same_bytes(out, want) && same_bytes(st, want_st) :
+                                     e_out >= 0.0 && e_out <= k_gdn_max_nmse && e_st >= 0.0 && e_st <= k_gdn_max_nmse &&
+                                         e_more >= 0.0 && e_more <= k_gdn_max_nmse;
+        const bool   outside = dev_ok && same_outside(st, want_st, dv.wlo, dv.whi);
+        if (!conv) {
+            worst_nmse = std::max(worst_nmse, std::max(e_out, std::max(e_st, e_more)));
+        }
+
+        // the steps called directly on 1, 3 and 8 tiles, on a CPU-buffer copy, where the passes do all the work on the
+        // cache: the state start's step, then the state pass's
+        bool direct_ok = true;
+        if (dev_ok && (c.start ? conv || c.direct : c.direct && c.idx < 0 && c.zrow < 0)) {
+            state_graph dir;
+            direct_ok = dir.init(c, ggml_backend_cpu_buffer_type(), ggml_backend_cpu_buffer_type());
+            if (direct_ok) {
+                dir.fill(c, seed);
+                // the cell after the state start's step: +0.0 where the index names it, else the gathered row
+                std::vector<uint8_t> cell(dir.row, 0);
+                if (c.start && c.idx != c.head) {
+                    std::memcpy(cell.data(), dir.persist_in.data() + (size_t) c.idx * dir.row, dir.row);
+                }
+                const size_t       ws = conv ? 0 : k_direct->workspace_size(dir.gdn);
+                std::vector<float> workspace(ws / sizeof(float) + 1, NAN);
+                std::vector<float> first_out, first_st;
+                for (uint32_t nth : { 1u, 3u, 8u }) {
+                    n_direct++;
+                    dir.reset();
+                    bool ok = true, cell_ok = true;
+                    if (c.start) {
                         for (uint32_t ith = 0; ith < nth; ith++) {
                             const spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr };
-                            ok &= entry->fn(&tile, dir.cpy);
+                            ok &= k_start->fn(&tile, dir.move);
                         }
-                        const std::vector<float> got    = dir.gdn_scores(c);
-                        const std::vector<float> got_st = state_graph::floats(dir.persist);
-                        const double             e      = ok && got.size() == want.size() ?
-                                                              nmse(got.data(), want.data(), (int64_t) got.size()) : -1.0;
-                        const double e_s = ok && got_st.size() == want_st.size() ?
-                                               nmse(got_st.data(), want_st.data(), (int64_t) got_st.size()) : -1.0;
-                        if (nth == 1u) {
-                            direct_out = got;
-                            direct_st  = got_st;
+                        std::vector<uint8_t> got_cell(dir.row);
+                        ggml_backend_tensor_get(dir.persist, got_cell.data(), (size_t) c.head * dir.row, dir.row);
+                        cell_ok = got_cell == cell;
+                    }
+                    if (c.direct) {
+                        for (uint32_t ith = 0; ith < nth; ith++) {
+                            const spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr };
+                            ok &= k_direct->fn(&tile, dir.cpy);
                         }
-                        const bool tiles = same_bytes(got, direct_out) && same_bytes(got_st, direct_st);
-                        const bool near  = c.wild ? same_bytes(got, want) && same_bytes(got_st, want_st) :
-                                                   e >= 0.0 && e <= k_gdn_max_nmse && e_s >= 0.0 &&
-                                                       e_s <= k_gdn_max_nmse;
-                        const bool same  = ok && tiles && near &&
-                                          (!exact_direct || (same_bytes(got, dv.gdn_scores(c)) && same_bytes(got_st, st)));
-                        if (!c.wild) {
-                            worst_nmse = std::max(worst_nmse, std::max(e, e_s));
-                        }
-                        n_direct_ok += same;
-                        direct_ok = direct_ok && same;
-                        if (!same) {
-                            std::fprintf(stderr,
-                                         "FAIL: state pass %s, the step called directly on %u tiles: %s, NMSE scores "
-                                         "%.3e state %.3e (bound %.0e), the tile counts %s%s\n",
-                                         c.what, nth, ok ? "ran" : "failed", e, e_s, k_gdn_max_nmse,
-                                         tiles ? "equal" : "differ",
-                                         exact_direct ? ", against the device's bytes checked" : "");
-                            g_failures++;
-                        }
+                    }
+                    const std::vector<float> got    = conv ? std::vector<float>() : dir.gdn_scores(c);
+                    const std::vector<float> got_st = state_graph::floats(dir.persist);
+                    const double e   = conv ? 0.0 : ok && got.size() == want.size() ?
+                                                   nmse(got.data(), want.data(), (int64_t) got.size()) : -1.0;
+                    const double e_s = ok && got_st.size() == want_st.size() ?
+                                           nmse(got_st.data(), want_st.data(), (int64_t) got_st.size()) : -1.0;
+                    if (nth == 1u) {
+                        first_out = got;
+                        first_st  = got_st;
+                    }
+                    const bool tiles = same_bytes(got, first_out) && same_bytes(got_st, first_st);
+                    const bool near  = conv ? same_bytes(got_st, want_st) :
+                                              e >= 0.0 && e <= k_gdn_max_nmse && e_s >= 0.0 && e_s <= k_gdn_max_nmse &&
+                                                  same_outside(got_st, want_st, dir.wlo, dir.whi);
+                    const bool same  = ok && cell_ok && tiles && near &&
+                                      (!exact_direct || conv || (same_bytes(got, dv.gdn_scores(c)) && same_bytes(got_st, st)));
+                    if (!conv) {
+                        worst_nmse = std::max(worst_nmse, std::max(e, e_s));
+                    }
+                    n_direct_ok += same;
+                    direct_ok = direct_ok && same;
+                    if (!same) {
+                        std::fprintf(stderr,
+                                     "FAIL: state pass %s, the steps called directly on %u tiles: %s, the cell after "
+                                     "the start's step %s, NMSE scores %.3e cache %.3e (bound %.0e), the tile counts "
+                                     "%s%s\n",
+                                     c.what, nth, ok ? "ran" : "failed", cell_ok ? "as expected" : "other", e, e_s,
+                                     k_gdn_max_nmse, tiles ? "equal" : "differ",
+                                     exact_direct ? ", against the device's bytes checked" : "");
+                        g_failures++;
                     }
                 }
             }
-            // the step names (GGML_FLAGOS_TRACE_LAUNCH): the folding step where the fold applies and no scale.f32 for
-            // the clearing node, the plain step and that node's own step otherwise
-            bool names_ok = true;
-            int  n_names[3] = {};
-            if (dev_ok && c.zrow >= 0) {
-                env_override trace("GGML_FLAGOS_TRACE_LAUNCH", "1");
-                log_capture  log;
-                dv.reset();
-                const bool        ran  = ggml_backend_graph_compute(backend, dv.g) == GGML_STATUS_SUCCESS;
-                const std::string text = log.take();
-                n_names[0]             = count_lines_with(text, " gated_delta_net.f32.direct.cleared ");
-                n_names[1]             = count_lines_with(text, " gated_delta_net.f32.direct ");
-                n_names[2]             = count_lines_with(text, " scale.f32 ");
-                names_ok = ran && n_names[0] == (c.cleared ? 1 : 0) &&
-                           n_names[1] == (c.pass && !c.cleared ? 1 : 0) && n_names[2] == (c.cleared ? 0 : 1);
+        }
+
+        // the step names (GGML_FLAGOS_TRACE_LAUNCH): each pass's step where it applies, and where not the nodes' own
+        const int  conts      = (c.variant == sv_rows_reader || c.variant == sv_reader_before ||
+                                 c.variant == sv_reader_between || c.variant == sv_state_reader) ? 1 : 0;
+        const int  moved      = c.idx >= 0 && !c.start ? 1 : 0;
+        const int  want_n[7]  = { c.direct ? 1 : 0,
+                                  !conv && !c.direct ? 1 : 0,
+                                  c.start ? 1 : 0,
+                                  c.zrow >= 0 && !c.start ? 1 : 0,
+                                  moved,
+                                  moved + (c.variant == sv_two_rows ? 1 : 0) + 1 + (!conv && !c.direct ? 1 : 0) + conts,
+                                  c.variant == sv_writer_before || c.variant == sv_writer_between ? 1 : 0 };
+        int        n_names[7] = {};
+        bool       names_ok   = false;
+        if (dev_ok) {
+            env_override trace("GGML_FLAGOS_TRACE_LAUNCH", "1");
+            log_capture  log;
+            dv.reset();
+            const bool        ran  = ggml_backend_graph_compute(backend, dv.g) == GGML_STATUS_SUCCESS;
+            const std::string text = log.take();
+            const char *      names[7] = { " gated_delta_net.f32.direct ", " gdn.f32 ", " cpy.f32.state_start ",
+                                           " fill.f32 ", " get_rows.f32 ", " cpy.f32 ", " scale.f32 " };
+            names_ok = ran;
+            for (int k = 0; k < 7; k++) {
+                n_names[k] = count_lines_with(text, names[k]);
+                names_ok   = names_ok && n_names[k] == want_n[k];
             }
-            if (!c.wild) {
-                worst_nmse = std::max(worst_nmse, std::max(e_out, e_st));
-            }
-            const bool ok = dev_ok && names_ok && kept && clear_ok && direct_ok &&
-                            passes == (c.pass ? 1u : 0u) && close && wild_ok;
-            n_ok += ok;
-            n_passed += passes == 1;
-            if (!ok) {
-                std::fprintf(stderr,
-                             "FAIL: state pass %s (S_v %lld, %lld heads, %lld tokens, %lld sequences, K %lld, row "
-                             "%lld to row %lld of %lld, variant %d, clear %d of row %lld): the CPU reference %s, the "
-                             "run %s, %llu passes (expected "
-                             "%d); NMSE scores %.3e, states %.3e, other output %.3e (bound %.0e), the bytes with a "
-                             "wild old state %s; the rows the CPY does not write %s, the cleared rows %s; the direct "
-                             "calls %s; the step names %d cleared, %d direct, %d scale (expected %d/%d/%d)\n",
-                             c.what, (long long) c.S_v, (long long) c.H, (long long) c.n_tokens, (long long) c.n_seqs,
-                             (long long) c.K, (long long) c.idx, (long long) c.head, (long long) c.slots, c.variant,
-                             c.clear, (long long) c.zrow, ref_ok ? "ran" : "failed", dev_ok ? "ran" : "failed",
-                             (unsigned long long) passes, c.pass ? 1 : 0, e_out, e_st, e_more, k_gdn_max_nmse,
-                             wild_ok ? "as the CPU's" : "other", kept ? "unchanged" : "changed",
-                             clear_ok ? "as the CPU's" : "other", direct_ok ? "as expected" : "failed",
-                             n_names[0], n_names[1], n_names[2], c.cleared ? 1 : 0, c.pass && !c.cleared ? 1 : 0,
-                             c.cleared ? 0 : 1);
-                g_failures++;
-            }
+        }
+        const bool ok = dev_ok && close && outside && direct_ok && names_ok && passes == (c.direct ? 1u : 0u) &&
+                        starts == (c.start ? 1u : 0u);
+        n_ok += ok;
+        n_passed += passes == 1;
+        n_started += starts == 1;
+        if (!ok) {
+            std::fprintf(stderr,
+                         "FAIL: state pass %s (S_v %lld, %lld heads, %lld tokens, %lld sequences, K %lld, row %lld "
+                         "into row %lld of %lld, FILL %d of row %lld, variant %d): the CPU reference %s, the run %s, "
+                         "%llu passes and %llu starts (expected %d and %d); NMSE scores %.3e, cache %.3e, other output "
+                         "%.3e (bound %.0e)%s; the cache but the op's cell %s; the direct calls %s; the step names "
+                         "direct/gdn/start/fill/get_rows/cpy/scale %d/%d/%d/%d/%d/%d/%d (expected %d/%d/%d/%d/%d/%d/%d)\n",
+                         c.what, (long long) c.S_v, (long long) c.H, (long long) c.n_tokens, (long long) c.n_seqs,
+                         (long long) c.K, (long long) c.idx, (long long) c.head, (long long) c.slots, c.fill,
+                         (long long) c.zrow, c.variant, ref_ok ? "ran" : "failed", dev_ok ? "ran" : "failed",
+                         (unsigned long long) passes, (unsigned long long) starts, c.direct ? 1 : 0, c.start ? 1 : 0,
+                         e_out, e_st, e_more, k_gdn_max_nmse, conv ? (close ? ", bytes as the CPU's" : ", bytes other") : "",
+                         outside ? "as the CPU's" : "other", direct_ok ? "as expected" : "failed", n_names[0],
+                         n_names[1], n_names[2], n_names[3], n_names[4], n_names[5], n_names[6], want_n[0], want_n[1],
+                         want_n[2], want_n[3], want_n[4], want_n[5], want_n[6]);
+            g_failures++;
         }
         seed += 8;
     }
 
-    // two computes in a row on the same states, the second starting from the first's state, against the CPU
+    // two computes in a row on the same cache, the second starting from the first's state, against the CPU
     bool carried_ok = false;
     {
-        const state_case c = { "carried over", 16, 4, 2, 1, 1, 4, 1, 1, 0, true };
+        const state_case c = { "carried over", 16, 4, 2, 1, 1, 4, 1, -1, -1, fill_zero, sv_model, true, false };
         state_graph      dv, ref;
         if (dv.init(c, buft, buft) && ref.init(c, ggml_backend_cpu_buffer_type(), ggml_backend_cpu_buffer_type())) {
             dv.fill(c, seed);
             ref.fill(c, seed);
-            bool     ok     = true;
-            uint64_t passes = 0;
+            bool ok = true;
             spacemit_state_passes_take();
+            spacemit_state_starts_take();
             for (int r = 0; r < 2; r++) {
                 ok = ok && ggml_backend_graph_compute(cpu, ref.g) == GGML_STATUS_SUCCESS &&
                      ggml_backend_graph_compute(backend, dv.g) == GGML_STATUS_SUCCESS;
             }
-            passes                             = spacemit_state_passes_take();
-            const std::vector<float> got       = state_graph::floats(dv.scores);
-            const std::vector<float> want      = state_graph::floats(ref.scores);
-            const std::vector<float> got_st    = state_graph::floats(dv.persist);
-            const std::vector<float> want_st   = state_graph::floats(ref.persist);
-            const double             e         = ok && got.size() == want.size() ?
-                                                     nmse(got.data(), want.data(), (int64_t) got.size()) : -1.0;
-            const double             e_st      = ok && got_st.size() == want_st.size() ?
-                                                     nmse(got_st.data(), want_st.data(), (int64_t) got_st.size()) : -1.0;
+            const uint64_t           passes  = spacemit_state_passes_take();
+            const uint64_t           starts  = spacemit_state_starts_take();
+            const std::vector<float> got     = state_graph::floats(dv.scores);
+            const std::vector<float> want    = state_graph::floats(ref.scores);
+            const std::vector<float> got_st  = state_graph::floats(dv.persist);
+            const std::vector<float> want_st = state_graph::floats(ref.persist);
+            const double             e       = ok && got.size() == want.size() ?
+                                                   nmse(got.data(), want.data(), (int64_t) got.size()) : -1.0;
+            const double             e_st    = ok && got_st.size() == want_st.size() ?
+                                                   nmse(got_st.data(), want_st.data(), (int64_t) got_st.size()) : -1.0;
             worst_nmse = std::max(worst_nmse, std::max(e, e_st));
-            carried_ok = ok && passes == 2 && e >= 0.0 && e <= k_gdn_max_nmse && e_st >= 0.0 && e_st <= k_gdn_max_nmse;
+            carried_ok = ok && passes == 2 && starts == 0 && e >= 0.0 && e <= k_gdn_max_nmse && e_st >= 0.0 &&
+                         e_st <= k_gdn_max_nmse && same_outside(got_st, want_st, dv.wlo, dv.whi);
             if (!carried_ok) {
                 std::fprintf(stderr,
-                             "FAIL: state pass, two computes with the state carried over: %s, %llu passes (expected "
-                             "2); NMSE scores %.3e, states %.3e (bound %.0e)\n",
-                             ok ? "ran" : "failed", (unsigned long long) passes, e, e_st, k_gdn_max_nmse);
+                             "FAIL: state pass, two computes with the state carried over: %s, %llu passes and %llu "
+                             "starts (expected 2 and 0); NMSE scores %.3e, cache %.3e (bound %.0e)\n",
+                             ok ? "ran" : "failed", (unsigned long long) passes, (unsigned long long) starts, e, e_st,
+                             k_gdn_max_nmse);
                 g_failures++;
             }
         } else {
@@ -10900,12 +11413,13 @@ static int check_state_pass(ggml_backend_dev_t dev) {
         seed += 8;
     }
 
-    // through the scheduler (the inputs and the states in our buffer, the rest in its compute buffer) under the plan
-    // cache's uid trust
+    // through the scheduler (the inputs and the cache in our buffer, the rest in its compute buffer) under the plan
+    // cache's uid trust: a sequence's start, then the same graph object with the index naming another cell, a hit
+    // whose state start's step follows the new index
     bool     sched_ok = false;
-    uint64_t sched_passes[2] = {}, sched_hits[2] = {}, sched_misses[2] = {};
+    uint64_t sched_passes[2] = {}, sched_starts[2] = {}, sched_hits[2] = {}, sched_misses[2] = {};
     {
-        const state_case c = { "the scheduler", 16, 4, 2, 1, 1, 4, 1, 1, 0, true };
+        const state_case c = { "the scheduler", 16, 4, 2, 1, 1, 4, 1, 1, 1, fill_zero, sv_model, true, true, true };
         state_graph      sg, ref;
         if (sg.init(c, buft, buft, true) &&
             ref.init(c, ggml_backend_cpu_buffer_type(), ggml_backend_cpu_buffer_type())) {
@@ -10913,46 +11427,58 @@ static int check_state_pass(ggml_backend_dev_t dev) {
             ref.fill(c, seed);
             ggml_backend_t       both[2] = { backend, cpu };
             ggml_backend_sched_t sched   = ggml_backend_sched_new(both, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
-            bool                 ok      = sched != nullptr && ggml_backend_graph_compute(cpu, ref.g) == GGML_STATUS_SUCCESS;
-            const std::vector<float> want    = state_graph::floats(ref.scores);
-            const std::vector<float> want_st = state_graph::floats(ref.persist);
-            std::vector<float>       first, first_st;
+            bool                 ok      = sched != nullptr;
+            std::vector<float>   first_st;
             for (int i = 0; i < 2 && ok; i++) {
+                if (i == 1) {
+                    sg.set_index(c, 3);
+                    ref.set_index(c, 3);
+                }
+                ref.reset();
+                ok = ggml_backend_graph_compute(cpu, ref.g) == GGML_STATUS_SUCCESS;
+                const std::vector<float> want    = state_graph::floats(ref.scores);
+                const std::vector<float> want_st = state_graph::floats(ref.persist);
                 sg.reset();
                 spacemit_state_passes_take();
+                spacemit_state_starts_take();
                 spacemit_plan_counters_take();
-                ok = ggml_backend_sched_graph_compute(sched, sg.g) == GGML_STATUS_SUCCESS;
+                ok = ok && ggml_backend_sched_graph_compute(sched, sg.g) == GGML_STATUS_SUCCESS;
                 const spacemit_plan_counters pc = spacemit_plan_counters_take();
                 sched_passes[i]                 = spacemit_state_passes_take();
+                sched_starts[i]                 = spacemit_state_starts_take();
                 sched_hits[i]                   = pc.hits_uid;
                 sched_misses[i]                 = pc.misses;
                 const std::vector<float> out    = ok ? state_graph::floats(sg.scores) : std::vector<float>();
                 const std::vector<float> out_st = ok ? state_graph::floats(sg.persist) : std::vector<float>();
+                const double e    = ok && out.size() == want.size() ? nmse(out.data(), want.data(), (int64_t) out.size()) : -1.0;
+                const double e_st = ok && out_st.size() == want_st.size() ?
+                                        nmse(out_st.data(), want_st.data(), (int64_t) out_st.size()) : -1.0;
+                worst_nmse = std::max(worst_nmse, std::max(e, e_st));
+                ok = ok && e >= 0.0 && e <= k_gdn_max_nmse && e_st >= 0.0 && e_st <= k_gdn_max_nmse &&
+                     same_outside(out_st, want_st, sg.wlo, sg.whi);
+                // the two indices give two other cells: the hit did not replay the first one's
+                ok = ok && (i == 0 || !same_bytes(out_st, first_st));
                 if (i == 0) {
-                    first    = out;
                     first_st = out_st;
                 }
-                ok = ok && same_bytes(out, first) && same_bytes(out_st, first_st);
             }
-            const bool on_device = sched != nullptr && ggml_backend_sched_get_tensor_backend(sched, sg.gdn) == backend &&
-                                   ggml_backend_sched_get_tensor_backend(sched, sg.cpy) == backend;
-            const double e    = ok && first.size() == want.size() ?
-                                    nmse(first.data(), want.data(), (int64_t) first.size()) : -1.0;
-            const double e_st = ok && first_st.size() == want_st.size() ?
-                                    nmse(first_st.data(), want_st.data(), (int64_t) first_st.size()) : -1.0;
-            worst_nmse = std::max(worst_nmse, std::max(e, e_st));
-            sched_ok   = ok && on_device && e >= 0.0 && e <= k_gdn_max_nmse && e_st >= 0.0 && e_st <= k_gdn_max_nmse &&
-                       sched_passes[0] == 1 && sched_misses[0] == 1 && sched_hits[1] == 1 && sched_passes[1] == 0;
+            bool on_device = sched != nullptr;
+            for (ggml_tensor * t : { sg.fill_t, sg.rows, sg.move, sg.gdn, sg.cpy }) {
+                on_device = on_device && ggml_backend_sched_get_tensor_backend(sched, t) == backend;
+            }
+            sched_ok = ok && on_device && sched_passes[0] == 1 && sched_starts[0] == 1 && sched_misses[0] == 1 &&
+                       sched_hits[1] == 1 && sched_passes[1] == 0 && sched_starts[1] == 0;
             if (sched != nullptr) {
                 ggml_backend_sched_free(sched);
             }
         }
         if (!sched_ok) {
             std::fprintf(stderr,
-                         "FAIL: state pass through the scheduler: passes %llu/%llu (expected 1/0), plan hits %llu/%llu "
-                         "(expected 0/1), misses %llu/%llu (expected 1/0), or the outputs, the placement or the bound "
-                         "failed\n",
+                         "FAIL: state pass through the scheduler: passes %llu/%llu and starts %llu/%llu (expected 1/0 "
+                         "each), plan hits %llu/%llu (expected 0/1), misses %llu/%llu (expected 1/0), or the outputs, "
+                         "the placement or the bound failed\n",
                          (unsigned long long) sched_passes[0], (unsigned long long) sched_passes[1],
+                         (unsigned long long) sched_starts[0], (unsigned long long) sched_starts[1],
                          (unsigned long long) sched_hits[0], (unsigned long long) sched_hits[1],
                          (unsigned long long) sched_misses[0], (unsigned long long) sched_misses[1]);
             g_failures++;
@@ -10961,22 +11487,22 @@ static int check_state_pass(ggml_backend_dev_t dev) {
 
     ggml_backend_free(backend);
     ggml_backend_free(cpu);
-    std::printf("statepass GATED_DELTA_NET + GET_ROWS + CPY as the model builds them (1, 2, 33 and 501 tokens of S_v "
-                "16, S_v 128 with 16 heads at 1 and 33 tokens, the row read in the row written or not; refused: a "
-                "second consumer of the row read in, another view of the new state, 2 sequences, K 2, a read of the "
-                "states between the copies, the CPY into another tensor, an output flag on the row read in, its "
-                "reshape, the op's result, the view of the new state or the view of the scores), and a sequence's "
-                "first graph with build_rs' clear of a whole row (1, 2, 32 and 501 tokens of S_v 16, Qwen3.6-35B's S_v "
-                "128 with 32 heads at 1 and 32 tokens, 3 rows with the cleared row read or not, a wild old state) "
-                "folding it into the step, without the fold (a factor 0.5, half a row, two rows, the cleared row not "
-                "the written one, a read of the states before the GET_ROWS) and refused (a write of the states "
-                "between the copies)%s: %d/%d cases, %d passes by the counter; against the CPU on one thread max NMSE "
-                "%.2e (bound %.0e), the rows the CPY does not write bit for bit and the cleared rows the CPU's bytes, "
-                "the step names the fold's where it applies and no scale.f32 there; the step directly on 1, 3 and 8 "
-                "tiles %d/%d; two computes with the state carried over: %s; through the scheduler a miss, a hit by uid "
-                "(no pass), the same bytes: %s\n",
-                reference_label(), n_ok, n_cases, n_passed, worst_nmse, k_gdn_max_nmse, n_direct_ok, n_direct,
-                carried_ok ? "checked" : "FAILED", sched_ok ? "checked" : "FAILED");
+    std::printf("statepass build_rs' FILL, gather and move and GATED_DELTA_NET + CPY as the model builds them: the "
+                "state pass in place (1, 2, 33 and 501 tokens of S_v 16, S_v 128 with 16 heads at 1 and 33 tokens and "
+                "with 32 heads at 1 and 32) and after a move from another cell; a sequence's start taking both (the "
+                "same sizes, a wild old state, the index naming another cell) and the convolution state's start "
+                "alone; the state start not taken (a FILL of another cell, of -0.0, of 0.5, over half a row, over two "
+                "rows, a second reader of the gathered row, a two-row gather, a writer or a reader of the cache "
+                "between the FILL and the move, the gathered row an output) and its index out of range failing the "
+                "graph; the state pass refused (a reader or a writer of the cache between the op and its CPY, a "
+                "second consumer of the new state, the CPY into another tensor or another cell, the state not a whole "
+                "row, 2 sequences, K 2, an output flag on the op's result, its state, the new state's view or the "
+                "scores' view)%s: %d/%d cases, %d passes and %d starts by the counters; against the CPU on one thread "
+                "max NMSE %.2e (bound %.0e), the cache but the op's cell bit for bit, the step names as expected; the "
+                "steps directly on 1, 3 and 8 tiles %d/%d; two computes with the state carried over: %s; through the "
+                "scheduler a miss, then another index and a hit by uid (no pass counted) following it: %s\n",
+                reference_label(), n_ok, n_cases, n_passed, n_started, worst_nmse, k_gdn_max_nmse, n_direct_ok,
+                n_direct, carried_ok ? "checked" : "FAILED", sched_ok ? "checked" : "FAILED");
     return 0;
 }
 
@@ -11437,7 +11963,14 @@ static int check_plan(ggml_backend_dev_t dev) {
         probe("(g)", cnt, ran && same_bytes(out_g, out_a) && same_bytes(out_g2, out_a) && as_none("g", out_g2));
 
         // (h) a graph view of the first layer: uid 0, a miss
-        ggml_cgraph        view = ggml_graph_view(a.gd, 0, ggml_graph_n_nodes(a.gd));
+        // ggml_graph_view(a.gd, 0, n_nodes) by hand: ggml-base does not export it
+        ggml_cgraph view = *a.gd;
+        view.size        = 0;
+        view.n_leafs     = 0;
+        view.grads       = nullptr;
+        view.grad_accs   = nullptr;
+        view.leafs       = nullptr;
+        view.uid         = 0;
         std::vector<float> out_h;
         std::vector<float> out_h2;
         ran = view.uid == 0 && a.run(backend, out_h, &view);

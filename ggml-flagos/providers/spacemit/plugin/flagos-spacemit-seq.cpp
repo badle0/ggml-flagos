@@ -47,7 +47,7 @@ float op_sigmoid(float x) {
 }
 
 float op_softplus(float x) {
-    return (x > 20.0f) ? x : logf(1.0f + expf(x));
+    return (x > 20.0f) ? x : log1pf(expf(x));
 }
 
 // unary-ops.cpp apply_unary_op<op, float, float>: rows contiguous, any row strides; the rows split over the tiles

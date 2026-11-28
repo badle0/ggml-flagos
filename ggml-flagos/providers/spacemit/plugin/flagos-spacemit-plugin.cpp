@@ -392,11 +392,12 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
           spacemit_flash_attn_kvh_workspace                                                                                    },
         { "scale.f32",        spacemit_kernel_scale_f32,     nullptr,                     nullptr                              },
         { "cpy.f32",          spacemit_kernel_cpy_f32,       nullptr,                     nullptr                              },
+        { "fill.f32",         spacemit_kernel_fill_f32,      nullptr,                     nullptr                              },
+        // a state start's step runs on the move CPY (core/flagos-spacemit-ops.h spacemit_state_start)
+        { "cpy.f32.state_start", spacemit_kernel_cpy_f32_state_start, nullptr,            nullptr                              },
         { "gdn.f32",          spacemit_kernel_gated_delta_net, nullptr,                   spacemit_gdn_workspace               },
         // the state pass's step runs on the CPY node; the core asks its workspace for the op (spacemit_state_pass)
         { "gated_delta_net.f32.direct", spacemit_kernel_gated_delta_net_direct, nullptr,  spacemit_gdn_workspace               },
-        { "gated_delta_net.f32.direct.cleared", spacemit_kernel_gated_delta_net_direct_cleared, nullptr,
-          spacemit_gdn_workspace                                                                                               },
         { "silu.f32",         spacemit_kernel_silu_f32,      nullptr,                     nullptr                              },
         { "sigmoid.f32",      spacemit_kernel_sigmoid_f32,   nullptr,                     nullptr                              },
         { "softplus.f32",     spacemit_kernel_softplus_f32,  nullptr,                     nullptr                              },

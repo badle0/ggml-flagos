@@ -30,10 +30,12 @@ constexpr uint64_t SPACEMIT_DEVICE_UUID_LO    = 0x0000000041000002ULL;
 constexpr uint64_t SPACEMIT_MEMORY_DOMAIN_ID  = 0x53504D544B330001ULL;  // K3 DRAM, shared with the X100 cores
 constexpr size_t   SPACEMIT_BUFFER_ALIGNMENT  = 64;
 
-// spacemit_backend_context::state_role: the node is in no state pass, or it is a pass's GET_ROWS, CPY or folded
-// clearing SCALE, whose work the pass's one step does (spacemit_state_pass)
-constexpr int32_t SPACEMIT_STATE_NONE = -1;
-constexpr int32_t SPACEMIT_STATE_SKIP = -2;
+// spacemit_backend_context::state_role: the node is in no state pass or state start; it is a state pass's CPY or a
+// state start's FILL or GET_ROWS, whose work another node's step does (spacemit_state_pass, spacemit_state_start); or
+// it is a state start's move, which runs cpy.f32.state_start
+constexpr int32_t SPACEMIT_STATE_NONE  = -1;
+constexpr int32_t SPACEMIT_STATE_SKIP  = -2;
+constexpr int32_t SPACEMIT_STATE_START = -3;
 
 struct spacemit_device_context {
     std::string                name;
@@ -66,9 +68,9 @@ struct spacemit_backend_context {
     spacemit_switches_generation_fn   switches_generation = nullptr;
     std::vector<const spacemit_op *>  node_op;     // per node of a checked graph: its op, nullptr when not computed
     std::vector<uint8_t>              conv_role;   // per node of a checked graph: 1 a pair's CONCAT, 2 its SSM_CONV
-    // per node of a checked graph: SPACEMIT_STATE_NONE or _SKIP, else the index of the CPY a state pass's step runs on
+    // per node of a checked graph: SPACEMIT_STATE_NONE, _SKIP or _START, else the index of the CPY a state pass's step
+    // runs on
     std::vector<int32_t>              state_role;
-    std::vector<uint8_t>              state_cleared;  // 1 at a pass's op when its step clears the row itself
     spacemit_plan_cache               plan;        // the plan replayed and its key (FLAGOS_SPACEMIT_PLAN)
     void *                            workspace      = nullptr;  // shared by the tiles; grows to the largest split
     size_t                            workspace_size = 0;
@@ -162,6 +164,9 @@ const ggml_backend_buffer_i g_buffer_iface = {
     /* .cpy_tensor    = */ spacemit_buffer_cpy_tensor,
     /* .clear         = */ spacemit_buffer_clear,
     /* .reset         = */ nullptr,
+    /* .set_tensor_n  = */ nullptr,
+    /* .get_tensor_n  = */ nullptr,
+    /* .cpy_tensor_n  = */ nullptr,
 };
 
 const char * spacemit_buffer_type_name(ggml_backend_buffer_type_t) {
@@ -192,13 +197,15 @@ size_t spacemit_buffer_type_alloc_size(ggml_backend_buffer_type_t buft, const gg
 }
 
 const ggml_backend_buffer_type_i g_buffer_type_iface = {
-    /* .get_name       = */ spacemit_buffer_type_name,
-    /* .alloc_buffer   = */ spacemit_buffer_type_alloc,
-    /* .get_alignment  = */ spacemit_buffer_type_alignment,
-    /* .get_max_size   = */ nullptr,
-    /* .get_alloc_size = */ spacemit_buffer_type_alloc_size,
+    /* .get_name         = */ spacemit_buffer_type_name,
+    /* .alloc_buffer     = */ spacemit_buffer_type_alloc,
+    /* .alloc_buffer_n   = */ nullptr,
+    /* .get_alignment    = */ spacemit_buffer_type_alignment,
+    /* .get_max_size     = */ nullptr,
+    /* .get_alloc_size   = */ spacemit_buffer_type_alloc_size,
+    /* .get_alloc_size_n = */ nullptr,
     // repacked weights are not in ggml's layout, so the CPU backend must not read this buffer directly
-    /* .is_host        = */ [](ggml_backend_buffer_type_t) { return false; },
+    /* .is_host          = */ [](ggml_backend_buffer_type_t) { return false; },
 };
 
 //
@@ -258,8 +265,8 @@ ggml_status spacemit_backend_graph_compute(ggml_backend_t backend, ggml_cgraph *
     const bool cached = plan_mode == spacemit_plan_mode::uid_trust;
     // the configuration word is the plugin's switch generation, which moves whenever a kernel switch is reset (so
     // FLAGOS_SPACEMIT_ATTN reaches the key without the core reading a plugin switch); a different word is a miss. The
-    // convolution pairs (spacemit_conv_pair) and the state passes (spacemit_state_pass) below are structural decisions,
-    // so the plan cache keeps them under the uid's trust
+    // convolution pairs (spacemit_conv_pair), the state passes (spacemit_state_pass) and the state starts
+    // (spacemit_state_start) below are structural decisions, so the plan cache keeps them under the uid's trust
     const uint64_t word = cached && ctx->switches_generation != nullptr ? ctx->switches_generation() : 0;
     // the key alone, before the contract check
     const spacemit_plan_result plan = cached ? ctx->plan.probe(cgraph, word, want_names) : spacemit_plan_result::off;
@@ -300,7 +307,7 @@ ggml_status spacemit_backend_graph_compute(ggml_backend_t backend, ggml_cgraph *
         const auto computed = [](const ggml_tensor * node) {
             return !ggml_op_is_empty(node->op) && !ggml_is_empty(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
         };
-        uint64_t n_pairs = 0, n_passes = 0;
+        uint64_t n_pairs = 0, n_passes = 0, n_starts = 0;
         ctx->conv_role.clear();
         for (int i = 0; i < n_nodes; i++) {
             if (ggml_graph_node(cgraph, i)->op == GGML_OP_SSM_CONV) {
@@ -318,32 +325,40 @@ ggml_status spacemit_backend_graph_compute(ggml_backend_t backend, ggml_cgraph *
                 n_pairs++;
             }
         }
-        // the state passes, once per checked graph with a GATED_DELTA_NET: the op's step reads and writes the
-        // persistent state row itself, so its GET_ROWS and its CPY get no steps below, and where the pass folds the
-        // clearing SCALE in, that node gets none either
+        // the state starts, once per checked graph with a FILL: the move's step clears or fills the cell itself, so
+        // its FILL and its GET_ROWS get no steps below; and the state passes, once per checked graph with a
+        // GATED_DELTA_NET: the op's step reads and writes the cache's row itself, so its CPY gets no step. The two are
+        // independent and may apply to one cache in one graph
         ctx->state_role.clear();
-        ctx->state_cleared.clear();
+        bool has_fill = false, has_gdn = false;
         for (int i = 0; i < n_nodes; i++) {
-            if (ggml_graph_node(cgraph, i)->op == GGML_OP_GATED_DELTA_NET) {
-                ctx->state_role.assign((size_t) n_nodes, SPACEMIT_STATE_NONE);
-                ctx->state_cleared.assign((size_t) n_nodes, 0);
-                break;
+            has_fill = has_fill || ggml_graph_node(cgraph, i)->op == GGML_OP_FILL;
+            has_gdn  = has_gdn || ggml_graph_node(cgraph, i)->op == GGML_OP_GATED_DELTA_NET;
+        }
+        if (has_fill || has_gdn) {
+            ctx->state_role.assign((size_t) n_nodes, SPACEMIT_STATE_NONE);
+        }
+        for (int i = 0; has_fill && i < n_nodes; i++) {
+            int f = -1, r = -1;
+            if (ggml_graph_node(cgraph, i)->op == GGML_OP_CPY && computed(ggml_graph_node(cgraph, i)) &&
+                ctx->state_role[i] == SPACEMIT_STATE_NONE &&
+                spacemit_state_start(dev->ops, &dev->buffer_type, cgraph, i, &f, &r) &&
+                computed(ggml_graph_node(cgraph, f)) && computed(ggml_graph_node(cgraph, r)) &&
+                ctx->state_role[f] == SPACEMIT_STATE_NONE && ctx->state_role[r] == SPACEMIT_STATE_NONE) {
+                ctx->state_role[i] = SPACEMIT_STATE_START;
+                ctx->state_role[f] = SPACEMIT_STATE_SKIP;
+                ctx->state_role[r] = SPACEMIT_STATE_SKIP;
+                n_starts++;
             }
         }
-        for (int i = 0; i < (int) ctx->state_role.size(); i++) {
-            int r = -1, c = -1, z = -1;
+        for (int i = 0; has_gdn && i < n_nodes; i++) {
+            int c = -1;
             if (ggml_graph_node(cgraph, i)->op == GGML_OP_GATED_DELTA_NET && computed(ggml_graph_node(cgraph, i)) &&
                 ctx->state_role[i] == SPACEMIT_STATE_NONE &&
-                spacemit_state_pass(dev->ops, &dev->buffer_type, cgraph, i, &r, &c, &z) &&
-                computed(ggml_graph_node(cgraph, r)) && computed(ggml_graph_node(cgraph, c)) &&
-                ctx->state_role[r] == SPACEMIT_STATE_NONE && ctx->state_role[c] == SPACEMIT_STATE_NONE) {
+                spacemit_state_pass(dev->ops, &dev->buffer_type, cgraph, i, &c) &&
+                computed(ggml_graph_node(cgraph, c)) && ctx->state_role[c] == SPACEMIT_STATE_NONE) {
                 ctx->state_role[i] = c;
-                ctx->state_role[r] = SPACEMIT_STATE_SKIP;
                 ctx->state_role[c] = SPACEMIT_STATE_SKIP;
-                if (z >= 0 && computed(ggml_graph_node(cgraph, z)) && ctx->state_role[z] == SPACEMIT_STATE_NONE) {
-                    ctx->state_role[z]    = SPACEMIT_STATE_SKIP;
-                    ctx->state_cleared[i] = 1;
-                }
                 n_passes++;
             }
         }
@@ -384,12 +399,14 @@ ggml_status spacemit_backend_graph_compute(ggml_backend_t backend, ggml_cgraph *
             ggml_tensor * node  = ggml_graph_node(cgraph, i);
             const int32_t state = ctx->state_role.empty() ? SPACEMIT_STATE_NONE : ctx->state_role[i];
             if (state == SPACEMIT_STATE_SKIP) {
-                continue;  // a state pass's GET_ROWS, CPY or folded SCALE: its one step does their work
+                continue;  // a state pass's CPY, a state start's FILL or GET_ROWS: another node's step does their work
+            }
+            if (state == SPACEMIT_STATE_START) {
+                expand(node, &dev->ops.state_start, node);
+                continue;
             }
             if (state != SPACEMIT_STATE_NONE) {
-                const spacemit_op * pass = ctx->state_cleared[i] != 0 ? &dev->ops.state_direct_cleared :
-                                                                        &dev->ops.state_direct;
-                expand(ggml_graph_node(cgraph, state), pass, node);
+                expand(ggml_graph_node(cgraph, state), &dev->ops.state_direct, node);
                 continue;
             }
             const uint8_t role = ctx->conv_role.empty() ? 0 : ctx->conv_role[i];
@@ -397,6 +414,7 @@ ggml_status spacemit_backend_graph_compute(ggml_backend_t backend, ggml_cgraph *
         }
         spacemit_conv_pairs_add(n_pairs);
         spacemit_state_passes_add(n_passes);
+        spacemit_state_starts_add(n_starts);
     }
     // after the contract check and the expansion; start when a trusted hit skipped them
     const std::chrono::steady_clock::time_point checked =
@@ -544,6 +562,7 @@ void spacemit_device_props(ggml_backend_dev_t dev, ggml_backend_dev_props * prop
         // off, as upstream has it for shared-memory devices: our copy and the mapped file share the DRAM, and the
         // token table, which stays in the mapping, loses its pages when a large model's load fills it
         /* .mmap_support         = */ false,
+        /* .fast_async_host_input = */ false,
     };
 }
 

@@ -55,7 +55,8 @@ static bool spacemit_rms_norm_f32_supported(const ggml_tensor * op, const spacem
 // ROPE (forward): F32 or F16 rows into rows of the same type (F16: the context shift's ROPE in place on the KV cache,
 // src/llama-kv-cache.cpp:1878-1883); modes NORMAL and NEOX; I32 positions, one per token; optional F32 frequency
 // factors; the channels past n_dims are copied in pairs, so ne0 is even. IMROPE (Qwen3.5, ggml_rope_multi): four
-// positions per token, sections >= 0 with one of the first three > 0 and their sum at most ne0 (ggml-cpu's asserts)
+// positions per token, sections >= 0 with one of the first three > 0 and their sum at most ne0 (ggml-cpu's asserts).
+// No offset (op_params 15, ggml_rope_set_offset): the kernels rotate from channel 0
 static bool spacemit_rope_supported(const ggml_tensor * op, const spacemit_plugin_v1 *, ggml_backend_buffer_type_t) {
     const ggml_tensor * src0   = op->src[0];
     const ggml_tensor * pos    = op->src[1];
@@ -69,8 +70,8 @@ static bool spacemit_rope_supported(const ggml_tensor * op, const spacemit_plugi
         sections_ok       = s[0] >= 0 && s[1] >= 0 && s[2] >= 0 && s[3] >= 0 && (s[0] > 0 || s[1] > 0 || s[2] > 0) &&
                       (int64_t) s[0] + s[1] + s[2] + s[3] <= src0->ne[0];
     }
-    return spacemit_f32_f16_rows(op) && spacemit_f32_f16_rows(src0) && op->type == src0->type &&
-           ggml_are_same_shape(src0, op) &&
+    return ggml_get_op_params_i32(op, 15) == 0 && spacemit_f32_f16_rows(op) && spacemit_f32_f16_rows(src0) &&
+           op->type == src0->type && ggml_are_same_shape(src0, op) &&
            (mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX || imrope) && sections_ok && n_dims > 0 &&
            n_dims % 2 == 0 && n_dims <= src0->ne[0] && src0->ne[0] % 2 == 0 && pos->type == GGML_TYPE_I32 &&
            ggml_is_contiguous(pos) && pos->ne[0] >= (imrope ? 4 : 1) * src0->ne[2] &&
@@ -123,6 +124,16 @@ static bool spacemit_cpy_quant_supported(const ggml_tensor * op, const spacemit_
            ggml_is_contiguous(op) && op->ne[0] % ggml_blck_size(op->type) == 0 && table->tensor_layout(op) == 0;
 }
 
+// FILL of F32 (the clear of a recurrent state row, src/llama-graph.cpp build_rs): in place (a view) or into a tensor
+// of its own; the source is not read, the rows of the op are written by their strides as ggml-cpu does, so they need
+// contiguous elements only; never into an IME layout
+static bool spacemit_fill_f32_supported(const ggml_tensor * op, const spacemit_plugin_v1 * table,
+                                        ggml_backend_buffer_type_t) {
+    const ggml_tensor * src = op->src[0];
+    return spacemit_f32_rows(op) && src->type == GGML_TYPE_F32 && ggml_are_same_shape(src, op) &&
+           table->tensor_layout(op) == 0;
+}
+
 // CPY of F32 into F32, the writes into the recurrent state (src/llama-graph.cpp build_rs, src/models/delta-net-base.cpp),
 // never into an IME layout. Source rows contiguous with any row strides, and either a contiguous destination of the same
 // element count (the shapes may differ, as ggml allows) or a destination of the same shape with contiguous rows and any
@@ -137,8 +148,8 @@ static bool spacemit_cpy_f32_supported(const ggml_tensor * op, const spacemit_pl
            (spacemit_f32_rows(op) && ggml_are_same_shape(src, op));
 }
 
-// SCALE of F32 rows into F32 rows of the same shape, in place or not, bias 0 only (the clear of a recurrent state
-// slot, src/llama-graph.cpp build_rs); a scale with a bias stays on the CPU
+// SCALE of F32 rows into F32 rows of the same shape, in place or not, bias 0 only (the models' scalings, such as
+// src/models/models.h build_gdn_l2_norm's); a scale with a bias stays on the CPU
 static bool spacemit_scale_f32_supported(const ggml_tensor * op, const spacemit_plugin_v1 *,
                                          ggml_backend_buffer_type_t) {
     float bias;
@@ -152,6 +163,13 @@ static bool spacemit_scale_f32_supported(const ggml_tensor * op, const spacemit_
 // from the shared workspace, so a far larger state would ask for a far larger workspace; such a node stays on the CPU
 static constexpr int64_t k_gdn_max_state = 256;
 
+// a GATED_DELTA_NET with the replay of pending tokens: any of its sources, or n_pend set (ggml.h says a backend
+// without the replay rejects the op then)
+static bool spacemit_gdn_replay(const ggml_tensor * op) {
+    return op->src[6] != nullptr || op->src[7] != nullptr || op->src[8] != nullptr || op->src[9] != nullptr ||
+           ggml_get_op_params_i32(op, 1) != 0;
+}
+
 // GATED_DELTA_NET (the fused Gated DeltaNet step, src/models/delta-net-base.cpp:402 and :567): every operand and the
 // output F32 and shaped exactly as ggml_gated_delta_net (ggml/src/ggml-cpu/ops.cpp's kernel reads them so):
 //   v [S_v, H, n_tokens, n_seqs] with contiguous rows, the state [S_v, S_v, H, n_seqs] contiguous;
@@ -161,7 +179,9 @@ static constexpr int64_t k_gdn_max_state = 256;
 //   sequences as the kernel reads them (iq1 = iv1 % neq1, iq3 = iv3 / (nev3 / neq3)): their head and sequence counts
 //   divide H and n_seqs, and they carry every token;
 //   K (the snapshot slots, op_params 0) >= 1 and the output contiguous of ggml_gated_delta_net's shape,
-//   [S_v * H, n_tokens * n_seqs + K * S_v * n_seqs].
+//   [S_v * H, n_tokens * n_seqs + K * S_v * n_seqs];
+//   no replay (ggml_gated_delta_net_ext's pending tokens, src[6..9] and n_pend in op_params 1), which the kernel does
+//   not run.
 // An F32 tensor in an IME layout (only the MoE router weight, by name) is refused by spacemit_find_op before any
 // contract but MUL_MAT's weight, so no layout check here.
 // Anything else is refused and runs on the CPU
@@ -173,7 +193,8 @@ static bool spacemit_gdn_f32_supported(const ggml_tensor * op, const spacemit_pl
     const ggml_tensor * g = op->src[3];
     const ggml_tensor * b = op->src[4];
     const ggml_tensor * s = op->src[5];
-    if (q == nullptr || k == nullptr || v == nullptr || g == nullptr || b == nullptr || s == nullptr) {
+    if (q == nullptr || k == nullptr || v == nullptr || g == nullptr || b == nullptr || s == nullptr ||
+        spacemit_gdn_replay(op)) {
         return false;
     }
     if (op->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 ||
@@ -282,16 +303,45 @@ static bool spacemit_cont_f32_supported(const ggml_tensor * op, const spacemit_p
            ggml_nelements(src) == ggml_nelements(op) && table->tensor_layout(op) == 0;
 }
 
+// DUP of F32 (the mixed batch's embeddings, src/llama-graph.cpp build_inp_embd, a node a token-only batch does not
+// compute but the scheduler still places): CONT's form in ggml_dup's own tensor of the source's shape, so cpy.f32 as
+// for CONT. ggml_dup_inplace (a view of the source) stays on the CPU: the copy would be onto itself
+static bool spacemit_dup_f32_supported(const ggml_tensor * op, const spacemit_plugin_v1 * table,
+                                       ggml_backend_buffer_type_t own_buft) {
+    return op->view_src == nullptr && ggml_are_same_shape(op->src[0], op) &&
+           spacemit_cont_f32_supported(op, table, own_buft);
+}
+
+// MUL_MAT and MUL_MAT_ID: whether src1's declared precision (ggml.h [TAG_GGML_PREC], the smallest rank src1 may be
+// converted to, F32 > BF16 > F16 > Q8 > Q4, the enum growing as the rank falls) admits the route's conversion to rank
+static bool spacemit_src1_rank_ok(const ggml_tensor * op, ggml_prec rank) {
+    const ggml_prec p = ggml_prec_get_src(op, 1);
+    switch (p) {
+        case GGML_PREC_UNDEFINED:
+            return true;
+        case GGML_PREC_F32:
+        case GGML_PREC_BF16:
+        case GGML_PREC_F16:
+        case GGML_PREC_Q8:
+        case GGML_PREC_Q4:
+            return p >= rank;
+        default:
+            return false;
+    }
+}
+
 // MUL_MAT of an F32 2-D weight by F32 activations (ssm_alpha and ssm_beta, src/models/qwen35.cpp:362, :369, and the
 // MoE router under FLAGOS_SPACEMIT_ROUTER=f32): a weight without an IME layout, stored as the file holds it and read in
 // ggml's layout, in our buffer or in a host buffer (the router has one by default: spacemit_mul_mat_ime_supported). The
 // weight is a tensor of its own, never a view, so a view of an F32 KV cache stays refused; the activations and the
-// output are contiguous, and the weight broadcasts over the activations' higher dimensions
+// output are contiguous, and the weight broadcasts over the activations' higher dimensions. No weight or activation
+// scale (ggml_mul_mat_ext); it computes and sums in F32, so any precision declaration holds
 static bool spacemit_mul_mat_f32_supported(const ggml_tensor * op, const spacemit_plugin_v1 * table,
                                            ggml_backend_buffer_type_t) {
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
-    return op->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
+    return op->src[2] == nullptr && op->src[3] == nullptr && op->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+           x->type == GGML_TYPE_F32 &&
            w->view_src == nullptr && table->tensor_layout(w) == 0 && ggml_is_contiguous(w) && w->ne[2] == 1 &&
            w->ne[3] == 1 && ggml_is_contiguous(x) && ggml_is_contiguous(op) && x->ne[0] == w->ne[0] &&
            op->ne[0] == w->ne[1] && op->ne[1] == x->ne[1] && op->ne[2] == x->ne[2] && op->ne[3] == x->ne[3];
@@ -415,12 +465,14 @@ static bool spacemit_swiglu_f32_supported(const ggml_tensor * op, const spacemit
 // (tensor_layout, which answers for a view's storage, so a
 // view is excluded here): llama.cpp's cache tensors never have one, so a MUL_MAT never reads a quantized KV cache as a
 // weight. The answer must not depend on the row count: llama.cpp asks once per weight, at load, with 512 rows
-// (plan.md M2b design). A 3-D weight may have a layout (MUL_MAT_ID's experts) but is never a MUL_MAT weight here
+// (plan.md M2b design). A 3-D weight may have a layout (MUL_MAT_ID's experts) but is never a MUL_MAT weight here.
+// No weight or activation scale (ggml_mul_mat_ext). The routes' precision rules are their own, below
 static bool spacemit_mul_mat_ime_supported(const ggml_tensor * op, const spacemit_plugin_v1 * table,
                                            ggml_backend_buffer_type_t own_buft) {
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
-    if (w->view_src != nullptr || w->ne[2] != 1 || w->ne[3] != 1 || table->tensor_layout(w) == 0) {
+    if (op->src[2] != nullptr || op->src[3] != nullptr || w->view_src != nullptr || w->ne[2] != 1 || w->ne[3] != 1 ||
+        table->tensor_layout(w) == 0) {
         return false;
     }
     if (w->buffer != nullptr && ggml_backend_buffer_get_type(w->buffer) != own_buft) {
@@ -429,19 +481,38 @@ static bool spacemit_mul_mat_ime_supported(const ggml_tensor * op, const spacemi
     return x->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ggml_is_contiguous(op);
 }
 
+// the FP16 route (plugin/flagos-spacemit-f16.cpp): src1 rounded to F16, the weight dequantized to F16; per slice of K
+// the products summed in F32 and the slice's sum stored as F16, the slices then added in F32. So src1 must admit F16
+// and the accumulator F16 (the F16 partials); a node refused here goes to the int8 route
+static bool spacemit_mul_mat_f16_route_supported(const ggml_tensor * op, const spacemit_plugin_v1 * table,
+                                                 ggml_backend_buffer_type_t own_buft) {
+    const ggml_prec acc = ggml_prec_get_acc(op);
+    return (acc == GGML_PREC_UNDEFINED || acc == GGML_PREC_F16) && spacemit_src1_rank_ok(op, GGML_PREC_F16) &&
+           spacemit_mul_mat_ime_supported(op, table, own_buft);
+}
+
+// the int8 route: src1 quantized to int8, so it must admit Q8; the integer dot products are scaled and summed in F32,
+// which every accumulator declaration admits (ggml-cpu's Q8_0-activation path takes them all as well)
+static bool spacemit_mul_mat_int8_supported(const ggml_tensor * op, const spacemit_plugin_v1 * table,
+                                            ggml_backend_buffer_type_t own_buft) {
+    return spacemit_src1_rank_ok(op, GGML_PREC_Q8) && spacemit_mul_mat_ime_supported(op, table, own_buft);
+}
+
 // MUL_MAT_ID (the experts' matmuls, src/llama-graph.cpp build_moe_ffn): the experts' weight [K, N, n_expert] in an IME
 // layout, so in our buffer, never a view (the layout rule gives a 3-D weight one when each expert's N rows are whole
 // 32-row groups); F32 activations [K, ne11,
 // n_tokens] (ne11 1, broadcast, or n_used) and the F32 output contiguous; I32 ids [n_used, n_tokens] with any strides
 // (build_moe_ffn's are a view of ARGSORT's output, ggml_argsort_top_k). ggml_mul_mat_id asserts the shapes. As for
 // MUL_MAT the answer does not depend on the token count: llama.cpp asks once per weight, at load, with 512 tokens
-// (src/llama-model-loader.cpp:938-946)
+// (src/llama-model-loader.cpp:938-946). No weight or activation scale (ggml_mul_mat_id_ext); src1 quantized to int8
+// as on MUL_MAT's int8 route, so the same precision rule. An id of -1 cannot be seen here: the kernels skip it
 static bool spacemit_mul_mat_id_supported(const ggml_tensor * op, const spacemit_plugin_v1 * table,
                                           ggml_backend_buffer_type_t own_buft) {
     const ggml_tensor * w   = op->src[0];
     const ggml_tensor * x   = op->src[1];
     const ggml_tensor * ids = op->src[2];
-    if (ids == nullptr || w->view_src != nullptr || w->ne[3] != 1 || table->tensor_layout(w) == 0) {
+    if (ids == nullptr || op->src[3] != nullptr || op->src[4] != nullptr || !spacemit_src1_rank_ok(op, GGML_PREC_Q8) ||
+        w->view_src != nullptr || w->ne[3] != 1 || table->tensor_layout(w) == 0) {
         return false;
     }
     if (w->buffer != nullptr && ggml_backend_buffer_get_type(w->buffer) != own_buft) {
@@ -484,8 +555,8 @@ static const spacemit_contract k_contracts[] = {
     { GGML_OP_GET_ROWS,        spacemit_get_rows_quant_supported, { "get_rows.quant" },                              1 },
     { GGML_OP_GLU,             spacemit_swiglu_f32_supported,   { "swiglu.f32" },                                    1 },
     // FLAGOS_SPACEMIT_DENSE_Q4_0=f16: tried first, its kernels' supports pick the 2-D Q4_0 nodes it takes
-    { GGML_OP_MUL_MAT,         spacemit_mul_mat_ime_supported,  { "mul_mat.f16.products", "mul_mat.f16.sum" },       2 },
-    { GGML_OP_MUL_MAT,         spacemit_mul_mat_ime_supported,  { "mul_mat.quantize", "mul_mat.gemm" },              2 },
+    { GGML_OP_MUL_MAT,         spacemit_mul_mat_f16_route_supported, { "mul_mat.f16.products", "mul_mat.f16.sum" },  2 },
+    { GGML_OP_MUL_MAT,         spacemit_mul_mat_int8_supported, { "mul_mat.quantize", "mul_mat.gemm" },              2 },
     { GGML_OP_MUL_MAT_ID,      spacemit_mul_mat_id_supported,   { "mul_mat_id.quantize", "mul_mat_id.gemm" },        2 },
     { GGML_OP_FLASH_ATTN_EXT,  spacemit_always, { "flash_attn.kvh.partial", "flash_attn.kvh.merge" },                2 },
     { GGML_OP_FLASH_ATTN_EXT,  spacemit_always,
@@ -501,6 +572,8 @@ static const spacemit_contract k_contracts[] = {
     { GGML_OP_SSM_CONV,        spacemit_ssm_conv_f32_supported, { "ssm_conv.f32" },                                  1 },
     { GGML_OP_CONCAT,          spacemit_concat_f32_supported,   { "concat.f32" },                                    1 },
     { GGML_OP_CONT,            spacemit_cont_f32_supported,     { "cpy.f32" },                                       1 },
+    { GGML_OP_DUP,             spacemit_dup_f32_supported,      { "cpy.f32" },                                       1 },
+    { GGML_OP_FILL,            spacemit_fill_f32_supported,     { "fill.f32" },                                      1 },
     { GGML_OP_MUL_MAT,         spacemit_mul_mat_f32_supported,  { "mul_mat.f32" },                                   1 },
     // the MoE router's ops (Qwen3.6-35B-A3B, build_moe_ffn)
     { GGML_OP_SOFT_MAX,        spacemit_soft_max_f32_supported, { "soft_max.f32" },                                  1 },
@@ -520,7 +593,7 @@ static const char * const k_pass_kernels[] = {
     "concat.f32.tail",
     "ssm_conv.f32.stashed",
     "gated_delta_net.f32.direct",
-    "gated_delta_net.f32.direct.cleared",
+    "cpy.f32.state_start",
 };
 
 const char * const * spacemit_required_kernels(size_t * n) {
@@ -589,13 +662,13 @@ bool spacemit_ops_bind(const spacemit_plugin_v1 * table, spacemit_ops * out, std
     out->conv_pair_concat.n_steps     = 1;
     out->conv_pair_ssm_conv.n_steps   = 1;
     out->state_direct.n_steps         = 1;
-    out->state_direct_cleared.n_steps = 1;
+    out->state_start.n_steps          = 1;
     out->conv_pair_concat.steps[0]     = bind("concat.f32.tail");
     out->conv_pair_ssm_conv.steps[0]   = bind("ssm_conv.f32.stashed");
     out->state_direct.steps[0]         = bind("gated_delta_net.f32.direct");
-    out->state_direct_cleared.steps[0] = bind("gated_delta_net.f32.direct.cleared");
+    out->state_start.steps[0]          = bind("cpy.f32.state_start");
     if (out->conv_pair_concat.steps[0] == nullptr || out->conv_pair_ssm_conv.steps[0] == nullptr ||
-        out->state_direct.steps[0] == nullptr || out->state_direct_cleared.steps[0] == nullptr) {
+        out->state_direct.steps[0] == nullptr || out->state_start.steps[0] == nullptr) {
         return false;
     }
     out->table = table;
@@ -762,6 +835,32 @@ static bool spacemit_node_empty(const ggml_tensor * t) {
     return ggml_op_is_empty(t->op) || ggml_is_empty(t);
 }
 
+// whether node n writes the storage of base or reads it through a source
+static bool spacemit_node_touches(const ggml_tensor * n, const ggml_tensor * base) {
+    if (spacemit_base_of(n) == base) {
+        return true;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (n->src[i] != nullptr && spacemit_base_of(n->src[i]) == base) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// a persistent F32 tensor (no op, no view source: the cache) of contiguous rows of row_elems floats
+static bool spacemit_state_rows(const ggml_tensor * p, int64_t row_elems) {
+    return p->op == GGML_OP_NONE && p->view_src == nullptr && p->type == GGML_TYPE_F32 && ggml_is_contiguous(p) &&
+           p->ne[0] == row_elems && p->ne[2] == 1 && p->ne[3] == 1;
+}
+
+// a view that is exactly one whole row of p, contiguous
+static bool spacemit_state_row(const ggml_tensor * v, const ggml_tensor * p) {
+    const size_t row = p->nb[1];
+    return v->view_src == p && v->type == GGML_TYPE_F32 && ggml_is_contiguous(v) && ggml_nbytes(v) == row &&
+           v->view_offs % row == 0 && v->view_offs + row <= ggml_nbytes(p);
+}
+
 // a tensor viewing the GATED_DELTA_NET's output: 1 exactly the new state's region, 0 wholly inside the attention
 // scores before it, -1 neither (the whole output among them)
 static int spacemit_state_region(const ggml_tensor * v, const ggml_tensor * gdn, size_t scores, size_t state) {
@@ -773,43 +872,12 @@ static int spacemit_state_region(const ggml_tensor * v, const ggml_tensor * gdn,
     return end <= scores ? 0 : -1;
 }
 
-// whether node zero of g is the clearing node a state pass folds into its step: a SCALE by 0 with bias 0, in place
-// over exactly the whole row the pass's CPY cp writes, passing its contract, and with no other node than the pass's
-// own two copies reading or writing the persistent tensor between it and the CPY
-static bool spacemit_state_clear(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g,
-                                 int zero, int rows_at, const ggml_tensor * cp, const ggml_tensor * persistent) {
-    const ggml_tensor * z = g->nodes[zero];
-    if (z->op != GGML_OP_SCALE || z->type != GGML_TYPE_F32 || z->src[0] == nullptr || z->data != z->src[0]->data ||
-        !ggml_is_contiguous(z) || z->data != cp->data || ggml_nbytes(z) != ggml_nbytes(cp)) {
-        return false;
-    }
-    float params[2];  // the factor and the bias, as spacemit_scale_f32_supported reads them
-    std::memcpy(params, z->op_params, sizeof(params));
-    // +0.0 only: by -0.0 the multiply would flip the signs the CPU's does not
-    if (params[0] != 0.0f || std::signbit(params[0]) || params[1] != 0.0f) {
-        return false;
-    }
-    // the readers between the SCALE and the GET_ROWS; from there to the CPY the pass checked them already
-    for (int t = zero + 1; t < rows_at; t++) {
-        const ggml_tensor * n = g->nodes[t];
-        if (spacemit_node_empty(n)) {
-            continue;
-        }
-        for (int i = 0; i < GGML_MAX_SRC; i++) {
-            if (n->src[i] != nullptr && spacemit_base_of(n->src[i]) == persistent) {
-                return false;
-            }
-        }
-    }
-    return spacemit_find_op(ops, z, own_buft) != nullptr;
-}
-
 bool spacemit_state_pass(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g, int gi,
-                         int * ri, int * ci, int * zi) {
+                         int * ci) {
     const ggml_tensor * gdn = g->nodes[gi];
     // the step writes no byte of the op's state region, so the op's result is no output
     if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || ggml_get_op_params_i32(gdn, 0) != 1 ||
-        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        spacemit_gdn_replay(gdn) || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
         return false;
     }
     const ggml_tensor * v  = gdn->src[2];
@@ -823,121 +891,156 @@ bool spacemit_state_pass(const spacemit_ops & ops, ggml_backend_buffer_type_t ow
     const size_t  state_bytes = (size_t) state_elems * sizeof(float);
     const size_t  score_bytes = (size_t) (S_v * v->ne[1] * v->ne[2]) * sizeof(float);
 
-    // the state read in, through views only: one row of a persistent tensor no node of this graph computes
-    const ggml_tensor * rows = st;
-    if (st->view_src != nullptr) {
-        if (!ggml_op_is_empty(st->op) || st->view_offs != 0) {
-            return false;
-        }
-        rows = st->view_src;
-    }
-    const ggml_tensor * idx = rows->src[1];
-    const ggml_tensor * src = rows->op == GGML_OP_GET_ROWS ? rows->src[0] : nullptr;
-    if (src == nullptr || idx == nullptr || rows->type != GGML_TYPE_F32 || rows->ne[0] != state_elems ||
-        ggml_nrows(rows) != 1 || idx->type != GGML_TYPE_I32 || ggml_nelements(idx) != 1 ||
-        src->type != GGML_TYPE_F32 || !ggml_is_contiguous(src) || src->ne[0] != state_elems || src->ne[2] != 1 ||
-        src->ne[3] != 1 || src->view_offs % src->nb[1] != 0) {
-        return false;
-    }
-    // nor does it write the row read in
-    if (((rows->flags | st->flags) & GGML_TENSOR_FLAG_OUTPUT) != 0) {
-        return false;
-    }
-    const ggml_tensor * persistent = spacemit_base_of(src);
-    if (persistent->op != GGML_OP_NONE || persistent->view_src != nullptr) {
+    // the state, through views only: a whole row of the cache, which the step overwrites, so it is no output either
+    const ggml_tensor * persistent = spacemit_base_of(st);
+    if (st == persistent || !ggml_op_is_empty(st->op) || (st->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        !spacemit_state_rows(persistent, state_elems) || !spacemit_state_row(st, persistent)) {
         return false;
     }
 
-    // the GET_ROWS' index in g, and the one node that reads the op's new state
-    int rows_at = -1, cpy = -1;
-    for (int t = 0; t < g->n_nodes; t++) {
+    // the one node that reads the op's new state
+    int cpy = -1;
+    for (int t = gi + 1; t < g->n_nodes; t++) {
         const ggml_tensor * n = g->nodes[t];
-        if (n == rows) {
-            rows_at = t;
-            continue;
-        }
-        // a node that is a view of either: it must write neither, see one region of the output, and be no output
+        // a node that is a view of the output: it must write nothing, see one region of it, and be no output
         // (ggml_set_output marks a view's source too, so an output view of the scores refuses the pass as well)
-        const bool output = (n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
-        if (n->view_src == rows && (!ggml_op_is_empty(n->op) || output)) {
-            return false;
-        }
-        if (n->view_src == gdn &&
-            (!ggml_op_is_empty(n->op) || output || spacemit_state_region(n, gdn, score_bytes, state_bytes) < 0)) {
+        if (n->view_src == gdn && (!ggml_op_is_empty(n->op) || (n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                                   spacemit_state_region(n, gdn, score_bytes, state_bytes) < 0)) {
             return false;
         }
         for (int i = 0; i < GGML_MAX_SRC; i++) {
             const ggml_tensor * s = n->src[i];
-            if (s == nullptr || s == n->view_src) {
-                continue;  // a view node's own source, taken above
-            }
-            const ggml_tensor * base = spacemit_base_of(s);
-            if (base == rows) {
-                if (n != gdn || i != 5) {
-                    return false;  // another consumer of the row read in
-                }
-                continue;
-            }
-            if (base != gdn) {
-                continue;
+            if (s == nullptr || s == n->view_src || spacemit_base_of(s) != gdn) {
+                continue;  // a view node's own source is taken above
             }
             const int region = spacemit_state_region(s, gdn, score_bytes, state_bytes);
-            if (region < 0 || (region == 1 && (n->op != GGML_OP_CPY || i != 0 || cpy >= 0 || t <= gi))) {
-                return false;  // a view of neither region, or the new state read by more than one CPY after the op
+            if (region < 0 || (region == 1 && (n->op != GGML_OP_CPY || i != 0 || cpy >= 0))) {
+                return false;  // a view of neither region, or the new state read by more than one CPY
             }
             if (region == 1) {
                 cpy = t;
             }
         }
     }
-    if (rows_at < 0 || rows_at >= gi || cpy < 0) {
+    if (cpy < 0) {
         return false;
     }
 
-    // the CPY writes a whole contiguous row of the tensor the GET_ROWS read
-    const ggml_tensor * cp  = g->nodes[cpy];
-    const ggml_tensor * dst = cp->src[1];
-    if (dst == nullptr || cp->type != GGML_TYPE_F32 || !ggml_is_contiguous(cp) || ggml_nbytes(cp) != state_bytes ||
-        spacemit_base_of(cp) != persistent || spacemit_base_of(dst) != persistent || cp->data != dst->data ||
-        cp->view_offs % src->nb[1] != 0) {
+    // the CPY writes exactly the bytes the op read its state from
+    const ggml_tensor * cp = g->nodes[cpy];
+    if (cp->type != GGML_TYPE_F32 || spacemit_base_of(cp) != persistent || !spacemit_state_row(cp, persistent) ||
+        cp->view_offs != st->view_offs || ggml_nbytes(cp) != state_bytes) {
         return false;
     }
-
-    // nothing after the GET_ROWS but the pass's CPY computes that tensor, and nothing between the two copies reads it.
-    // A writer before the GET_ROWS wrote before the row was read in the original order, so it is admitted
-    int writers = 0, zero = -1;
-    for (int t = 0; t < g->n_nodes; t++) {
+    // the step writes the row at the op's position: a node between the two that reads or writes the cache would see
+    // the new state early
+    for (int t = gi + 1; t < cpy; t++) {
         const ggml_tensor * n = g->nodes[t];
-        if (n == cp || spacemit_node_empty(n)) {
+        if (!spacemit_node_empty(n) && spacemit_node_touches(n, persistent)) {
+            return false;
+        }
+    }
+    if (spacemit_find_op(ops, cp, own_buft) == nullptr) {
+        return false;
+    }
+    *ci = cpy;
+    return true;
+}
+
+bool spacemit_state_start(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g, int mi,
+                          int * fi, int * ri) {
+    const ggml_tensor * m = g->nodes[mi];
+    if (m->op != GGML_OP_CPY || m->type != GGML_TYPE_F32 || m->src[0] == nullptr ||
+        (m->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+        return false;
+    }
+    // the move's source, through views only: the whole one-row result of a GET_ROWS of one I32 index
+    const ggml_tensor * src = m->src[0];
+    const ggml_tensor * r   = spacemit_base_of(src);
+    const ggml_tensor * idx = r->src[1];
+    if (r->op != GGML_OP_GET_ROWS || r->type != GGML_TYPE_F32 || !ggml_is_contiguous(r) || ggml_nrows(r) != 1 ||
+        (r->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || r->src[0] == nullptr || idx == nullptr ||
+        idx->type != GGML_TYPE_I32 || ggml_nelements(idx) != 1) {
+        return false;
+    }
+    if (src != r && (!ggml_op_is_empty(src->op) || src->view_offs != 0 || ggml_nbytes(src) != ggml_nbytes(r) ||
+                     !ggml_is_contiguous(src))) {
+        return false;
+    }
+    // the rows gathered from: the cache from its start (build_rs' reshape), rows of the gathered row's size; the move
+    // writes one whole row of it, so the gathered row and the cell are the same row or disjoint ones
+    const ggml_tensor * rows       = r->src[0];
+    const ggml_tensor * persistent = spacemit_base_of(rows);
+    if (!spacemit_state_rows(persistent, r->ne[0]) || rows->type != GGML_TYPE_F32 || !ggml_is_contiguous(rows) ||
+        rows->ne[0] != r->ne[0] || rows->ne[2] != 1 || rows->ne[3] != 1 ||
+        (rows != persistent && (!ggml_op_is_empty(rows->op) || rows->view_offs != 0)) ||
+        !spacemit_state_row(m, persistent)) {
+        return false;
+    }
+
+    // back from the move: the gather, then the first other node that touches the cache, which must be the FILL. The
+    // step reads the index at the move's position, so nothing between the gather and the move may write it
+    const ggml_tensor * idx_base = spacemit_base_of(idx);
+    int                 rows_at = -1, fill = -1;
+    for (int t = mi - 1; t >= 0 && fill < 0; t--) {
+        const ggml_tensor * n = g->nodes[t];
+        if (n == r) {
+            rows_at = t;
             continue;
         }
-        if (spacemit_base_of(n) == persistent) {
-            if (t >= rows_at) {
-                return false;
+        if (spacemit_node_empty(n)) {
+            continue;
+        }
+        if (rows_at < 0 && spacemit_base_of(n) == idx_base) {
+            return false;
+        }
+        if (spacemit_node_touches(n, persistent)) {
+            if (rows_at < 0) {
+                return false;  // between the gather and the move
             }
-            writers++;
-            zero = t;
-            continue;
+            fill = t;
         }
-        if (t < rows_at || t > cpy || n == rows) {
+    }
+    if (fill < 0) {
+        return false;
+    }
+    // the FILL: +0.0 by bit pattern (-0.0 would leave other bits), in place over exactly the move's destination
+    const ggml_tensor * f = g->nodes[fill];
+    uint32_t            value;
+    std::memcpy(&value, f->op_params, sizeof(value));
+    if (f->op != GGML_OP_FILL || f->type != GGML_TYPE_F32 || value != 0 || f->src[0] == nullptr ||
+        (f->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || spacemit_base_of(f) != persistent ||
+        spacemit_base_of(f->src[0]) != persistent || f->view_offs != f->src[0]->view_offs ||
+        f->view_offs != m->view_offs || ggml_nbytes(f) != ggml_nbytes(m) || !ggml_is_contiguous(f)) {
+        return false;
+    }
+    // the gathered row is the move's alone: the step does not write it (build_rs' extra-states view and its CPY are
+    // empty for one sequence)
+    for (int t = rows_at + 1; t < g->n_nodes; t++) {
+        const ggml_tensor * n = g->nodes[t];
+        if (n->view_src == r && (n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+            return false;
+        }
+        if (n == m || spacemit_node_empty(n)) {
             continue;
         }
         for (int i = 0; i < GGML_MAX_SRC; i++) {
-            if (n->src[i] != nullptr && spacemit_base_of(n->src[i]) == persistent) {
+            if (n->src[i] != nullptr && spacemit_base_of(n->src[i]) == r) {
                 return false;
             }
         }
     }
-    if (spacemit_find_op(ops, rows, own_buft) == nullptr || spacemit_find_op(ops, cp, own_buft) == nullptr) {
+    if (spacemit_find_op(ops, f, own_buft) == nullptr || spacemit_find_op(ops, r, own_buft) == nullptr ||
+        spacemit_find_op(ops, m, own_buft) == nullptr) {
         return false;
     }
+    *fi = fill;
     *ri = rows_at;
-    *ci = cpy;
-    *zi = writers == 1 && spacemit_state_clear(ops, own_buft, g, zero, rows_at, cp, persistent) ? zero : -1;
     return true;
 }
 
 static std::atomic<uint64_t> g_state_passes{ 0 };
+static std::atomic<uint64_t> g_state_starts{ 0 };
 
 uint64_t spacemit_state_passes_take() {
     return g_state_passes.exchange(0);
@@ -945,4 +1048,12 @@ uint64_t spacemit_state_passes_take() {
 
 void spacemit_state_passes_add(uint64_t n) {
     g_state_passes += n;
+}
+
+uint64_t spacemit_state_starts_take() {
+    return g_state_starts.exchange(0);
+}
+
+void spacemit_state_starts_add(uint64_t n) {
+    g_state_starts += n;
 }

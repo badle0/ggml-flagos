@@ -17,7 +17,8 @@
 // forward_mul_mat_id), so that an expert's weights are read once per node: a pair's activation row sits at its place in
 // the sorted list, an expert's pairs go through the 4-row kernel in groups of 4 (the rest one by one) and a 32-column
 // weight slab is staged through TCM for all of them. Its row map has a stride of n_tokens per expert, which overflows
-// when an id repeats within a token; the counting sort below has room for every pair.
+// when an id repeats within a token; the counting sort below has room for every pair. An id of -1 skips its pair and
+// zeroes its output row, as ggml-cpu does.
 // A weight in the q4_0s layout (3-D Q4_0 unless FLAGOS_SPACEMIT_EXPERT_Q4_0=plain; plan.md "The Q4_0 experts: the
 // fork's signed layout and 8-row kernel") keeps the steps, the grouping, the slabs, the staging and the queue, but packs
 // an expert's rows as the fork does: groups of 8, then one group of 4 if 4 rows remain, then single rows (the m8 arm).
@@ -59,7 +60,7 @@ struct mmid_dims {
     int64_t           g4_bytes;
     int64_t           g1_bytes;
     size_t            act_bytes;     // the quantized activations (or the packed groups), padded to a cache line
-    size_t            start_bytes;   // a grouping's expert starts, n_as + 1 of them, padded
+    size_t            start_bytes;   // a grouping's starts, the skipped pairs' and the experts' n_as + 1, padded
     size_t            offs_bytes;    // sgroups: the experts' byte offsets in the packed groups, n_as + 1, padded
     size_t            group_bytes;   // one tile's grouping: the starts, the offsets, then n_ids * ne12 pairs, padded
     size_t            gather_bytes;  // one tile's gathered g_rows float rows, padded
@@ -106,7 +107,7 @@ mmid_dims mmid_dims_of(const ggml_tensor * node) {
         act                 = std::max(act, (size_t) (worst + align));
     }
     d.act_bytes    = GGML_PAD(act, 64);
-    d.start_bytes  = GGML_PAD((size_t) (d.n_as + 1) * sizeof(int64_t), 64);
+    d.start_bytes  = GGML_PAD((size_t) (d.n_as + 2) * sizeof(int64_t), 64);
     d.offs_bytes   = d.sgroups ? d.start_bytes : 0;
     d.group_bytes  = d.start_bytes + d.offs_bytes + GGML_PAD((size_t) (d.n_ids * d.ne12) * sizeof(mmid_row), 64);
     d.gather_bytes = GGML_PAD((size_t) (d.g_rows * d.k) * sizeof(float), 64);
@@ -130,17 +131,19 @@ void * mmid_counter_at(void * workspace, const mmid_dims & d) {
 
 // ggml-cpu's grouping: every (token, slot) pair, the tokens in order and the slots in order within a token, appended
 // to its expert's list. Here one list ordered by expert, a stable counting sort: expert e's pairs are rows[start[e]]
-// to rows[start[e + 1] - 1], in ggml-cpu's order. It reads only the ids, so every tile that builds it holds the same
-// lists. false when an id is outside [0, n_as), which ggml-cpu asserts (in debug builds only)
+// to rows[start[e + 1] - 1], in ggml-cpu's order. An id of -1 skips its pair (ggml.h): those pairs are the list of
+// "expert" -1, start[-1] (always 0) to start[0] - 1, so they come first and cost no test of their own. It reads only
+// the ids, so every tile that builds it holds the same lists. false when an id is outside [-1, n_as), which ggml-cpu
+// asserts (in debug builds only)
 bool group_rows(const ggml_tensor * ids, const mmid_dims & d, int64_t * start, mmid_row * rows) {
     const auto id_at = [&](int64_t t, int64_t s) {
         return *(const int32_t *) ((const char *) ids->data + t * ids->nb[1] + s * ids->nb[0]);
     };
-    std::fill(start, start + d.n_as + 1, int64_t(0));
+    std::fill(start - 1, start + d.n_as + 1, int64_t(0));
     for (int64_t t = 0; t < d.ne12; t++) {
         for (int64_t s = 0; s < d.n_ids; s++) {
             const int32_t e = id_at(t, s);
-            if (e < 0 || e >= d.n_as) {
+            if (e < -1 || e >= d.n_as) {
                 return false;
             }
             start[e + 1]++;
@@ -158,7 +161,8 @@ bool group_rows(const ggml_tensor * ids, const mmid_dims & d, int64_t * start, m
     for (int64_t e = d.n_as; e > 0; e--) {
         start[e] = start[e - 1];
     }
-    start[0] = 0;
+    start[0]  = start[-1];
+    start[-1] = 0;
     return true;
 }
 
@@ -211,7 +215,7 @@ int64_t sexpert_bytes(int64_t r, const mmid_dims & d) {
 
 // one tile's part of the workspace, after the activations
 struct mmid_work {
-    int64_t *  start;   // the grouping's expert starts
+    int64_t *  start;   // the grouping's expert starts; start[-1], the skipped pairs' start, is 0
     int64_t *  offs;    // sgroups: the experts' byte offsets in the packed groups (offs[e], n_as + 1 of them)
     mmid_row * rows;    // the grouping's pairs
     float *    gather;  // a group's g_rows source rows, for quantize_4rows or quantize_8rows (row stride k)
@@ -221,7 +225,7 @@ struct mmid_work {
 mmid_work mmid_work_of(const spacemit_tile & tile, const mmid_dims & d) {
     uint8_t * const p = static_cast<uint8_t *>(tile.workspace) + d.act_bytes + (size_t) tile.ith * d.tile_bytes;
     mmid_work       w;
-    w.start  = reinterpret_cast<int64_t *>(p);
+    w.start  = reinterpret_cast<int64_t *>(p) + 1;
     w.offs   = d.sgroups ? reinterpret_cast<int64_t *>(p + d.start_bytes) : nullptr;
     w.rows   = reinterpret_cast<mmid_row *>(p + d.start_bytes + d.offs_bytes);
     w.gather = reinterpret_cast<float *>(p + d.group_bytes);
@@ -308,7 +312,7 @@ bool spacemit_mul_mat_id_quantize(const spacemit_tile * tile_p, ggml_tensor * no
         mmid_work w = mmid_work_of(tile, d);
         if (!group_rows(node->src[2], d, w.start, w.rows)) {
             if (tile.ith == 0) {
-                GGML_LOG_ERROR("FlagOS SpacemiT: MUL_MAT_ID (%s) has an id outside [0, %lld)\n", node->name,
+                GGML_LOG_ERROR("FlagOS SpacemiT: MUL_MAT_ID (%s) has an id outside [-1, %lld)\n", node->name,
                                (long long) d.n_as);
             }
             return false;
@@ -411,6 +415,8 @@ bool spacemit_mul_mat_id_quantize(const spacemit_tile * tile_p, ggml_tensor * no
 // step 2: multiply. One token: every tile groups the pairs by expert (group_rows) in its own part of the workspace,
 // from the ids alone, so all tiles hold the same lists. Several tokens: each tile reads the grouping (and with sgroups
 // the offsets) that step 1 left in its part, so this step must follow step 1 on the same tiles and tile count.
+// The skipped pairs (ids of -1, first in the grouping) are no units: tile i zeroes the output rows of its contiguous
+// share of them, so each such row once.
 // One token: the units are (pair j, 32 columns c), numbered j * (N / 32) + c in the grouping's order and
 // dealt as contiguous ranges; each run of one pair's columns is one 1-row kernel call on the expert's rows.
 // Several tokens: the units are (active expert e, 32-column slab s), expert-major, each weighted by the expert's rows
@@ -439,7 +445,7 @@ bool spacemit_mul_mat_id_gemm(const spacemit_tile * tile_p, ggml_tensor * node) 
     mmid_work             w  = mmid_work_of(tile, d);
     if (d.ne12 == 1 && !group_rows(node->src[2], d, w.start, w.rows)) {
         if (tile.ith == 0) {
-            GGML_LOG_ERROR("FlagOS SpacemiT: MUL_MAT_ID (%s) has an id outside [0, %lld)\n", node->name,
+            GGML_LOG_ERROR("FlagOS SpacemiT: MUL_MAT_ID (%s) has an id outside [-1, %lld)\n", node->name,
                            (long long) d.n_as);
         }
         return false;
@@ -449,13 +455,19 @@ bool spacemit_mul_mat_id_gemm(const spacemit_tile * tile_p, ggml_tensor * node) 
     const int64_t         nth     = tile.nth;
     const int64_t         per     = d.n / nb_cols;  // 32-column slabs of an expert
 
+    // the skipped pairs, rows[0] to rows[n_skip - 1]: their output rows zeroed, each by one tile, in contiguous shares
+    const int64_t n_skip = w.start[0];
+    for (int64_t j = n_skip * tile.ith / nth; j < n_skip * (tile.ith + 1) / nth; j++) {
+        std::memset(out_row(node, w.rows[j], 0), 0, (size_t) d.n * sizeof(float));
+    }
+
     if (d.ne12 == 1) {
         const int64_t n_pairs = d.n_ids * d.ne12;
-        const int64_t units   = n_pairs * per;
+        const int64_t units   = (n_pairs - n_skip) * per;
         const int64_t u_end   = units * (tile.ith + 1) / nth;
         int64_t       e       = 0;  // the expert of pair j: pairs are in expert order, so it only moves forward
         for (int64_t u = units * tile.ith / nth; u < u_end;) {
-            const int64_t j  = u / per;
+            const int64_t j  = n_skip + u / per;
             const int64_t c0 = u % per;
             const int64_t c1 = std::min(per, c0 + (u_end - u));
             while (w.start[e + 1] <= j) {

@@ -255,7 +255,7 @@ template <typename T> void rope_ref(const spacemit_tile & tile, ggml_tensor * ds
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
 
     float corr_dims[2];
-    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(dst), corr_dims);
 
     const float *   freq_factors = src2 != nullptr ? (const float *) src2->data : nullptr;
     const int32_t * pos          = (const int32_t *) src1->data;
@@ -609,6 +609,62 @@ bool spacemit_kernel_scale_f32(const spacemit_tile * tile_p, ggml_tensor * dst) 
         for (int64_t i = 0; i < ne0; ++i) {
             y[i] = x[i] * s;
         }
+    }
+    return true;
+}
+
+// FILL of F32 rows with the op's value (spacemit_fill_f32_supported): every row of dst by its strides, as ggml-cpu's
+// ggml_compute_forward_fill_f32; the rows split over the tiles
+bool spacemit_kernel_fill_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+    const spacemit_tile & tile = *tile_p;
+    GGML_TENSOR_LOCALS(int64_t, ne, dst, ne)
+    GGML_TENSOR_LOCALS(size_t, nb, dst, nb)
+
+    float c;
+    std::memcpy(&c, dst->op_params, sizeof(float));
+
+    int64_t ir0, ir1;
+    tile_range(ggml_nelements(dst) == 0 ? 0 : ggml_nrows(dst), tile, ir0, ir1);
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i3 = ir / (ne2 * ne1);
+        const int64_t i2 = (ir / ne1) % ne2;
+        const int64_t i1 = ir % ne1;
+        float *       y  = (float *) ((char *) dst->data + i1 * nb1 + i2 * nb2 + i3 * nb3);
+        std::fill(y, y + ne0, c);
+    }
+    return true;
+}
+
+// the move dst of a state start: its source views the GET_ROWS of one row, whose index is read here. The cell is the
+// gathered row itself when llama.cpp clears it at a sequence's start: FILL then wrote +0.0 over it and the move copies
+// it onto itself. Otherwise the move overwrites the fill with the gathered row. Rows of one grid: the same or disjoint
+bool spacemit_kernel_cpy_f32_state_start(const spacemit_tile * tile_p, ggml_tensor * dst) {
+    const char * const  name = "cpy.f32.state_start";
+    const ggml_tensor * src  = dst->src[0];
+    const ggml_tensor * r    = src->view_src != nullptr ? src->view_src : src;
+    const ggml_tensor * rows = r->src[0];
+    const int64_t       idx  = ((const int32_t *) r->src[1]->data)[0];
+    if (idx < 0 || idx >= rows->ne[1]) {
+        GGML_LOG_ERROR("FlagOS SpacemiT: %s: state row %lld of %lld\n", name, (long long) idx,
+                       (long long) rows->ne[1]);
+        return false;
+    }
+    const float * row   = (const float *) ((const char *) rows->data + (size_t) idx * rows->nb[1]);
+    float *       cell  = (float *) dst->data;
+    const int64_t n     = ggml_nelements(dst);
+    const char *  in    = (const char *) row;
+    const char *  out   = (const char *) cell;
+    const size_t  bytes = (size_t) n * sizeof(float);
+    if (in != out && in < out + bytes && out < in + bytes) {
+        GGML_LOG_ERROR("FlagOS SpacemiT: %s: the state rows overlap in part\n", name);
+        return false;
+    }
+    int64_t i0, i1;
+    tile_range(n, *tile_p, i0, i1);
+    if (row == cell) {
+        std::fill(cell + i0, cell + i1, 0.0f);
+    } else if (i1 > i0) {
+        std::memcpy(cell + i0, row + i0, (size_t) (i1 - i0) * sizeof(float));
     }
     return true;
 }

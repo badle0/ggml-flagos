@@ -105,8 +105,8 @@ std::string spacemit_role(const ggml_tensor * t) {
 }
 
 // a step's name in the op counters: the op (and the step of a MUL_MAT, a MUL_MAT_ID or a split attention, a
-// convolution pair's two steps and a state pass's one, by the step's contract name), the role its tensors' names give,
-// and its rows (r: the output's; m: a matmul's activations', after its weight type)
+// convolution pair's two steps, a state pass's one and a state start's one, by the step's contract name), the role
+// its tensors' names give, and its rows (r: the output's; m: a matmul's activations', after its weight type)
 std::string spacemit_step_label(const std::vector<spacemit_plugin_step> & steps,
                                 const std::vector<const char *> & names, size_t i) {
     const spacemit_plugin_step & step = steps[i];
@@ -195,16 +195,14 @@ std::string spacemit_step_label(const std::vector<spacemit_plugin_step> & steps,
                           std::strcmp(name, "ssm_conv.f32.stashed") == 0 ? ".stashed" : "", r);
             break;
         case GGML_OP_CPY:  // a state pass's step runs on the CPY, for the op it replaces (spacemit_state_pass)
-            {
-                const bool cleared = std::strcmp(name, "gated_delta_net.f32.direct.cleared") == 0;
-                if (cleared || std::strcmp(name, "gated_delta_net.f32.direct") == 0) {
-                    std::snprintf(buf, sizeof(buf), "GATED_DELTA_NET.direct%s r%lld", cleared ? ".cleared" : "",
-                                  static_cast<long long>(ggml_nrows(n->src[0]->view_src)));
-                } else {
-                    std::snprintf(buf, sizeof(buf), "CPY r%lld", r);
-                }
-                break;
+            if (std::strcmp(name, "gated_delta_net.f32.direct") == 0) {
+                std::snprintf(buf, sizeof(buf), "GATED_DELTA_NET.direct r%lld",
+                              static_cast<long long>(ggml_nrows(n->src[0]->view_src)));
+            } else {  // a state start's step apart (spacemit_state_start)
+                std::snprintf(buf, sizeof(buf), "CPY%s r%lld",
+                              std::strcmp(name, "cpy.f32.state_start") == 0 ? ".state_start" : "", r);
             }
+            break;
         default:
             std::snprintf(buf, sizeof(buf), "%s r%lld", ggml_op_name(n->op), r);
             break;

@@ -540,7 +540,11 @@ void kvh_partial_ref(const ggml_tensor * dst, int64_t n_chunks, int64_t ith, int
 // query heads broadcast over the K and V heads (GQA), streams do not; mask absent or F16 covering n_kv and the rows,
 // broadcast over heads and streams as ggml allows; sinks absent or F32, one per query head; dst as ggml_flash_attn_ext
 // makes it (the kernels write whole rows of it, permuted). ALiBi and softcap included: the kernels and the reference
-// handle them, and test-backend-ops passes their cases on the K3 (plan.md, M2e design)
+// handle them, and test-backend-ops passes their cases on the K3 (plan.md, M2e design). Not the K/V rows by index
+// (src[5], ggml_flash_attn_ext_rows) nor the indexed bias (src[6], src[7], op_params 5). The accumulator precision
+// UNDEFINED, F32, BF16 or F16: the references, the split and the tiled kernels sum V in F32, which each admits (the
+// K3's one-chunk and KV-head-split kernels keep the sum in F16, as before this rule).
+// n_kv_max (op_params 4) is only a hint for a sparse mask: the kernels read the whole mask
 bool spacemit_flash_attn_supported(const ggml_tensor * op) {
     const ggml_tensor * q     = op->src[0];
     const ggml_tensor * k     = op->src[1];
@@ -566,7 +570,11 @@ bool spacemit_flash_attn_supported(const ggml_tensor * op) {
                           mask->ne[1] >= q->ne[1] && divides(mask->ne[2], q->ne[2]) && divides(mask->ne[3], q->ne[3]));
     const bool sinks_ok =
         sinks == nullptr || (sinks->type == GGML_TYPE_F32 && ggml_is_contiguous(sinks) && sinks->ne[0] >= q->ne[2]);
-    return qkv && out && mask_ok && sinks_ok && (prec == GGML_PREC_F32 || prec == GGML_PREC_DEFAULT);
+    const bool prec_ok = prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_F32 || prec == GGML_PREC_BF16 ||
+                         prec == GGML_PREC_F16;
+    const bool plain   = op->src[5] == nullptr && op->src[6] == nullptr && op->src[7] == nullptr &&
+                       ggml_get_op_params_i32(op, 5) == 0;
+    return qkv && out && mask_ok && sinks_ok && prec_ok && plain;
 }
 
 // one step: each tile takes a contiguous range of rows (query head x token x stream, ggml-cpu's order) and writes
