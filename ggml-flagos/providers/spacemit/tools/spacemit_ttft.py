@@ -396,8 +396,9 @@ def control(ctx, when):
     if release:
         sc.run([release, "--apply"], ctx.logs / f"control-{when}-tcmrelease", timeout=120)
     t0 = time.time()
+    # the IME build never loads our module: an IME-enabled CPU backend in the same process would share TCM with ours
     rc, out, err = sc.run([str(ctx.ime_bench), *ime_args(ctx)], ctx.logs / f"control-{when}", env_extra=sc.preload,
-                          timeout=1800)
+                          env_drop=("GGML_BACKEND_PATH",), timeout=1800)
     speeds = bench_speeds(out)
     sc.info(f"control ({when})", f"IME llama-bench {speeds_text(speeds)} (rc={rc}, {time.time() - t0:.0f} s)" +
             ("" if rc == 0 else f": {sc.last_line(err)[:100]}"))
@@ -416,6 +417,7 @@ class ImeLoop(threading.Thread):
     def run(self):
         ctx, release = self.ctx, sc.tcm_tool(self.ctx.tcm_dir, "tcmrelease")
         env = dict(os.environ)
+        env.pop("GGML_BACKEND_PATH", None)
         env.update(sc.preload)
         if ctx.alongside_no_tcm:
             env["SPACEMIT_DISABLE_TCM"] = "1"
@@ -1153,6 +1155,9 @@ def main():
         sc.preload["LD_PRELOAD"] = str(Path(args.segv).resolve())
 
     bdir = Path(args.build_dir).resolve()
+    problem = sc.second_copy(bdir)
+    if problem:
+        sys.exit(problem)
     ctx = SimpleNamespace(model=args.model, server=bdir / "bin" / "llama-server", quick=args.quick,
                           repeats=args.repeats if args.repeats is not None else (2 if args.quick else 5),
                           ime_bench=Path(args.ime_build) / "bin" / "llama-bench", tcm_dir=args.tcm_dir,

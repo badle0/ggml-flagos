@@ -29,8 +29,10 @@
 #   the upstream IME build; no TCM block left marked (the IME path's mark).
 #   --depth: after the other llama-bench runs, tg32 at depths 0, 1024 and 4096 and pp512 at depth 4096 for the same
 #   modes; FAIL if the provider's runs miss one
-# Usage: spacemit_check.py [--build] [--build-dir DIR] [--model GGUF] [--ppl-text FILE] [--ime-build DIR]
-#                          [--skip-support] [--depth] [--segv SO] [--skip-server] [--server-baseline JSON]
+#   --stock-build: llama.cpp's programs from a stock GGML_BACKEND_DL=ON build, loading --build-dir's libggml-flagos
+# Usage: spacemit_check.py [--build] [--build-dir DIR] [--stock-build DIR] [--model GGUF] [--ppl-text FILE]
+#                          [--ime-build DIR] [--skip-support] [--depth] [--segv SO] [--skip-server]
+#                          [--server-baseline JSON]
 import argparse
 import csv
 import http.client
@@ -111,6 +113,15 @@ def read_log(log):
         return Path(f"{log}.out").read_text().splitlines()
     except OSError:
         return []
+
+
+def second_copy(tools_dir):
+    """A message if GGML_BACKEND_PATH is set and tools_dir's programs load their own libggml-flagos as well, else ""."""
+    bin_dir = Path(tools_dir) / "bin"
+    if not os.environ.get("GGML_BACKEND_PATH") or not any(bin_dir.glob("libggml-flagos*")):
+        return ""
+    return (f"GGML_BACKEND_PATH is set and {bin_dir} holds its own libggml-flagos, so the programs would load the "
+            f"provider twice; unset GGML_BACKEND_PATH or point the tool at a stock build")
 
 
 def build(bdir, logs, spert_dir):
@@ -796,7 +807,8 @@ def llama_bench(bdir, logs, model, ime_build, tcm_dir, depth):
                      "-o", "csv"]
     modes = [("provider", bdir, {}, ("FLAGOS_SPACEMIT_DISABLE",)), ("cpu", bdir, {"FLAGOS_SPACEMIT_DISABLE": "1"}, ())]
     if ime_build and (Path(ime_build) / "bin" / "llama-bench").is_file():
-        modes.append(("ime", Path(ime_build), {}, ()))
+        # the IME build never loads our module: an IME-enabled CPU backend in the same process would share TCM with ours
+        modes.append(("ime", Path(ime_build), {}, ("GGML_BACKEND_PATH",)))
     release = tcm_tool(tcm_dir, "tcmrelease")
 
     def bench_rows(name, bd, extra, drop, bench_args, tag, timeout):
@@ -843,6 +855,9 @@ def main():
     ap = argparse.ArgumentParser(description="acceptance run for the FlagOS SpacemiT provider (run on the K3)")
     ap.add_argument("--build", action="store_true", help="configure and build before checking")
     ap.add_argument("--build-dir", default=str(REPO / "build-flagos"), help="FlagOS build directory (default: %(default)s)")
+    ap.add_argument("--stock-build", default="", metavar="DIR",
+                    help="a stock llama.cpp build with GGML_BACKEND_DL=ON: its programs run, loading --build-dir's "
+                         "libggml-flagos through GGML_BACKEND_PATH; the check programs still come from --build-dir")
     ap.add_argument("--spert-dir", default="", help="spine-runtime release directory (default: ~/spine-runtime)")
     ap.add_argument("--tcm-dir", default=os.path.expanduser("~/tcmtest"), help="directory with tcmtest and tcmrelease")
     ap.add_argument("--model", default=os.path.expanduser("~/models/Qwen3-0.6B-Q4_0.gguf"), help="model for the output check")
@@ -862,32 +877,47 @@ def main():
             sys.exit(f"--segv: not found: {args.segv}")
         preload["LD_PRELOAD"] = str(Path(args.segv).resolve())
 
-    bdir = Path(args.build_dir).resolve()
+    # cdir: the check programs; tdir: llama.cpp's programs
+    cdir = Path(args.build_dir).resolve()
+    tdir = Path(args.stock_build).resolve() if args.stock_build else cdir
+    module = cdir / "bin" / "libggml-flagos.so"
+    if args.stock_build:
+        if args.build:
+            sys.exit("--build configures this fork's in-tree build and cannot be combined with --stock-build")
+        if not module.is_file():
+            sys.exit(f"--stock-build: not found: {module}; --build-dir must be a GGML_BACKEND_DL=ON build of this fork")
+        # run() and server_checks copy os.environ, so every process gets it
+        os.environ["GGML_BACKEND_PATH"] = str(module)
+    problem = second_copy(tdir)
+    if problem:
+        sys.exit(problem)
     # a log directory per model, so one model's run does not overwrite another's logs
-    logs = bdir / f"logs-{Path(args.model).stem}"
+    logs = tdir / f"logs-{Path(args.model).stem}"
     logs.mkdir(parents=True, exist_ok=True)
     global summary
     summary = open(logs / "summary.txt", "w")
-    say(f"repo {REPO}\nbuild {bdir}\nlogs {logs}" +
+    say(f"repo {REPO}\nbuild {tdir}\nlogs {logs}" +
+        (f"\nprovider module {module} through GGML_BACKEND_PATH; check programs from {cdir}" if args.stock_build
+         else "") +
         (f"\ncrash reporter {preload['LD_PRELOAD']}" if preload else "") + "\n")
 
-    if args.build and not build(bdir, logs, args.spert_dir):
+    if args.build and not build(cdir, logs, args.spert_dir):
         sys.exit(1)
     release = tcm_tool(args.tcm_dir, "tcmrelease")
     if release:
         run([release, "--apply"], logs / "tcm-release", timeout=120)
-    check_tools(bdir, logs)
-    list_devices(bdir, logs)
+    check_tools(cdir, logs)
+    list_devices(tdir, logs)
     if not args.skip_support:
-        support(bdir, logs)
-    op_correctness(bdir, logs)
-    bench(bdir, logs)
-    model_run(bdir, logs, args.model)
-    cache_runs(bdir, logs, args.model)
+        support(tdir, logs)
+    op_correctness(tdir, logs)
+    bench(cdir, logs)
+    model_run(tdir, logs, args.model)
+    cache_runs(tdir, logs, args.model)
     if not args.skip_server:
-        server_checks(bdir, logs, args.model, args.server_baseline or None)
-    perplexity(bdir, logs, args.model, args.ppl_text)
-    llama_bench(bdir, logs, args.model, args.ime_build, args.tcm_dir, args.depth)
+        server_checks(tdir, logs, args.model, args.server_baseline or None)
+    perplexity(tdir, logs, args.model, args.ppl_text)
+    llama_bench(tdir, logs, args.model, args.ime_build, args.tcm_dir, args.depth)
     tcm_hygiene(args.tcm_dir, logs)
 
     n_fail = results.count(False)
