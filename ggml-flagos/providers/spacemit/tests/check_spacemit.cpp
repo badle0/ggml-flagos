@@ -5103,8 +5103,9 @@ static int check_state_ops(ggml_backend_dev_t dev) {
             std::vector<float> out(64 * 4);
             ggml_backend_tensor_get(b, out.data(), 0, ggml_nbytes(b));
             for (size_t j = 0; j < out.size(); j++) {
-                const float m = xv[j] * wv[j];
-                const float e = m + wv[j];
+                // volatile: rounded twice as MUL and ADD are, where the compiler may fuse (GCC's default)
+                const volatile float m = xv[j] * wv[j];
+                const float          e = m + wv[j];
                 differ += std::memcmp(&out[j], &e, sizeof(float)) != 0;
             }
             placed = ggml_backend_sched_get_tensor_backend(sched, d) == (i == 0 ? backend : cpu);
