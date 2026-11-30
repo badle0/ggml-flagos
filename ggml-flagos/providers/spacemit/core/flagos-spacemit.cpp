@@ -74,7 +74,8 @@ struct spacemit_backend_context {
     spacemit_plan_cache               plan;        // the plan replayed and its key (FLAGOS_SPACEMIT_PLAN)
     void *                            workspace      = nullptr;  // shared by the tiles; grows to the largest split
     size_t                            workspace_size = 0;
-    spacemit_run_stats                run_stats;  // test-only (E3c): the current graph's, with GGML_FLAGOS_STATS
+    uint32_t                          n_tiles        = 0;  // the stream's tiles
+    spacemit_run_stats_store          run_stats;  // test-only (E3c): the current graph's, with GGML_FLAGOS_STATS
 
     ~spacemit_backend_context() {
         if (stream != nullptr) {
@@ -137,16 +138,6 @@ void spacemit_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor 
     spacemit_buffer_status("get_tensor", ctx->table->tensor_get(tensor, data, offset, size));
 }
 
-// a raw copy would skip the repack; returning false makes ggml use set_tensor instead
-bool spacemit_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
-    auto * ctx = static_cast<spacemit_buffer_context *>(buffer->context);
-    if (src->buffer == nullptr || !ggml_backend_buffer_is_host(src->buffer) || ctx->table->tensor_layout(dst) != 0) {
-        return false;
-    }
-    std::memcpy(dst->data, src->data, ggml_nbytes(src));
-    return true;
-}
-
 void spacemit_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * ctx = static_cast<spacemit_buffer_context *>(buffer->context);
     std::memset(ctx->data, value, ctx->size);
@@ -161,7 +152,7 @@ const ggml_backend_buffer_i g_buffer_iface = {
     /* .get_tensor    = */ spacemit_buffer_get_tensor,
     /* .set_tensor_2d = */ nullptr,
     /* .get_tensor_2d = */ nullptr,
-    /* .cpy_tensor    = */ spacemit_buffer_cpy_tensor,
+    /* .cpy_tensor    = */ nullptr,  // ggml copies a host source by set_tensor (which repacks), else by get and set
     /* .clear         = */ spacemit_buffer_clear,
     /* .reset         = */ nullptr,
     /* .set_tensor_n  = */ nullptr,
@@ -457,7 +448,7 @@ ggml_status spacemit_backend_graph_compute(ggml_backend_t backend, ggml_cgraph *
     }
     const bool counted = timed && ctx->attach != nullptr;
     if (counted) {  // the counters attach to the stream for this graph only; an uncounted graph leaves them detached
-        ctx->run_stats.reset(p.steps.size());
+        ctx->run_stats.reset(p.steps.size(), ctx->n_tiles);
         ctx->attach(ctx->stream, &ctx->run_stats);
     }
     // test-only: GGML_FLAGOS_SYNC_LAUNCH, one launch per step, is a flag of the replay
@@ -576,9 +567,10 @@ ggml_backend_t spacemit_device_init(ggml_backend_dev_t dev, const char *) {
         GGML_LOG_ERROR("FlagOS SpacemiT: the plugin could not create a stream: %s\n", spacemit_status_name(status));
         return nullptr;
     }
-    auto * ctx  = new spacemit_backend_context;
-    ctx->table  = dctx->table;
-    ctx->stream = stream;
+    auto * ctx   = new spacemit_backend_context;
+    ctx->table   = dctx->table;
+    ctx->stream  = stream;
+    ctx->n_tiles = dctx->n_ai_cores;
     // test-only (E3c), and the plugin's switch generation, the plan cache's word (moved only by a test's switch reset);
     // nullptr: 0. Neither the per-tile clock reads nor the switch generation is contract, so both come by name
     // (plan.md "S1 design" A2)

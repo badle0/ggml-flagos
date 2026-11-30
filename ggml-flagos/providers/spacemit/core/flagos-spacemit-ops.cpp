@@ -585,8 +585,7 @@ static const spacemit_contract k_contracts[] = {
 
 static constexpr size_t k_n_contracts = sizeof(k_contracts) / sizeof(k_contracts[0]);
 
-static_assert(k_n_contracts <= sizeof(spacemit_ops::ops) / sizeof(spacemit_ops::ops[0]),
-              "spacemit_ops::ops must hold every contract");
+static_assert(k_n_contracts == SPACEMIT_MAX_CONTRACTS, "SPACEMIT_MAX_CONTRACTS must count the contracts");
 
 // the steps graph_compute puts in place of a contract's (spacemit_conv_pair, spacemit_state_pass)
 static const char * const k_pass_kernels[] = {
@@ -641,7 +640,7 @@ bool spacemit_ops_bind(const spacemit_plugin_v1 * table, spacemit_ops * out, std
     // a step name to the plugin's entry, or nullptr with detail set
     const auto bind = [&](const char * name) -> const spacemit_plugin_kernel * {
         for (uint32_t k = 0; k < n_kernels; k++) {
-            if (kernels[k].name != nullptr && std::strcmp(kernels[k].name, name) == 0) {
+            if (kernels[k].name != nullptr && kernels[k].fn != nullptr && std::strcmp(kernels[k].name, name) == 0) {
                 return &kernels[k];
             }
         }
@@ -728,14 +727,8 @@ size_t spacemit_op_workspace(const spacemit_op * op, const ggml_tensor * node) {
         if (rule == nullptr) {
             continue;
         }
-        bool asked = false;  // two steps may share one rule (both MUL_MAT steps, both split steps): ask it once
-        for (uint32_t t = 0; t < s; t++) {
-            asked = asked || op->steps[t]->workspace_size == rule;
-        }
-        if (!asked) {
-            const size_t size = rule(node);
-            bytes             = size > bytes ? size : bytes;
-        }
+        const size_t size = rule(node);
+        bytes             = size > bytes ? size : bytes;
     }
     return bytes;
 }

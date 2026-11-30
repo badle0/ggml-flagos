@@ -24,6 +24,9 @@ bool              g_ops_disabled[GGML_OP_COUNT] = {};
 std::atomic<bool> g_trace_parsed{ false };  // GGML_FLAGOS_TRACE_LAUNCH, read once (and again after a reset)
 bool              g_trace = false;
 
+std::atomic<bool> g_launch_parsed{ false };  // GGML_FLAGOS_SYNC_LAUNCH, read once (and again after a reset)
+bool              g_launch_per_step = false;
+
 // the switch's value: a path, or stderr for - and 1 (the deck's STATS=1 prints counts; ours write JSON lines)
 bool value_is_stderr(const char * value) {
     return value != nullptr && (std::strcmp(value, "-") == 0 || std::strcmp(value, "1") == 0);
@@ -232,15 +235,25 @@ uint64_t structure_of(const std::vector<spacemit_plugin_step> & steps) {
 }  // namespace
 
 void spacemit_diagnostics_reset() {
-    std::lock_guard<std::mutex> lock(g_diag_mutex);
-    g_ops_parsed.store(false, std::memory_order_release);
-    g_trace_parsed.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_diag_mutex);
+        g_ops_parsed.store(false, std::memory_order_release);
+        g_trace_parsed.store(false, std::memory_order_release);
+        g_launch_parsed.store(false, std::memory_order_release);
+    }
+    spacemit_plan_mode_reset();
 }
 
 spacemit_launch_kind spacemit_launch_mode() {
-    const char * v = std::getenv("GGML_FLAGOS_SYNC_LAUNCH");
-    const bool   on = v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
-    return on ? spacemit_launch_kind::per_step : spacemit_launch_kind::per_split;
+    if (!g_launch_parsed.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(g_diag_mutex);
+        if (!g_launch_parsed.load(std::memory_order_relaxed)) {
+            const char * v    = std::getenv("GGML_FLAGOS_SYNC_LAUNCH");
+            g_launch_per_step = v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
+            g_launch_parsed.store(true, std::memory_order_release);
+        }
+    }
+    return g_launch_per_step ? spacemit_launch_kind::per_step : spacemit_launch_kind::per_split;
 }
 
 bool spacemit_op_disabled(enum ggml_op op) {

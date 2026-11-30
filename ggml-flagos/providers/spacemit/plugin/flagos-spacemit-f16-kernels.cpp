@@ -26,7 +26,7 @@
 #include "flagos-spacemit-f16-kernels.h"
 
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)
-#    include "../../../../ggml-impl.h"
+#    include "ggml-impl.h"
 
 #    include <riscv_vector.h>
 

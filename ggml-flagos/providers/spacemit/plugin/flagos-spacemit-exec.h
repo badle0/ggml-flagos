@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../core/flagos-spacemit-ops.h"
+#include "flagos-spacemit-tile.h"
 #include "../core/flagos-spacemit-stats.h"  // spacemit_run_stats (the core's; S1 step 5)
 
 #include <cstdint>

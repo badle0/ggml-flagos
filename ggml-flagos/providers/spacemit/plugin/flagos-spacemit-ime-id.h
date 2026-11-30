@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../core/flagos-spacemit-ops.h"
+#include "flagos-spacemit-tile.h"
 
 // quantized MUL_MAT_ID on the IME (the experts' matmuls of a mixture-of-experts layer), the experts' weight in an IME
 // layout (flagos-spacemit-weights.h: a 3-D weight's rows in 32-row groups, expert e's from row e * N). The (token,

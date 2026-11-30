@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../core/flagos-spacemit-ops.h"
+#include "flagos-spacemit-tile.h"
 
 // The kernels of Qwen3.5's Gated DeltaNet layers beside the state update (plan.md "Step 2 spec", pieces D to G):
 // SILU, SIGMOID and SOFTPLUS on F32 rows, L2_NORM, SSM_CONV, dimension-0 CONCAT, and MUL_MAT on an F32 weight with no

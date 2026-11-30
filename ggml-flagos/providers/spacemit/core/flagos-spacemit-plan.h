@@ -30,9 +30,11 @@ enum class spacemit_plan_mode {
 };
 
 // FLAGOS_SPACEMIT_PLAN unset or empty: uid_trust; none (test-only): none; uid-trust: uid_trust; anything else is
-// reported once and ignored (uid_trust). Read at every graph, as the core's other per-graph switches, so a test can
-// switch
+// reported and ignored (uid_trust). Parsed once, and again after spacemit_plan_mode_reset
 spacemit_plan_mode spacemit_plan_mode_get();
+
+// the next spacemit_plan_mode_get parses again (spacemit_diagnostics_reset calls it)
+void spacemit_plan_mode_reset();
 
 enum class spacemit_plan_result {
     off,      // FLAGOS_SPACEMIT_PLAN=none: no lookup

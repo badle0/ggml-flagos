@@ -10,8 +10,10 @@
 //   GGML_FLAGOS_DISABLE_OPS=<op>[,<op>]   named ggml ops back to the CPU (spacemit_find_op refuses them)
 //   GGML_FLAGOS_TRACE_LAUNCH=1            the steps logged by name before each replay, the failing one named
 //   GGML_FLAGOS_SYNC_LAUNCH=1             one launch per step, the host waiting for each (E3a)
+// The deck's GGML_FLAGOS_STATS=1 prints calls per op and per variant: here GGML_FLAGOS_OP_STATS's n per label; this
+// GGML_FLAGOS_STATS is the per-graph budget.
 // GGML_FLAGOS_KERNEL_VARIANTS=0 is the plugin's (flagos-spacemit-kernels.cpp) and GGML_FLAGOS_PROVIDER_PATH the
-// loader's. The core's other switches keep their names (FLAGOS_SPACEMIT_DISABLE, PLAN, QUANTIZE):
+// loader's. The core's other switches keep their names (FLAGOS_SPACEMIT_DISABLE, PLAN):
 // the deck names none of them.
 
 #include "flagos-spacemit-plan.h"    // spacemit_plan_result
@@ -29,9 +31,39 @@
 #include <tuple>
 #include <vector>
 
-// the switches parsed once (GGML_FLAGOS_DISABLE_OPS, GGML_FLAGOS_TRACE_LAUNCH) parse and warn again after this call;
-// the counter files' switches are read once per process and are not affected. For tests that change a switch inside
-// one process (the check program's set_env)
+// the owner of a spacemit_run_stats: its rows, sized by the stream's tiles; passed to the plugin as its base
+struct spacemit_run_stats_store : spacemit_run_stats {
+    std::vector<uint32_t> kernel_ns_rows;
+    std::vector<uint32_t> step_barrier_ns_rows;
+    std::vector<uint64_t> barrier_ns_rows;
+
+    spacemit_run_stats_store() : spacemit_run_stats() {}
+
+    spacemit_run_stats_store(const spacemit_run_stats_store &)             = delete;
+    spacemit_run_stats_store & operator=(const spacemit_run_stats_store &) = delete;
+
+    // before a graph of graph_steps steps on at most tiles tiles
+    void reset(size_t graph_steps, uint32_t tiles) {
+        stride    = graph_steps;
+        n_steps   = 0;
+        n_tiles   = 0;
+        launches  = 0;
+        launch_us = 0;
+        if (kernel_ns_rows.size() < tiles * stride) {
+            kernel_ns_rows.resize(tiles * stride);
+            step_barrier_ns_rows.resize(tiles * stride);
+        }
+        barrier_ns_rows.assign(tiles, 0);
+        max_tiles       = tiles;
+        kernel_ns       = kernel_ns_rows.data();
+        step_barrier_ns = step_barrier_ns_rows.data();
+        barrier_ns      = barrier_ns_rows.data();
+    }
+};
+
+// the switches parsed once (GGML_FLAGOS_DISABLE_OPS, GGML_FLAGOS_TRACE_LAUNCH, GGML_FLAGOS_SYNC_LAUNCH and
+// FLAGOS_SPACEMIT_PLAN) parse and warn again after this call; the counter files' switches are read once per process
+// and are not affected. For tests that change a switch inside one process (the check program's set_env)
 void spacemit_diagnostics_reset();
 
 enum class spacemit_launch_kind {
@@ -41,7 +73,7 @@ enum class spacemit_launch_kind {
 
 // GGML_FLAGOS_SYNC_LAUNCH, any value but 0 or empty: every step launches on its own, as a runtime without graph
 // capture launches each kernel (structural-experiments.md E3a); unset names the default. Denglin reads the same name
-// the same way (flagos-denglin.cpp:371). Read at every graph, so a benchmark can switch
+// the same way (flagos-denglin.cpp:371). Read once (and again after spacemit_diagnostics_reset)
 spacemit_launch_kind spacemit_launch_mode();
 
 // GGML_FLAGOS_DISABLE_OPS=<op>[,<op>...]: whether this ggml op is named there, so spacemit_find_op refuses it and the

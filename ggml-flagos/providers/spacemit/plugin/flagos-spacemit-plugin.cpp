@@ -4,6 +4,7 @@
 // libflagos-provider-spacemit.so (plugin.cmake), which the core loads through its entry symbol.
 
 #include "../core/flagos-spacemit-plugin.h"
+#include "flagos-spacemit-test-api.h"  // the test-only names of get_proc_address
 
 #include "flagos-spacemit-attn.h"
 #include "flagos-spacemit-exec.h"
@@ -14,7 +15,6 @@
 #include "flagos-spacemit-kernels.h"
 #include "flagos-spacemit-moe.h"
 #include "flagos-spacemit-seq.h"
-#include "../core/flagos-spacemit-ops.h"
 #include "flagos-spacemit-weights.h"
 
 #include "ggml-impl.h"
@@ -546,8 +546,6 @@ const spacemit_plugin_v1 * flagos_spacemit_plugin_v1(const spacemit_host_v1 * ho
         /* .kernels            = */ plugin_kernels,
         /* .replay             = */ plugin_replay,
         /* .get_proc_address   = */ plugin_get_proc_address,
-        /* .register_host_ptr  = */ nullptr,  // zero copy: not built (plan.md "S2 spec", decision 1)
-        /* .tensor_prepare     = */ nullptr,
     };
     return &plugin;
 }

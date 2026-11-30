@@ -47,8 +47,10 @@
 #include "ggml-common.h"  // block_q6_K (the edge blocks of the Q6_K lookup)
 #include "providers/spacemit/core/flagos-spacemit-diagnostics.h"  // the diagnostics under the deck's names (S1 step 5)
 #include "providers/spacemit/core/flagos-spacemit-loader.h"  // the plugin loader and its results (S1 step 1)
+#include "providers/spacemit/core/flagos-spacemit-ops.h"     // the contracts and spacemit_find_op
 #include "providers/spacemit/core/flagos-spacemit-plan.h"    // the plan cache's counters (S1 step 3)
 #include "providers/spacemit/core/flagos-spacemit-api.h"   // spacemit_device_plugin
+#include "providers/spacemit/plugin/flagos-spacemit-test-api.h"  // the test-only names of get_proc_address
 
 #include <algorithm>
 #include <array>
@@ -312,7 +314,6 @@ static int check_loader(ggml_backend_dev_t dev, size_t global_index) {
     REQUIRE(table != nullptr);
     CHECK(table->api_version == FLAGOS_SPACEMIT_PLUGIN_API_VERSION);
     CHECK(table->struct_size == sizeof(spacemit_plugin_v1));
-    CHECK(table->register_host_ptr == nullptr && table->tensor_prepare == nullptr);  // zero copy: not built
 
     uint32_t                       n_kernels = 0;
     const spacemit_plugin_kernel * kernels   = table->kernels(&n_kernels);
@@ -438,6 +439,40 @@ static const spacemit_plugin_kernel * kernels_without_gemm(uint32_t * count) {
     return kept.data();
 }
 
+// the real table's kernels with mul_mat.gemm listed with a NULL function, before the real entry when with_real
+static const spacemit_plugin_kernel * kernels_gemm_null(uint32_t * count, bool with_real,
+                                                        std::vector<spacemit_plugin_kernel> & kept) {
+    if (kept.empty() && g_real_table != nullptr) {
+        uint32_t                       n   = 0;
+        const spacemit_plugin_kernel * all = g_real_table->kernels(&n);
+        for (uint32_t k = 0; all != nullptr && k < n; k++) {
+            if (all[k].name != nullptr && std::strcmp(all[k].name, "mul_mat.gemm") == 0) {
+                spacemit_plugin_kernel no_fn = all[k];
+                no_fn.fn                     = nullptr;
+                kept.push_back(no_fn);
+                if (!with_real) {
+                    continue;
+                }
+            }
+            kept.push_back(all[k]);
+        }
+    }
+    if (count != nullptr) {
+        *count = (uint32_t) kept.size();
+    }
+    return kept.data();
+}
+
+static const spacemit_plugin_kernel * kernels_gemm_null_first(uint32_t * count) {
+    static std::vector<spacemit_plugin_kernel> kept;
+    return kernels_gemm_null(count, true, kept);
+}
+
+static const spacemit_plugin_kernel * kernels_gemm_null_only(uint32_t * count) {
+    static std::vector<spacemit_plugin_kernel> kept;
+    return kernels_gemm_null(count, false, kept);
+}
+
 // S1 step 2 (plan.md "S1 step 2 spec" §7): the core's contracts bound to the plugin's kernels by name, and the answers
 // spacemit_find_op gives through them - the variant choice of attention by the kernels' supports, the layout rule by
 // the table, the workspace by the entries
@@ -487,6 +522,41 @@ static int check_contracts(ggml_backend_dev_t dev) {
         spacemit_ops fake_ops;
         std::string  why;
         CHECK(!spacemit_ops_bind(&short_table, &fake_ops, &why));
+        CHECK(why.find("mul_mat.gemm") != std::string::npos);
+    }
+
+    // a name listed first with a NULL function and then with a real one binds the real one; listed only with NULL,
+    // the bind fails naming it
+    {
+        g_real_table                        = table;
+        const spacemit_plugin_kernel * gemm = entry_named("mul_mat.gemm");
+        REQUIRE(gemm != nullptr && gemm->fn != nullptr);
+        spacemit_plugin_v1 twice_table = *table;
+        twice_table.kernels            = kernels_gemm_null_first;
+        uint32_t n_twice               = 0;
+        CHECK(twice_table.kernels(&n_twice) != nullptr && n_twice == n_kernels + 1);
+        spacemit_ops twice_ops;
+        std::string  why;
+        REQUIRE(spacemit_ops_bind(&twice_table, &twice_ops, &why));
+        uint32_t n_gemm = 0;
+        for (uint32_t i = 0; i < twice_ops.n_ops; i++) {
+            for (uint32_t s = 0; s < twice_ops.ops[i].n_steps; s++) {
+                const spacemit_plugin_kernel * step = twice_ops.ops[i].steps[s];
+                if (std::strcmp(step->name, "mul_mat.gemm") == 0) {
+                    CHECK(step->fn == gemm->fn);
+                    n_gemm++;
+                }
+            }
+        }
+        CHECK(n_gemm > 0);
+
+        spacemit_plugin_v1 null_table = *table;
+        null_table.kernels            = kernels_gemm_null_only;
+        uint32_t n_null               = 0;
+        CHECK(null_table.kernels(&n_null) != nullptr && n_null == n_kernels);
+        spacemit_ops null_ops;
+        why.clear();
+        CHECK(!spacemit_ops_bind(&null_table, &null_ops, &why));
         CHECK(why.find("mul_mat.gemm") != std::string::npos);
     }
 
@@ -9423,9 +9493,9 @@ static int check_mul_mat_id_queue(ggml_backend_dev_t dev, bool host) {
         const std::vector<spacemit_plugin_step> steps = { { step_q->fn, y }, { step_g->fn, y } };
         const std::vector<const char *>         names = { step_q->name, step_g->name };
         {
-            spacemit_op_stats_file counters(path.c_str());
-            spacemit_run_stats     run;
-            run.reset(steps.size());
+            spacemit_op_stats_file   counters(path.c_str());
+            spacemit_run_stats_store run;
+            run.reset(steps.size(), 1);
             run.n_steps = steps.size();
             run.n_tiles = 1;
             counters.add("per-split", 10, 0, steps, names, run);
@@ -12331,10 +12401,10 @@ static bool check_op_stats_first() {
     const auto barrier = [](int g) -> uint32_t { return static_cast<uint32_t>(200 * (g + 1)); };
     const auto launch  = [](int g) { return 10.0 * (g + 1); };
     {
-        spacemit_op_stats_file counters(path.c_str());
-        spacemit_run_stats     run;
-        const auto             graph = [&](int64_t rows, int g) {
-            run.reset(n);
+        spacemit_op_stats_file   counters(path.c_str());
+        spacemit_run_stats_store run;
+        const auto               graph = [&](int64_t rows, int g) {
+            run.reset(n, tiles);
             run.n_steps   = n;
             run.n_tiles   = tiles;
             run.launch_us = launch(g);
@@ -12611,9 +12681,9 @@ static int check_diagnostics(ggml_backend_dev_t dev) {
         if (f != nullptr && saved >= 0) {
             dup2(fileno(f), fileno(stderr));
             {
-                spacemit_stats_file counters("-");
-                spacemit_run_stats  run;
-                run.reset(2);
+                spacemit_stats_file      counters("-");
+                spacemit_run_stats_store run;
+                run.reset(2, 1);
                 run.n_steps = 2;
                 run.n_tiles = 1;
                 counters.add("per-split", 1, -1, run, 123.0, spacemit_plan_result::off, 1.0, 1.0);

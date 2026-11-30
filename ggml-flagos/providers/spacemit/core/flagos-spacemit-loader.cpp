@@ -51,7 +51,7 @@ std::string dl_error() {
 #endif
 }
 
-// every member of the table before the optional zero-copy tail, in order, with its name for the detail text
+// every member of the table, in order, with its name for the detail text
 struct member {
     const char * name;
     const void * value;
@@ -131,7 +131,7 @@ spacemit_load_result spacemit_plugin_load(const char * path, const spacemit_host
                     "api_version " + std::to_string(table->api_version) + ", expected " +
                         std::to_string(FLAGOS_SPACEMIT_PLUGIN_API_VERSION));
     }
-    const size_t required_size = offsetof(spacemit_plugin_v1, register_host_ptr);
+    const size_t required_size = sizeof(spacemit_plugin_v1);
     if (table->struct_size < required_size) {
         return fail(spacemit_load_result::short_struct, "struct_size " + std::to_string(table->struct_size) +
                                                             ", at least " + std::to_string(required_size) + " needed");

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../core/flagos-spacemit-ops.h"
+#include "flagos-spacemit-tile.h"
 
 // The kernels of the MoE router (Qwen3.6-35B-A3B, build_moe_ffn in src/llama-graph.cpp): SOFT_MAX without a mask,
 // ARGSORT, SUM_ROWS, CLAMP and DIV, all on F32 (ARGSORT into I32). Each has a portable reference that follows

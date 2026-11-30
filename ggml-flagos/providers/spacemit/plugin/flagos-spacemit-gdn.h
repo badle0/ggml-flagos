@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../core/flagos-spacemit-ops.h"
+#include "flagos-spacemit-tile.h"
 
 // The Gated DeltaNet step (GGML_OP_GATED_DELTA_NET, the contract gdn.f32): Qwen3.5's recurrent layers in one node
 // (plan.md "Step 2 spec", piece A). One kernel with a portable reference that follows ggml-cpu's and, on the K3, the

@@ -98,30 +98,9 @@ enum {
 struct spacemit_run_stats;  // test-only (E3c): the core's per-step clock reads, filled by the plugin's tiles
 
 // what is not contract (plan.md "S1 design" §2, A2): the test counters and the per-tile clock reads, by their current
-// names through get_proc_address, one typedef per name. NULL for every name in a release plugin
-typedef uint64_t (*spacemit_steps_take_fn)(void);
-// test-only: the executors created since the last call; a device's streams share one
-typedef uint64_t (*spacemit_executors_take_fn)(void);
-typedef void (*spacemit_mm_paths_take_fn)(uint64_t * path_a, uint64_t * path_b, uint64_t * path_c);
-// test-only: the one-step attention calls since the last call by the kernel that ran (tiled, one-chunk, reference)
-typedef void (*spacemit_attn_paths_take_fn)(uint64_t * tiled, uint64_t * one_chunk, uint64_t * reference);
-// test-only: the quantized lookups (get_rows.quant) since the last call
-typedef void (*spacemit_embd_paths_take_fn)(uint64_t * calls);
-// test-only: the gdn.f32 tile calls that had rows since the last call by the form they ran (reference, RVV fused
-// recurrence, RVV two-pass recurrence, chunkwise prefill, TCM prefill)
-typedef void (*spacemit_gdn_paths_take_fn)(uint64_t * reference, uint64_t * fused, uint64_t * two_pass, uint64_t * chunk,
-                                           uint64_t * tcm);
-typedef void (*spacemit_mm_tail_take_fn)(uint64_t * rows, uint64_t * calls, uint32_t n_tiles);
+// names through get_proc_address, one typedef per name. NULL for every name in a release plugin. Here the two the
+// core resolves; the names only the check program resolves are in plugin/flagos-spacemit-test-api.h
 typedef void (*spacemit_run_stats_attach_fn)(spacemit_plugin_stream * stream, struct spacemit_run_stats * stats);
-// test-only: the weight repacks since the last take that ran on several ranges (threads or X100 tiles), and the most
-// ranges one of them used
-typedef void (*spacemit_repack_take_fn)(uint64_t * threaded, uint64_t * max_ranges);
-// test-only: with spine-runtime (the X100 route), the weights repacked through an admitted X100 launch, those that
-// fell back to the calling thread and the ranges rerun there since the last take
-typedef void (*spacemit_repack_x100_take_fn)(uint64_t * through_stream, uint64_t * not_through, uint64_t * reran);
-// test-only: the plugin parses its switches (FLAGOS_SPACEMIT_MM, ATTN, ATTN_KVH, EXPERT_Q4_0) once; a test that
-// changes them inside one process calls this so the next read parses again
-typedef void (*spacemit_switches_reset_fn)(void);
 // test-only: the kernel switches' generation, which every reset moves; the core's plan cache keys on it (its
 // configuration word, plan.md "S1 step 3 spec"), so a switch that changes the step list cannot reuse a cached plan
 typedef uint32_t (*spacemit_switches_generation_fn)(void);
@@ -155,12 +134,8 @@ typedef struct {
     const spacemit_plugin_kernel * (*kernels)(uint32_t * count);
     enum spacemit_status (*replay)(spacemit_plugin_stream * stream, const spacemit_plugin_step * steps,
                                    uint32_t n_steps, void * workspace, size_t workspace_size, uint32_t flags);
-    /* what is not contract: the names above. A required member, like every one before it; it may answer NULL */
+    /* what is not contract: the names above and the test-only ones. A required member; it may answer NULL */
     void * (*get_proc_address)(const char * name);
-    /* zero copy (plan.md "S1 design" A6): the optional tail under struct_size, NULL: not built ("S2 spec", decision 1) */
-    enum spacemit_status (*register_host_ptr)(spacemit_plugin_device * dev, void * ptr, size_t size,
-                                              spacemit_plugin_buffer ** buf);
-    enum spacemit_status (*tensor_prepare)(struct ggml_tensor * t);  // the IME copy beside a mapped weight, in t->extra
 } spacemit_plugin_v1;
 
 #ifdef __cplusplus

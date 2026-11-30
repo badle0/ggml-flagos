@@ -8,27 +8,41 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 namespace {
 
 std::atomic<uint64_t> g_hits_uid{ 0 };
 std::atomic<uint64_t> g_misses{ 0 };
 
+std::mutex         g_mode_mutex;
+std::atomic<bool>  g_mode_parsed{ false };  // FLAGOS_SPACEMIT_PLAN, parsed once (and again after a reset)
+spacemit_plan_mode g_mode = spacemit_plan_mode::uid_trust;
+
 }  // namespace
 
 spacemit_plan_mode spacemit_plan_mode_get() {
-    const char * v = std::getenv("FLAGOS_SPACEMIT_PLAN");
-    if (v == nullptr || *v == '\0' || std::strcmp(v, "uid-trust") == 0) {
-        return spacemit_plan_mode::uid_trust;
+    if (!g_mode_parsed.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(g_mode_mutex);
+        if (!g_mode_parsed.load(std::memory_order_relaxed)) {
+            const char * v = std::getenv("FLAGOS_SPACEMIT_PLAN");
+            if (v == nullptr || *v == '\0' || std::strcmp(v, "uid-trust") == 0) {
+                g_mode = spacemit_plan_mode::uid_trust;
+            } else if (std::strcmp(v, "none") == 0) {
+                g_mode = spacemit_plan_mode::none;
+            } else {
+                GGML_LOG_WARN("%s: FLAGOS_SPACEMIT_PLAN=%s: unknown setting ignored (uid-trust)\n", __func__, v);
+                g_mode = spacemit_plan_mode::uid_trust;
+            }
+            g_mode_parsed.store(true, std::memory_order_release);
+        }
     }
-    if (std::strcmp(v, "none") == 0) {
-        return spacemit_plan_mode::none;
-    }
-    static std::atomic<bool> warned{ false };
-    if (!warned.exchange(true)) {
-        GGML_LOG_WARN("%s: FLAGOS_SPACEMIT_PLAN=%s: unknown setting ignored (uid-trust)\n", __func__, v);
-    }
-    return spacemit_plan_mode::uid_trust;
+    return g_mode;
+}
+
+void spacemit_plan_mode_reset() {
+    std::lock_guard<std::mutex> lock(g_mode_mutex);
+    g_mode_parsed.store(false, std::memory_order_release);
 }
 
 spacemit_plan_counters spacemit_plan_counters_take() {

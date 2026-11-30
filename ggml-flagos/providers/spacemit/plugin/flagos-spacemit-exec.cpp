@@ -117,7 +117,7 @@ void spacemit_stats_begin(spacemit_launch & launch, spacemit_run_stats * stats, 
     if (stats == nullptr) {
         return;
     }
-    GGML_ASSERT(stats->n_steps + launch.n_steps <= stats->stride && nth <= SPACEMIT_MAX_TILES);
+    GGML_ASSERT(stats->n_steps + launch.n_steps <= stats->stride && nth <= stats->max_tiles);
     stats->n_tiles    = nth;
     launch.stats_base = stats->n_steps;
     stats->n_steps += launch.n_steps;

@@ -171,8 +171,8 @@ static void * fake_get_proc_address(const char * name) {
 
 static const spacemit_plugin_v1 fake_table = {
     /* .api_version        = */ FLAGOS_SPACEMIT_PLUGIN_API_VERSION,
-    // the fault: one pointer less than offsetof(spacemit_plugin_v1, register_host_ptr), the required part
-    /* .struct_size        = */ offsetof(spacemit_plugin_v1, register_host_ptr) - sizeof(void *),
+    // the fault: one pointer less than sizeof(spacemit_plugin_v1), the required size
+    /* .struct_size        = */ sizeof(spacemit_plugin_v1) - sizeof(void *),
     /* .device_count       = */ fake_device_count,
     /* .device_open        = */ fake_device_open,
     /* .device_close       = */ fake_device_close,
@@ -192,8 +192,6 @@ static const spacemit_plugin_v1 fake_table = {
     /* .kernels            = */ fake_kernels,
     /* .replay             = */ fake_replay,
     /* .get_proc_address   = */ fake_get_proc_address,
-    /* .register_host_ptr  = */ NULL,
-    /* .tensor_prepare     = */ NULL,
 };
 
 const spacemit_plugin_v1 * flagos_spacemit_plugin_v1(const spacemit_host_v1 * host) {

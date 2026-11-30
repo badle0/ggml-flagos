@@ -9,25 +9,9 @@
 #include <cstdint>
 #include <string>
 
-// most tiles one launch can have (the K3 has 8 AI cores); per-tile workspace slices are sized for this many
-constexpr uint32_t SPACEMIT_MAX_TILES = 64;
-
-// for the 1-row matmuls (flagos-spacemit-ime.cpp; plan.md, "1-row matmul bandwidth") and the FP16 path's pairs route
-// (flagos-spacemit-f16.cpp): tile ith waits until its partner, tile ith ^ 1 (on the other core of its pair), has called
-// this as often as it has in this launch. Both tiles of a pair must call it equally often in every step. A wait gives
-// up, returning false, once the launch has failed (so a partner that skipped the step cannot hang it) or after 10 s;
-// the kernel should then return false. The host executor, by default running the tiles one after another, only counts
-// the calls there, and fails the launch when a pair's counts differ after a step.
-bool spacemit_pair_wait(const spacemit_tile & tile);
-
-// true when tile ith has a partner ((ith ^ 1) < nth) and the launch's tiles run at the same time, so that the two may
-// read each other's memory between two pair waits; false on the host's serial executor, where a tile must not read
-// what its partner will only write after it ran
-bool spacemit_pair_shared(const spacemit_tile & tile);
-
 // how the provider runs one op: its steps run in order on every tile with a barrier after each, so a step may read
 // what all tiles wrote in the step before; kernels never wait inside a step (plan.md §2.4), except the two tiles of a
-// pair for each other in 1-row matmuls and in the FP16 pairs route (spacemit_pair_wait)
+// pair for each other in 1-row matmuls and in the FP16 pairs route (the plugin's spacemit_pair_wait)
 constexpr uint32_t SPACEMIT_MAX_OP_STEPS = 2;
 
 // a contract bound to the plugin's kernels: its steps in order, each the plugin's entry under the contract's name
@@ -36,10 +20,13 @@ struct spacemit_op {
     uint32_t                       n_steps;
 };
 
+// the number of contracts in the core's table (k_contracts in flagos-spacemit-ops.cpp, which asserts it)
+constexpr uint32_t SPACEMIT_MAX_CONTRACTS = 34;
+
 // the core's contracts bound to one plugin's kernel table (spacemit_ops_bind); the table is kept for the layout rule
 struct spacemit_ops {
     const spacemit_plugin_v1 * table = nullptr;
-    spacemit_op                ops[34];  // one per contract, in the contract table's order
+    spacemit_op                ops[SPACEMIT_MAX_CONTRACTS];  // one per contract, in the contract table's order
     uint32_t                   n_ops = 0;
     // not contracts: the steps of a convolution pair (spacemit_conv_pair), concat.f32.tail for its CONCAT and
     // ssm_conv.f32.stashed for its SSM_CONV, one step each, a state pass's one step (spacemit_state_pass) and a state
@@ -61,7 +48,7 @@ bool spacemit_ops_bind(const spacemit_plugin_v1 * table, spacemit_ops * out, std
 const spacemit_op * spacemit_find_op(const spacemit_ops & ops, const ggml_tensor * op,
                                      ggml_backend_buffer_type_t own_buft);
 
-// the shared workspace the op needs for node: the largest of its steps' workspace_size (each distinct function once)
+// the shared workspace the op needs for node: the largest of its steps' workspace_size
 size_t spacemit_op_workspace(const spacemit_op * op, const ggml_tensor * node);
 
 // A convolution pair, by the graph's structure alone (no data address): node ci of g is a CONCAT along dimension 0 of

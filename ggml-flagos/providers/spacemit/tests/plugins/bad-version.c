@@ -192,8 +192,6 @@ static const spacemit_plugin_v1 fake_table = {
     /* .kernels            = */ fake_kernels,
     /* .replay             = */ fake_replay,
     /* .get_proc_address   = */ fake_get_proc_address,
-    /* .register_host_ptr  = */ NULL,
-    /* .tensor_prepare     = */ NULL,
 };
 
 const spacemit_plugin_v1 * flagos_spacemit_plugin_v1(const spacemit_host_v1 * host) {
