@@ -5064,6 +5064,7 @@ static int check_state_ops(ggml_backend_dev_t dev) {
     // the program's (x * w) + w
     int  dup_splits[2] = { 0, 0 };
     bool dup_ok        = true;
+    char dup_why[2][160] = {};
     for (int i = 0; i < 2; i++) {
         env_override          switch_off("GGML_FLAGOS_DISABLE_OPS", i == 1 ? "DUP" : nullptr);
         ggml_init_params      p     = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
@@ -5091,20 +5092,28 @@ static int check_state_ops(ggml_backend_dev_t dev) {
         ggml_backend_t       both[2] = { backend, cpu };
         ggml_backend_sched_t sched   = ggml_backend_sched_new(both, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
         g_steps_take();
-        bool ok = sched != nullptr && ggml_backend_dev_supports_op(dev, d) == (i == 0) &&
-                  ggml_backend_sched_graph_compute(sched, g) == GGML_STATUS_SUCCESS;
-        const uint64_t steps = g_steps_take();
+        const bool     claim  = sched != nullptr && ggml_backend_dev_supports_op(dev, d) == (i == 0);
+        const bool     ran    = claim && ggml_backend_sched_graph_compute(sched, g) == GGML_STATUS_SUCCESS;
+        const uint64_t steps  = g_steps_take();
+        bool           ok     = ran;
+        int            differ = 0;
+        bool           placed = false;
         if (ok) {
             dup_splits[i] = ggml_backend_sched_get_n_splits(sched);
             std::vector<float> out(64 * 4);
             ggml_backend_tensor_get(b, out.data(), 0, ggml_nbytes(b));
-            for (size_t j = 0; j < out.size() && ok; j++) {
+            for (size_t j = 0; j < out.size(); j++) {
                 const float m = xv[j] * wv[j];
                 const float e = m + wv[j];
-                ok            = std::memcmp(&out[j], &e, sizeof(float)) == 0;
+                differ += std::memcmp(&out[j], &e, sizeof(float)) != 0;
             }
-            ok = ok && steps == 2 && ggml_backend_sched_get_tensor_backend(sched, d) == (i == 0 ? backend : cpu);
+            placed = ggml_backend_sched_get_tensor_backend(sched, d) == (i == 0 ? backend : cpu);
+            ok     = differ == 0 && steps == 2 && placed;
         }
+        std::snprintf(dup_why[i], sizeof(dup_why[i]),
+                      "claim %s, run %s, steps %llu, DUP's backend %s, %d of 256 outputs differ",
+                      claim ? "as expected" : "NOT as expected", ran ? "ok" : "FAILED", (unsigned long long) steps,
+                      placed ? "as expected" : "NOT as expected", differ);
         dup_ok = dup_ok && ok;
         if (sched != nullptr) {
             ggml_backend_sched_free(sched);
@@ -5119,8 +5128,9 @@ static int check_state_ops(ggml_backend_dev_t dev) {
     if (!dup_ok) {
         std::fprintf(stderr,
                      "FAIL: a DUP without the compute flag through the scheduler: splits %d (with DUP disabled %d), "
-                     "or its claim, its placement, the step count or the output not as expected\n",
-                     dup_splits[0], dup_splits[1]);
+                     "or its claim, its placement, the step count or the output not as expected (claimed: %s; "
+                     "DUP disabled: %s)\n",
+                     dup_splits[0], dup_splits[1], dup_why[0], dup_why[1]);
         g_failures++;
     }
 
