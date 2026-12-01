@@ -318,7 +318,10 @@ def placement(ctx):
     tok_err = None
     try:
         if secs is not None:
-            status, data, tok_err = post(url, "/tokenize", {"content": (sc.REPO / "README.md").read_text(),
+            readme = sc.REPO / "llama.cpp" / "README.md"
+            if not readme.is_file():
+                readme = sc.REPO / "README.md"
+            status, data, tok_err = post(url, "/tokenize", {"content": readme.read_text(),
                                                             "add_special": False}, 300)
             tokens = data.get("tokens") if isinstance(data, dict) else None
             if tok_err is None and not tokens:
@@ -1155,9 +1158,10 @@ def main():
         sc.preload["LD_PRELOAD"] = str(Path(args.segv).resolve())
 
     bdir = Path(args.build_dir).resolve()
-    problem = sc.second_copy(bdir)
-    if problem:
-        sys.exit(problem)
+    module = bdir / "bin" / "libggml-flagos.so"
+    if not module.is_file():
+        sys.exit(f"not found: {module}")
+    os.environ["GGML_BACKEND_PATH"] = str(module)
     ctx = SimpleNamespace(model=args.model, server=bdir / "bin" / "llama-server", quick=args.quick,
                           repeats=args.repeats if args.repeats is not None else (2 if args.quick else 5),
                           ime_bench=Path(args.ime_build) / "bin" / "llama-bench", tcm_dir=args.tcm_dir,

@@ -41,6 +41,7 @@ import json
 import math
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -48,7 +49,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[6]
+REPO = Path(__file__).resolve().parents[4]
 DEVICE = "FlagOS:SpacemiT:0"
 # the upstream release this tree is merged from: change it with the base
 UI_VERSION = "b12828"
@@ -115,18 +116,10 @@ def read_log(log):
         return []
 
 
-def second_copy(tools_dir):
-    """A message if GGML_BACKEND_PATH is set and tools_dir's programs load their own libggml-flagos as well, else ""."""
-    bin_dir = Path(tools_dir) / "bin"
-    if not os.environ.get("GGML_BACKEND_PATH") or not any(bin_dir.glob("libggml-flagos*")):
-        return ""
-    return (f"GGML_BACKEND_PATH is set and {bin_dir} holds its own libggml-flagos, so the programs would load the "
-            f"provider twice; unset GGML_BACKEND_PATH or point the tool at a stock build")
-
-
 def build(bdir, logs, spert_dir):
-    cfg = ["cmake", "-S", str(REPO), "-B", str(bdir), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_FLAGOS=ON",
-           "-DGGML_FLAGOS_DENGLIN=OFF", "-DGGML_FLAGOS_AMD=OFF", "-DGGML_FLAGOS_SPACEMIT=ON", "-DLLAMA_BUILD_UI=OFF"]
+    gen = ["-G", "Ninja"] if shutil.which("ninja") else []
+    cfg = ["cmake", "-S", str(REPO), "-B", str(bdir), *gen, "-DCMAKE_BUILD_TYPE=Release", "-DGGML_FLAGOS=ON",
+           "-DGGML_FLAGOS_SPACEMIT=ON", "-DLLAMA_BUILD_UI=OFF"]
     if spert_dir:
         cfg.append(f"-DFLAGOS_SPACEMIT_SPERT_DIR={spert_dir}")
     # the server's page is the base's prebuilt one. HF_UI_VERSION names it at configure time; without it this fork's
@@ -307,7 +300,7 @@ def model_run(bdir, logs, model):
     cmd = [str(bdir / "bin" / "llama-completion"), "-m", model, "-p", "The capital of France is", "-n", "32",
            "--temp", "0", "-no-cnv", "-t", "8", "-lv", "4"]
     rc_on, text_on, log_on = run(cmd, logs / "model-enabled", env_extra=preload, env_drop=("FLAGOS_SPACEMIT_DISABLE",))
-    rc_off, text_off, log_off = run(cmd, logs / "model-disabled", env_extra={"FLAGOS_SPACEMIT_DISABLE": "1", **preload})
+    rc_off, text_off, log_off = run(cmd, logs / "model-disabled", env_extra=preload, env_drop=("GGML_BACKEND_PATH",))
     report("model runs", rc_on == 0 and rc_off == 0, f"rc enabled={rc_on}, disabled={rc_off}")
     # the IME kernels quantize activations differently from the CPU, so greedy text may drift; perplexity decides
     same = next((i for i, (a, b) in enumerate(zip(text_on, text_off)) if a != b), min(len(text_on), len(text_off)))
@@ -358,7 +351,7 @@ def cache_runs(bdir, logs, model):
         rc_on, text_on, log_on = run([*cmd, *args], logs / f"cache-{tag}-enabled", env_extra=preload,
                                      env_drop=("FLAGOS_SPACEMIT_DISABLE",))
         rc_off, text_off, log_off = run([*cmd, *args], logs / f"cache-{tag}-disabled",
-                                        env_extra={"FLAGOS_SPACEMIT_DISABLE": "1", **preload})
+                                        env_extra=preload, env_drop=("GGML_BACKEND_PATH",))
         if tag == "q8":
             report(f"{label} runs", rc_on == 0 and rc_off == 0, f"rc enabled={rc_on}, disabled={rc_off}")
             info(f"{label} generation speed",
@@ -709,8 +702,8 @@ def perplexity(bdir, logs, model, text):
     # It takes longer (about 5 minutes on Qwen3-0.6B, about half an hour on 4B); the provider's run keeps 8 threads.
     kld_base = logs / "kld-base.bin"
     runs = [("enabled", ["-t", "8", "-fa", "on"], {}, ("FLAGOS_SPACEMIT_DISABLE",)),
-            ("disabled", ["-t", "1", "-fa", "on", "--kl-divergence-base", str(kld_base)], {"FLAGOS_SPACEMIT_DISABLE": "1"},
-             ()),
+            ("disabled", ["-t", "1", "-fa", "on", "--kl-divergence-base", str(kld_base)], {},
+             ("GGML_BACKEND_PATH",)),
             ("enabled-fa-auto", ["-t", "8"], {}, ("FLAGOS_SPACEMIT_DISABLE",))]
     kld_base.unlink(missing_ok=True)
     ppl, problems, fa_auto, enabled_log = {}, {}, None, ""
@@ -805,7 +798,7 @@ def llama_bench(bdir, logs, model, ime_build, tcm_dir, depth):
     # and prompt processing at depth (plan.md, M2e design), in a run of its own so the tg32 series stays as measured
     pp_depth_args = ["-m", model, "-t", "8", "-p", "512", "-n", "0", "-d", "4096", "-fa", "1", "-lm", "none", "-r", "1",
                      "-o", "csv"]
-    modes = [("provider", bdir, {}, ("FLAGOS_SPACEMIT_DISABLE",)), ("cpu", bdir, {"FLAGOS_SPACEMIT_DISABLE": "1"}, ())]
+    modes = [("provider", bdir, {}, ("FLAGOS_SPACEMIT_DISABLE",)), ("cpu", bdir, {}, ("GGML_BACKEND_PATH",))]
     if ime_build and (Path(ime_build) / "bin" / "llama-bench").is_file():
         # the IME build never loads our module: an IME-enabled CPU backend in the same process would share TCM with ours
         modes.append(("ime", Path(ime_build), {}, ("GGML_BACKEND_PATH",)))
@@ -877,32 +870,31 @@ def main():
             sys.exit(f"--segv: not found: {args.segv}")
         preload["LD_PRELOAD"] = str(Path(args.segv).resolve())
 
-    # cdir: the check programs; tdir: llama.cpp's programs
+    # cdir: the check programs and libggml-flagos.so; tdir: llama.cpp's programs
     cdir = Path(args.build_dir).resolve()
     tdir = Path(args.stock_build).resolve() if args.stock_build else cdir
     module = cdir / "bin" / "libggml-flagos.so"
-    if args.stock_build:
-        if args.build:
-            sys.exit("--build configures this fork's in-tree build and cannot be combined with --stock-build")
-        if not module.is_file():
-            sys.exit(f"--stock-build: not found: {module}; --build-dir must be a GGML_BACKEND_DL=ON build of this fork")
-        # run() and server_checks copy os.environ, so every process gets it
-        os.environ["GGML_BACKEND_PATH"] = str(module)
-    problem = second_copy(tdir)
-    if problem:
-        sys.exit(problem)
+    if args.stock_build and args.build:
+        sys.exit("--build cannot be combined with --stock-build")
+    if not args.build and not module.is_file():
+        sys.exit(f"not found: {module}; build --build-dir first or pass --build")
     # a log directory per model, so one model's run does not overwrite another's logs
     logs = tdir / f"logs-{Path(args.model).stem}"
     logs.mkdir(parents=True, exist_ok=True)
     global summary
     summary = open(logs / "summary.txt", "w")
-    say(f"repo {REPO}\nbuild {tdir}\nlogs {logs}" +
-        (f"\nprovider module {module} through GGML_BACKEND_PATH; check programs from {cdir}" if args.stock_build
-         else "") +
+    say(f"repo {REPO}\nbuild {tdir}\nlogs {logs}\nprovider module {module} through GGML_BACKEND_PATH" +
+        (f"; check programs from {cdir}" if args.stock_build else "") +
         (f"\ncrash reporter {preload['LD_PRELOAD']}" if preload else "") + "\n")
 
-    if args.build and not build(cdir, logs, args.spert_dir):
-        sys.exit(1)
+    if args.build:
+        if not build(cdir, logs, args.spert_dir):
+            sys.exit(1)
+        if not module.is_file():
+            sys.exit(f"not found after build: {module}")
+    # stock llama.cpp does not auto-load FlagOS; run() and server_checks inherit os.environ,
+    # while CPU reference and IME runs explicitly drop GGML_BACKEND_PATH
+    os.environ["GGML_BACKEND_PATH"] = str(module)
     release = tcm_tool(args.tcm_dir, "tcmrelease")
     if release:
         run([release, "--apply"], logs / "tcm-release", timeout=120)
