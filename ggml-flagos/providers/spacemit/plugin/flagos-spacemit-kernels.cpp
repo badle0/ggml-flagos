@@ -456,12 +456,6 @@ void swiglu_f32_ref(const spacemit_tile & tile, ggml_tensor * dst) {
     }
 }
 
-#if defined(GGML_FLAGOS_SPACEMIT_RVV)
-spacemit_rvv::context rvv_context(const spacemit_tile & tile) {
-    return { (int) tile.ith, (int) tile.nth, tile.workspace, tile.workspace_size, { tile.tcm, tile.tcm_size } };
-}
-#endif
-
 }  // namespace
 
 size_t spacemit_rope_workspace(const ggml_tensor * node) {

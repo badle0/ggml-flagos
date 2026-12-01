@@ -40,14 +40,22 @@ bool spacemit_pair_wait(const spacemit_tile & tile) {
     }
     std::atomic<uint32_t> & both = p.by_pair[tile.ith / 2].calls;
     both.fetch_add(1, std::memory_order_acq_rel);
-    const auto start = std::chrono::steady_clock::now();
+    // the clock is read only by a slow wait: the timing starts at the first 65,536 spins
+    bool                                  timing = false;
+    std::chrono::steady_clock::time_point start;
     for (uint32_t spin = 1; both.load(std::memory_order_acquire) < 2 * n; spin++) {
         if (p.failed->load(std::memory_order_relaxed)) {
             return false;
         }
-        if (spin % 65536 == 0 && std::chrono::steady_clock::now() - start > std::chrono::seconds(10)) {
-            GGML_LOG_ERROR("FlagOS SpacemiT: tile %u waited 10 s for tile %u at pair wait %u\n", tile.ith, tile.ith ^ 1u, n);
-            return false;
+        if (spin % 65536 == 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!timing) {
+                timing = true;
+                start  = now;
+            } else if (now - start > std::chrono::seconds(10)) {
+                GGML_LOG_ERROR("FlagOS SpacemiT: tile %u waited 10 s for tile %u at pair wait %u\n", tile.ith, tile.ith ^ 1u, n);
+                return false;
+            }
         }
 #if defined(__riscv_zihintpause)
         __asm__ __volatile__("pause");

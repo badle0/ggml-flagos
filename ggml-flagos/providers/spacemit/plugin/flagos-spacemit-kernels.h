@@ -10,6 +10,16 @@
 // from ggml-spacemit (flagos-spacemit-rvv-kernels.cpp) when that version handles the tensor's layout correctly, and
 // otherwise a portable reference that follows ggml-cpu's implementation; other hosts always use the reference.
 
+// for scalar reference loops: GCC 15.2 turned some into vector code that ran 9 to 24 times slower on the A100 cores than
+// the scalar loops (the one-token loops of SSM_CONV and CONCAT, K3, 2026-11-25). A function marked with it stays
+// scalar, with the multiply and the add apart as in ggml-cpu's own build, and out of line so that the caller's settings
+// do not reach it
+#if defined(__GNUC__) && !defined(__clang__)
+#    define SPACEMIT_SCALAR_REF __attribute__((noinline, optimize("no-tree-vectorize", "fp-contract=off")))
+#else
+#    define SPACEMIT_SCALAR_REF
+#endif
+
 // test-only: GGML_FLAGOS_KERNEL_VARIANTS=0 runs the portable references (and the scalar IME references) on the AI
 // cores, to tell a ported-kernel error from an orchestration error; hosts without the K3 kernels always use them
 bool spacemit_use_reference();
@@ -39,6 +49,10 @@ inline void tile_range(int64_t n, const spacemit_tile & tile, int64_t & begin, i
     const int64_t per = (n + tile.nth - 1) / tile.nth;
     begin             = std::min(n, per * tile.ith);
     end               = std::min(n, begin + per);
+}
+
+inline int64_t div_up(int64_t a, int64_t b) {
+    return (a + b - 1) / b;
 }
 
 bool spacemit_kernel_add_f32(const spacemit_tile * tile, ggml_tensor * dst);

@@ -130,10 +130,6 @@ mm_dims mm_dims_of(const ggml_tensor * node) {
     return d;
 }
 
-int64_t div_up(int64_t a, int64_t b) {
-    return (a + b - 1) / b;
-}
-
 // FLAGOS_SPACEMIT_MM (fusion-and-splitting.md §7.3): fit,staged, the default since 2026-10-25, takes path B where TCM
 // holds the batch's activations next to a 32-column slab, otherwise path A where every tile gets 4 rows, otherwise
 // path C, and on path B every tile copies and multiplies its own slabs (gemm_slabs; §7.3, Qwen3-0.6B's run). test-only:

@@ -23,16 +23,6 @@
 // ddfb41ddc); the ones for L2_NORM and MUL_MAT are ours. Each takes the same rows of the same tile as its reference.
 // Changes to the ported code are marked "flagos".
 
-// GCC 15.2 turns the one-token loops of SSM_CONV and CONCAT below into vector code (an ordered sum of 4 elements a
-// channel, strided loads of 3 and 1 elements a row) that ran 9 to 24 times slower on the A100 cores than the scalar
-// loops (K3, 2026-11-25). These two stay scalar, with the multiply and the add apart as in ggml-cpu's own build, and
-// out of line so that the caller's settings do not reach them
-#if defined(__GNUC__) && !defined(__clang__)
-#    define SPACEMIT_SCALAR_REF __attribute__((noinline, optimize("no-tree-vectorize", "fp-contract=off")))
-#else
-#    define SPACEMIT_SCALAR_REF
-#endif
-
 namespace {
 
 // one element, as ggml-cpu computes it: SILU is vec.h's ggml_silu_f32 (the scalar tail of ggml_vec_silu_f32, whose

@@ -723,6 +723,7 @@ bool binary_applies(const ggml_tensor * op) {
 
 template void forward_binary<GGML_OP_ADD, float>(context & ctx, ggml_tensor * op);
 template void forward_binary<GGML_OP_MUL, float>(context & ctx, ggml_tensor * op);
+template void forward_binary<GGML_OP_DIV, float>(context & ctx, ggml_tensor * op);
 
 void forward_rope_f32(context & ctx, ggml_tensor * op) {
     forward_rope_impl<float>(ctx, op);

@@ -1023,10 +1023,6 @@ struct split_layout {
     size_t  total = 0;
 };
 
-static size_t align64(size_t n) {
-    return (n + 63) & ~(size_t) 63;
-}
-
 static split_layout split_layout_of(const ggml_tensor * dst, size_t tcm_size) {
     constexpr int64_t   KV = ggml_fa_tile_config::KV;
     const ggml_tensor * q  = dst->src[0];
@@ -1042,21 +1038,21 @@ static split_layout split_layout_of(const ggml_tensor * dst, size_t tcm_size) {
     L.k_cell    = k->nb[1];
     L.v_cell    = v->nb[1];
     const auto layout_for = [&](int64_t block) {
-        size_t off  = align64((size_t) block * L.k_cell);
+        size_t off  = GGML_PAD((size_t) block * L.k_cell, 64);
         L.off_v     = off;
-        off         = align64(off + (size_t) block * L.v_cell);
+        off         = GGML_PAD(off + (size_t) block * L.v_cell, 64);
         L.off_kt    = off;
-        off         = align64(off + (size_t) (L.DK * KV) * sizeof(_Float16));
+        off         = GGML_PAD(off + (size_t) (L.DK * KV) * sizeof(_Float16), 64);
         L.off_q     = off;
-        off         = align64(off + (size_t) (L.n_head * L.DK) * sizeof(_Float16));
+        off         = GGML_PAD(off + (size_t) (L.n_head * L.DK) * sizeof(_Float16), 64);
         L.off_acc   = off;
-        off         = align64(off + (size_t) (L.n_head * L.DV) * sizeof(float));
+        off         = GGML_PAD(off + (size_t) (L.n_head * L.DV) * sizeof(float), 64);
         L.off_max   = off;
-        off         = align64(off + (size_t) L.n_head * sizeof(float));
+        off         = GGML_PAD(off + (size_t) L.n_head * sizeof(float), 64);
         L.off_sum   = off;
-        off         = align64(off + (size_t) L.n_head * sizeof(float));
+        off         = GGML_PAD(off + (size_t) L.n_head * sizeof(float), 64);
         L.off_mask  = off;
-        off         = align64(off + (size_t) KV * sizeof(float));
+        off         = GGML_PAD(off + (size_t) KV * sizeof(float), 64);
         L.off_scores = off;
         return off + (size_t) (4 * KV) * sizeof(float);
     };

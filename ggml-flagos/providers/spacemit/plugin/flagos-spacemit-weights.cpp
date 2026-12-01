@@ -166,7 +166,7 @@ static ggml_tensor * spacemit_storage(const ggml_tensor * t, size_t & offset) {
         offset = 0;
         return const_cast<ggml_tensor *>(t);
     }
-    offset = static_cast<size_t>(static_cast<const char *>(t->data) - static_cast<const char *>(t->view_src->data));
+    offset = t->view_offs;
     return t->view_src;
 }
 
@@ -376,8 +376,7 @@ static void spacemit_check_partial(const ggml_tensor * base, size_t offset, size
 }
 
 spacemit_layout spacemit_storage_layout(const ggml_tensor * t) {
-    size_t offset = 0;
-    return spacemit_weight_layout(spacemit_storage(t, offset));
+    return spacemit_weight_layout(t->view_src != nullptr ? t->view_src : t);
 }
 
 void spacemit_tensor_write(ggml_tensor * t, const void * data, size_t offset, size_t size) {

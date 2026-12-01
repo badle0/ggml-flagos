@@ -38,14 +38,6 @@
 // 8 products in a fixed tree, and vfwmadot in the hardware's own order, so the two may differ by the rounding.
 // Overflow fails the step (no clamp): the references test each value, the kernels read the OF flag after their work.
 
-// as flagos-spacemit-seq.cpp: GCC's vector code of scalar loops ran slowly on the A100 cores; the multiply stays scalar,
-// with the multiply and the add apart, out of line
-#if defined(__GNUC__) && !defined(__clang__)
-#    define SPACEMIT_SCALAR_REF __attribute__((noinline, optimize("no-tree-vectorize", "fp-contract=off")))
-#else
-#    define SPACEMIT_SCALAR_REF
-#endif
-
 namespace {
 
 constexpr int64_t n_slices      = 8;   // the plain route's

@@ -3,6 +3,7 @@
 // RVV kernels for the element-wise and row ops, ported from ggml-spacemit (origin and changes: the .cpp); built only
 // for the K3 (GGML_FLAGOS_SPACEMIT_RVV). flagos-spacemit-kernels.cpp calls them where they apply.
 
+#include "../core/flagos-spacemit-plugin.h"  // spacemit_tile
 #include "ggml.h"
 
 #include <cstddef>
@@ -13,17 +14,11 @@ namespace spacemit_rvv {
 
 // the fields of ggml-spacemit's per-tile context (spacemit-context.h) these kernels read. It has no sync(): a kernel
 // cannot wait inside a step (plan.md §2.4)
-struct shared_view {
-    void * data;
-    size_t size;
-};
-
 struct context {
-    int         ith;
-    int         nth;
-    void *      workspace;
-    size_t      workspace_size;
-    shared_view shared;
+    int    ith;
+    int    nth;
+    void * workspace;
+    size_t workspace_size;
 };
 
 // forward_binary reads src1 rows as contiguous elements; the other layouts use the reference
@@ -37,5 +32,9 @@ bool forward_get_rows_f32(context & ctx, ggml_tensor * op);  // false: an index 
 void forward_glu_swiglu_f32(context & ctx, ggml_tensor * op);
 
 }  // namespace spacemit_rvv
+
+inline spacemit_rvv::context rvv_context(const spacemit_tile & tile) {
+    return { (int) tile.ith, (int) tile.nth, tile.workspace, tile.workspace_size };
+}
 
 #endif  // GGML_FLAGOS_SPACEMIT_RVV

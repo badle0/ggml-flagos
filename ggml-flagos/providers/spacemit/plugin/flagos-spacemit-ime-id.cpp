@@ -67,10 +67,6 @@ struct mmid_dims {
     size_t            tile_bytes;    // one tile's part: its grouping, its gathered rows and its g_rows x 32 result
 };
 
-int64_t div_up(int64_t a, int64_t b) {
-    return (a + b - 1) / b;
-}
-
 int64_t pad_to(int64_t a, int64_t b) {
     return div_up(a, b) * b;
 }

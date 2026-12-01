@@ -11,18 +11,20 @@
 // The RVV variants are SpacemiT's ggml-spacemit (branch mtmd-backend @ ddfb41ddc, ggml/src/ggml-spacemit/rvv_kernels.cpp):
 // forward_soft_max_plain_f32 (4467-4545) with rvv_softmax_exp_inplace_f32 (232-245), reduce_sum_f32m2_vlen1024
 // (136-140) and rvv_expf_approx_f32m2 (143-180), the last three in flagos-spacemit-rvv-math.h; forward_sum_rows<float>
-// (3128-3208); the F32 DIV paths of forward_binary (2907-3126). Changes, each marked "flagos": the row range comes from
-// the tile; SOFT_MAX takes the maximum of the scaled row (the fork scaled the source's maximum, wrong for a negative
-// scale); SUM_ROWS accumulates tail-undisturbed (_tu), since its last pass of fewer than VLMAX elements left the other
-// lanes undefined and the reduction reads every lane. ARGSORT and CLAMP have no RVV body in the fork
-// (scalar_kernels.cpp: std::sort, and a clamp by std::min and std::max, which keeps a NaN where ggml-cpu's macros give
-// the upper bound), so the references run there too.
+// (3128-3208). DIV runs flagos-spacemit-rvv-kernels.cpp's forward_binary (4e782bc), as ADD and MUL do. Changes, each
+// marked "flagos": the row range comes from the tile; SOFT_MAX takes the maximum of the scaled row (the fork scaled the
+// source's maximum, wrong for a negative scale); SUM_ROWS accumulates tail-undisturbed (_tu), since its last pass of
+// fewer than VLMAX elements left the other lanes undefined and the reduction reads every lane. ARGSORT and CLAMP have
+// no RVV body in the fork (scalar_kernels.cpp: std::sort, and a clamp by std::min and std::max, which keeps a NaN where
+// ggml-cpu's macros give the upper bound), so the references run there too.
 
 #include "flagos-spacemit-moe.h"
 
 #include "flagos-spacemit-kernels.h"  // spacemit_use_reference
 
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
+#    include "flagos-spacemit-rvv-kernels.h"  // forward_binary
+
 #    include <riscv_vector.h>
 
 #    include "flagos-spacemit-rvv-math.h"  // the exp, sum and softmax helpers
@@ -309,89 +311,6 @@ void sum_rows_f32_rvv(const spacemit_tile & tile, ggml_tensor * op) {
     }
 }
 
-// forward_binary<GGML_OP_DIV, float>: its three paths (one row of src1's length, src1 rows of several elements, a
-// scalar src1 per row); src1's rows must be contiguous (the caller checks, as binary_applies)
-void div_f32_rvv(const spacemit_tile & tile, ggml_tensor * op) {
-    const ggml_tensor * src0 = op->src[0];
-    const ggml_tensor * src1 = op->src[1];
-    ggml_tensor *       dst  = op;
-
-    const int64_t src0_rows = ggml_nrows(src0);
-    const int64_t src1_rows = ggml_nrows(src1);
-
-    GGML_TENSOR_BINARY_OP_LOCALS
-
-    int64_t ir0, ir1;
-    tile_range(src0_rows, tile, ir0, ir1);  // flagos: the tile's rows
-
-    auto compute_func_vv = [&](int64_t blk_len, int64_t r, const float * src0_ptr, const float * src1_ptr,
-                               float * dst_ptr) {
-        int64_t idx = 0;
-        for (size_t vl; blk_len > 0; blk_len -= vl, idx += vl) {
-            vl               = __riscv_vsetvl_e32m4(blk_len);
-            vfloat32m4_t lhs = __riscv_vle32_v_f32m4(src0_ptr + idx + r, vl);
-            vfloat32m4_t rhs = __riscv_vle32_v_f32m4(src1_ptr + idx, vl);
-            vfloat32m4_t res = __riscv_vfdiv_vv_f32m4(lhs, rhs, vl);
-            __riscv_vse32_v_f32m4(dst_ptr + idx + r, res, vl);
-        }
-    };
-
-    if (src0_rows == src1_rows && src0_rows == 1 && ne00 == ne10) {
-        int64_t task_begin, task_end;
-        tile_range(ne00, tile, task_begin, task_end);  // flagos: the tile's columns
-
-        float *       dst_ptr  = ((float *) dst->data) + task_begin;
-        const float * src0_ptr = ((const float *) src0->data) + task_begin;
-        const float * src1_ptr = ((const float *) src1->data) + task_begin;
-
-        compute_func_vv(task_end - task_begin, 0, src0_ptr, src1_ptr, dst_ptr);
-    } else if (ne10 > 1) {
-        for (int64_t ir = ir0; ir < ir1; ++ir) {
-            const int64_t i03 = ir / (ne02 * ne01);
-            const int64_t i02 = (ir - i03 * ne02 * ne01) / ne01;
-            const int64_t i01 = (ir - i03 * ne02 * ne01 - i02 * ne01);
-
-            const int64_t i13 = i03 % ne13;
-            const int64_t i12 = i02 % ne12;
-            const int64_t i11 = i01 % ne11;
-
-            float *       dst_ptr  = (float *) ((char *) dst->data + i03 * nb3 + i02 * nb2 + i01 * nb1);
-            const float * src0_ptr = (const float *) ((const char *) src0->data + i03 * nb03 + i02 * nb02 + i01 * nb01);
-            const float * src1_ptr = (const float *) ((const char *) src1->data + i13 * nb13 + i12 * nb12 + i11 * nb11);
-
-            // src1 is broadcastable across src0 and dst in i1, i2, i3
-            for (int64_t r = 0; r < ne00; r += ne10) {
-                compute_func_vv(ne10, r, src0_ptr, src1_ptr, dst_ptr);
-            }
-        }
-    } else {
-        for (int64_t ir = ir0; ir < ir1; ++ir) {
-            const int64_t i03 = ir / (ne02 * ne01);
-            const int64_t i02 = (ir - i03 * ne02 * ne01) / ne01;
-            const int64_t i01 = (ir - i03 * ne02 * ne01 - i02 * ne01);
-
-            const int64_t i13 = i03 % ne13;
-            const int64_t i12 = i02 % ne12;
-            const int64_t i11 = i01 % ne11;
-
-            float *       dst_ptr  = (float *) ((char *) dst->data + i03 * nb3 + i02 * nb2 + i01 * nb1);
-            const float * src0_ptr = (const float *) ((const char *) src0->data + i03 * nb03 + i02 * nb02 + i01 * nb01);
-            const float * src1_ptr = (const float *) ((const char *) src1->data + i13 * nb13 + i12 * nb12 + i11 * nb11);
-
-            const float rhs_scalar = src1_ptr[0];
-            int64_t     blk_len    = ne00;
-            int64_t     r          = 0;
-
-            for (size_t vl; blk_len > 0; blk_len -= vl, r += vl) {
-                vl               = __riscv_vsetvl_e32m4(blk_len);
-                vfloat32m4_t lhs = __riscv_vle32_v_f32m4(src0_ptr + r, vl);
-                vfloat32m4_t res = __riscv_vfdiv_vf_f32m4(lhs, rhs_scalar, vl);
-                __riscv_vse32_v_f32m4(dst_ptr + r, res, vl);
-            }
-        }
-    }
-}
-
 #endif  // GGML_FLAGOS_SPACEMIT_RVV
 
 }  // namespace
@@ -430,8 +349,9 @@ bool spacemit_kernel_clamp_f32(const spacemit_tile * tile_p, ggml_tensor * dst) 
 
 bool spacemit_kernel_div_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
-    if (!spacemit_use_reference() && ggml_is_contiguous_rows(dst->src[1])) {
-        div_f32_rvv(*tile_p, dst);
+    if (!spacemit_use_reference() && spacemit_rvv::binary_applies(dst)) {
+        auto ctx = rvv_context(*tile_p);
+        spacemit_rvv::forward_binary<GGML_OP_DIV, float>(ctx, dst);
         return true;
     }
 #endif
