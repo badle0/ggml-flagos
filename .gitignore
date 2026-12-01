@@ -1,0 +1,9 @@
+build/
+build-*/
+*.log
+.DS_Store
+__pycache__/
+*.pyc
+compile_commands.json
+.vscode/
+.idea/
