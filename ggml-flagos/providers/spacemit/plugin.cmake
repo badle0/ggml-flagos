@@ -40,11 +40,22 @@ add_library(flagos-provider-spacemit SHARED
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-moe.h"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-moe.cpp")
 target_link_libraries(flagos-provider-spacemit PRIVATE ggml-base)
-target_include_directories(flagos-provider-spacemit PRIVATE ..)
+if (DEFINED GGML_SRC_DIR)
+    target_include_directories(flagos-provider-spacemit PRIVATE "${GGML_SRC_DIR}")
+else()
+    target_include_directories(flagos-provider-spacemit PRIVATE ..)
+endif()
 # no version suffix, the name the loader opens; beside libggml-flagos, as ggml_add_backend_library places a module; only
 # the entry symbol exported (FLAGOS_SPACEMIT_PLUGIN_EXPORT)
+if (APPLE)
+    set(FLAGOS_SPACEMIT_PLUGIN_INSTALL_RPATH "@loader_path")
+else()
+    set(FLAGOS_SPACEMIT_PLUGIN_INSTALL_RPATH "$ORIGIN")
+endif()
 set_target_properties(flagos-provider-spacemit PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}
+    INSTALL_RPATH "${FLAGOS_SPACEMIT_PLUGIN_INSTALL_RPATH}"
+    INSTALL_RPATH_USE_LINK_PATH ON
     C_VISIBILITY_PRESET hidden
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
