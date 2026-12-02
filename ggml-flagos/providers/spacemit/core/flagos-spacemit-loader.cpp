@@ -1,21 +1,9 @@
-#if defined(__linux__) && !defined(_GNU_SOURCE)
-#    define _GNU_SOURCE  // dladdr
-#endif
-
 #include "flagos-spacemit-loader.h"
 
-#include "flagos-spacemit-api.h"  // flagos_spacemit_provider: the core symbol dladdr locates
+#include "core/flagos-core-loader.h"
 
 #include <cstddef>
-#include <cstdlib>
 #include <cstring>
-
-#if !defined(_WIN32)
-#    include <dlfcn.h>
-#endif
-
-// dlopen and dlsym are called here, not through ggml's dl_load_library: that lives in libggml
-// (ggml/src/CMakeLists.txt:242-244), which a backend library must not depend on. Windows is not a target.
 
 struct spacemit_plugin {
     void *                     handle = nullptr;
@@ -34,52 +22,8 @@ const char * spacemit_status_name(enum spacemit_status status) {
     return "unknown";
 }
 
-namespace {
-
-void set_detail(std::string * detail, const std::string & text) {
-    if (detail != nullptr) {
-        *detail = text;
-    }
-}
-
-std::string dl_error() {
-#if defined(_WIN32)
-    return "no dlopen on this platform";
-#else
-    const char * text = dlerror();
-    return text != nullptr ? text : "unknown dynamic-linker error";
-#endif
-}
-
-// every member of the table, in order, with its name for the detail text
-struct member {
-    const char * name;
-    const void * value;
-};
-
-}  // namespace
-
 std::string spacemit_plugin_default_path() {
-    const char * from_env = std::getenv("GGML_FLAGOS_PROVIDER_PATH");
-    if (from_env != nullptr && *from_env != '\0') {
-        return from_env;  // that path only, no fallback (test-only)
-    }
-#if defined(_WIN32)
-    return "";
-#else
-    Dl_info info;
-    if (dladdr(reinterpret_cast<const void *>(&flagos_spacemit_provider), &info) == 0 || info.dli_fname == nullptr) {
-        return "";
-    }
-    const std::string own = info.dli_fname;
-    const size_t      cut = own.find_last_of('/');
-#    if defined(__APPLE__)
-    const char * name = "libflagos-provider-spacemit.dylib";
-#    else
-    const char * name = "libflagos-provider-spacemit.so";
-#    endif
-    return cut != std::string::npos ? own.substr(0, cut + 1) + name : std::string(name);
-#endif
+    return flagos_core_default_plugin_path("flagos-provider-spacemit");
 }
 
 spacemit_load_result spacemit_plugin_load(const char * path, const spacemit_host_v1 & host,
@@ -89,38 +33,34 @@ spacemit_load_result spacemit_plugin_load(const char * path, const spacemit_host
         return spacemit_load_result::not_found;
     }
     *out = nullptr;
-    set_detail(detail, "");
+    if (detail != nullptr) {
+        detail->clear();
+    }
 
     const std::string library = path != nullptr ? std::string(path) : spacemit_plugin_default_path();
-    if (library.empty()) {
-        set_detail(detail, "no plugin path (dladdr found no library for the core)");
+    void *            handle  = nullptr;
+    void *            sym     = nullptr;
+    const flagos_core_dl_status opened =
+        flagos_core_dl_open(library.c_str(), "flagos_spacemit_plugin_v1", &handle, &sym, detail);
+    if (opened == flagos_core_dl_status::not_found) {
         return spacemit_load_result::not_found;
     }
-
-#if defined(_WIN32)
-    set_detail(detail, "no dlopen on this platform");
-    return spacemit_load_result::not_found;
-#else
-    dlerror();  // clear any earlier error
-    void * handle = dlopen(library.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (handle == nullptr) {
-        set_detail(detail, dl_error());
-        return spacemit_load_result::not_found;
+    if (opened == flagos_core_dl_status::no_entry) {
+        return spacemit_load_result::no_entry;
     }
 
-    // every failure below closes the library again
     const auto fail = [&](spacemit_load_result result, const std::string & text) {
-        set_detail(detail, text);
-        dlclose(handle);
+        if (detail != nullptr) {
+            *detail = text;
+        }
+        flagos_core_dl_close(handle);
         return result;
     };
 
-    dlerror();
     using entry_fn = const spacemit_plugin_v1 * (*) (const spacemit_host_v1 *);
-    auto entry     = reinterpret_cast<entry_fn>(dlsym(handle, "flagos_spacemit_plugin_v1"));
-    if (entry == nullptr) {
-        return fail(spacemit_load_result::no_entry, dl_error());
-    }
+    entry_fn entry = nullptr;
+    static_assert(sizeof(entry) == sizeof(sym), "POSIX function pointer must match void * size");
+    std::memcpy(&entry, &sym, sizeof(entry));
 
     const spacemit_plugin_v1 * table = entry(&host);
     if (table == nullptr) {
@@ -137,32 +77,30 @@ spacemit_load_result spacemit_plugin_load(const char * path, const spacemit_host
                                                             ", at least " + std::to_string(required_size) + " needed");
     }
 
-    const member members[] = {
-        { "device_count",       reinterpret_cast<const void *>(table->device_count)       },
-        { "device_open",        reinterpret_cast<const void *>(table->device_open)        },
-        { "device_close",       reinterpret_cast<const void *>(table->device_close)       },
-        { "device_props",       reinterpret_cast<const void *>(table->device_props)       },
-        { "device_memory",      reinterpret_cast<const void *>(table->device_memory)      },
-        { "buffer_alloc",       reinterpret_cast<const void *>(table->buffer_alloc)       },
-        { "buffer_free",        reinterpret_cast<const void *>(table->buffer_free)        },
-        { "buffer_base",        reinterpret_cast<const void *>(table->buffer_base)        },
-        { "tensor_layout",      reinterpret_cast<const void *>(table->tensor_layout)      },
-        { "tensor_alloc_size",  reinterpret_cast<const void *>(table->tensor_alloc_size)  },
-        { "tensor_set",         reinterpret_cast<const void *>(table->tensor_set)         },
-        { "tensor_get",         reinterpret_cast<const void *>(table->tensor_get)         },
-        { "tensor_fill",        reinterpret_cast<const void *>(table->tensor_fill)        },
-        { "stream_create",      reinterpret_cast<const void *>(table->stream_create)      },
-        { "stream_destroy",     reinterpret_cast<const void *>(table->stream_destroy)     },
-        { "stream_synchronize", reinterpret_cast<const void *>(table->stream_synchronize) },
-        { "kernels",            reinterpret_cast<const void *>(table->kernels)            },
-        { "replay",             reinterpret_cast<const void *>(table->replay)             },
-        { "get_proc_address",   reinterpret_cast<const void *>(table->get_proc_address)   },
-        { "buffer_clear",       reinterpret_cast<const void *>(table->buffer_clear)       },
+    const flagos_core_table_member members[] = {
+        { "device_count",       table->device_count != nullptr       },
+        { "device_open",        table->device_open != nullptr        },
+        { "device_close",       table->device_close != nullptr       },
+        { "device_props",       table->device_props != nullptr       },
+        { "device_memory",      table->device_memory != nullptr      },
+        { "buffer_alloc",       table->buffer_alloc != nullptr       },
+        { "buffer_free",        table->buffer_free != nullptr        },
+        { "buffer_base",        table->buffer_base != nullptr        },
+        { "tensor_layout",      table->tensor_layout != nullptr      },
+        { "tensor_alloc_size",  table->tensor_alloc_size != nullptr  },
+        { "tensor_set",         table->tensor_set != nullptr         },
+        { "tensor_get",         table->tensor_get != nullptr         },
+        { "tensor_fill",        table->tensor_fill != nullptr        },
+        { "stream_create",      table->stream_create != nullptr      },
+        { "stream_destroy",     table->stream_destroy != nullptr     },
+        { "stream_synchronize", table->stream_synchronize != nullptr },
+        { "kernels",            table->kernels != nullptr            },
+        { "replay",             table->replay != nullptr             },
+        { "get_proc_address",   table->get_proc_address != nullptr   },
+        { "buffer_clear",       table->buffer_clear != nullptr       },
     };
-    for (const member & m : members) {
-        if (m.value == nullptr) {
-            return fail(spacemit_load_result::null_member, std::string(m.name) + " is NULL");
-        }
+    if (const char * missing = flagos_core_find_null_member(members, sizeof(members) / sizeof(members[0]))) {
+        return fail(spacemit_load_result::null_member, std::string(missing) + " is NULL");
     }
 
     uint32_t                       n_kernels = 0;
@@ -188,18 +126,13 @@ spacemit_load_result spacemit_plugin_load(const char * path, const spacemit_host
     plugin->path   = library;
     *out           = plugin;
     return spacemit_load_result::ok;
-#endif
 }
 
 void spacemit_plugin_unload(spacemit_plugin * plugin) {
     if (plugin == nullptr) {
         return;
     }
-#if !defined(_WIN32)
-    if (plugin->handle != nullptr) {
-        dlclose(plugin->handle);
-    }
-#endif
+    flagos_core_dl_close(plugin->handle);
     delete plugin;
 }
 

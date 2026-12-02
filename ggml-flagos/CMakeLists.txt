@@ -18,9 +18,11 @@ set(FLAGOS_SOURCES
     flagos-target.h
     ggml-flagos.h)
 
-set(FLAGOS_PRIVATE_INCLUDE_DIRS "${GGML_SRC_DIR}")
+set(FLAGOS_PRIVATE_INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}" "${GGML_SRC_DIR}")
 set(FLAGOS_PRIVATE_LIBRARIES)
 set(FLAGOS_PRIVATE_DEFINITIONS)
+
+include(core/core.cmake)
 
 if (GGML_FLAGOS_SPACEMIT)
     include(providers/spacemit/provider.cmake)

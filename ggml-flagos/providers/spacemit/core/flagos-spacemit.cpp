@@ -815,6 +815,108 @@ int spacemit_score() {
 
 }  // namespace
 
+std::string spacemit_step_label(const std::vector<flagos_core_diag_step> & steps, size_t i) {
+    const flagos_core_diag_step & step = steps[i];
+    const char * const            name = step.name != nullptr ? step.name : "";
+    const ggml_tensor *           n    = step.node;
+    const long long               r    = static_cast<long long>(ggml_nrows(n));
+    char                          buf[192];
+    switch (n->op) {
+        case GGML_OP_MUL_MAT:
+            std::snprintf(buf, sizeof(buf), "MUL_MAT.%s %s %s m%lld",
+                          std::strcmp(name, "mul_mat.quantize") == 0     ? "quantize" :
+                          std::strcmp(name, "mul_mat.f16.products") == 0 ? "f16.products" :
+                          std::strcmp(name, "mul_mat.f16.sum") == 0      ? "f16.sum" :
+                                                                           "gemm",
+                          flagos_core_tensor_role(n->src[0]).c_str(), ggml_type_name(n->src[0]->type),
+                          static_cast<long long>(ggml_nrows(n->src[1])));
+            break;
+        case GGML_OP_MUL_MAT_ID:
+            std::snprintf(buf, sizeof(buf), "MUL_MAT_ID.%s r%lld",
+                          std::strcmp(name, "mul_mat_id.quantize") == 0 ? "quantize" : "gemm", r);
+            break;
+        case GGML_OP_RMS_NORM:
+            {
+                std::string role = "-";
+                for (size_t j = i + 1; j < steps.size() && j <= i + 8; j++) {
+                    if (steps[j].node->op == GGML_OP_MUL && steps[j].node->src[0] == n) {
+                        role = flagos_core_tensor_role(steps[j].node->src[1]);
+                        break;
+                    }
+                }
+                std::snprintf(buf, sizeof(buf), "RMS_NORM %s r%lld", role.c_str(), r);
+                break;
+            }
+        case GGML_OP_MUL:
+            std::snprintf(buf, sizeof(buf), "MUL %s r%lld", flagos_core_tensor_role(n->src[1]).c_str(), r);
+            break;
+        case GGML_OP_ROPE:
+            std::snprintf(buf, sizeof(buf), "ROPE %s r%lld",
+                          n->src[0]->op == GGML_OP_MUL ? flagos_core_tensor_role(n->src[0]->src[1]).c_str() : "-", r);
+            break;
+        case GGML_OP_SET_ROWS:
+            std::snprintf(buf, sizeof(buf), "SET_ROWS %s r%lld", flagos_core_tensor_role(n->src[2]).c_str(),
+                          static_cast<long long>(ggml_nrows(n->src[0])));
+            break;
+        case GGML_OP_ADD:
+            {
+                std::string role = "-";
+                for (int k = 0; k < 2 && role == "-"; k++) {
+                    const ggml_tensor * s = n->src[k];
+                    if (s->op == GGML_OP_GET_ROWS) {
+                        s = s->src[0];
+                    }
+                    if (s->op == GGML_OP_MUL_MAT) {
+                        role = "after " + flagos_core_tensor_role(s->src[0]);
+                    }
+                }
+                std::snprintf(buf, sizeof(buf), "ADD %s r%lld", role.c_str(), r);
+                break;
+            }
+        case GGML_OP_GLU:
+            std::snprintf(buf, sizeof(buf), "GLU %s r%lld", ggml_glu_op_name(ggml_get_glu_op(n)), r);
+            break;
+        case GGML_OP_GET_ROWS:
+            if (std::strcmp(name, "get_rows.quant") == 0) {
+                std::snprintf(buf, sizeof(buf), "GET_ROWS %s %s r%lld", flagos_core_tensor_role(n->src[0]).c_str(),
+                              ggml_type_name(n->src[0]->type), r);
+            } else {
+                std::snprintf(buf, sizeof(buf), "GET_ROWS r%lld", r);
+            }
+            break;
+        case GGML_OP_FLASH_ATTN_EXT:
+            std::snprintf(buf, sizeof(buf), "FLASH_ATTN_EXT.%s q%lld kv%lld",
+                          std::strcmp(name, "flash_attn") == 0             ? "one-step" :
+                          std::strcmp(name, "flash_attn.split.merge") == 0 ? "merge" :
+                          std::strcmp(name, "flash_attn.kvh.partial") == 0 ? "kvh-partial" :
+                          std::strcmp(name, "flash_attn.kvh.merge") == 0   ? "kvh-merge" :
+                                                                             "partial",
+                          static_cast<long long>(n->src[0]->ne[1]), static_cast<long long>(n->src[1]->ne[1]));
+            break;
+        case GGML_OP_CONCAT:
+            std::snprintf(buf, sizeof(buf), "CONCAT%s r%lld", std::strcmp(name, "concat.f32.tail") == 0 ? ".tail" : "",
+                          r);
+            break;
+        case GGML_OP_SSM_CONV:
+            std::snprintf(buf, sizeof(buf), "SSM_CONV%s r%lld",
+                          std::strcmp(name, "ssm_conv.f32.stashed") == 0 ? ".stashed" : "", r);
+            break;
+        case GGML_OP_CPY:
+            if (std::strcmp(name, "gated_delta_net.f32.direct") == 0) {
+                std::snprintf(buf, sizeof(buf), "GATED_DELTA_NET.direct r%lld",
+                              static_cast<long long>(ggml_nrows(n->src[0]->view_src)));
+            } else {
+                std::snprintf(buf, sizeof(buf), "CPY%s r%lld",
+                              std::strcmp(name, "cpy.f32.state_start") == 0 ? ".state_start" : "", r);
+            }
+            break;
+        default:
+            std::snprintf(buf, sizeof(buf), "%s r%lld", ggml_op_name(n->op), r);
+            break;
+    }
+    return buf;
+}
+
 const spacemit_plugin * spacemit_device_plugin(ggml_backend_dev_t dev) {
     std::lock_guard<std::mutex> lock(g_mutex);
     return dev != nullptr && dev->context == &g_device ? g_device.plugin : nullptr;
