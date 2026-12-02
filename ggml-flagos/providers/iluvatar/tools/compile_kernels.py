@@ -460,6 +460,294 @@ def flagos_cpy_f16_to_f32_kernel(
 
 
 # ---------------------------------------------------------------------------
+# Stage 2b Triton kernels: GET_ROWS, SET_ROWS, ROPE, SOFT_MAX
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def flagos_get_rows_f32_kernel(
+    src0_ptr, src1_ptr, dst_ptr,
+    ne0, src1_ne0, src1_ne1,
+    src0_s1, src0_s2, src0_s3,
+    src1_s0, src1_s1, src1_s2,
+    dst_s1, dst_s2, dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    i10 = pid_row % src1_ne0
+    t = pid_row // src1_ne0
+    i11 = t % src1_ne1
+    i12 = t // src1_ne1
+    i01 = tl.load(src1_ptr + i10 * src1_s0 + i11 * src1_s1 + i12 * src1_s2).to(tl.int64)
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+    x = tl.load(src0_ptr + i01 * src0_s1 + i11 * src0_s2 + i12 * src0_s3 + c64, mask=mask, other=0.0)
+    tl.store(dst_ptr + i10 * dst_s1 + i11 * dst_s2 + i12 * dst_s3 + c64, x, mask=mask)
+
+
+@triton.jit
+def flagos_get_rows_f16_kernel(
+    src0_ptr, src1_ptr, dst_ptr,
+    ne0, src1_ne0, src1_ne1,
+    src0_s1, src0_s2, src0_s3,
+    src1_s0, src1_s1, src1_s2,
+    dst_s1, dst_s2, dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    i10 = pid_row % src1_ne0
+    t = pid_row // src1_ne0
+    i11 = t % src1_ne1
+    i12 = t // src1_ne1
+    i01 = tl.load(src1_ptr + i10 * src1_s0 + i11 * src1_s1 + i12 * src1_s2).to(tl.int64)
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+    x = tl.load(src0_ptr + i01 * src0_s1 + i11 * src0_s2 + i12 * src0_s3 + c64, mask=mask, other=0.0)
+    tl.store(dst_ptr + i10 * dst_s1 + i11 * dst_s2 + i12 * dst_s3 + c64, x.to(tl.float32), mask=mask)
+
+
+@triton.jit
+def flagos_get_rows_bf16_kernel(
+    src0_ptr, src1_ptr, dst_ptr,
+    ne0, src1_ne0, src1_ne1,
+    src0_s1, src0_s2, src0_s3,
+    src1_s0, src1_s1, src1_s2,
+    dst_s1, dst_s2, dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    i10 = pid_row % src1_ne0
+    t = pid_row // src1_ne0
+    i11 = t % src1_ne1
+    i12 = t // src1_ne1
+    i01 = tl.load(src1_ptr + i10 * src1_s0 + i11 * src1_s1 + i12 * src1_s2).to(tl.int64)
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+    u16 = tl.load(src0_ptr + i01 * src0_s1 + i11 * src0_s2 + i12 * src0_s3 + c64, mask=mask, other=0)
+    f32 = (u16.to(tl.uint32) << 16).to(tl.float32, bitcast=True)
+    tl.store(dst_ptr + i10 * dst_s1 + i11 * dst_s2 + i12 * dst_s3 + c64, f32, mask=mask)
+
+
+@triton.jit
+def flagos_get_rows_q8_0_kernel(
+    src0_ptr, src1_ptr, dst_ptr,
+    ne0, src1_ne0, src1_ne1,
+    src0_nb1, src0_nb2, src0_nb3,
+    src1_s0, src1_s1, src1_s2,
+    dst_s1, dst_s2, dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    i10 = pid_row % src1_ne0
+    t = pid_row // src1_ne0
+    i11 = t % src1_ne1
+    i12 = t // src1_ne1
+    i01 = tl.load(src1_ptr + i10 * src1_s0 + i11 * src1_s1 + i12 * src1_s2).to(tl.int64)
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    row_bytes = i01 * src0_nb1 + i11 * src0_nb2 + i12 * src0_nb3
+    blk = row_bytes + (cols // 32).to(tl.int64) * 34
+    lane = (cols % 32).to(tl.int64)
+    d_lo = tl.load(src0_ptr + blk, mask=mask, other=0).to(tl.uint16)
+    d_hi = tl.load(src0_ptr + blk + 1, mask=mask, other=0).to(tl.uint16)
+    d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+    q = tl.load(src0_ptr + blk + 2 + lane, mask=mask, other=0).to(tl.int8, bitcast=True).to(tl.float32)
+    tl.store(dst_ptr + i10 * dst_s1 + i11 * dst_s2 + i12 * dst_s3 + cols.to(tl.int64), q * d, mask=mask)
+
+
+@triton.jit
+def flagos_get_rows_q4_0_kernel(
+    src0_ptr, src1_ptr, dst_ptr,
+    ne0, src1_ne0, src1_ne1,
+    src0_nb1, src0_nb2, src0_nb3,
+    src1_s0, src1_s1, src1_s2,
+    dst_s1, dst_s2, dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    i10 = pid_row % src1_ne0
+    t = pid_row // src1_ne0
+    i11 = t % src1_ne1
+    i12 = t // src1_ne1
+    i01 = tl.load(src1_ptr + i10 * src1_s0 + i11 * src1_s1 + i12 * src1_s2).to(tl.int64)
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    row_bytes = i01 * src0_nb1 + i11 * src0_nb2 + i12 * src0_nb3
+    blk = row_bytes + (cols // 32).to(tl.int64) * 18
+    lane = cols % 32
+    byte_idx = (lane % 16).to(tl.int64)
+    is_hi = lane >= 16
+    d_lo = tl.load(src0_ptr + blk, mask=mask, other=0).to(tl.uint16)
+    d_hi = tl.load(src0_ptr + blk + 1, mask=mask, other=0).to(tl.uint16)
+    d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+    qb = tl.load(src0_ptr + blk + 2 + byte_idx, mask=mask, other=0)
+    nib = tl.where(is_hi, (qb >> 4) & 0x0F, qb & 0x0F).to(tl.int32) - 8
+    tl.store(dst_ptr + i10 * dst_s1 + i11 * dst_s2 + i12 * dst_s3 + cols.to(tl.int64), nib.to(tl.float32) * d, mask=mask)
+
+
+@triton.jit
+def flagos_set_rows_kernel(
+    src0_ptr, src1_ptr, dst_ptr,
+    ne0, ne1, ne2,
+    src1_ne1, src1_ne2,
+    src0_s1, src0_s2, src0_s3,
+    src1_s0, src1_s1, src1_s2,
+    dst_s1, dst_s2, dst_s3,
+    DST_IS_F16: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    i01 = pid_row % ne1
+    t = pid_row // ne1
+    i02 = t % ne2
+    i03 = t // ne2
+    i11 = i02 % src1_ne1
+    i12 = i03 % src1_ne2
+    dst_i1 = tl.load(src1_ptr + i01 * src1_s0 + i11 * src1_s1 + i12 * src1_s2).to(tl.int64)
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+    x = tl.load(src0_ptr + i03 * src0_s3 + i02 * src0_s2 + i01 * src0_s1 + c64, mask=mask, other=0.0)
+    val = x.to(tl.float16) if DST_IS_F16 else x.to(tl.float32)
+    tl.store(dst_ptr + i03 * dst_s3 + i02 * dst_s2 + dst_i1 * dst_s1 + c64, val, mask=mask)
+
+
+@triton.jit
+def flagos_rope_kernel(
+    src0_ptr, src1_ptr, src2_ptr, dst_ptr,
+    ne0, ne1, ne2,
+    src0_s1, src0_s2, src0_s3,
+    dst_s1, dst_s2, dst_s3,
+    has_src2,
+    n_dims,
+    rope_mode,
+    freq_scale,
+    ext_factor,
+    mscale,
+    corr_dim0,
+    inv_corr_span,
+    log_freq_base,
+    IS_F16: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+
+    half_n = ne0 // 2
+    half_rot = n_dims // 2
+    k = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = k < half_n
+    is_rot = k < half_rot
+
+    use_neox = (rope_mode == 2) & is_rot
+    idx0 = tl.where(use_neox, k, 2 * k).to(tl.int64)
+    idx1 = tl.where(use_neox, k + half_rot, 2 * k + 1).to(tl.int64)
+
+    s_row = i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1
+    d_row = i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1
+
+    x0 = tl.load(src0_ptr + s_row + idx0, mask=mask, other=0.0).to(tl.float32)
+    x1 = tl.load(src0_ptr + s_row + idx1, mask=mask, other=0.0).to(tl.float32)
+
+    pos_val = tl.load(src1_ptr + i2).to(tl.float32)
+    ff = tl.load(src2_ptr + k, mask=mask & is_rot & (has_src2 != 0), other=1.0).to(tl.float32)
+    inv_freq = tl.exp((-2.0 * k.to(tl.float32) / n_dims.to(tl.float32)) * log_freq_base)
+    theta_extrap = (pos_val * inv_freq) / ff
+    theta_interp = freq_scale * theta_extrap
+
+    y_ramp = (k.to(tl.float32) - corr_dim0) * inv_corr_span
+    ramp_mix = (1.0 - tl.minimum(1.0, tl.maximum(0.0, y_ramp))) * ext_factor
+    theta = tl.where(ext_factor != 0.0, theta_interp * (1.0 - ramp_mix) + theta_extrap * ramp_mix, theta_interp)
+
+    cos_t = tl.cos(theta) * mscale
+    sin_t = tl.sin(theta) * mscale
+
+    r0 = tl.where(is_rot, x0 * cos_t - x1 * sin_t, x0)
+    r1 = tl.where(is_rot, x0 * sin_t + x1 * cos_t, x1)
+
+    out0 = r0.to(tl.float16) if IS_F16 else r0
+    out1 = r1.to(tl.float16) if IS_F16 else r1
+    tl.store(dst_ptr + d_row + idx0, out0, mask=mask)
+    tl.store(dst_ptr + d_row + idx1, out1, mask=mask)
+
+
+@triton.jit
+def flagos_soft_max_f32_kernel(
+    src0_ptr, src1_ptr, src2_ptr, dst_ptr,
+    ne0, ne1, ne2,
+    src1_ne2, src1_ne3,
+    src0_s1, src0_s2, src0_s3,
+    src1_s1, src1_s2, src1_s3,
+    dst_s1, dst_s2, dst_s3,
+    has_src1, has_src2,
+    scale, max_bias,
+    n_head_log2, m0_exp, m1_exp,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+
+    i12 = i2 % src1_ne2
+    i13 = i3 % src1_ne3
+
+    alibi_exp = tl.where(i2 < n_head_log2, m0_exp * (i2 + 1).to(tl.float32), m1_exp * (2 * (i2 - n_head_log2) + 1).to(tl.float32))
+    slope = tl.where(max_bias > 0.0, tl.exp2(alibi_exp), 1.0)
+
+    s0_base = src0_ptr + i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1
+    s1_base = src1_ptr + i13 * src1_s3 + i12 * src1_s2 + i1 * src1_s1
+    d_base = dst_ptr + i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1
+
+    row_max = -float("inf")
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        mask = cols < ne0
+        x = tl.load(s0_base + cols, mask=mask, other=-float("inf"))
+        m = tl.load(s1_base + cols, mask=mask & (has_src1 != 0), other=0.0).to(tl.float32)
+        v = tl.where(mask, x * scale + slope * m, -float("inf"))
+        row_max = tl.maximum(row_max, tl.max(v, axis=0))
+
+    sink_val = tl.load(src2_ptr + i2, mask=(has_src2 != 0), other=-float("inf"))
+    row_max = tl.where(has_src2 != 0, tl.maximum(row_max, sink_val), row_max)
+
+    row_sum = 0.0
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        mask = cols < ne0
+        x = tl.load(s0_base + cols, mask=mask, other=-float("inf"))
+        m = tl.load(s1_base + cols, mask=mask & (has_src1 != 0), other=0.0).to(tl.float32)
+        v = x * scale + slope * m
+        e = tl.where(mask & (v > -float("inf")), tl.exp(v - row_max), 0.0)
+        tl.store(d_base + cols, e, mask=mask)
+        row_sum += tl.sum(e, axis=0)
+
+    sink_e = tl.where((has_src2 != 0) & (sink_val > -float("inf")), tl.exp(sink_val - row_max), 0.0)
+    row_sum = row_sum + sink_e
+    inv_sum = tl.where(row_sum > 0.0, 1.0 / row_sum, 0.0)
+
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        mask = cols < ne0
+        e = tl.load(d_base + cols, mask=mask, other=0.0)
+        tl.store(d_base + cols, e * inv_sum, mask=mask)
+
+
+# ---------------------------------------------------------------------------
 # LLIR signature extraction & generic AOT compiler helper
 # ---------------------------------------------------------------------------
 
@@ -1050,6 +1338,265 @@ def compile_stage2a_kernels(bundle_dir: str, target):
     return kernels
 
 
+def compile_stage2b_kernels(bundle_dir: str, target):
+    f32_a = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_b = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_c = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f16_a = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+    f16_c = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+    u16_a = torch.empty(1025, dtype=torch.uint16, device="cuda")[1:]
+    u8_a = torch.empty(4097, dtype=torch.uint8, device="cuda")[1:]
+    i32_a = torch.empty(1025, dtype=torch.int32, device="cuda")[1:]
+    i64_a = torch.empty(1025, dtype=torch.int64, device="cuda")[1:]
+
+    kernels = []
+
+    # 1. GET_ROWS (F32, F16, BF16, Q8_0, Q4_0 -> F32)
+    get_rows_elem_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("src1_ne0", ("i32", "i64")),
+        ("src1_ne1", ("i32", "i64")),
+        ("src0_s1", ("i64",)),
+        ("src0_s2", ("i64",)),
+        ("src0_s3", ("i64",)),
+        ("src1_s0", ("i64",)),
+        ("src1_s1", ("i64",)),
+        ("src1_s2", ("i64",)),
+        ("dst_s1", ("i64",)),
+        ("dst_s2", ("i64",)),
+        ("dst_s3", ("i64",)),
+    ]
+    get_rows_q_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("src1_ne0", ("i32", "i64")),
+        ("src1_ne1", ("i32", "i64")),
+        ("src0_nb1", ("i64",)),
+        ("src0_nb2", ("i64",)),
+        ("src0_nb3", ("i64",)),
+        ("src1_s0", ("i64",)),
+        ("src1_s1", ("i64",)),
+        ("src1_s2", ("i64",)),
+        ("dst_s1", ("i64",)),
+        ("dst_s2", ("i64",)),
+        ("dst_s3", ("i64",)),
+    ]
+    for kid, fn, src_t, dt, roles in [
+        ("get_rows_f32_bs256", flagos_get_rows_f32_kernel, f32_a, "f32", get_rows_elem_roles),
+        ("get_rows_f16_bs256", flagos_get_rows_f16_kernel, f16_a, "f16", get_rows_elem_roles),
+        ("get_rows_bf16_bs256", flagos_get_rows_bf16_kernel, u16_a, "bf16", get_rows_elem_roles),
+        ("get_rows_q8_0_bs256", flagos_get_rows_q8_0_kernel, u8_a, "q8_0", get_rows_q_roles),
+        ("get_rows_q4_0_bs256", flagos_get_rows_q4_0_kernel, u8_a, "q4_0", get_rows_q_roles),
+    ]:
+        kernels.append(
+            compile_aot_kernel(
+                bundle_dir=bundle_dir,
+                target=target,
+                kernel_id=kid,
+                op="GET_ROWS",
+                fn=fn,
+                warmup_args=(
+                    src_t, i32_a, f32_c,
+                    I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                ),
+                warmup_kwargs={"BLOCK_SIZE": 256},
+                grid=(4, 2),
+                expected_roles=roles,
+                contract={
+                    "dtype_dst": "f32",
+                    "dtype_src": [dt, "i32"],
+                    "contiguous": False,
+                    "same_shape": False,
+                    "max_ne": 2147483647,
+                },
+                grid_mode="rows_2d",
+                block_elems=256,
+            )
+        )
+
+    # 2. SET_ROWS ({F32,F16} -> {F32,F16} x {I64,I32})
+    set_rows_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("ne1", ("i32", "i64")),
+        ("ne2", ("i32", "i64")),
+        ("src1_ne1", ("i32", "i64")),
+        ("src1_ne2", ("i32", "i64")),
+        ("src0_s1", ("i64",)),
+        ("src0_s2", ("i64",)),
+        ("src0_s3", ("i64",)),
+        ("src1_s0", ("i64",)),
+        ("src1_s1", ("i64",)),
+        ("src1_s2", ("i64",)),
+        ("dst_s1", ("i64",)),
+        ("dst_s2", ("i64",)),
+        ("dst_s3", ("i64",)),
+    ]
+    for src_dt, src_t in [("f32", f32_a), ("f16", f16_a)]:
+        for dst_dt, dst_t, dst_is_f16 in [("f32", f32_c, False), ("f16", f16_c, True)]:
+            for idx_dt, idx_t in [("i64", i64_a), ("i32", i32_a)]:
+                kid = f"set_rows_{src_dt}_to_{dst_dt}_{idx_dt}_bs256"
+                kernels.append(
+                    compile_aot_kernel(
+                        bundle_dir=bundle_dir,
+                        target=target,
+                        kernel_id=kid,
+                        op="SET_ROWS",
+                        fn=flagos_set_rows_kernel,
+                        warmup_args=(
+                            src_t, idx_t, dst_t,
+                            I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                            I32_SAMPLE, I32_SAMPLE,
+                            I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                            I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                            I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                        ),
+                        warmup_kwargs={"DST_IS_F16": dst_is_f16, "BLOCK_SIZE": 256},
+                        grid=(4, 2),
+                        expected_roles=set_rows_roles,
+                        contract={
+                            "dtype_dst": dst_dt,
+                            "dtype_src": [src_dt, idx_dt],
+                            "contiguous": False,
+                            "same_shape": False,
+                            "max_ne": 2147483647,
+                        },
+                        grid_mode="rows_2d",
+                        block_elems=256,
+                    )
+                )
+
+    # 3. ROPE (F32 and F16, NORMAL + NEOX, optional freq_factors, full YaRN)
+    rope_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("src2", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("ne1", ("i32", "i64")),
+        ("ne2", ("i32", "i64")),
+        ("src0_s1", ("i64",)),
+        ("src0_s2", ("i64",)),
+        ("src0_s3", ("i64",)),
+        ("dst_s1", ("i64",)),
+        ("dst_s2", ("i64",)),
+        ("dst_s3", ("i64",)),
+        ("has_src2", ("i32", "i64")),
+        ("rope_n_dims", ("i32", "i64")),
+        ("rope_mode", ("i32", "i64")),
+        ("rope_freq_scale", ("f32",)),
+        ("rope_ext_factor", ("f32",)),
+        ("rope_mscale", ("f32",)),
+        ("rope_corr_dim0", ("f32",)),
+        ("rope_inv_corr_span", ("f32",)),
+        ("rope_log_freq_base", ("f32",)),
+    ]
+    for dt, s_t, d_t, is_f16 in [("f32", f32_a, f32_c, False), ("f16", f16_a, f16_c, True)]:
+        kernels.append(
+            compile_aot_kernel(
+                bundle_dir=bundle_dir,
+                target=target,
+                kernel_id=f"rope_{dt}_row_bs256",
+                op="ROPE",
+                fn=flagos_rope_kernel,
+                warmup_args=(
+                    s_t, i32_a, f32_b, d_t,
+                    I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                    F32_SAMPLE, F32_SAMPLE, F32_SAMPLE, F32_SAMPLE, F32_SAMPLE, F32_SAMPLE,
+                ),
+                warmup_kwargs={"IS_F16": is_f16, "BLOCK_SIZE": 256},
+                grid=(4, 2),
+                expected_roles=rope_roles,
+                contract={
+                    "dtype_dst": dt,
+                    "dtype_src": [dt, "i32"],
+                    "contiguous": False,
+                    "same_shape": True,
+                    "max_ne": 2147483647,
+                },
+                grid_mode="rows_2d",
+                block_elems=256,
+            )
+        )
+
+    # 4. SOFT_MAX (F32 with optional F32/F16 mask, ALiBi, optional F32 sinks)
+    softmax_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("src2", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("ne1", ("i32", "i64")),
+        ("ne2", ("i32", "i64")),
+        ("src1_ne2", ("i32", "i64")),
+        ("src1_ne3", ("i32", "i64")),
+        ("src0_s1", ("i64",)),
+        ("src0_s2", ("i64",)),
+        ("src0_s3", ("i64",)),
+        ("src1_s1", ("i64",)),
+        ("src1_s2", ("i64",)),
+        ("src1_s3", ("i64",)),
+        ("dst_s1", ("i64",)),
+        ("dst_s2", ("i64",)),
+        ("dst_s3", ("i64",)),
+        ("has_src1", ("i32", "i64")),
+        ("has_src2", ("i32", "i64")),
+        ("op_param_f32_0", ("f32",)),
+        ("op_param_f32_1", ("f32",)),
+        ("softmax_n_head_log2", ("i32", "i64")),
+        ("softmax_m0_exp", ("f32",)),
+        ("softmax_m1_exp", ("f32",)),
+    ]
+    for mask_dt, mask_t in [("f32", f32_b), ("f16", f16_a)]:
+        kernels.append(
+            compile_aot_kernel(
+                bundle_dir=bundle_dir,
+                target=target,
+                kernel_id=f"soft_max_f32_mask_{mask_dt}_row",
+                op="SOFT_MAX",
+                fn=flagos_soft_max_f32_kernel,
+                warmup_args=(
+                    f32_a, mask_t, f32_b, f32_c,
+                    I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                    I32_SAMPLE, I32_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I32_SAMPLE, I32_SAMPLE,
+                    F32_SAMPLE, F32_SAMPLE,
+                    I32_SAMPLE, F32_SAMPLE, F32_SAMPLE,
+                ),
+                warmup_kwargs={"BLOCK_SIZE": 1024},
+                grid=(4,),
+                expected_roles=softmax_roles,
+                contract={
+                    "dtype_dst": "f32",
+                    "dtype_src": ["f32", mask_dt],
+                    "contiguous": False,
+                    "same_shape": True,
+                    "max_ne": 2147483647,
+                },
+                grid_mode="rows_1d",
+                block_elems=1024,
+            )
+        )
+
+    return kernels
+
+
 def verify_stage2a_kernels():
     """Run live GPU numeric smoke checks against PyTorch for every Stage 2a kernel."""
     torch.manual_seed(42)
@@ -1149,6 +1696,71 @@ def verify_stage2a_kernels():
     print("Stage 2a --verify: all 13 kernels matched PyTorch reference on GPU.")
 
 
+def verify_stage2b_kernels():
+    """Run live GPU numeric smoke checks against PyTorch for Stage 2b kernels."""
+    import math
+
+    torch.manual_seed(123)
+
+    # GET_ROWS F32 & F16
+    emb = torch.randn(32, 128, dtype=torch.float32, device="cuda")
+    idx = torch.tensor([3, 0, 17, 31, 5], dtype=torch.int32, device="cuda")
+    out = torch.empty(5, 128, dtype=torch.float32, device="cuda")
+    flagos_get_rows_f32_kernel[(5, 1)](emb, idx, out, 128, 5, 1, 128, 4096, 4096, 1, 5, 5, 128, 640, 640, BLOCK_SIZE=256)
+    torch.testing.assert_close(out, emb[idx.long()], rtol=0, atol=0)
+
+    emb16 = emb.to(torch.float16)
+    flagos_get_rows_f16_kernel[(5, 1)](emb16, idx, out, 128, 5, 1, 128, 4096, 4096, 1, 5, 5, 128, 640, 640, BLOCK_SIZE=256)
+    torch.testing.assert_close(out, emb16[idx.long()].float(), rtol=0, atol=0)
+
+    # SET_ROWS F32 -> F16 with I64 idx
+    kv = torch.zeros(2, 16, 128, dtype=torch.float16, device="cuda")
+    src = torch.randn(2, 3, 128, dtype=torch.float32, device="cuda")
+    sidx = torch.tensor([2, 7, 11], dtype=torch.int64, device="cuda")
+    flagos_set_rows_kernel[(6, 1)](
+        src, sidx, kv, 128, 3, 2, 1, 1,
+        128, 3 * 128, 6 * 128, 1, 3, 3, 128, 16 * 128, 32 * 128,
+        DST_IS_F16=True, BLOCK_SIZE=256,
+    )
+    torch.testing.assert_close(kv[:, sidx, :], src.to(torch.float16), rtol=0, atol=0)
+
+    # ROPE NEOX F32
+    x = torch.randn(3, 4, 128, dtype=torch.float32, device="cuda")
+    pos = torch.tensor([0, 5, 12], dtype=torch.int32, device="cuda")
+    y = torch.empty_like(x)
+    flagos_rope_kernel[(12, 1)](
+        x, pos, x, y,
+        128, 4, 3,
+        128, 4 * 128, 12 * 128,
+        128, 4 * 128, 12 * 128,
+        0, 128, 2, 1.0, 0.0, 1.0, 0.0, 1.0, math.log(1000000.0),
+        IS_F16=False, BLOCK_SIZE=256,
+    )
+    inv_f = torch.exp(-2.0 * torch.arange(64, device="cuda", dtype=torch.float32) / 128.0 * math.log(1000000.0))
+    angles = pos.float()[:, None, None] * inv_f[None, None, :]
+    c, s = torch.cos(angles), torch.sin(angles)
+    ref = torch.cat([x[..., :64] * c - x[..., 64:] * s, x[..., :64] * s + x[..., 64:] * c], dim=-1)
+    torch.testing.assert_close(y, ref, rtol=1e-4, atol=1e-5)
+
+    # SOFT_MAX F32 with F16 mask
+    logits = torch.randn(4, 3, 1500, dtype=torch.float32, device="cuda")
+    mask = torch.zeros(1, 3, 1500, dtype=torch.float16, device="cuda")
+    mask[..., 700:] = float("-inf")
+    sm_out = torch.empty_like(logits)
+    flagos_soft_max_f32_kernel[(12,)](
+        logits, mask, logits, sm_out,
+        1500, 3, 4, 1, 1,
+        1500, 3 * 1500, 12 * 1500,
+        1500, 3 * 1500, 3 * 1500,
+        1500, 3 * 1500, 12 * 1500,
+        1, 0, 0.125, 0.0, 4, 0.0, 0.0,
+        BLOCK_SIZE=1024,
+    )
+    ref_sm = torch.softmax(logits * 0.125 + mask.float(), dim=-1)
+    torch.testing.assert_close(sm_out, ref_sm, rtol=1e-4, atol=1e-5)
+    print("Stage 2b --verify: GET_ROWS, SET_ROWS, ROPE, SOFT_MAX matched PyTorch reference on GPU.")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Compile FlagTree AOT kernels for FlagOS Iluvatar BI-V150.")
     ap.add_argument("--out-dir", required=True, help="Root output directory (writes <out-dir>/iluvatar/<arch>/)")
@@ -1174,7 +1786,7 @@ def main():
     except md.PackageNotFoundError:
         flagtree_ver = "unknown"
 
-    kernels = compile_stage2a_kernels(bundle_dir, target)
+    kernels = compile_stage2a_kernels(bundle_dir, target) + compile_stage2b_kernels(bundle_dir, target)
 
     manifest = {
         "schema_version": 1,
@@ -1208,6 +1820,7 @@ def main():
 
     if args.verify:
         verify_stage2a_kernels()
+        verify_stage2b_kernels()
 
 
 if __name__ == "__main__":

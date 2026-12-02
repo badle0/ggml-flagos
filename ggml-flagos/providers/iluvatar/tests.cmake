@@ -120,6 +120,59 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f16\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647"
         "${_args_cpy}")
 
+    # Stage 2b mock entries: GET_ROWS, SET_ROWS, ROPE, SOFT_MAX
+    set(_args_get_rows_elem
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
+    set(_args_get_rows_q
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_nb1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_nb2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_nb3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
+    set(_args_set_rows
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"ne2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_ne2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
+    set(_args_rope
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"ne2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"has_src2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"rope_n_dims\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"rope_mode\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"rope_freq_scale\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"rope_ext_factor\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"rope_mscale\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"rope_corr_dim0\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"rope_inv_corr_span\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"rope_log_freq_base\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
+    set(_args_soft_max
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"ne2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_ne2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_ne3\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"has_src1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"has_src2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"op_param_f32_0\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"op_param_f32_1\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"softmax_n_head_log2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"softmax_m0_exp\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"softmax_m1_exp\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
+
+    flagos_iluvatar_add_mock_kernel("get_rows_f32_bs256" "GET_ROWS" "flagos_get_rows_f32_kernel" "rows_2d" 256
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"i32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647"
+        "${_args_get_rows_elem}")
+    flagos_iluvatar_add_mock_kernel("get_rows_f16_bs256" "GET_ROWS" "flagos_get_rows_f16_kernel" "rows_2d" 256
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f16\", \"i32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647"
+        "${_args_get_rows_elem}")
+    flagos_iluvatar_add_mock_kernel("get_rows_bf16_bs256" "GET_ROWS" "flagos_get_rows_bf16_kernel" "rows_2d" 256
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"bf16\", \"i32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647"
+        "${_args_get_rows_elem}")
+    flagos_iluvatar_add_mock_kernel("get_rows_q8_0_bs256" "GET_ROWS" "flagos_get_rows_q8_0_kernel" "rows_2d" 256
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"q8_0\", \"i32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647"
+        "${_args_get_rows_q}")
+    flagos_iluvatar_add_mock_kernel("get_rows_q4_0_bs256" "GET_ROWS" "flagos_get_rows_q4_0_kernel" "rows_2d" 256
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"q4_0\", \"i32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647"
+        "${_args_get_rows_q}")
+
+    foreach (_sdt f32 f16)
+        foreach (_ddt f32 f16)
+            foreach (_idt i64 i32)
+                flagos_iluvatar_add_mock_kernel("set_rows_${_sdt}_to_${_ddt}_${_idt}_bs256" "SET_ROWS"
+                    "flagos_set_rows_${_sdt}_to_${_ddt}_${_idt}_kernel" "rows_2d" 256
+                    "\"dtype_dst\": \"${_ddt}\", \"dtype_src\": [\"${_sdt}\", \"${_idt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647"
+                    "${_args_set_rows}")
+            endforeach()
+        endforeach()
+    endforeach()
+
+    flagos_iluvatar_add_mock_kernel("rope_f32_row_bs256" "ROPE" "flagos_rope_f32_kernel" "rows_2d" 256
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"i32\"], \"contiguous\": false, \"same_shape\": true, \"max_ne\": 2147483647"
+        "${_args_rope}")
+    flagos_iluvatar_add_mock_kernel("rope_f16_row_bs256" "ROPE" "flagos_rope_f16_kernel" "rows_2d" 256
+        "\"dtype_dst\": \"f16\", \"dtype_src\": [\"f16\", \"i32\"], \"contiguous\": false, \"same_shape\": true, \"max_ne\": 2147483647"
+        "${_args_rope}")
+
+    flagos_iluvatar_add_mock_kernel("soft_max_f32_mask_f32_row" "SOFT_MAX" "flagos_soft_max_f32_mask_f32_kernel" "rows_1d" 1024
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f32\"], \"contiguous\": false, \"same_shape\": true, \"max_ne\": 2147483647"
+        "${_args_soft_max}")
+    flagos_iluvatar_add_mock_kernel("soft_max_f32_mask_f16_row" "SOFT_MAX" "flagos_soft_max_f32_mask_f16_kernel" "rows_1d" 1024
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f16\"], \"contiguous\": false, \"same_shape\": true, \"max_ne\": 2147483647"
+        "${_args_soft_max}")
+
     file(WRITE "${FLAGOS_ILUVATAR_MOCK_BUNDLE_DIR}/manifest.json"
 "{
   \"schema_version\": 1,
