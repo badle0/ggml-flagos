@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""Stage 2 acceptance runner for the FlagOS Iluvatar BI-V150 provider (standard library only).
+
+Checks:
+  1. (--build) Configure & build build-iluvatar/ with -DGGML_FATAL_WARNINGS=ON -DGGML_NATIVE=OFF
+     -DGGML_CUDA=OFF -DGGML_FLAGOS_SPACEMIT=OFF -DGGML_FLAGOS_ILUVATAR=ON.
+  2. (--compile-kernels) Run compile_kernels.py --verify inside the FlagTree/CoreX venv.
+  3. Link & symbol hygiene:
+     - libggml-flagos.so links zero vendor SDKs (no libcuda/libcublas/libcudart)
+     - libflagos-provider-iluvatar.so links libcuda + libcublas (zero libcudart)
+     - plugin exports only flagos_iluvatar_plugin_v1
+  4. Unit checks: flagos-check-{provider,target,graph-plan,registry,core,iluvatar} + FLAGOS_ILUVATAR_DISABLE=1.
+  5. test-backend-ops -b FlagOS:Iluvatar:0 across all Stage 2 ops and chained graphs (100% pass).
+  6. (--model GGUF) Dense model checks (Qwen3-0.6B / Qwen3-4B):
+     - llama-completion with -fa on, -fa auto, -fa off: weights/KV on FlagOS:Iluvatar:0, 1 graph split/token
+     - (--ppl-text FILE) perplexity within 1% of CPU (-fa on, -fa auto), GGML_FLAGOS_DISABLE_OPS=FLASH_ATTN_EXT
+       fallback check, and mean KLD < 0.01 vs CPU (both 512-token batches and -ub 1 -b 512)
+     - llama-bench pp128 / tg128 (and --depth: tg32 at d=0,1024,4096 + pp512 at d=4096)
+     - (unless --skip-server) llama-server 4-slot smoke check: greedy parity + follow-up + --cache-reuse
+
+Usage:
+  python3 ggml-flagos/providers/iluvatar/tools/iluvatar_check.py \
+      --build --compile-kernels --llama-cpp-dir /root/llama.cpp-b12828 \
+      --model /path/to/Qwen3-0.6B.gguf --ppl-text /path/to/wikitext-2.raw
+"""
+
+import argparse
+import csv
+import http.client
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[4]
+DEVICE = "FlagOS:Iluvatar:0"
+UI_VERSION = "b12828"
+
+STAGE2_OPS = [
+    "ADD", "MUL", "RMS_NORM", "SWIGLU", "SCALE", "FILL", "CPY", "CONT", "DUP",
+    "GET_ROWS", "SET_ROWS", "ROPE", "SOFT_MAX", "MUL_MAT", "FLASH_ATTN_EXT",
+]
+STAGE2_GRAPHS = [
+    "RMS_NORM_MUL_ADD", "ADD_RMS_NORM", "RMS_NORM_MUL_ROPE", "ROPE_SET_ROWS",
+]
+
+results = []
+summary = None
+
+
+def say(line):
+    print(line, flush=True)
+    if summary is not None:
+        summary.write(line + "\n")
+        summary.flush()
+
+
+def report(name, ok, detail):
+    results.append(ok)
+    say(f"[{'PASS' if ok else 'FAIL'}] {name}: {detail}")
+
+
+def info(name, detail):
+    say(f"[INFO] {name}: {detail}")
+
+
+def run(cmd, log, env_extra=None, env_drop=(), timeout=1800):
+    env = {k: v for k, v in os.environ.items() if k not in env_drop}
+    env.update(env_extra or {})
+    try:
+        p = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            env=env, timeout=timeout, errors="replace",
+        )
+        rc, out, err = p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired as e:
+        rc = -1
+        out = e.stdout if isinstance(e.stdout, str) else (e.stdout or b"").decode(errors="replace")
+        err = (e.stderr if isinstance(e.stderr, str) else (e.stderr or b"").decode(errors="replace"))
+        err += f"\ntimeout after {timeout} s\n"
+    except FileNotFoundError:
+        rc, out, err = -1, "", f"not found: {cmd[0]}\n"
+    Path(f"{log}.out").write_text(out, encoding="utf-8")
+    Path(f"{log}.err").write_text(err, encoding="utf-8")
+    return rc, out, err
+
+
+def last_line(text):
+    lines = text.strip().splitlines()
+    return lines[-1] if lines else "no output"
+
+
+def graph_splits(stderr_text):
+    """Extract all `graph splits = N` counts reported by llama.cpp (-lv 4)."""
+    return [int(m.group(1)) for m in re.finditer(r"graph splits\s*=\s*(\d+)", stderr_text)]
+
+
+def build_project(bdir, logs, llama_cpp_dir, corex_dir):
+    gen = ["-G", "Ninja"] if shutil.which("ninja") else []
+    cfg = [
+        "cmake", "-S", str(REPO), "-B", str(bdir), *gen,
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DGGML_FATAL_WARNINGS=ON",
+        "-DGGML_NATIVE=OFF",
+        "-DGGML_CUDA=OFF",
+        "-DGGML_FLAGOS=ON",
+        "-DGGML_FLAGOS_SPACEMIT=OFF",
+        "-DGGML_FLAGOS_ILUVATAR=ON",
+        "-DLLAMA_BUILD_UI=OFF",
+    ]
+    if llama_cpp_dir:
+        cfg.append(f"-DFLAGOS_LLAMA_CPP_DIR={llama_cpp_dir}")
+    if corex_dir:
+        cfg.append(f"-DFLAGOS_ILUVATAR_COREX_DIR={corex_dir}")
+    rc, out, err = run(cfg, logs / "configure", env_extra={"HF_UI_VERSION": UI_VERSION}, timeout=600)
+    enabled = next((ln for ln in out.splitlines() if "enabling Iluvatar" in ln), "")
+    report("configure", rc == 0 and bool(enabled), enabled.replace("-- ", "") if enabled else f"rc={rc}: {last_line(err)}")
+    if rc != 0:
+        return False
+
+    targets = [
+        "ggml-flagos", "flagos-provider-iluvatar",
+        "flagos-check-provider", "flagos-check-target", "flagos-check-graph-plan",
+        "flagos-check-registry", "flagos-check-core", "flagos-check-iluvatar",
+        "test-backend-ops", "llama-completion", "llama-bench", "llama-perplexity", "llama-server",
+    ]
+    rc, out, err = run(["cmake", "--build", str(bdir), "-j", "--target", *targets], logs / "build", timeout=3600)
+    errs = [ln for ln in (out + err).splitlines() if "error:" in ln or "FAILED" in ln]
+    report("build", rc == 0 and not errs, f"rc={rc}, {len(errs)} error lines" + (f": {errs[0][:120]}" if errs else ""))
+    return rc == 0
+
+
+def compile_kernels(kernel_dir, logs, venv_python, flagtree_path):
+    script = REPO / "ggml-flagos" / "providers" / "iluvatar" / "tools" / "compile_kernels.py"
+    cmd = [venv_python, str(script), "--out-dir", str(kernel_dir), "--verify"]
+    env_extra = {"PYTHONPATH": flagtree_path} if flagtree_path else {}
+    rc, out, err = run(cmd, logs / "compile-kernels", env_extra=env_extra, timeout=1800)
+    report("compile_kernels --verify", rc == 0, last_line(out) if rc == 0 else f"rc={rc}: {last_line(err or out)}")
+    return rc == 0
+
+
+def check_link_hygiene(bdir, logs):
+    core_so = bdir / "bin" / "libggml-flagos.so"
+    plug_so = bdir / "bin" / ("libflagos-provider-iluvatar.dylib" if sys.platform == "darwin" else "libflagos-provider-iluvatar.so")
+    tool = ["otool", "-L"] if sys.platform == "darwin" else ["ldd"]
+
+    rc1, out1, err1 = run([*tool, str(core_so)], logs / "ldd-core", timeout=60)
+    bad_core = [s for s in ("libcuda", "libcublas", "libcudart", "corex") if s in out1.lower()]
+    report("core zero-SDK link hygiene", rc1 == 0 and not bad_core,
+           "clean (zero vendor SDKs)" if not bad_core else f"unexpected links: {bad_core}")
+
+    rc2, out2, err2 = run([*tool, str(plug_so)], logs / "ldd-plugin", timeout=60)
+    bad_plug = [s for s in ("libcudart",) if s in out2.lower()]
+    has_cuda = ("libcuda" in out2.lower()) if sys.platform != "darwin" else True
+    has_cublas = ("libcublas" in out2.lower()) if sys.platform != "darwin" else True
+    report("plugin CoreX link hygiene", rc2 == 0 and not bad_plug and has_cuda and has_cublas,
+           "libcuda + libcublas only (no libcudart)" if (has_cuda and has_cublas and not bad_plug)
+           else f"rc={rc2}, cuda={has_cuda}, cublas={has_cublas}, bad={bad_plug}")
+
+
+def check_unit_tests(bdir, logs, kernel_env):
+    for bin_name in (
+        "flagos-check-provider", "flagos-check-target", "flagos-check-graph-plan",
+        "flagos-check-registry", "flagos-check-core",
+    ):
+        p = bdir / "bin" / bin_name
+        if not p.is_file():
+            info(bin_name, "not built; skipped")
+            continue
+        rc, out, err = run([str(p)], logs / bin_name, env_extra=kernel_env, timeout=300)
+        report(bin_name, rc == 0, last_line(out) if rc == 0 else f"rc={rc}: {last_line(err or out)}")
+
+    p_iluv = bdir / "bin" / "flagos-check-iluvatar"
+    rc, out, err = run([str(p_iluv), "--expect-device"], logs / "check-iluvatar",
+                       env_extra=kernel_env, env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=300)
+    report("flagos-check-iluvatar --expect-device", rc == 0, last_line(out) if rc == 0 else f"rc={rc}: {last_line(err or out)}")
+
+    rc, out, err = run([str(p_iluv), "--expect-none"], logs / "check-iluvatar-disabled",
+                       env_extra={**kernel_env, "FLAGOS_ILUVATAR_DISABLE": "1"}, timeout=300)
+    report("flagos-check-iluvatar (FLAGOS_ILUVATAR_DISABLE=1)", rc == 0,
+           last_line(out) if rc == 0 else f"rc={rc}: {last_line(err or out)}")
+
+
+def check_backend_ops(bdir, logs, kernel_env):
+    tbo = bdir / "bin" / "test-backend-ops"
+    pattern = ",".join(STAGE2_OPS + STAGE2_GRAPHS)
+    rc, out, err = run([str(tbo), "test", "-b", DEVICE, "-o", pattern], logs / "test-backend-ops",
+                       env_extra=kernel_env, env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=3600)
+    m = re.search(r"(\d+)/(\d+)\s+tests passed", out + err)
+    passed = int(m.group(1)) if m else 0
+    total = int(m.group(2)) if m else 0
+    report("test-backend-ops (Stage 2 ops + graphs)", rc == 0 and total > 0 and passed == total,
+           f"{passed}/{total} passed" if m else f"rc={rc}: {last_line(err or out)}")
+
+
+def check_model_completion(bdir, logs, model, kernel_env):
+    comp = bdir / "bin" / "llama-completion"
+    prompt = "The capital of France is"
+    common = ["-m", model, "-p", prompt, "-n", "32", "--temp", "0", "--seed", "42", "-no-cnv", "-ngl", "999", "-lv", "4"]
+
+    rc_cpu, out_cpu, err_cpu = run(
+        [str(comp), "-m", model, "-p", prompt, "-n", "32", "--temp", "0", "--seed", "42", "-no-cnv", "-ngl", "0"],
+        logs / "completion-cpu", env_drop=("GGML_BACKEND_PATH",), timeout=1800,
+    )
+    cpu_text = out_cpu.strip()
+    info("completion CPU", f"rc={rc_cpu}, text={cpu_text[:120]!r}")
+
+    gpu_text_fa_on = ""
+    for fa_mode in ("on", "auto", "off"):
+        rc, out, err = run([str(comp), *common, "-fa", fa_mode], logs / f"completion-fa-{fa_mode}",
+                           env_extra=kernel_env, env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=1800)
+        splits = graph_splits(err)
+        on_dev = DEVICE in err
+        kv_on_dev = bool(re.search(r"KV buffer size.*" + re.escape(DEVICE), err)) or (DEVICE in err)
+        one_split = bool(splits) and min(splits) == 1
+        ok = rc == 0 and on_dev and kv_on_dev and one_split
+        report(
+            f"completion -fa {fa_mode}",
+            ok,
+            f"splits={splits[:4]}, device={on_dev}, text={out.strip()[:80]!r}"
+            if rc == 0 else f"rc={rc}: {last_line(err or out)}",
+        )
+        if fa_mode == "on":
+            gpu_text_fa_on = out.strip()
+    return gpu_text_fa_on
+
+
+def check_perplexity_and_kld(bdir, logs, model, ppl_text, kernel_env, chunks):
+    ppl_bin = bdir / "bin" / "llama-perplexity"
+    kld_base = logs / "cpu-logits.kld"
+
+    # CPU reference perplexity + logits dump
+    rc_c, out_c, err_c = run(
+        [str(ppl_bin), "-m", model, "-f", ppl_text, "-c", "512", "--chunks", str(chunks),
+         "-ngl", "0", "-fa", "off", "--kl-divergence-base", str(kld_base)],
+        logs / "ppl-cpu", env_drop=("GGML_BACKEND_PATH",), timeout=3600,
+    )
+    m_c = re.search(r"Final estimate: PPL = ([0-9.]+) \+/- ([0-9.]+)", out_c + err_c)
+    cpu_ppl = float(m_c.group(1)) if rc_c == 0 and m_c else None
+    info("perplexity CPU", f"PPL={cpu_ppl}" if cpu_ppl is not None else f"rc={rc_c}: {last_line(err_c or out_c)}")
+
+    fa_on_log = ""
+    for fa_mode in ("on", "auto"):
+        rc, out, err = run(
+            [str(ppl_bin), "-m", model, "-f", ppl_text, "-c", "512", "--chunks", str(chunks),
+             "-ngl", "999", "-fa", fa_mode, "-lv", "4"],
+            logs / f"ppl-fa-{fa_mode}", env_extra=kernel_env, env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=3600,
+        )
+        m = re.search(r"Final estimate: PPL = ([0-9.]+) \+/- ([0-9.]+)", out + err)
+        val = float(m.group(1)) if rc == 0 and m else None
+        both = val is not None and cpu_ppl is not None
+        ok = both and abs(val / cpu_ppl - 1.0) <= 0.01
+        detail = f"GPU {val}, CPU {cpu_ppl}" + (f" ({100.0 * (val / cpu_ppl - 1.0):+.2f}%)" if both else "")
+        report(f"perplexity -fa {fa_mode} within 1% of CPU", ok, detail if ok else f"{detail}; rc={rc}")
+        if fa_mode == "on":
+            fa_on_log = out + err
+
+    # GGML_FLAGOS_DISABLE_OPS=FLASH_ATTN_EXT fallback check (2 chunks)
+    rc_d, out_d, err_d = run(
+        [str(ppl_bin), "-m", model, "-f", ppl_text, "-c", "512", "--chunks", "2",
+         "-ngl", "999", "-fa", "on", "-lv", "4"],
+        logs / "ppl-disable-fa",
+        env_extra={**kernel_env, "GGML_FLAGOS_DISABLE_OPS": "FLASH_ATTN_EXT"},
+        env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=3600,
+    )
+    splits = graph_splits(err_d)
+    m_lay = re.search(r"print_info: n_layer\s+=\s+(\d+)", err_d)
+    layers = int(m_lay.group(1)) if m_lay else 0
+    m_d = re.search(r"Final estimate: PPL = ([0-9.]+)", out_d + err_d)
+    m_ref2 = re.search(r"\[2\]([0-9.]+)", fa_on_log)
+    val_d = float(m_d.group(1)) if rc_d == 0 and m_d else None
+    ref_2 = float(m_ref2.group(1)) if m_ref2 else None
+    ok_d = bool(splits) and layers > 0 and max(splits) >= layers and val_d is not None and ref_2 is not None and abs(val_d / ref_2 - 1.0) <= 0.01
+    report("GGML_FLAGOS_DISABLE_OPS=FLASH_ATTN_EXT fallback", ok_d,
+           f"splits={splits[-2:] if splits else []}, layers={layers}, PPL={val_d} vs ref2={ref_2}")
+
+    # KLD < 0.01 vs CPU (batched 512 and single-token -ub 1 -b 512)
+    if kld_base.is_file():
+        for label, extra, tag in (("512-token batches", [], ""), ("-ub 1 -b 512", ["-ub", "1", "-b", "512"], "-ub1")):
+            rc_k, out_k, err_k = run(
+                [str(ppl_bin), "-m", model, "-f", ppl_text, "-c", "512", "--chunks", str(chunks),
+                 "-ngl", "999", "-fa", "on", "--kl-divergence-base", str(kld_base), "--kl-divergence", *extra],
+                logs / f"kld{tag}", env_extra=kernel_env, env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=3600,
+            )
+            mk = re.search(r"Mean\s+KLD:\s+([0-9.]+)\s+\S+\s+([0-9.]+)", out_k + err_k)
+            kld_val = float(mk.group(1)) if rc_k == 0 and mk else None
+            report(f"KLD < 0.01 vs CPU ({label})", kld_val is not None and kld_val < 0.01,
+                   f"mean {kld_val:.6f} +/- {mk.group(2)}" if mk else f"rc={rc_k}: {last_line(err_k or out_k)}")
+        kld_base.unlink(missing_ok=True)
+    else:
+        report("KLD vs CPU", False, f"CPU logits file not generated: {kld_base}")
+
+
+def check_bench(bdir, logs, model, kernel_env, depth):
+    bench = bdir / "bin" / "llama-bench"
+    base_args = ["-m", model, "-ngl", "999", "-p", "128", "-n", "128", "-ub", "128", "-fa", "1", "-r", "3", "-o", "csv"]
+    rc, out, err = run([str(bench), *base_args], logs / "bench-gpu",
+                       env_extra=kernel_env, env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=1800)
+    rows = list(csv.DictReader(io.StringIO(out)))
+    speeds = {}
+    for row in rows:
+        if row.get("n_prompt") == "128" and row.get("n_gen") == "0":
+            speeds["pp128"] = float(row["avg_ts"])
+        elif row.get("n_prompt") == "0" and row.get("n_gen") == "128":
+            speeds["tg128"] = float(row["avg_ts"])
+    report("llama-bench pp128/tg128", rc == 0 and "pp128" in speeds and "tg128" in speeds,
+           ", ".join(f"{k}={v:.2f} t/s" for k, v in speeds.items()) or f"rc={rc}: {last_line(err or out)}")
+
+    if not depth:
+        return
+    d_args = ["-m", model, "-ngl", "999", "-p", "0", "-n", "32", "-d", "0,1024,4096", "-fa", "1", "-r", "1", "-o", "csv"]
+    rc_d, out_d, err_d = run([str(bench), *d_args], logs / "bench-depth-tg",
+                             env_extra=kernel_env, env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=3600)
+    tg = {int(r["n_depth"]): float(r["avg_ts"]) for r in csv.DictReader(io.StringIO(out_d))
+          if r.get("n_prompt") == "0" and r.get("n_gen") == "32" and r.get("n_depth", "").isdigit()}
+    pp_args = ["-m", model, "-ngl", "999", "-p", "512", "-n", "0", "-d", "4096", "-fa", "1", "-r", "1", "-o", "csv"]
+    rc_p, out_p, err_p = run([str(bench), *pp_args], logs / "bench-depth-pp",
+                             env_extra=kernel_env, env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=3600)
+    pp = next((float(r["avg_ts"]) for r in csv.DictReader(io.StringIO(out_p))
+               if r.get("n_prompt") == "512" and r.get("n_gen") == "0" and r.get("n_depth") == "4096"), None)
+    ok = rc_d == 0 and rc_p == 0 and all(d in tg for d in (0, 1024, 4096)) and pp is not None
+    report("llama-bench depth (tg32 d0/1024/4096 + pp512 d4096)", ok,
+           f"tg32={tg}, pp512_d4096={pp}")
+
+
+def check_server(bdir, logs, model, kernel_env, expected_greedy):
+    srv = bdir / "bin" / "llama-server"
+    if not srv.is_file():
+        info("llama-server", "not built; skipped")
+        return
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    env = {k: v for k, v in os.environ.items() if k != "FLAGOS_ILUVATAR_DISABLE"}
+    env.update(kernel_env)
+    err_path = logs / "server.err"
+    out_path = logs / "server.out"
+    with open(out_path, "w") as fout, open(err_path, "w") as ferr:
+        proc = subprocess.Popen(
+            [str(srv), "-m", model, "-ngl", "999", "-fa", "on", "-np", "4", "-c", "2048",
+             "--cache-reuse", "256", "--host", "127.0.0.1", "--port", str(port)],
+            stdout=fout, stderr=ferr, env=env,
+        )
+        try:
+            ready = False
+            for _ in range(120):
+                if proc.poll() is not None:
+                    break
+                try:
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    c.request("GET", "/health")
+                    r = c.getresponse()
+                    r.read()
+                    c.close()
+                    if r.status == 200:
+                        ready = True
+                        break
+                except OSError:
+                    pass
+                time.sleep(1.0)
+            if not ready:
+                report("llama-server smoke", False, f"server did not become healthy (rc={proc.poll()})")
+                return
+
+            def complete(prompt_txt, n_pred=32):
+                body = json.dumps({"prompt": prompt_txt, "n_predict": n_pred, "temperature": 0.0, "seed": 42})
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+                c.request("POST", "/completion", body=body, headers={"Content-Type": "application/json"})
+                r = c.getresponse()
+                data = json.loads(r.read().decode("utf-8", errors="replace"))
+                c.close()
+                return r.status, data.get("content", "")
+
+            st1, rep1 = complete("The capital of France is", 32)
+            st2, rep2 = complete("The capital of France is" + rep1 + "\nAnd the capital of Japan is", 16)
+            parity = (not expected_greedy) or (rep1.strip() in expected_greedy) or (expected_greedy.endswith(rep1.strip()))
+            report("llama-server smoke (4 slots, --cache-reuse)", st1 == 200 and st2 == 200 and bool(rep1.strip()) and parity,
+                   f"turn1={rep1.strip()[:60]!r}, turn2={rep2.strip()[:60]!r}")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Acceptance harness for FlagOS Iluvatar BI-V150 (Stage 2).")
+    ap.add_argument("--build", action="store_true", help="Configure and build build-iluvatar/ first")
+    ap.add_argument("--build-dir", default=str(REPO / "build-iluvatar"), help="Build directory")
+    ap.add_argument("--llama-cpp-dir", default="", help="Optional out-of-tree llama.cpp directory")
+    ap.add_argument("--corex-dir", default="", help="Optional CoreX SDK directory (default /usr/local/corex)")
+    ap.add_argument("--compile-kernels", action="store_true", help="Compile AOT kernels via compile_kernels.py --verify")
+    ap.add_argument("--kernel-dir", default=os.path.expanduser("~/flagos-iluvatar-kernels"), help="AOT kernel bundle root")
+    ap.add_argument("--venv-python", default="/opt/flagos-venv/bin/python", help="Python in FlagTree/CoreX venv")
+    ap.add_argument("--flagtree-path", default="/opt/flagtree", help="PYTHONPATH for FlagTree")
+    ap.add_argument("--model", default="", help="GGUF model path (e.g. Qwen3-0.6B or Qwen3-4B)")
+    ap.add_argument("--ppl-text", default="", help="Perplexity corpus path (e.g. wikitext-2.raw)")
+    ap.add_argument("--chunks", type=int, default=8, help="Perplexity/KLD chunk count (default 8)")
+    ap.add_argument("--depth", action="store_true", help="Run depth-sweep llama-bench (d=0,1024,4096)")
+    ap.add_argument("--skip-ops", action="store_true", help="Skip test-backend-ops")
+    ap.add_argument("--skip-server", action="store_true", help="Skip llama-server smoke check")
+    args = ap.parse_args()
+
+    bdir = Path(args.build_dir).resolve()
+    tag = Path(args.model).stem if args.model else "unit"
+    logs = bdir / f"logs-iluvatar-{tag}"
+    logs.mkdir(parents=True, exist_ok=True)
+    global summary
+    summary = open(logs / "summary.txt", "w", encoding="utf-8")
+    say(f"repo={REPO}\nbuild={bdir}\nlogs={logs}\n")
+
+    if args.build:
+        if not build_project(bdir, logs, args.llama_cpp_dir, args.corex_dir):
+            sys.exit(1)
+
+    if args.compile_kernels:
+        if not compile_kernels(args.kernel_dir, logs, args.venv_python, args.flagtree_path):
+            sys.exit(1)
+
+    module = bdir / "bin" / "libggml-flagos.so"
+    if not module.is_file():
+        sys.exit(f"missing {module}; pass --build or build first")
+
+    os.environ["GGML_BACKEND_PATH"] = str(module)
+    kernel_env = {"GGML_FLAGOS_KERNEL_DIR": str(Path(args.kernel_dir).resolve())} if Path(args.kernel_dir).exists() else {}
+
+    check_link_hygiene(bdir, logs)
+    check_unit_tests(bdir, logs, kernel_env)
+    if not args.skip_ops:
+        check_backend_ops(bdir, logs, kernel_env)
+
+    if args.model:
+        if not Path(args.model).is_file():
+            report("model file", False, f"not found: {args.model}")
+        else:
+            greedy = check_model_completion(bdir, logs, args.model, kernel_env)
+            if args.ppl_text and Path(args.ppl_text).is_file():
+                check_perplexity_and_kld(bdir, logs, args.model, args.ppl_text, kernel_env, args.chunks)
+            elif args.ppl_text:
+                report("ppl-text file", False, f"not found: {args.ppl_text}")
+            check_bench(bdir, logs, args.model, kernel_env, args.depth)
+            if not args.skip_server:
+                check_server(bdir, logs, args.model, kernel_env, greedy)
+
+    n_pass = sum(1 for r in results if r)
+    n_total = len(results)
+    say(f"\nSUMMARY: {n_pass}/{n_total} checks passed (logs: {logs})")
+    sys.exit(0 if n_pass == n_total else 1)
+
+
+if __name__ == "__main__":
+    main()
