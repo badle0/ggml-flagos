@@ -92,21 +92,6 @@ bool data_ready(const ggml_tensor * node) {
     return true;
 }
 
-// Temporary A/B switch for K3 workspace allocation benchmarking:
-//   unset/empty/"aligned": host ggml_aligned_malloc/free (matches main)
-//   "buffer":              route workspace through plugin_buffer_alloc (spacemit_map_huge >= 2 MiB)
-bool spacemit_workspace_use_buffer() {
-    const char * v = std::getenv("FLAGOS_SPACEMIT_WORKSPACE");
-    if (v == nullptr || *v == '\0' || std::strcmp(v, "aligned") == 0) {
-        return false;
-    }
-    if (std::strcmp(v, "buffer") == 0) {
-        return true;
-    }
-    GGML_LOG_WARN("FlagOS SpacemiT: FLAGOS_SPACEMIT_WORKSPACE=%s: not aligned or buffer; using aligned\n", v);
-    return false;
-}
-
 //
 // flagos_core_runtime_ops callbacks for SpacemiT K3
 //
@@ -137,20 +122,6 @@ void * rt_buffer_base(void * p, void * buf) {
 enum flagos_core_status rt_buffer_clear(void * p, void * buf, uint8_t value, size_t) {
     auto * d = static_cast<spacemit_adapter_context *>(p);
     return to_core_status(d->table->buffer_clear(static_cast<spacemit_plugin_buffer *>(buf), value));
-}
-
-enum flagos_core_status rt_workspace_alloc(void *, void *, size_t size, void ** out_buf, void ** out_base) {
-    void * ptr = ggml_aligned_malloc(size);
-    if (ptr == nullptr) {
-        return FLAGOS_CORE_STATUS_ALLOC_FAILED;
-    }
-    *out_buf  = ptr;
-    *out_base = ptr;
-    return FLAGOS_CORE_STATUS_SUCCESS;
-}
-
-void rt_workspace_free(void *, void * buf, size_t size) {
-    ggml_aligned_free(buf, size);
 }
 
 enum flagos_core_status rt_tensor_set(void * p, ggml_tensor * storage, const void * data, size_t soff, size_t sz) {
@@ -512,12 +483,8 @@ bool spacemit_probe_impl(ggml_backend_reg_t owner_reg) {
     rt.device_memory             = rt_device_memory;
     rt.buffer_alloc              = rt_buffer_alloc;
     rt.buffer_free               = rt_buffer_free;
-    rt.buffer_base               = rt_buffer_base;
-    rt.buffer_clear              = rt_buffer_clear;
-    if (!spacemit_workspace_use_buffer()) {
-        rt.workspace_alloc = rt_workspace_alloc;
-        rt.workspace_free  = rt_workspace_free;
-    }
+    rt.buffer_base        = rt_buffer_base;
+    rt.buffer_clear       = rt_buffer_clear;
     rt.tensor_set         = rt_tensor_set;
     rt.tensor_get         = rt_tensor_get;
     rt.tensor_fill        = rt_tensor_fill;

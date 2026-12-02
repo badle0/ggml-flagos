@@ -52,11 +52,6 @@ struct flagos_core_runtime_ops {
     void *                  (*buffer_base)(void * p, void * buf)                                  = nullptr;
     enum flagos_core_status (*buffer_clear)(void * p, void * buf, uint8_t value, size_t size)     = nullptr;
 
-    // Optional workspace allocator override (NULL => route through buffer_alloc/buffer_free/buffer_base)
-    enum flagos_core_status (*workspace_alloc)(void * p, void * dev, size_t size, void ** out_buf,
-                                               void ** out_base) = nullptr;
-    void                    (*workspace_free)(void * p, void * buf, size_t size) = nullptr;
-
     // Plain byte-offset transfers (discrete GPU / plain layout tensors: buf + byte offset, no ggml_tensor *)
     enum flagos_core_status (*mem_write)(void * p, void * buf, size_t off, const void * src, size_t sz) = nullptr;
     enum flagos_core_status (*mem_read)(void * p, void * buf, size_t off, void * dst, size_t sz)        = nullptr;

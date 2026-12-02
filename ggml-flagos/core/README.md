@@ -37,11 +37,9 @@ per-vendor provider adapters under `ggml-flagos/providers/<vendor>/`.
 - `core/` never calls `std::memset`, `std::memcpy`, or `ggml_aligned_malloc`
   on backend buffer memory.
 - Whole-buffer clear calls `ops.buffer_clear`.
-- Workspace memory defaults to `ops.buffer_alloc` / `ops.buffer_free` /
-  `ops.buffer_base` (freeing the previous workspace before growing to avoid
-  2x peak device memory). An optional internal C++ `workspace_alloc` /
-  `workspace_free` override is available for adapters that need a custom
-  allocator; discrete-GPU adapters leave both `nullptr`.
+- Workspace memory is always allocated via `ops.buffer_alloc` /
+  `ops.buffer_free` / `ops.buffer_base` (freeing the previous workspace
+  before growing to avoid 2x peak device memory).
 
 ### 2. Three Separate Memory Capabilities
 `flagos_core_memory_caps` keeps three capabilities independent rather than

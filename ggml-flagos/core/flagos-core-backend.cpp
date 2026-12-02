@@ -44,11 +44,7 @@ struct core_backend_context {
             plan = nullptr;
         }
         if (workspace_buf != nullptr) {
-            if (dev->ops.workspace_free != nullptr) {
-                dev->ops.workspace_free(dev->provider_ctx, workspace_buf, workspace_size);
-            } else {
-                dev->ops.buffer_free(dev->provider_ctx, workspace_buf);
-            }
+            dev->ops.buffer_free(dev->provider_ctx, workspace_buf);
             workspace_buf  = nullptr;
             workspace_base = nullptr;
             workspace_size = 0;
@@ -413,11 +409,7 @@ bool ensure_workspace(core_backend_context * ctx, size_t needed) {
     }
     auto * dev = ctx->dev;
     if (ctx->workspace_buf != nullptr) {
-        if (dev->ops.workspace_free != nullptr) {
-            dev->ops.workspace_free(dev->provider_ctx, ctx->workspace_buf, ctx->workspace_size);
-        } else {
-            dev->ops.buffer_free(dev->provider_ctx, ctx->workspace_buf);
-        }
+        dev->ops.buffer_free(dev->provider_ctx, ctx->workspace_buf);
         ctx->workspace_buf  = nullptr;
         ctx->workspace_base = nullptr;
         ctx->workspace_size = 0;
@@ -425,22 +417,13 @@ bool ensure_workspace(core_backend_context * ctx, size_t needed) {
 
     void *                  new_buf  = nullptr;
     void *                  new_base = nullptr;
-    enum flagos_core_status status   = FLAGOS_CORE_STATUS_SUCCESS;
-    if (dev->ops.workspace_alloc != nullptr) {
-        status = dev->ops.workspace_alloc(dev->provider_ctx, dev->plugin_dev, needed, &new_buf, &new_base);
-    } else {
-        status = dev->ops.buffer_alloc(dev->provider_ctx, dev->plugin_dev, needed, &new_buf);
-        if (status == FLAGOS_CORE_STATUS_SUCCESS && new_buf != nullptr) {
-            new_base = dev->ops.buffer_base(dev->provider_ctx, new_buf);
-        }
+    enum flagos_core_status status   = dev->ops.buffer_alloc(dev->provider_ctx, dev->plugin_dev, needed, &new_buf);
+    if (status == FLAGOS_CORE_STATUS_SUCCESS && new_buf != nullptr) {
+        new_base = dev->ops.buffer_base(dev->provider_ctx, new_buf);
     }
     if (status != FLAGOS_CORE_STATUS_SUCCESS || new_buf == nullptr || (needed > 0 && new_base == nullptr)) {
         if (new_buf != nullptr) {
-            if (dev->ops.workspace_free != nullptr) {
-                dev->ops.workspace_free(dev->provider_ctx, new_buf, needed);
-            } else {
-                dev->ops.buffer_free(dev->provider_ctx, new_buf);
-            }
+            dev->ops.buffer_free(dev->provider_ctx, new_buf);
         }
         GGML_LOG_ERROR("%s: failed to allocate a %zu-byte workspace\n", prefix_of(dev), needed);
         ctx->plan_key.reset();
@@ -756,10 +739,9 @@ bool flagos_core_device_init(flagos_core_device_context * ctx, ggml_backend_reg_
     const flagos_core_runtime_ops & ops = ctx->ops;
     const bool has_plain_mem  = ops.mem_write != nullptr && ops.mem_read != nullptr && ops.mem_fill != nullptr;
     const bool has_tensor_mem = ops.tensor_set != nullptr && ops.tensor_get != nullptr && ops.tensor_fill != nullptr;
-    const bool ws_override_ok = (ops.workspace_alloc == nullptr) == (ops.workspace_free == nullptr);
     if (ops.device_memory == nullptr || ops.buffer_alloc == nullptr || ops.buffer_free == nullptr ||
         ops.buffer_base == nullptr || ops.buffer_clear == nullptr || (!has_plain_mem && !has_tensor_mem) ||
-        !ws_override_ok || ops.stream_create == nullptr || ops.stream_destroy == nullptr ||
+        ops.stream_create == nullptr || ops.stream_destroy == nullptr ||
         ops.stream_synchronize == nullptr || ops.supports_op == nullptr || ops.plan_create == nullptr ||
         ops.plan_destroy == nullptr || ops.plan_build == nullptr || ops.replay == nullptr) {
         return false;
