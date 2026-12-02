@@ -1,5 +1,6 @@
 #include "flagos-spacemit-ops.h"
 
+#include "core/flagos-core-backend.h"     // flagos_core_buffer_usable
 #include "flagos-spacemit-diagnostics.h"  // spacemit_op_disabled (GGML_FLAGOS_DISABLE_OPS)
 
 #include "ggml-impl.h"
@@ -17,12 +18,7 @@
 
 // an operand is usable when it is not allocated yet (placement time), or lives in our buffer or in host memory
 static bool spacemit_buffer_usable(const ggml_tensor * t, ggml_backend_buffer_type_t own_buft) {
-    const ggml_backend_buffer_t buffer = t->view_src != nullptr ? t->view_src->buffer : t->buffer;
-    if (buffer == nullptr) {
-        return true;
-    }
-    const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buffer);
-    return buft == own_buft || ggml_backend_buft_is_host(buft);
+    return flagos_core_buffer_usable(t, own_buft, /*accepts_host_buffers=*/true);
 }
 
 // F32 with contiguous elements in each row; rows may have any stride

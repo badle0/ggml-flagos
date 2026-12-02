@@ -11,5 +11,7 @@ list(APPEND FLAGOS_SOURCES
     "${FLAGOS_CORE_DIR}/flagos-core-diagnostics.h"
     "${FLAGOS_CORE_DIR}/flagos-core-diagnostics.cpp"
     "${FLAGOS_CORE_DIR}/flagos-core-loader.h"
-    "${FLAGOS_CORE_DIR}/flagos-core-loader.cpp")
+    "${FLAGOS_CORE_DIR}/flagos-core-loader.cpp"
+    "${FLAGOS_CORE_DIR}/flagos-core-backend.h"
+    "${FLAGOS_CORE_DIR}/flagos-core-backend.cpp")
 list(APPEND FLAGOS_PRIVATE_LIBRARIES ${CMAKE_DL_LIBS})

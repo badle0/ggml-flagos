@@ -42,6 +42,7 @@
 #include "ggml-cpu.h"
 #include "ggml-flagos.h"
 #include "ggml.h"
+#include "ggml-backend-impl.h"
 #include "ggml-impl.h"  // ggml_cgraph's uid and ggml_graph_view (the plan cache's probes)
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"  // block_q6_K (the edge blocks of the Q6_K lookup)
@@ -865,6 +866,7 @@ static int check_buffer(ggml_backend_dev_t dev) {
     // llama.cpp probes every weight buffer type with a zero-size buffer
     ggml_backend_buffer_t empty = ggml_backend_buft_alloc_buffer(buft, 0);
     CHECK(empty != nullptr && ggml_backend_buffer_get_size(empty) == 0);
+    ggml_backend_buffer_clear(empty, 0xaa);
     ggml_backend_buffer_free(empty);
 
     const int64_t    n      = 1000;
@@ -981,6 +983,8 @@ static int check_ops(ggml_backend_dev_t dev) {
     REQUIRE(backend != nullptr);
     CHECK(std::strcmp(ggml_backend_name(backend), k_device_name) == 0);
     CHECK(ggml_backend_is_flagos(backend));
+    CHECK(backend->iface.synchronize != nullptr);
+    ggml_backend_synchronize(backend);
 
     std::vector<float> va = ramp(n, 0.25f, -3.0f), vb = ramp(n, -0.125f, 1.5f), out(n);
     ggml_backend_tensor_set(a, va.data(), 0, ggml_nbytes(a));

@@ -1,21 +1,20 @@
-// FlagOS provider for the SpacemiT K3 AI cores (A100, CPUs 8-15), the core in libggml-flagos.
-// One IGPU device (D3, 2026-10-26; ACCEL before) with a buffer type and a backend; the plugin
-// (libflagos-provider-spacemit) holds the buffers, the kernels and the launches on the AI cores.
+// FlagOS provider for the SpacemiT K3 AI cores (A100, CPUs 8-15): thin adapter over core/flagos-core-backend.
+// One IGPU device with a buffer type and a backend; the plugin (libflagos-provider-spacemit) holds the buffers,
+// the kernels, and the launches on the AI cores.
 
 #include "flagos-spacemit-api.h"
-#include "flagos-spacemit-ops.h"
-#include "flagos-spacemit-diagnostics.h"  // the switches and the counter files (S1 step 5)
+#include "flagos-spacemit-diagnostics.h"
 #include "flagos-spacemit-loader.h"
+#include "flagos-spacemit-ops.h"
 #include "flagos-spacemit-plan.h"
-#include "flagos-spacemit-stats.h"  // spacemit_run_stats (test-only, E3c)
+#include "flagos-spacemit-stats.h"
 
-#include "ggml-backend-impl.h"
+#include "core/flagos-core-backend.h"
 #include "ggml-impl.h"
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -24,195 +23,64 @@
 
 namespace {
 
-constexpr uint64_t SPACEMIT_PROVIDER_ID       = 0x53504D5400000001ULL;  // "SPMT", 1
-constexpr uint64_t SPACEMIT_DEVICE_UUID_HI    = 0x53504D544B330000ULL;  // "SPMTK3"
-constexpr uint64_t SPACEMIT_DEVICE_UUID_LO    = 0x0000000041000002ULL;
-constexpr uint64_t SPACEMIT_MEMORY_DOMAIN_ID  = 0x53504D544B330001ULL;  // K3 DRAM, shared with the X100 cores
-constexpr size_t   SPACEMIT_BUFFER_ALIGNMENT  = 64;
+constexpr uint64_t SPACEMIT_PROVIDER_ID      = 0x53504D5400000001ULL;  // "SPMT", 1
+constexpr uint64_t SPACEMIT_DEVICE_UUID_HI   = 0x53504D544B330000ULL;  // "SPMTK3"
+constexpr uint64_t SPACEMIT_DEVICE_UUID_LO   = 0x0000000041000002ULL;
+constexpr uint64_t SPACEMIT_MEMORY_DOMAIN_ID = 0x53504D544B330001ULL;  // K3 DRAM, shared with the X100 cores
+constexpr size_t   SPACEMIT_BUFFER_ALIGNMENT = 64;
 
-// spacemit_backend_context::state_role: the node is in no state pass or state start; it is a state pass's CPY or a
-// state start's FILL or GET_ROWS, whose work another node's step does (spacemit_state_pass, spacemit_state_start); or
-// it is a state start's move, which runs cpy.f32.state_start
 constexpr int32_t SPACEMIT_STATE_NONE  = -1;
 constexpr int32_t SPACEMIT_STATE_SKIP  = -2;
 constexpr int32_t SPACEMIT_STATE_START = -3;
 
-struct spacemit_device_context {
-    std::string                name;
-    std::string                description;      // from the plugin's props
-    std::string                runtime;          // from the plugin's props (the FlagOS profile)
-    std::string                target;           // from the plugin's props (the FlagOS profile)
-    uint32_t                   vector_bits = 0;  // from the plugin's props (the FlagOS profile)
-    uint32_t                   n_ai_cores = 0;
-    spacemit_plugin *          plugin     = nullptr;  // kept for the process lifetime, as ggml keeps its backends
-    const spacemit_plugin_v1 * table      = nullptr;
-    spacemit_plugin_device *   dev        = nullptr;
-    spacemit_ops               ops;  // the core's contracts bound to this plugin's kernels (spacemit_ops_bind)
-    ggml_backend_device        device     = {};
-    ggml_backend_buffer_type   buffer_type = {};
-    std::mutex                 run_mutex;  // this device's backends share one executor: one run at a time
+struct spacemit_stream_handle {
+    spacemit_plugin_stream * stream = nullptr;
+    spacemit_run_stats_store stats;
 };
 
-struct spacemit_buffer_context {
-    const spacemit_plugin_v1 * table = nullptr;
-    spacemit_plugin_buffer *   buf   = nullptr;  // the plugin's buffer
-    void *                     data  = nullptr;  // its base
-    size_t                     size  = 0;
-};
-
-struct spacemit_backend_context {
-    const spacemit_plugin_v1 *        table  = nullptr;
-    spacemit_plugin_stream *          stream = nullptr;
-    spacemit_run_stats_attach_fn      attach = nullptr;  // test-only (E3c), nullptr when the plugin has no counters
-    // the plugin's switch generation, the plan cache's word (moved only by a test's switch reset); nullptr: 0
-    spacemit_switches_generation_fn   switches_generation = nullptr;
-    std::vector<const spacemit_op *>  node_op;     // per node of a checked graph: its op, nullptr when not computed
-    std::vector<uint8_t>              conv_role;   // per node of a checked graph: 1 a pair's CONCAT, 2 its SSM_CONV
-    // per node of a checked graph: SPACEMIT_STATE_NONE, _SKIP or _START, else the index of the CPY a state pass's step
-    // runs on
+struct spacemit_plan_payload {
+    std::vector<const spacemit_op *>  node_op;
+    std::vector<uint8_t>              conv_role;
     std::vector<int32_t>              state_role;
-    spacemit_plan_cache               plan;        // the plan replayed and its key (FLAGOS_SPACEMIT_PLAN)
-    void *                            workspace      = nullptr;  // shared by the tiles; grows to the largest split
+    std::vector<spacemit_plugin_step> steps;
+    std::vector<const char *>         names;
     size_t                            workspace_size = 0;
-    uint32_t                          n_tiles        = 0;  // the stream's tiles
-    spacemit_run_stats_store          run_stats;  // test-only (E3c): the current graph's, with GGML_FLAGOS_STATS
-
-    ~spacemit_backend_context() {
-        if (stream != nullptr) {
-            table->stream_destroy(stream);
-        }
-        if (workspace != nullptr) {
-            ggml_aligned_free(workspace, workspace_size);
-        }
-    }
 };
 
-std::mutex              g_mutex;
-bool                    g_probed  = false;
-bool                    g_present = false;
-spacemit_device_context g_device;
-
-ggml_guid g_backend_guid = { 0x46, 0x6c, 0x61, 0x67, 0x4f, 0x53, 0x2d, 0x53, 0x50, 0x4d, 0x54, 0x00, 0x00, 0x00, 0x00, 0x01 };
-
-//
-// buffer: the plugin's memory (host memory on huge pages where the system has them, else 64-byte aligned); Q4_0, Q4_1,
-// Q8_0 and Q6_K matmul weights are stored in IME layouts (flagos-spacemit-weights.h), a Q6_K weight in more than
-// ggml_nbytes (get_alloc_size). set, get, memset and cpy work in ggml's layout within ggml_nbytes; only the repack and
-// its inverse touch the stored bytes beyond it, and clear covers the whole buffer.
-//
-
-// a status the buffer functions cannot report to ggml, which expects them to succeed
-void spacemit_buffer_status(const char * what, enum spacemit_status status) {
-    if (status != SPACEMIT_STATUS_SUCCESS) {
-        GGML_LOG_ERROR("FlagOS SpacemiT: %s failed: %s\n", what, spacemit_status_name(status));
-    }
-}
-
-void spacemit_buffer_free(ggml_backend_buffer_t buffer) {
-    auto * ctx = static_cast<spacemit_buffer_context *>(buffer->context);
-    ctx->table->buffer_free(ctx->buf);
-    delete ctx;
-}
-
-void * spacemit_buffer_base(ggml_backend_buffer_t buffer) {
-    return static_cast<spacemit_buffer_context *>(buffer->context)->data;
-}
-
-void spacemit_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset,
-                                   size_t size) {
-    auto * ctx = static_cast<spacemit_buffer_context *>(buffer->context);
-    spacemit_buffer_status("memset_tensor", ctx->table->tensor_fill(tensor, value, offset, size));
-}
-
-// repacks; reads undo the repack (Q4_1: the converted weights; Q6_K: the nearest Q6_K), so the scheduler can still copy
-// a weight out if the provider refuses an op on it
-void spacemit_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset,
-                                size_t size) {
-    auto * ctx = static_cast<spacemit_buffer_context *>(buffer->context);
-    spacemit_buffer_status("set_tensor", ctx->table->tensor_set(tensor, data, offset, size));
-}
-
-void spacemit_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset,
-                                size_t size) {
-    auto * ctx = static_cast<spacemit_buffer_context *>(buffer->context);
-    spacemit_buffer_status("get_tensor", ctx->table->tensor_get(tensor, data, offset, size));
-}
-
-void spacemit_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
-    auto * ctx = static_cast<spacemit_buffer_context *>(buffer->context);
-    spacemit_buffer_status("clear", ctx->table->buffer_clear(ctx->buf, value));
-}
-
-const ggml_backend_buffer_i g_buffer_iface = {
-    /* .free_buffer   = */ spacemit_buffer_free,
-    /* .get_base      = */ spacemit_buffer_base,
-    /* .init_tensor   = */ nullptr,
-    /* .memset_tensor = */ spacemit_buffer_memset_tensor,
-    /* .set_tensor    = */ spacemit_buffer_set_tensor,
-    /* .get_tensor    = */ spacemit_buffer_get_tensor,
-    /* .set_tensor_2d = */ nullptr,
-    /* .get_tensor_2d = */ nullptr,
-    /* .cpy_tensor    = */ nullptr,  // ggml copies a host source by set_tensor (which repacks), else by get and set
-    /* .clear         = */ spacemit_buffer_clear,
-    /* .reset         = */ nullptr,
-    /* .set_tensor_n  = */ nullptr,
-    /* .get_tensor_n  = */ nullptr,
-    /* .cpy_tensor_n  = */ nullptr,
+struct spacemit_adapter_context {
+    std::string                     runtime;
+    std::string                     target;
+    uint32_t                        vector_bits         = 0;
+    uint32_t                        n_ai_cores          = 0;
+    spacemit_plugin *               plugin              = nullptr;
+    const spacemit_plugin_v1 *      table               = nullptr;
+    spacemit_plugin_device *        dev                 = nullptr;
+    spacemit_run_stats_attach_fn    attach              = nullptr;
+    spacemit_switches_generation_fn switches_generation = nullptr;
+    spacemit_ops                    ops;
+    flagos_core_device_context      core_dev;
 };
 
-const char * spacemit_buffer_type_name(ggml_backend_buffer_type_t) {
-    return "FlagOS:SpacemiT";
-}
+std::mutex               g_mutex;
+bool                     g_probed  = false;
+bool                     g_present = false;
+spacemit_adapter_context g_device;
 
-// ggml_backend_buft_alloc_buffer() handles size 0 itself and never calls this with it. The plugin decides the pages
-// (huge pages from 2 MiB)
-ggml_backend_buffer_t spacemit_buffer_type_alloc(ggml_backend_buffer_type_t buft, size_t size) {
-    auto *                   dev = static_cast<spacemit_device_context *>(buft->context);
-    spacemit_plugin_buffer * buf = nullptr;
-    const enum spacemit_status status = dev->table->buffer_alloc(dev->dev, size, &buf);
-    if (status != SPACEMIT_STATUS_SUCCESS) {
-        spacemit_buffer_status("alloc_buffer", status);
-        return nullptr;
+const ggml_guid k_backend_guid = { 0x46, 0x6c, 0x61, 0x67, 0x4f, 0x53, 0x2d, 0x53,
+                                   0x50, 0x4d, 0x54, 0x00, 0x00, 0x00, 0x00, 0x01 };
+
+enum flagos_core_status to_core_status(enum spacemit_status s) {
+    switch (s) {
+        case SPACEMIT_STATUS_SUCCESS:          return FLAGOS_CORE_STATUS_SUCCESS;
+        case SPACEMIT_STATUS_FAILED:           return FLAGOS_CORE_STATUS_FAILED;
+        case SPACEMIT_STATUS_UNSUPPORTED:      return FLAGOS_CORE_STATUS_UNSUPPORTED;
+        case SPACEMIT_STATUS_ALLOC_FAILED:     return FLAGOS_CORE_STATUS_ALLOC_FAILED;
+        case SPACEMIT_STATUS_INVALID_ARGUMENT: return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
     }
-    auto * ctx = new spacemit_buffer_context{ dev->table, buf, dev->table->buffer_base(buf), size };
-    return ggml_backend_buffer_init(buft, g_buffer_iface, ctx, size);
+    return FLAGOS_CORE_STATUS_FAILED;
 }
 
-size_t spacemit_buffer_type_alignment(ggml_backend_buffer_type_t) {
-    return SPACEMIT_BUFFER_ALIGNMENT;
-}
-
-// a Q6_K weight is stored requantized to Q8_0: 34 bytes per 32 weights instead of 26.25
-size_t spacemit_buffer_type_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
-    return static_cast<spacemit_device_context *>(buft->context)->table->tensor_alloc_size(tensor);
-}
-
-const ggml_backend_buffer_type_i g_buffer_type_iface = {
-    /* .get_name         = */ spacemit_buffer_type_name,
-    /* .alloc_buffer     = */ spacemit_buffer_type_alloc,
-    /* .alloc_buffer_n   = */ nullptr,
-    /* .get_alignment    = */ spacemit_buffer_type_alignment,
-    /* .get_max_size     = */ nullptr,
-    /* .get_alloc_size   = */ spacemit_buffer_type_alloc_size,
-    /* .get_alloc_size_n = */ nullptr,
-    // repacked weights are not in ggml's layout, so the CPU backend must not read this buffer directly
-    /* .is_host          = */ [](ggml_backend_buffer_type_t) { return false; },
-};
-
-//
-// backend
-//
-
-const char * spacemit_backend_name(ggml_backend_t backend) {
-    return static_cast<spacemit_device_context *>(backend->device->context)->name.c_str();
-}
-
-void spacemit_backend_free(ggml_backend_t backend) {
-    delete static_cast<spacemit_backend_context *>(backend->context);
-    delete backend;
-}
-
-bool spacemit_data_ready(const ggml_tensor * node) {
+bool data_ready(const ggml_tensor * node) {
     if (node->data == nullptr) {
         return false;
     }
@@ -224,403 +92,311 @@ bool spacemit_data_ready(const ggml_tensor * node) {
     return true;
 }
 
-// every node is checked before its graph first runs (on every graph when the cache is off, on every miss of the plan
-// cache otherwise) and the workspace before every launch, so a graph either runs completely or fails with nothing
-// written; a hit trusts the check made when the plan's key was set under the uid, which llama.cpp keeps only while the
-// graph is reused unchanged (its tensors and their allocations kept; a rebuilt graph gets a new uid,
-// ggml-backend.cpp:1538)
-ggml_status spacemit_backend_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
-    auto * ctx = static_cast<spacemit_backend_context *>(backend->context);
-    auto * dev = static_cast<spacemit_device_context *>(backend->device->context);
+// Temporary A/B switch for K3 workspace allocation benchmarking:
+//   unset/empty/"aligned": host ggml_aligned_malloc/free (matches main)
+//   "buffer":              route workspace through plugin_buffer_alloc (spacemit_map_huge >= 2 MiB)
+bool spacemit_workspace_use_buffer() {
+    const char * v = std::getenv("FLAGOS_SPACEMIT_WORKSPACE");
+    if (v == nullptr || *v == '\0' || std::strcmp(v, "aligned") == 0) {
+        return false;
+    }
+    if (std::strcmp(v, "buffer") == 0) {
+        return true;
+    }
+    GGML_LOG_WARN("FlagOS SpacemiT: FLAGOS_SPACEMIT_WORKSPACE=%s: not aligned or buffer; using aligned\n", v);
+    return false;
+}
 
-    spacemit_stats_file * const    stats    = spacemit_stats_file::get();     // test-only (E3c)
-    spacemit_op_stats_file * const op_stats = spacemit_op_stats_file::get();  // test-only (fusion-and-splitting.md §7)
-    const bool                     timed    = stats != nullptr || op_stats != nullptr;
-    // GGML_FLAGOS_TRACE_LAUNCH: the steps logged by name before the replay. Both it and the op counters need the
-    // steps' contract names, so the expansion below must carry them (a plan expanded without names serves no graph
-    // that wants them, spacemit_plan_cache::probe)
-    const bool                     trace      = spacemit_trace_launch();
-    const bool                     want_names = op_stats != nullptr || trace;
-    // the plan cache (plan.md "S1 step 3c spec"): by default (FLAGOS_SPACEMIT_PLAN unset or uid-trust) a hit replays
-    // the plan in ctx->plan as it is, keyed by the split's uid, the node objects and the configuration word; the key is
-    // taken before the contract check and a hit skips it, trusting the uid as CUDA and Hexagon do: a change to a node's
-    // operands or placement under a kept uid and the same objects is not seen (llama.cpp never does this: a reused
-    // graph keeps its tensors and their allocations, and the uid changes when the graph is rebuilt). The check still
-    // runs on every miss, and on every graph the scheduler did not stamp (uid 0, a miss). The test-only none checks and
-    // expands every graph and never sets the key
-    const spacemit_plan_mode                    plan_mode = spacemit_plan_mode_get();
-    const std::chrono::steady_clock::time_point start =
-        timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    int64_t rows = -1, n_kv = -1;  // the counters' kind of graph: its first matmul's rows, its first attention's KV length
+//
+// flagos_core_runtime_ops callbacks for SpacemiT K3
+//
 
-    const bool cached = plan_mode == spacemit_plan_mode::uid_trust;
-    // the configuration word is the plugin's switch generation, which moves whenever a kernel switch is reset (so
-    // FLAGOS_SPACEMIT_ATTN reaches the key without the core reading a plugin switch); a different word is a miss. The
-    // convolution pairs (spacemit_conv_pair), the state passes (spacemit_state_pass) and the state starts
-    // (spacemit_state_start) below are structural decisions, so the plan cache keeps them under the uid's trust
-    const uint64_t word = cached && ctx->switches_generation != nullptr ? ctx->switches_generation() : 0;
-    // the key alone, before the contract check
-    const spacemit_plan_result plan = cached ? ctx->plan.probe(cgraph, word, want_names) : spacemit_plan_result::off;
-    const bool                 trusted = plan == spacemit_plan_result::hit_uid;
-    spacemit_plan_cache &      p       = ctx->plan;
-    // a checked node's steps and the workspace its op needs: every graph when the cache is off (none), a miss of the
-    // plan cache otherwise. node is the step's node; what the step writes and whose workspace rule it takes is own, the
-    // same node except for a state pass, whose step runs on the CPY and needs the GATED_DELTA_NET's workspace
-    // (spacemit_state_pass)
+enum flagos_core_status rt_device_memory(void * p, void * dev, size_t * free, size_t * total) {
+    auto * d = static_cast<spacemit_adapter_context *>(p);
+    return to_core_status(d->table->device_memory(static_cast<spacemit_plugin_device *>(dev), free, total));
+}
+
+enum flagos_core_status rt_buffer_alloc(void * p, void * dev, size_t size, void ** out) {
+    auto *                   d   = static_cast<spacemit_adapter_context *>(p);
+    spacemit_plugin_buffer * buf = nullptr;
+    const enum spacemit_status s = d->table->buffer_alloc(static_cast<spacemit_plugin_device *>(dev), size, &buf);
+    *out                         = buf;
+    return to_core_status(s);
+}
+
+void rt_buffer_free(void * p, void * buf) {
+    auto * d = static_cast<spacemit_adapter_context *>(p);
+    d->table->buffer_free(static_cast<spacemit_plugin_buffer *>(buf));
+}
+
+void * rt_buffer_base(void * p, void * buf) {
+    auto * d = static_cast<spacemit_adapter_context *>(p);
+    return d->table->buffer_base(static_cast<spacemit_plugin_buffer *>(buf));
+}
+
+enum flagos_core_status rt_buffer_clear(void * p, void * buf, uint8_t value, size_t) {
+    auto * d = static_cast<spacemit_adapter_context *>(p);
+    return to_core_status(d->table->buffer_clear(static_cast<spacemit_plugin_buffer *>(buf), value));
+}
+
+enum flagos_core_status rt_workspace_alloc(void *, void *, size_t size, void ** out_buf, void ** out_base) {
+    void * ptr = ggml_aligned_malloc(size);
+    if (ptr == nullptr) {
+        return FLAGOS_CORE_STATUS_ALLOC_FAILED;
+    }
+    *out_buf  = ptr;
+    *out_base = ptr;
+    return FLAGOS_CORE_STATUS_SUCCESS;
+}
+
+void rt_workspace_free(void *, void * buf, size_t size) {
+    ggml_aligned_free(buf, size);
+}
+
+enum flagos_core_status rt_tensor_set(void * p, ggml_tensor * storage, const void * data, size_t soff, size_t sz) {
+    auto * d = static_cast<spacemit_adapter_context *>(p);
+    return to_core_status(d->table->tensor_set(storage, data, soff, sz));
+}
+
+enum flagos_core_status rt_tensor_get(void * p, const ggml_tensor * storage, void * data, size_t soff, size_t sz) {
+    auto * d = static_cast<spacemit_adapter_context *>(p);
+    return to_core_status(d->table->tensor_get(storage, data, soff, sz));
+}
+
+enum flagos_core_status rt_tensor_fill(void * p, ggml_tensor * storage, uint8_t val, size_t soff, size_t sz) {
+    auto * d = static_cast<spacemit_adapter_context *>(p);
+    return to_core_status(d->table->tensor_fill(storage, val, soff, sz));
+}
+
+uint32_t rt_tensor_layout(void * p, const ggml_tensor * t) {
+    auto * d = static_cast<spacemit_adapter_context *>(p);
+    return d->table->tensor_layout(t);
+}
+
+size_t rt_tensor_alloc_size(void * p, const ggml_tensor * t) {
+    auto * d = static_cast<spacemit_adapter_context *>(p);
+    return d->table->tensor_alloc_size(t);
+}
+
+enum flagos_core_status rt_stream_create(void * p, void * dev, void ** out) {
+    auto *                   d      = static_cast<spacemit_adapter_context *>(p);
+    spacemit_plugin_stream * stream = nullptr;
+    const enum spacemit_status s =
+        d->table->stream_create(static_cast<spacemit_plugin_device *>(dev), d->n_ai_cores, &stream);
+    if (s != SPACEMIT_STATUS_SUCCESS || stream == nullptr) {
+        return to_core_status(s != SPACEMIT_STATUS_SUCCESS ? s : SPACEMIT_STATUS_FAILED);
+    }
+    auto * sh  = new spacemit_stream_handle;
+    sh->stream = stream;
+    *out       = sh;
+    return FLAGOS_CORE_STATUS_SUCCESS;
+}
+
+void rt_stream_destroy(void * p, void * stream) {
+    auto * d  = static_cast<spacemit_adapter_context *>(p);
+    auto * sh = static_cast<spacemit_stream_handle *>(stream);
+    if (sh == nullptr) {
+        return;
+    }
+    if (sh->stream != nullptr) {
+        d->table->stream_destroy(sh->stream);
+    }
+    delete sh;
+}
+
+enum flagos_core_status rt_stream_synchronize(void * p, void * stream) {
+    auto * d  = static_cast<spacemit_adapter_context *>(p);
+    auto * sh = static_cast<spacemit_stream_handle *>(stream);
+    return to_core_status(d->table->stream_synchronize(sh != nullptr ? sh->stream : nullptr));
+}
+
+bool rt_supports_op(void * p, const ggml_tensor * op) {
+    auto * d = static_cast<spacemit_adapter_context *>(p);
+    return spacemit_find_op(d->ops, op, &d->core_dev.buffer_type) != nullptr;
+}
+
+void * rt_plan_create(void *) {
+    return new spacemit_plan_payload;
+}
+
+void rt_plan_destroy(void *, void * plan) {
+    delete static_cast<spacemit_plan_payload *>(plan);
+}
+
+void rt_plan_reset(void *, void * plan) {
+    auto * pl = static_cast<spacemit_plan_payload *>(plan);
+    pl->steps.clear();
+    pl->names.clear();
+    pl->workspace_size = 0;
+}
+
+bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool want_names,
+                   flagos_core_plan_summary * out) {
+    auto * d  = static_cast<spacemit_adapter_context *>(p);
+    auto * pl = static_cast<spacemit_plan_payload *>(plan_opaque);
+    auto * bt = &d->core_dev.buffer_type;
+
+    const int  n_nodes  = ggml_graph_n_nodes(cgraph);
+    const auto computed = [](const ggml_tensor * node) {
+        return !ggml_op_is_empty(node->op) && !ggml_is_empty(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    };
+
+    uint64_t n_pairs = 0, n_passes = 0, n_starts = 0;
+    pl->conv_role.clear();
+    for (int i = 0; i < n_nodes; i++) {
+        if (ggml_graph_node(cgraph, i)->op == GGML_OP_SSM_CONV) {
+            pl->conv_role.assign(static_cast<size_t>(n_nodes), 0);
+            break;
+        }
+    }
+    for (int i = 0; i < static_cast<int>(pl->conv_role.size()); i++) {
+        int si = -1;
+        if (ggml_graph_node(cgraph, i)->op == GGML_OP_CONCAT && computed(ggml_graph_node(cgraph, i)) &&
+            spacemit_conv_pair(d->ops, bt, cgraph, i, &si) && computed(ggml_graph_node(cgraph, si)) &&
+            pl->conv_role[si] == 0) {
+            pl->conv_role[i]  = 1;
+            pl->conv_role[si] = 2;
+            n_pairs++;
+        }
+    }
+
+    pl->state_role.clear();
+    bool has_fill = false, has_gdn = false;
+    for (int i = 0; i < n_nodes; i++) {
+        has_fill = has_fill || ggml_graph_node(cgraph, i)->op == GGML_OP_FILL;
+        has_gdn  = has_gdn || ggml_graph_node(cgraph, i)->op == GGML_OP_GATED_DELTA_NET;
+    }
+    if (has_fill || has_gdn) {
+        pl->state_role.assign(static_cast<size_t>(n_nodes), SPACEMIT_STATE_NONE);
+    }
+    for (int i = 0; has_fill && i < n_nodes; i++) {
+        int f = -1, r = -1;
+        if (ggml_graph_node(cgraph, i)->op == GGML_OP_CPY && computed(ggml_graph_node(cgraph, i)) &&
+            pl->state_role[i] == SPACEMIT_STATE_NONE && spacemit_state_start(d->ops, bt, cgraph, i, &f, &r) &&
+            computed(ggml_graph_node(cgraph, f)) && computed(ggml_graph_node(cgraph, r)) &&
+            pl->state_role[f] == SPACEMIT_STATE_NONE && pl->state_role[r] == SPACEMIT_STATE_NONE) {
+            pl->state_role[i] = SPACEMIT_STATE_START;
+            pl->state_role[f] = SPACEMIT_STATE_SKIP;
+            pl->state_role[r] = SPACEMIT_STATE_SKIP;
+            n_starts++;
+        }
+    }
+    for (int i = 0; has_gdn && i < n_nodes; i++) {
+        int c = -1;
+        if (ggml_graph_node(cgraph, i)->op == GGML_OP_GATED_DELTA_NET && computed(ggml_graph_node(cgraph, i)) &&
+            pl->state_role[i] == SPACEMIT_STATE_NONE && spacemit_state_pass(d->ops, bt, cgraph, i, &c) &&
+            computed(ggml_graph_node(cgraph, c)) && pl->state_role[c] == SPACEMIT_STATE_NONE) {
+            pl->state_role[i] = c;
+            pl->state_role[c] = SPACEMIT_STATE_SKIP;
+            n_passes++;
+        }
+    }
+
+    // Fail-closed contract check before mutating pl->steps / pl->names / pl->workspace_size.
+    pl->node_op.assign(static_cast<size_t>(n_nodes), nullptr);
+    for (int i = 0; i < n_nodes; i++) {
+        ggml_tensor * node = ggml_graph_node(cgraph, i);
+        if (!computed(node)) {
+            continue;
+        }
+        const spacemit_op * op = spacemit_find_op(d->ops, node, bt);
+        if (op == nullptr) {
+            GGML_LOG_ERROR("FlagOS SpacemiT: no kernel for %s (%s)\n", ggml_op_desc(node), node->name);
+            return false;
+        }
+        if (!data_ready(node)) {
+            GGML_LOG_ERROR("FlagOS SpacemiT: %s (%s) has an unallocated operand\n", ggml_op_desc(node), node->name);
+            return false;
+        }
+        pl->node_op[i] = op;
+    }
+
+    pl->steps.clear();
+    pl->names.clear();
+    pl->workspace_size = 0;
     const auto expand = [&](ggml_tensor * node, const spacemit_op * op, ggml_tensor * own) {
         for (uint32_t s = 0; s < op->n_steps; s++) {
-            p.steps.push_back({ op->steps[s]->fn, node });
-            if (want_names) {  // the step names, kept parallel to steps only for the counters or the trace
-                p.names.push_back(op->steps[s]->name);
+            pl->steps.push_back({ op->steps[s]->fn, node });
+            if (want_names) {
+                pl->names.push_back(op->steps[s]->name);
             }
         }
-        p.workspace_size = std::max(p.workspace_size, spacemit_op_workspace(op, own));
+        pl->workspace_size = std::max(pl->workspace_size, spacemit_op_workspace(op, own));
     };
-    const int n_nodes = ggml_graph_n_nodes(cgraph);
-    if (trusted) {
-        // a trusted hit: no contract check, no expansion. The counters' kind of graph is still read, by the counters
-        // and only for them, with the check's filter
-        for (int i = 0; timed && i < n_nodes && (rows < 0 || n_kv < 0); i++) {
-            const ggml_tensor * node = ggml_graph_node(cgraph, i);
-            if (ggml_op_is_empty(node->op) || ggml_is_empty(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-                continue;
-            }
-            if (rows < 0 && node->op == GGML_OP_MUL_MAT) {
-                rows = node->src[1]->ne[1];
-            }
-            if (n_kv < 0 && node->op == GGML_OP_FLASH_ATTN_EXT) {
-                n_kv = node->src[1]->ne[1];
-            }
+    for (int i = 0; i < n_nodes; i++) {
+        const spacemit_op * op = pl->node_op[i];
+        if (op == nullptr) {
+            continue;
         }
+        ggml_tensor * node  = ggml_graph_node(cgraph, i);
+        const int32_t state = pl->state_role.empty() ? SPACEMIT_STATE_NONE : pl->state_role[i];
+        if (state == SPACEMIT_STATE_SKIP) {
+            continue;
+        }
+        if (state == SPACEMIT_STATE_START) {
+            expand(node, &d->ops.state_start, node);
+            continue;
+        }
+        if (state != SPACEMIT_STATE_NONE) {
+            expand(ggml_graph_node(cgraph, state), &d->ops.state_direct, node);
+            continue;
+        }
+        const uint8_t role = pl->conv_role.empty() ? 0 : pl->conv_role[i];
+        expand(node, role == 1 ? &d->ops.conv_pair_concat : role == 2 ? &d->ops.conv_pair_ssm_conv : op, node);
+    }
+    spacemit_conv_pairs_add(n_pairs);
+    spacemit_state_passes_add(n_passes);
+    spacemit_state_starts_add(n_starts);
+
+    out->n_steps        = pl->steps.size();
+    out->workspace_size = pl->workspace_size;
+    out->has_names      = pl->names.size() == pl->steps.size();
+    return true;
+}
+
+void rt_plan_diag_steps(void *, void * plan_opaque, std::vector<flagos_core_diag_step> & out) {
+    const auto * pl = static_cast<const spacemit_plan_payload *>(plan_opaque);
+    out             = spacemit_diag_steps_from(pl->steps, pl->names);
+}
+
+enum flagos_core_status rt_replay(void * p, void * stream_opaque, void * plan_opaque, size_t first, size_t count,
+                                  void *, void * ws_base, size_t ws_size, uint32_t flags) {
+    auto *         d        = static_cast<spacemit_adapter_context *>(p);
+    auto *         sh       = static_cast<spacemit_stream_handle *>(stream_opaque);
+    const auto *   pl       = static_cast<const spacemit_plan_payload *>(plan_opaque);
+    const uint32_t sp_flags = (flags & FLAGOS_CORE_REPLAY_SYNC_LAUNCH) != 0 ? SPACEMIT_REPLAY_SYNC_LAUNCH : 0u;
+    return to_core_status(d->table->replay(sh->stream, pl->steps.data() + first, static_cast<uint32_t>(count), ws_base,
+                                           ws_size, sp_flags));
+}
+
+uint64_t rt_config_word(void * p) {
+    auto * d = static_cast<spacemit_adapter_context *>(p);
+    return d->switches_generation != nullptr ? d->switches_generation() : 0;
+}
+
+void rt_stats_attach(void * p, void * stream_opaque, flagos_core_run_stats * core_stats) {
+    auto * d  = static_cast<spacemit_adapter_context *>(p);
+    auto * sh = static_cast<spacemit_stream_handle *>(stream_opaque);
+    if (d->attach == nullptr) {
+        return;
+    }
+    if (core_stats != nullptr) {
+        sh->stats.reset(core_stats->stride, core_stats->max_tiles);
+        d->attach(sh->stream, &sh->stats);
     } else {
-        // the convolution pairs, once per checked graph with an SSM_CONV: each pair's CONCAT and SSM_CONV take their
-        // stashed steps below, after their ordinary contract check
-        const auto computed = [](const ggml_tensor * node) {
-            return !ggml_op_is_empty(node->op) && !ggml_is_empty(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
-        };
-        uint64_t n_pairs = 0, n_passes = 0, n_starts = 0;
-        ctx->conv_role.clear();
-        for (int i = 0; i < n_nodes; i++) {
-            if (ggml_graph_node(cgraph, i)->op == GGML_OP_SSM_CONV) {
-                ctx->conv_role.assign((size_t) n_nodes, 0);
-                break;
-            }
-        }
-        for (int i = 0; i < (int) ctx->conv_role.size(); i++) {
-            int si = -1;
-            if (ggml_graph_node(cgraph, i)->op == GGML_OP_CONCAT && computed(ggml_graph_node(cgraph, i)) &&
-                spacemit_conv_pair(dev->ops, &dev->buffer_type, cgraph, i, &si) &&
-                computed(ggml_graph_node(cgraph, si)) && ctx->conv_role[si] == 0) {
-                ctx->conv_role[i]  = 1;
-                ctx->conv_role[si] = 2;
-                n_pairs++;
-            }
-        }
-        // the state starts, once per checked graph with a FILL: the move's step clears or fills the cell itself, so
-        // its FILL and its GET_ROWS get no steps below; and the state passes, once per checked graph with a
-        // GATED_DELTA_NET: the op's step reads and writes the cache's row itself, so its CPY gets no step. The two are
-        // independent and may apply to one cache in one graph
-        ctx->state_role.clear();
-        bool has_fill = false, has_gdn = false;
-        for (int i = 0; i < n_nodes; i++) {
-            has_fill = has_fill || ggml_graph_node(cgraph, i)->op == GGML_OP_FILL;
-            has_gdn  = has_gdn || ggml_graph_node(cgraph, i)->op == GGML_OP_GATED_DELTA_NET;
-        }
-        if (has_fill || has_gdn) {
-            ctx->state_role.assign((size_t) n_nodes, SPACEMIT_STATE_NONE);
-        }
-        for (int i = 0; has_fill && i < n_nodes; i++) {
-            int f = -1, r = -1;
-            if (ggml_graph_node(cgraph, i)->op == GGML_OP_CPY && computed(ggml_graph_node(cgraph, i)) &&
-                ctx->state_role[i] == SPACEMIT_STATE_NONE &&
-                spacemit_state_start(dev->ops, &dev->buffer_type, cgraph, i, &f, &r) &&
-                computed(ggml_graph_node(cgraph, f)) && computed(ggml_graph_node(cgraph, r)) &&
-                ctx->state_role[f] == SPACEMIT_STATE_NONE && ctx->state_role[r] == SPACEMIT_STATE_NONE) {
-                ctx->state_role[i] = SPACEMIT_STATE_START;
-                ctx->state_role[f] = SPACEMIT_STATE_SKIP;
-                ctx->state_role[r] = SPACEMIT_STATE_SKIP;
-                n_starts++;
-            }
-        }
-        for (int i = 0; has_gdn && i < n_nodes; i++) {
-            int c = -1;
-            if (ggml_graph_node(cgraph, i)->op == GGML_OP_GATED_DELTA_NET && computed(ggml_graph_node(cgraph, i)) &&
-                ctx->state_role[i] == SPACEMIT_STATE_NONE &&
-                spacemit_state_pass(dev->ops, &dev->buffer_type, cgraph, i, &c) &&
-                computed(ggml_graph_node(cgraph, c)) && ctx->state_role[c] == SPACEMIT_STATE_NONE) {
-                ctx->state_role[i] = c;
-                ctx->state_role[c] = SPACEMIT_STATE_SKIP;
-                n_passes++;
-            }
-        }
-        // the contract check, every graph but a trusted hit, before the plan is touched: a graph either runs completely
-        // or fails with nothing written, and a refused graph leaves the plan and its key as they were
-        ctx->node_op.assign((size_t) n_nodes, nullptr);
-        for (int i = 0; i < n_nodes; i++) {
-            ggml_tensor * node = ggml_graph_node(cgraph, i);
-            // as ggml-cpu: nothing to do for empty tensors, and nodes without the compute flag are branches the graph
-            // left unselected (ggml_build_forward_select), whose inputs may never have been set
-            if (ggml_op_is_empty(node->op) || ggml_is_empty(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-                continue;
-            }
-            if (timed && rows < 0 && node->op == GGML_OP_MUL_MAT) {
-                rows = node->src[1]->ne[1];
-            }
-            if (timed && n_kv < 0 && node->op == GGML_OP_FLASH_ATTN_EXT) {
-                n_kv = node->src[1]->ne[1];
-            }
-            const spacemit_op * op = spacemit_find_op(dev->ops, node, &dev->buffer_type);
-            if (op == nullptr) {
-                GGML_LOG_ERROR("FlagOS SpacemiT: no kernel for %s (%s)\n", ggml_op_desc(node), node->name);
-                return GGML_STATUS_FAILED;
-            }
-            if (!spacemit_data_ready(node)) {
-                GGML_LOG_ERROR("FlagOS SpacemiT: %s (%s) has an unallocated operand\n", ggml_op_desc(node), node->name);
-                return GGML_STATUS_FAILED;
-            }
-            ctx->node_op[i] = op;
-        }
-        // the expansion: the key is cleared first, so it never names a plan being rebuilt
-        p.reset();
-        for (int i = 0; i < n_nodes; i++) {
-            const spacemit_op * op = ctx->node_op[i];
-            if (op == nullptr) {
-                continue;
-            }
-            ggml_tensor * node  = ggml_graph_node(cgraph, i);
-            const int32_t state = ctx->state_role.empty() ? SPACEMIT_STATE_NONE : ctx->state_role[i];
-            if (state == SPACEMIT_STATE_SKIP) {
-                continue;  // a state pass's CPY, a state start's FILL or GET_ROWS: another node's step does their work
-            }
-            if (state == SPACEMIT_STATE_START) {
-                expand(node, &dev->ops.state_start, node);
-                continue;
-            }
-            if (state != SPACEMIT_STATE_NONE) {
-                expand(ggml_graph_node(cgraph, state), &dev->ops.state_direct, node);
-                continue;
-            }
-            const uint8_t role = ctx->conv_role.empty() ? 0 : ctx->conv_role[i];
-            expand(node, role == 1 ? &dev->ops.conv_pair_concat : role == 2 ? &dev->ops.conv_pair_ssm_conv : op, node);
-        }
-        spacemit_conv_pairs_add(n_pairs);
-        spacemit_state_passes_add(n_passes);
-        spacemit_state_starts_add(n_starts);
+        d->attach(sh->stream, nullptr);
     }
-    // after the contract check and the expansion; start when a trusted hit skipped them
-    const std::chrono::steady_clock::time_point checked =
-        timed && !trusted ? std::chrono::steady_clock::now() : start;
-    if (cached && !trusted) {
-        p.set_key(cgraph, word);  // the probe missed: the plan just expanded is cgraph's (no key for a uid of 0)
-    }
-    const std::chrono::steady_clock::time_point in_hand =
-        timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    // the counters' plan_lookup_us and plan_key_us (GGML_FLAGOS_STATS), clocked only when counted
-    const double lookup_us = std::chrono::duration<double, std::micro>(in_hand - start).count();
-    const double key_us    = std::chrono::duration<double, std::micro>(in_hand - checked).count();
-    if (cached) {
-        spacemit_plan_counters_add(plan);
-    }
-    if (p.steps.empty()) {
-        return GGML_STATUS_SUCCESS;
-    }
-    // one workspace for all steps: each op's steps use it alone, so the largest op's need is the size
-    if (p.workspace_size > ctx->workspace_size) {
-        if (ctx->workspace != nullptr) {
-            ggml_aligned_free(ctx->workspace, ctx->workspace_size);
-        }
-        ctx->workspace      = ggml_aligned_malloc(p.workspace_size);
-        ctx->workspace_size = ctx->workspace != nullptr ? p.workspace_size : 0;
-        if (ctx->workspace == nullptr) {
-            GGML_LOG_ERROR("FlagOS SpacemiT: failed to allocate a %zu-byte workspace\n", p.workspace_size);
-            p.reset();
-            return GGML_STATUS_FAILED;
-        }
-    }
-
-    std::lock_guard<std::mutex> lock(dev->run_mutex);
-    const spacemit_launch_kind  mode = spacemit_launch_mode();
-    if (timed && ctx->attach == nullptr) {
-        static std::atomic<bool> warned{ false };
-        if (!warned.exchange(true)) {
-            GGML_LOG_WARN("FlagOS SpacemiT: the plugin has no step counters; the test statistics stay off\n");
-        }
-    }
-    const bool counted = timed && ctx->attach != nullptr;
-    if (counted) {  // the counters attach to the stream for this graph only; an uncounted graph leaves them detached
-        ctx->run_stats.reset(p.steps.size(), ctx->n_tiles);
-        ctx->attach(ctx->stream, &ctx->run_stats);
-    }
-    // test-only: GGML_FLAGOS_SYNC_LAUNCH, one launch per step, is a flag of the replay
-    const uint32_t flags   = mode == spacemit_launch_kind::per_step ? SPACEMIT_REPLAY_SYNC_LAUNCH : 0u;
-    const size_t   n_steps = p.steps.size();
-    if (trace) {
-        spacemit_trace_steps(p.steps, p.names);
-        GGML_LOG_INFO("FlagOS SpacemiT: launch %zu steps\n", n_steps);
-    }
-    enum spacemit_status status = SPACEMIT_STATUS_SUCCESS;
-    if (trace && mode == spacemit_launch_kind::per_step) {
-        // the trace with one launch per step: the core issues the replays itself, one step each (the same launches the
-        // plugin would make under the flag), so that it names the step whose launch failed
-        for (size_t i = 0; i < n_steps && status == SPACEMIT_STATUS_SUCCESS; i++) {
-            status = ctx->table->replay(ctx->stream, p.steps.data() + i, 1, ctx->workspace, ctx->workspace_size, flags);
-            GGML_LOG_INFO("FlagOS SpacemiT: launch step %zu/%zu: %s\n", i + 1, n_steps,
-                          spacemit_status_name(status));
-        }
-    } else {
-        status = ctx->table->replay(ctx->stream, p.steps.data(), static_cast<uint32_t>(n_steps), ctx->workspace,
-                                    ctx->workspace_size, flags);
-    }
-    if (trace) {
-        GGML_LOG_INFO("FlagOS SpacemiT: launch %zu steps: %s\n", n_steps, spacemit_status_name(status));
-    }
-    const bool ok = status == SPACEMIT_STATUS_SUCCESS;
-    if (counted) {
-        ctx->attach(ctx->stream, nullptr);
-    }
-    if (ok && counted) {
-        const char * launch   = mode == spacemit_launch_kind::per_step ? "per-step" : "per-split";
-        const double graph_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
-        if (stats != nullptr) {
-            stats->add(launch, rows, n_kv, ctx->run_stats, graph_us, plan, lookup_us, key_us);
-        }
-        if (op_stats != nullptr) {
-            op_stats->add(launch, rows, n_kv, p.steps, p.names, ctx->run_stats);
-        }
-    }
-    return ok ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
-const ggml_backend_i g_backend_iface = {
-    /* .get_name            = */ spacemit_backend_name,
-    /* .free                = */ spacemit_backend_free,
-    /* .set_tensor_async    = */ nullptr,
-    /* .get_tensor_async    = */ nullptr,
-    /* .set_tensor_2d_async = */ nullptr,
-    /* .get_tensor_2d_async = */ nullptr,
-    /* .cpy_tensor_async    = */ nullptr,
-    /* .synchronize         = */ nullptr,
-    /* .graph_plan_create   = */ nullptr,
-    /* .graph_plan_free     = */ nullptr,
-    /* .graph_plan_update   = */ nullptr,
-    /* .graph_plan_compute  = */ nullptr,
-    /* .graph_compute       = */ spacemit_backend_graph_compute,
-    /* .event_record        = */ nullptr,
-    /* .event_wait          = */ nullptr,
-    /* .graph_optimize      = */ nullptr,
-};
+void rt_stats_finish(void *, void * stream_opaque, flagos_core_run_stats * core_stats) {
+    auto * sh = static_cast<spacemit_stream_handle *>(stream_opaque);
+    if (core_stats != nullptr) {
+        *core_stats = spacemit_run_stats_to_core(sh->stats);
+    }
+}
 
 //
-// device
-//
-
-spacemit_device_context * spacemit_device_from_dev(ggml_backend_dev_t dev) {
-    return static_cast<spacemit_device_context *>(dev->context);
-}
-
-const char * spacemit_device_name(ggml_backend_dev_t dev) {
-    return spacemit_device_from_dev(dev)->name.c_str();
-}
-
-const char * spacemit_device_description(ggml_backend_dev_t dev) {
-    return spacemit_device_from_dev(dev)->description.c_str();
-}
-
-// the AI cores use the same DRAM as the CPU cores (the plugin reads it)
-void spacemit_device_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
-    auto * ctx = spacemit_device_from_dev(dev);
-    *free      = 0;
-    *total     = 0;
-    spacemit_buffer_status("get_memory", ctx->table->device_memory(ctx->dev, free, total));
-}
-
-// IGPU (D3): llama.cpp gives the device whole layers and their KV cache, which lives in our buffer
-enum ggml_backend_dev_type spacemit_device_type(ggml_backend_dev_t) {
-    return GGML_BACKEND_DEVICE_TYPE_IGPU;
-}
-
-void spacemit_device_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
-    props->name        = spacemit_device_name(dev);
-    props->description = spacemit_device_description(dev);
-    spacemit_device_memory(dev, &props->memory_free, &props->memory_total);
-    props->type      = spacemit_device_type(dev);
-    props->device_id = nullptr;
-    props->caps      = {
-        /* .async                = */ false,
-        /* .host_buffer          = */ false,
-        /* .buffer_from_host_ptr = */ false,
-        /* .events               = */ false,
-        // off, as upstream has it for shared-memory devices: our copy and the mapped file share the DRAM, and the
-        // token table, which stays in the mapping, loses its pages when a large model's load fills it
-        /* .mmap_support         = */ false,
-        /* .fast_async_host_input = */ false,
-    };
-}
-
-// one stream handle per backend context; the plugin shares one executor and core grant among a device's handles until
-// the last is destroyed
-ggml_backend_t spacemit_device_init(ggml_backend_dev_t dev, const char *) {
-    auto *                   dctx   = spacemit_device_from_dev(dev);
-    spacemit_plugin_stream * stream = nullptr;
-    const enum spacemit_status status = dctx->table->stream_create(dctx->dev, dctx->n_ai_cores, &stream);
-    if (status != SPACEMIT_STATUS_SUCCESS) {
-        GGML_LOG_ERROR("FlagOS SpacemiT: the plugin could not create a stream: %s\n", spacemit_status_name(status));
-        return nullptr;
-    }
-    auto * ctx   = new spacemit_backend_context;
-    ctx->table   = dctx->table;
-    ctx->stream  = stream;
-    ctx->n_tiles = dctx->n_ai_cores;
-    // test-only (E3c), and the plugin's switch generation, the plan cache's word (moved only by a test's switch reset);
-    // nullptr: 0. Neither the per-tile clock reads nor the switch generation is contract, so both come by name
-    // (plan.md "S1 design" A2)
-    ctx->attach = reinterpret_cast<spacemit_run_stats_attach_fn>(dctx->table->get_proc_address("spacemit_run_stats_attach"));
-    ctx->switches_generation = reinterpret_cast<spacemit_switches_generation_fn>(
-        dctx->table->get_proc_address("spacemit_switches_generation"));
-    return new ggml_backend{
-        /* .guid    = */ &g_backend_guid,
-        /* .iface   = */ g_backend_iface,
-        /* .device  = */ dev,
-        /* .context = */ ctx,
-    };
-}
-
-ggml_backend_buffer_type_t spacemit_device_buffer_type(ggml_backend_dev_t dev) {
-    return &spacemit_device_from_dev(dev)->buffer_type;
-}
-
-// inputs (NONE) and views need no kernel; claiming them lets graphs that contain them run here (design §7.4)
-bool spacemit_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
-    spacemit_device_context * dctx = spacemit_device_from_dev(dev);
-    return ggml_op_is_empty(op->op) || spacemit_find_op(dctx->ops, op, &dctx->buffer_type) != nullptr;
-}
-
-// operands may also live in CPU buffers: the activations of the CPU's splits
-bool spacemit_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    return buft == &spacemit_device_from_dev(dev)->buffer_type || ggml_backend_buft_is_host(buft);
-}
-
-const ggml_backend_device_i g_device_iface = {
-    /* .get_name             = */ spacemit_device_name,
-    /* .get_description      = */ spacemit_device_description,
-    /* .get_memory           = */ spacemit_device_memory,
-    /* .get_type             = */ spacemit_device_type,
-    /* .get_props            = */ spacemit_device_props,
-    /* .init_backend         = */ spacemit_device_init,
-    /* .get_buffer_type      = */ spacemit_device_buffer_type,
-    /* .get_host_buffer_type = */ nullptr,
-    /* .buffer_from_host_ptr = */ nullptr,
-    /* .supports_op          = */ spacemit_device_supports_op,
-    /* .supports_buft        = */ spacemit_device_supports_buft,
-    /* .offload_op           = */ nullptr,
-    /* .event_new            = */ nullptr,
-    /* .event_free           = */ nullptr,
-    /* .event_synchronize    = */ nullptr,
-};
-
-//
-// probe: the plugin is loaded, checked and asked for its device; the K3 itself is detected inside the plugin (its A100
-// cores in /proc/cpuinfo and the AI-thread gate)
+// probe
 //
 
 void spacemit_host_log(int level, const char * text) {
@@ -634,32 +410,28 @@ bool spacemit_probe_impl(ggml_backend_reg_t owner_reg) {
     }
     g_probed = true;
 
-    // test switch: compare model output with and without the provider
     const char * disable = std::getenv("FLAGOS_SPACEMIT_DISABLE");
     if (disable != nullptr && std::strcmp(disable, "0") != 0) {
         GGML_LOG_INFO("FlagOS SpacemiT: provider disabled by FLAGOS_SPACEMIT_DISABLE\n");
         return false;
     }
 
-    // the host table the loader hands to the entry, with the directory the plugin came from; static so the strings
-    // outlive the call whatever a plugin does with them (ours copies what it keeps)
     static std::string      plugin_dir;
     static spacemit_host_v1 host;
-    const std::string       path = spacemit_plugin_default_path();  // the same path the loader resolves
+    const std::string       path = spacemit_plugin_default_path();
     const size_t            cut  = path.find_last_of('/');
     plugin_dir                   = cut != std::string::npos ? path.substr(0, cut) : std::string(".");
     host.struct_size             = sizeof(spacemit_host_v1);
     host.log                     = spacemit_host_log;
     host.plugin_dir              = plugin_dir.c_str();
 
-    spacemit_plugin * plugin = nullptr;
-    std::string       detail;
+    spacemit_plugin *          plugin     = nullptr;
+    std::string                detail;
     size_t                     n_required = 0;
     const char * const *       required   = spacemit_required_kernels(&n_required);
     const spacemit_load_result loaded     = spacemit_plugin_load(nullptr, host, required, n_required, &plugin, &detail);
     if (loaded != spacemit_load_result::ok) {
         if (loaded == spacemit_load_result::no_device) {
-            // the ordinary case on a host without the AI cores
             GGML_LOG_DEBUG("FlagOS SpacemiT: no device: %s (%s)\n", detail.c_str(), path.c_str());
         } else {
             GGML_LOG_WARN("FlagOS SpacemiT: the plugin %s was not loaded: %s\n", path.c_str(), detail.c_str());
@@ -667,8 +439,8 @@ bool spacemit_probe_impl(ggml_backend_reg_t owner_reg) {
         return false;
     }
 
-    const spacemit_plugin_v1 * table = spacemit_plugin_table(plugin);
-    spacemit_plugin_device *   pdev  = nullptr;
+    const spacemit_plugin_v1 * table  = spacemit_plugin_table(plugin);
+    spacemit_plugin_device *   pdev   = nullptr;
     enum spacemit_status       status = table->device_open(0, &pdev);
     if (status != SPACEMIT_STATUS_SUCCESS) {
         GGML_LOG_WARN("FlagOS SpacemiT: the plugin's device 0 did not open: %s\n", spacemit_status_name(status));
@@ -685,16 +457,12 @@ bool spacemit_probe_impl(ggml_backend_reg_t owner_reg) {
         spacemit_plugin_unload(plugin);
         return false;
     }
-    // the FlagOS profile's vector width and target are the plugin's facts
     if (props.vector_bits == 0 || props.target == nullptr) {
         GGML_LOG_WARN("FlagOS SpacemiT: the plugin's device properties lack the vector width or the target\n");
         table->device_close(pdev);
         spacemit_plugin_unload(plugin);
         return false;
     }
-
-    // the core's contracts bound to this plugin's kernels, once: a plugin whose kernels do not answer every contract
-    // cannot run a graph, so it registers no device
     if (!spacemit_ops_bind(table, &g_device.ops, &detail)) {
         GGML_LOG_WARN("FlagOS SpacemiT: the plugin's kernels do not bind to the core's contracts: %s\n", detail.c_str());
         table->device_close(pdev);
@@ -702,25 +470,81 @@ bool spacemit_probe_impl(ggml_backend_reg_t owner_reg) {
         return false;
     }
 
-    g_device.name                 = "FlagOS:SpacemiT:0";
-    g_device.description          = props.description != nullptr ? props.description : "";
-    g_device.runtime              = props.runtime != nullptr ? props.runtime : "none";
-    g_device.target               = props.target;
-    g_device.vector_bits          = props.vector_bits;
-    g_device.n_ai_cores           = props.n_tiles;
-    g_device.plugin               = plugin;
-    g_device.table                = table;
-    g_device.dev                  = pdev;
-    g_device.device.iface         = g_device_iface;
-    g_device.device.reg           = owner_reg;
-    g_device.device.context       = &g_device;
-    g_device.buffer_type.iface    = g_buffer_type_iface;
-    g_device.buffer_type.device   = &g_device.device;
-    g_device.buffer_type.context  = &g_device;
+    g_device.runtime     = props.runtime != nullptr ? props.runtime : "none";
+    g_device.target      = props.target;
+    g_device.vector_bits = props.vector_bits;
+    g_device.n_ai_cores  = props.n_tiles;
+    g_device.plugin      = plugin;
+    g_device.table       = table;
+    g_device.dev         = pdev;
 
-    // llama.cpp would first read this switch inside common_fit_params's trial load, which passes lines below ERROR
-    // on as DEBUG (common/fit.cpp:49-53), so it is read here, at registration, and its once-only warnings show
-    (void) spacemit_op_disabled(GGML_OP_NONE);
+    void * attach_sym = table->get_proc_address("spacemit_run_stats_attach");
+    void * gen_sym    = table->get_proc_address("spacemit_switches_generation");
+    static_assert(sizeof(g_device.attach) == sizeof(attach_sym), "function pointer size mismatch");
+    static_assert(sizeof(g_device.switches_generation) == sizeof(gen_sym), "function pointer size mismatch");
+    std::memcpy(&g_device.attach, &attach_sym, sizeof(g_device.attach));
+    std::memcpy(&g_device.switches_generation, &gen_sym, sizeof(g_device.switches_generation));
+
+    flagos_core_device_context & cd = g_device.core_dev;
+    cd.name                         = "FlagOS:SpacemiT:0";
+    cd.description                  = props.description != nullptr ? props.description : "";
+    cd.buft_name                    = "FlagOS:SpacemiT";
+    cd.log_prefix                   = "FlagOS SpacemiT";
+    cd.ordinal                      = 0;
+    cd.n_tiles                      = props.n_tiles;
+    cd.dev_type                     = GGML_BACKEND_DEVICE_TYPE_IGPU;
+    cd.buffer_alignment             = SPACEMIT_BUFFER_ALIGNMENT;
+    std::memcpy(&cd.backend_guid, &k_backend_guid, sizeof(k_backend_guid));
+    cd.mem_caps  = { /* .mmap_support = */ false, /* .buffer_from_host_ptr = */ false,
+                     /* .accepts_host_buffers = */ true };
+    cd.exec_caps = { /* .replay_is_synchronous = */ true,
+                     /* .serialize_runs = */ true,
+                     /* .async_ggml_cap = */ false,
+                     /* .host_buffer_cap = */ false,
+                     /* .events_cap = */ false,
+                     /* .fast_async_host_input_cap = */ false,
+                     /* .require_step_counters_for_stats = */ true };
+    cd.provider_ctx = &g_device;
+    cd.plugin_dev   = pdev;
+
+    flagos_core_runtime_ops & rt = cd.ops;
+    rt                           = {};
+    rt.device_memory             = rt_device_memory;
+    rt.buffer_alloc              = rt_buffer_alloc;
+    rt.buffer_free               = rt_buffer_free;
+    rt.buffer_base               = rt_buffer_base;
+    rt.buffer_clear              = rt_buffer_clear;
+    if (!spacemit_workspace_use_buffer()) {
+        rt.workspace_alloc = rt_workspace_alloc;
+        rt.workspace_free  = rt_workspace_free;
+    }
+    rt.tensor_set         = rt_tensor_set;
+    rt.tensor_get         = rt_tensor_get;
+    rt.tensor_fill        = rt_tensor_fill;
+    rt.tensor_layout      = rt_tensor_layout;
+    rt.tensor_alloc_size  = rt_tensor_alloc_size;
+    rt.stream_create      = rt_stream_create;
+    rt.stream_destroy     = rt_stream_destroy;
+    rt.stream_synchronize = rt_stream_synchronize;
+    rt.supports_op        = rt_supports_op;
+    rt.plan_create        = rt_plan_create;
+    rt.plan_destroy       = rt_plan_destroy;
+    rt.plan_reset         = rt_plan_reset;
+    rt.plan_build         = rt_plan_build;
+    rt.plan_diag_steps    = rt_plan_diag_steps;
+    rt.replay             = rt_replay;
+    rt.config_word        = g_device.switches_generation != nullptr ? rt_config_word : nullptr;
+    rt.stats_attach       = g_device.attach != nullptr ? rt_stats_attach : nullptr;
+    rt.stats_finish       = g_device.attach != nullptr ? rt_stats_finish : nullptr;
+    rt.step_label         = spacemit_step_label;
+
+    if (!flagos_core_device_init(&cd, owner_reg)) {
+        GGML_LOG_WARN("FlagOS SpacemiT: failed to initialize shared core device\n");
+        table->device_close(pdev);
+        spacemit_plugin_unload(plugin);
+        return false;
+    }
+
     g_present = true;
     return true;
 }
@@ -740,7 +564,7 @@ size_t spacemit_device_count() {
 
 ggml_backend_dev_t spacemit_device_get(size_t index) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return g_present && index == 0 ? &g_device.device : nullptr;
+    return g_present && index == 0 ? &g_device.core_dev.device : nullptr;
 }
 
 bool spacemit_device_identity(size_t index, flagos_device_identity * identity) {
@@ -762,7 +586,6 @@ bool spacemit_device_caps(size_t index, flagos_device_caps * caps) {
         return false;
     }
     *caps = {
-        // proposed D8 (plan.md): the A100 cores run RISC-V code with RVV and IME
         /* .kind       = */ flagos_provider_kind::cpu_accelerator,
         /* .memory     = */ FLAGOS_MEMORY_HOST_VISIBLE | FLAGOS_MEMORY_UNIFIED_COHERENT,
         /* .execution  = */ 0,
@@ -776,27 +599,27 @@ bool spacemit_device_profile(size_t index, flagos_device_profile * profile) {
     if (profile == nullptr || index != 0 || !g_present) {
         return false;
     }
-    *profile = {};
+    *profile                   = {};
     profile->struct_size       = sizeof(flagos_device_profile);
     profile->version           = 1;
     profile->engine            = flagos_engine_kind::cpu;
     profile->features          = FLAGOS_FEATURE_SIMD | FLAGOS_FEATURE_FP16 | FLAGOS_FEATURE_INT8 |
                                  FLAGOS_FEATURE_MATRIX | FLAGOS_FEATURE_UNIFIED_MEMORY;
-    profile->vector_bits       = g_device.vector_bits;  // the plugin's props
+    profile->vector_bits       = g_device.vector_bits;
     profile->lane_count        = g_device.vector_bits / 32;
     profile->concurrency       = g_device.n_ai_cores;
     profile->memory_domain_id  = SPACEMIT_MEMORY_DOMAIN_ID;
     profile->vendor            = "SpacemiT";
     profile->architecture      = "a100";
     profile->microarchitecture = "rvv1024-ime2";
-    profile->target            = g_device.target.c_str();  // the plugin's props
-    profile->runtime           = g_device.runtime.c_str();  // the plugin's props
+    profile->target            = g_device.target.c_str();
+    profile->runtime           = g_device.runtime.c_str();
     profile->aot_format        = nullptr;
     return flagos_device_profile_is_valid(profile);
 }
 
 bool spacemit_is_backend(ggml_backend_t backend) {
-    return backend != nullptr && ggml_guid_matches(backend->guid, &g_backend_guid);
+    return flagos_core_is_backend(&g_device.core_dev, backend);
 }
 
 bool spacemit_set_device(size_t index) {
@@ -919,12 +742,12 @@ std::string spacemit_step_label(const std::vector<flagos_core_diag_step> & steps
 
 const spacemit_plugin * spacemit_device_plugin(ggml_backend_dev_t dev) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return dev != nullptr && dev->context == &g_device ? g_device.plugin : nullptr;
+    return dev == &g_device.core_dev.device ? g_device.plugin : nullptr;
 }
 
 spacemit_plugin_device * spacemit_device_plugin_device(ggml_backend_dev_t dev) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return dev != nullptr && dev->context == &g_device ? g_device.dev : nullptr;
+    return dev == &g_device.core_dev.device ? g_device.dev : nullptr;
 }
 
 const flagos_provider_v1 * flagos_spacemit_provider() {
