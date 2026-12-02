@@ -140,7 +140,7 @@ void spacemit_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor 
 
 void spacemit_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * ctx = static_cast<spacemit_buffer_context *>(buffer->context);
-    std::memset(ctx->data, value, ctx->size);
+    spacemit_buffer_status("clear", ctx->table->buffer_clear(ctx->buf, value));
 }
 
 const ggml_backend_buffer_i g_buffer_iface = {

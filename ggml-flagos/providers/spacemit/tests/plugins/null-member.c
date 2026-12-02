@@ -160,6 +160,12 @@ static void * fake_get_proc_address(const char * name) {
     return NULL;
 }
 
+static enum spacemit_status fake_buffer_clear(spacemit_plugin_buffer * buf, uint8_t value) {
+    (void) buf;
+    (void) value;
+    return SPACEMIT_STATUS_SUCCESS;
+}
+
 static const spacemit_plugin_v1 fake_table = {
     /* .api_version        = */ FLAGOS_SPACEMIT_PLUGIN_API_VERSION,
     /* .struct_size        = */ sizeof(spacemit_plugin_v1),
@@ -182,6 +188,7 @@ static const spacemit_plugin_v1 fake_table = {
     /* .kernels            = */ fake_kernels,
     /* .replay             = */ NULL,  // the fault: a required member missing
     /* .get_proc_address   = */ fake_get_proc_address,
+    /* .buffer_clear       = */ fake_buffer_clear,
 };
 
 const spacemit_plugin_v1 * flagos_spacemit_plugin_v1(const spacemit_host_v1 * host) {

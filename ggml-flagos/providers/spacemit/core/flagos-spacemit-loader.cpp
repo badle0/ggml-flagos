@@ -157,6 +157,7 @@ spacemit_load_result spacemit_plugin_load(const char * path, const spacemit_host
         { "kernels",            reinterpret_cast<const void *>(table->kernels)            },
         { "replay",             reinterpret_cast<const void *>(table->replay)             },
         { "get_proc_address",   reinterpret_cast<const void *>(table->get_proc_address)   },
+        { "buffer_clear",       reinterpret_cast<const void *>(table->buffer_clear)       },
     };
     for (const member & m : members) {
         if (m.value == nullptr) {

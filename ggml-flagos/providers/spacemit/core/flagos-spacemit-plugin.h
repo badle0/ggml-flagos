@@ -23,7 +23,7 @@
 #endif
 
 // the core accepts exactly this version (the loader's check, as ggml's backend loader checks its API version)
-#define FLAGOS_SPACEMIT_PLUGIN_API_VERSION 2
+#define FLAGOS_SPACEMIT_PLUGIN_API_VERSION 3
 
 typedef struct spacemit_plugin_device spacemit_plugin_device;  // opaque to the core
 typedef struct spacemit_plugin_stream spacemit_plugin_stream;
@@ -136,6 +136,8 @@ typedef struct {
                                    uint32_t n_steps, void * workspace, size_t workspace_size, uint32_t flags);
     /* what is not contract: the names above and the test-only ones. A required member; it may answer NULL */
     void * (*get_proc_address)(const char * name);
+    /* whole-buffer clear owned by the plugin, replacing host std::memset in the core */
+    enum spacemit_status (*buffer_clear)(spacemit_plugin_buffer * buf, uint8_t value);
 } spacemit_plugin_v1;
 
 #ifdef __cplusplus

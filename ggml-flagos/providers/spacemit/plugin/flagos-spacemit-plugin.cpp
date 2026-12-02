@@ -289,6 +289,20 @@ void * plugin_buffer_base(spacemit_plugin_buffer * buf) {
     return buf != nullptr ? buf->data : nullptr;
 }
 
+enum spacemit_status plugin_buffer_clear(spacemit_plugin_buffer * buf, uint8_t value) {
+    if (buf == nullptr) {
+        return SPACEMIT_STATUS_INVALID_ARGUMENT;
+    }
+    if (buf->size == 0) {
+        return SPACEMIT_STATUS_SUCCESS;
+    }
+    if (buf->data == nullptr) {
+        return SPACEMIT_STATUS_INVALID_ARGUMENT;
+    }
+    std::memset(buf->data, value, buf->size);
+    return SPACEMIT_STATUS_SUCCESS;
+}
+
 uint32_t plugin_tensor_layout(const struct ggml_tensor * t) {
     return static_cast<uint32_t>(spacemit_storage_layout(t));  // a view answers for its source
 }
@@ -546,6 +560,7 @@ const spacemit_plugin_v1 * flagos_spacemit_plugin_v1(const spacemit_host_v1 * ho
         /* .kernels            = */ plugin_kernels,
         /* .replay             = */ plugin_replay,
         /* .get_proc_address   = */ plugin_get_proc_address,
+        /* .buffer_clear       = */ plugin_buffer_clear,
     };
     return &plugin;
 }
