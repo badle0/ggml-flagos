@@ -271,7 +271,11 @@ enum iluvatar_status plugin_buffer_clear(iluvatar_plugin_buffer * buf, uint8_t v
     if (!bind_ctx(buf->dev)) {
         return ILUVATAR_STATUS_FAILED;
     }
-    return map_cu_error(cuMemsetD8(buf->dptr, value, n));
+    CUresult st = cuMemsetD8(buf->dptr, value, n);
+    if (st == CUDA_SUCCESS) {
+        st = cuStreamSynchronize(nullptr);
+    }
+    return map_cu_error(st);
 }
 
 enum iluvatar_status plugin_mem_write(iluvatar_plugin_buffer * buf, size_t off, const void * src, size_t size) {
@@ -284,7 +288,11 @@ enum iluvatar_status plugin_mem_write(iluvatar_plugin_buffer * buf, size_t off, 
     if (!bind_ctx(buf->dev)) {
         return ILUVATAR_STATUS_FAILED;
     }
-    return map_cu_error(cuMemcpyHtoD(buf->dptr + off, src, size));
+    CUresult st = cuMemcpyHtoD(buf->dptr + off, src, size);
+    if (st == CUDA_SUCCESS) {
+        st = cuStreamSynchronize(nullptr);
+    }
+    return map_cu_error(st);
 }
 
 enum iluvatar_status plugin_mem_read(iluvatar_plugin_buffer * buf, size_t off, void * dst, size_t size) {
@@ -310,7 +318,11 @@ enum iluvatar_status plugin_mem_fill(iluvatar_plugin_buffer * buf, size_t off, u
     if (!bind_ctx(buf->dev)) {
         return ILUVATAR_STATUS_FAILED;
     }
-    return map_cu_error(cuMemsetD8(buf->dptr + off, value, size));
+    CUresult st = cuMemsetD8(buf->dptr + off, value, size);
+    if (st == CUDA_SUCCESS) {
+        st = cuStreamSynchronize(nullptr);
+    }
+    return map_cu_error(st);
 }
 
 enum iluvatar_status plugin_mem_copy_d2d(iluvatar_plugin_buffer * dst, size_t dst_off, iluvatar_plugin_buffer * src,
@@ -324,7 +336,11 @@ enum iluvatar_status plugin_mem_copy_d2d(iluvatar_plugin_buffer * dst, size_t ds
     if (!bind_ctx(dst->dev)) {
         return ILUVATAR_STATUS_FAILED;
     }
-    return map_cu_error(cuMemcpyDtoD(dst->dptr + dst_off, src->dptr + src_off, size));
+    CUresult st = cuMemcpyDtoD(dst->dptr + dst_off, src->dptr + src_off, size);
+    if (st == CUDA_SUCCESS) {
+        st = cuStreamSynchronize(nullptr);
+    }
+    return map_cu_error(st);
 }
 
 enum iluvatar_status plugin_stream_create(iluvatar_plugin_device * dev, iluvatar_plugin_stream ** out_stream) {
@@ -336,7 +352,7 @@ enum iluvatar_status plugin_stream_create(iluvatar_plugin_device * dev, iluvatar
         return ILUVATAR_STATUS_FAILED;
     }
     CUstream cu_s = nullptr;
-    CUresult st   = cuStreamCreate(&cu_s, CU_STREAM_NON_BLOCKING);
+    CUresult st   = cuStreamCreate(&cu_s, CU_STREAM_DEFAULT);
     if (st != CUDA_SUCCESS) {
         return map_cu_error(st);
     }

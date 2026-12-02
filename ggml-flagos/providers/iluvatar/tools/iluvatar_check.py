@@ -96,9 +96,17 @@ def last_line(text):
     return lines[-1] if lines else "no output"
 
 
+RESERVE_SPLITS_RE = re.compile(
+    r"graph(?: \(pp bs=\d+, tg bs=\d+\))?: nodes = \d+(?: / \d+)?, splits = (\d+)(?: / (\d+))?"
+)
+
+
 def graph_splits(stderr_text):
-    """Extract all `graph splits = N` counts reported by llama.cpp (-lv 4)."""
-    return [int(m.group(1)) for m in re.finditer(r"graph splits\s*=\s*(\d+)", stderr_text)]
+    """Extract split counts from llama.cpp sched_reserve lines (returns flat list of tg/pp splits)."""
+    out = []
+    for pp, tg in RESERVE_SPLITS_RE.findall(stderr_text):
+        out.append(int(tg) if tg else int(pp))
+    return out
 
 
 def build_project(bdir, logs, llama_cpp_dir, corex_dir):
@@ -226,8 +234,11 @@ def check_model_completion(bdir, logs, model, kernel_env):
         splits = graph_splits(err)
         on_dev = DEVICE in err
         kv_on_dev = bool(re.search(r"KV buffer size.*" + re.escape(DEVICE), err)) or (DEVICE in err)
-        one_split = bool(splits) and min(splits) == 1
-        ok = rc == 0 and on_dev and kv_on_dev and one_split
+        # Discrete GPU: llama.cpp keeps token_embd.weight on CPU by default (dev_input = cpu_dev),
+        # so an unbroken GPU forward pass has splits == 2 (1 CPU GET_ROWS + 1 GPU split for all layers),
+        # or 1 if token_embd is overridden onto the GPU.
+        one_gpu_split = bool(splits) and max(splits) <= 2
+        ok = rc == 0 and on_dev and kv_on_dev and one_gpu_split
         report(
             f"completion -fa {fa_mode}",
             ok,

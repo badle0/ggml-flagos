@@ -32,6 +32,7 @@ typedef enum CUdevice_attribute_enum {
 #define CUDA_ERROR_NOT_FOUND     500
 #define CUDA_ERROR_UNKNOWN       999
 
+#define CU_STREAM_DEFAULT        0x0u
 #define CU_STREAM_NON_BLOCKING   0x1u
 
 CUresult cuInit(unsigned int flags);
