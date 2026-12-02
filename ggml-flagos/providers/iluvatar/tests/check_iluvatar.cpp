@@ -338,7 +338,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_free(ctx_in);
     }
 
-    // Case 2: Rejected non-contiguous transposed FP32 ADD -> CPU
+    // Case 2: Accepted non-contiguous transposed src1 FP32 ADD -> FlagOS:Iluvatar:0 (bcast kernel)
     {
         ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
         ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
@@ -354,13 +354,13 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         CHECK(!ggml_is_contiguous(b_nc));
         ggml_tensor * out = ggml_add(ctx, a, b_nc);
         ggml_set_output(out);
-        CHECK(!ggml_backend_dev_supports_op(dev_iluv, out));
+        CHECK(ggml_backend_dev_supports_op(dev_iluv, out));
 
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, out);
         ggml_backend_sched_reset(sched);
         CHECK(ggml_backend_sched_alloc_graph(sched, gf));
-        CHECK(ggml_backend_sched_get_tensor_backend(sched, out) == be_cpu);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, out) == be_iluv);
 
         std::vector<float> hA(N), hB(N), hOut(N, 0.0f), ref(N);
         for (int i = 0; i < N; ++i) {
@@ -378,7 +378,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         flagos_core_plan_counters_take();
         CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
         const flagos_core_plan_counters pc2 = flagos_core_plan_counters_take();
-        CHECK(pc2.misses == 0 && pc2.hits_uid == 0);
+        CHECK(pc2.misses == 1 && pc2.hits_uid == 0);
         ggml_backend_tensor_get(out, hOut.data(), 0, N * sizeof(float));
         CHECK(max_abs_diff(hOut, ref) == 0.0f);
 
@@ -387,7 +387,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_free(ctx_in);
     }
 
-    // Case 3: Rejected broadcast FP32 ADD -> CPU
+    // Case 3: Accepted broadcast FP32 ADD -> FlagOS:Iluvatar:0 (bcast kernel)
     {
         ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
         ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
@@ -400,13 +400,13 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
 
         ggml_tensor * out = ggml_add(ctx, a, b);
         ggml_set_output(out);
-        CHECK(!ggml_backend_dev_supports_op(dev_iluv, out));
+        CHECK(ggml_backend_dev_supports_op(dev_iluv, out));
 
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, out);
         ggml_backend_sched_reset(sched);
         CHECK(ggml_backend_sched_alloc_graph(sched, gf));
-        CHECK(ggml_backend_sched_get_tensor_backend(sched, out) == be_cpu);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, out) == be_iluv);
 
         std::vector<float> hA(256), hB(32), hOut(256, 0.0f), ref(256);
         for (size_t i = 0; i < 256; ++i) hA[i] = float(i) * 0.25f;
@@ -421,7 +421,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         flagos_core_plan_counters_take();
         CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
         const flagos_core_plan_counters pc3 = flagos_core_plan_counters_take();
-        CHECK(pc3.misses == 0 && pc3.hits_uid == 0);
+        CHECK(pc3.misses == 1 && pc3.hits_uid == 0);
         ggml_backend_tensor_get(out, hOut.data(), 0, hOut.size() * sizeof(float));
         CHECK(max_abs_diff(hOut, ref) == 0.0f);
 
@@ -472,7 +472,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_free(ctx_in);
     }
 
-    // Case 5: Mixed graph (Iluvatar contiguous ADD -> CPU broadcast ADD)
+    // Case 5: Mixed graph (Iluvatar ADD -> CPU SIN fallback)
     {
         ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
         ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
@@ -480,13 +480,14 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_context *        ctx    = ggml_init(p);
         ggml_tensor *         a      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 32, 8);
         ggml_tensor *         b      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 32, 8);
-        ggml_tensor *         bias   = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 32, 1);
         ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
         CHECK(in_buf != nullptr);
 
         ggml_tensor * sum = ggml_add(ctx, a, b);
-        ggml_tensor * out = ggml_add(ctx, sum, bias);
+        ggml_tensor * out = ggml_sin(ctx, sum);
         ggml_set_output(out);
+        CHECK(ggml_backend_dev_supports_op(dev_iluv, sum));
+        CHECK(!ggml_backend_dev_supports_op(dev_iluv, out));
 
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, out);
@@ -495,26 +496,87 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         CHECK(ggml_backend_sched_get_tensor_backend(sched, sum) == be_iluv);
         CHECK(ggml_backend_sched_get_tensor_backend(sched, out) == be_cpu);
 
-        std::vector<float> hA(256), hB(256), hBias(32), hOut(256, 0.0f), ref(256);
+        std::vector<float> hA(256), hB(256), hOut(256, 0.0f), ref(256);
         for (size_t i = 0; i < 256; ++i) {
-            hA[i] = float(i % 9) * 0.25f;
-            hB[i] = float((i * 5) % 11) * 0.25f;
-        }
-        for (size_t c = 0; c < 32; ++c) hBias[c] = float(int(c) - 10) * 0.5f;
-        for (size_t r = 0; r < 8; ++r) {
-            for (size_t c = 0; c < 32; ++c) {
-                ref[r * 32 + c] = (hA[r * 32 + c] + hB[r * 32 + c]) + hBias[c];
-            }
+            hA[i]  = float(i % 9) * 0.25f;
+            hB[i]  = float((i * 5) % 11) * 0.25f;
+            ref[i] = std::sin(hA[i] + hB[i]);
         }
         ggml_backend_tensor_set(a, hA.data(), 0, hA.size() * sizeof(float));
         ggml_backend_tensor_set(b, hB.data(), 0, hB.size() * sizeof(float));
-        ggml_backend_tensor_set(bias, hBias.data(), 0, hBias.size() * sizeof(float));
         flagos_core_plan_counters_take();
         CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
         const flagos_core_plan_counters pc5 = flagos_core_plan_counters_take();
         CHECK(pc5.misses == 1 && pc5.hits_uid == 0);
         ggml_backend_tensor_get(out, hOut.data(), 0, hOut.size() * sizeof(float));
-        CHECK(max_abs_diff(hOut, ref) == 0.0f);
+        CHECK(max_abs_diff(hOut, ref) < 1e-5f);
+
+        ggml_backend_buffer_free(in_buf);
+        ggml_free(ctx);
+        ggml_free(ctx_in);
+    }
+
+    // Case 6: Chained Stage 2a pipeline (RMS_NORM -> MUL(bcast) -> SWIGLU_SPLIT -> SCALE -> CPY F32->F16->F32)
+    {
+        ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
+        ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
+        ggml_context *        ctx_in = ggml_init(pin);
+        ggml_context *        ctx    = ggml_init(p);
+        constexpr int         C = 64, R = 4, N = C * R;
+        ggml_tensor *         x      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, C, R);
+        ggml_tensor *         w      = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, C);
+        ggml_tensor *         up     = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, C, R);
+        ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+        CHECK(in_buf != nullptr);
+
+        ggml_tensor * rn     = ggml_rms_norm(ctx, x, 1e-5f);
+        ggml_tensor * scaled = ggml_mul(ctx, rn, w);
+        ggml_tensor * glu    = ggml_swiglu_split(ctx, scaled, up);
+        ggml_tensor * sc     = ggml_scale(ctx, glu, 0.5f);
+        ggml_tensor * f16_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, C, R);
+        ggml_tensor * cpy16  = ggml_cpy(ctx, sc, f16_t);
+        ggml_tensor * f32_t  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, R);
+        ggml_tensor * out    = ggml_cpy(ctx, cpy16, f32_t);
+        ggml_set_output(out);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_sched_reset(sched);
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, out) == be_iluv);
+
+        std::vector<float> hX(N), hW(C), hUp(N), hOut(N, 0.0f), ref(N);
+        for (int i = 0; i < N; ++i) {
+            hX[static_cast<size_t>(i)]  = float((i % 13) - 6) * 0.25f;
+            hUp[static_cast<size_t>(i)] = float((i % 7) - 3) * 0.5f;
+        }
+        for (int c = 0; c < C; ++c) {
+            hW[static_cast<size_t>(c)] = 1.0f + float(c % 5) * 0.1f;
+        }
+        for (int r = 0; r < R; ++r) {
+            double ss = 0.0;
+            for (int c = 0; c < C; ++c) {
+                const float v = hX[static_cast<size_t>(r * C + c)];
+                ss += double(v) * double(v);
+            }
+            const float inv = 1.0f / std::sqrt(float(ss / C) + 1e-5f);
+            for (int c = 0; c < C; ++c) {
+                const size_t idx = static_cast<size_t>(r * C + c);
+                const float  g   = hX[idx] * inv * hW[static_cast<size_t>(c)];
+                const float  y   = (g / (1.0f + std::exp(-g))) * hUp[idx] * 0.5f;
+                ref[idx]         = ggml_fp16_to_fp32(ggml_fp32_to_fp16(y));
+            }
+        }
+        ggml_backend_tensor_set(x, hX.data(), 0, hX.size() * sizeof(float));
+        ggml_backend_tensor_set(w, hW.data(), 0, hW.size() * sizeof(float));
+        ggml_backend_tensor_set(up, hUp.data(), 0, hUp.size() * sizeof(float));
+        flagos_core_plan_counters_take();
+        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+        const flagos_core_plan_counters pc6 = flagos_core_plan_counters_take();
+        CHECK(pc6.misses == 1 && pc6.hits_uid == 0);
+        ggml_backend_tensor_get(out, hOut.data(), 0, hOut.size() * sizeof(float));
+        CHECK(max_abs_diff(hOut, ref) < 1e-3f);
 
         ggml_backend_buffer_free(in_buf);
         ggml_free(ctx);

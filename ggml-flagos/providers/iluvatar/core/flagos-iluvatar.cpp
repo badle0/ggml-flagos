@@ -5,6 +5,7 @@
 #include "flagos-iluvatar-api.h"
 #include "flagos-iluvatar-loader.h"
 #include "flagos-iluvatar-manifest.h"
+#include "flagos-iluvatar-ops.h"
 #include "flagos-iluvatar-plugin.h"
 
 #include "core/flagos-core-backend.h"
@@ -30,24 +31,6 @@ constexpr size_t   ILUVATAR_BUFFER_ALIGNMENT  = 256;
 
 const ggml_guid k_backend_guid = { 0x46, 0x6c, 0x61, 0x67, 0x4f, 0x53, 0x2d, 0x49,
                                    0x4c, 0x55, 0x56, 0x00, 0x00, 0x00, 0x00, 0x01 };
-
-struct iluvatar_bound_kernel {
-    iluvatar_manifest_kernel spec;
-    iluvatar_plugin_module * mod    = nullptr;
-    iluvatar_plugin_kernel * kernel = nullptr;
-    uint64_t                 id_num = 0;
-};
-
-struct iluvatar_plan_step_meta {
-    const ggml_tensor *          node                = nullptr;
-    const iluvatar_bound_kernel * bound              = nullptr;
-    size_t                       arg_offset          = 0;
-    uint32_t                     n_args              = 0;
-    int32_t                      global_scratch_idx  = -1;
-    int32_t                      profile_scratch_idx = -1;
-    size_t                       global_scratch_off  = 0;
-    size_t                       profile_scratch_off = 0;
-};
 
 struct iluvatar_plan_payload {
     std::vector<iluvatar_launch_desc>    steps;
@@ -84,54 +67,6 @@ enum flagos_core_status to_core_status(enum iluvatar_status s) {
     return FLAGOS_CORE_STATUS_FAILED;
 }
 
-size_t align_up(size_t value, size_t alignment) {
-    const size_t a = std::max(alignment, ILUVATAR_BUFFER_ALIGNMENT);
-    return ((value + a - 1) / a) * a;
-}
-
-void tensor_root_and_offset(const ggml_tensor * t, const ggml_tensor ** out_root, size_t * out_off) {
-    size_t              off = 0;
-    const ggml_tensor * cur = t;
-    while (cur != nullptr && cur->view_src != nullptr) {
-        off += cur->view_offs;
-        cur = cur->view_src;
-    }
-    *out_root = cur;
-    *out_off  = off;
-}
-
-bool has_partial_overlap(const ggml_tensor * a, const ggml_tensor * b) {
-    if (a == nullptr || b == nullptr) {
-        return false;
-    }
-    const size_t na = ggml_nbytes(a);
-    const size_t nb = ggml_nbytes(b);
-    if (na == 0 || nb == 0) {
-        return false;
-    }
-
-    const ggml_tensor * ra = nullptr;
-    const ggml_tensor * rb = nullptr;
-    size_t              oa = 0;
-    size_t              ob = 0;
-    tensor_root_and_offset(a, &ra, &oa);
-    tensor_root_and_offset(b, &rb, &ob);
-    if (ra != nullptr && ra == rb && oa != ob) {
-        if (oa < ob + nb && ob < oa + na) {
-            return true;
-        }
-    }
-
-    if (a->data != nullptr && b->data != nullptr && a->data != b->data) {
-        const uintptr_t pa = reinterpret_cast<uintptr_t>(a->data);
-        const uintptr_t pb = reinterpret_cast<uintptr_t>(b->data);
-        if (pa < pb + nb && pb < pa + na) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool data_ready(const ggml_tensor * node) {
     if (node->data == nullptr) {
         return false;
@@ -145,51 +80,8 @@ bool data_ready(const ggml_tensor * node) {
 }
 
 const iluvatar_bound_kernel * find_bound_kernel(const iluvatar_adapter_context & d, const ggml_tensor * op) {
-    if (op == nullptr) {
-        return nullptr;
-    }
     ggml_backend_buffer_type_t own_buft = const_cast<ggml_backend_buffer_type_t>(&d.core_dev.buffer_type);
-    if (!flagos_core_buffer_usable(op, own_buft, /*accepts_host_buffers=*/false)) {
-        return nullptr;
-    }
-
-    for (const iluvatar_bound_kernel & bk : d.kernels) {
-        const iluvatar_manifest_kernel &   k = bk.spec;
-        const iluvatar_manifest_contract & c = k.contract;
-        if (op->op != k.op || op->type != c.dtype_dst) {
-            continue;
-        }
-
-        if (op->op == GGML_OP_ADD) {
-            if (c.dtype_src.size() != 2 || op->src[0] == nullptr || op->src[1] == nullptr) {
-                continue;
-            }
-            const ggml_tensor * s0 = op->src[0];
-            const ggml_tensor * s1 = op->src[1];
-            if (s0->type != c.dtype_src[0] || s1->type != c.dtype_src[1]) {
-                continue;
-            }
-            if (!flagos_core_buffer_usable(s0, own_buft, /*accepts_host_buffers=*/false) ||
-                !flagos_core_buffer_usable(s1, own_buft, /*accepts_host_buffers=*/false)) {
-                continue;
-            }
-            if (c.same_shape && (!ggml_are_same_shape(s0, s1) || !ggml_are_same_shape(op, s0))) {
-                continue;
-            }
-            if (c.contiguous && (!ggml_is_contiguous(op) || !ggml_is_contiguous(s0) || !ggml_is_contiguous(s1))) {
-                continue;
-            }
-            const int64_t ne = ggml_nelements(op);
-            if (ne <= 0 || ne > c.max_ne) {
-                continue;
-            }
-            if (has_partial_overlap(op, s0) || has_partial_overlap(op, s1)) {
-                continue;
-            }
-            return &bk;
-        }
-    }
-    return nullptr;
+    return iluvatar_find_bound_kernel(d.kernels, own_buft, op);
 }
 
 //
@@ -313,81 +205,15 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool /*wa
             return false;
         }
 
-        const iluvatar_manifest_kernel & k  = bk->spec;
-        const int64_t                    ne = ggml_nelements(node);
-        const uint64_t                   gx = (static_cast<uint64_t>(ne) + k.launch.block_elems - 1) /
-                                              k.launch.block_elems;
-        if (gx == 0 || gx > UINT32_MAX) {
+        iluvatar_launch_desc    desc    = {};
+        iluvatar_plan_step_meta meta    = {};
+        size_t                  step_ws = 0;
+        if (!iluvatar_build_launch_step(bk, node, ILUVATAR_BUFFER_ALIGNMENT, next_args, &desc, &meta, &step_ws)) {
             return false;
-        }
-
-        iluvatar_plan_step_meta meta = {};
-        meta.node                    = node;
-        meta.bound                   = bk;
-        meta.arg_offset              = next_args.size();
-        meta.n_args                  = static_cast<uint32_t>(k.args.size());
-
-        // Compute per-step scratch layout (steps execute sequentially on one stream, so workspace is reused).
-        size_t step_ws = 0;
-        if (k.launch.global_scratch_bytes > 0) {
-            meta.global_scratch_off = 0;
-            step_ws                 = static_cast<size_t>(gx) * k.launch.num_ctas * k.launch.global_scratch_bytes;
-        }
-        if (k.launch.profile_scratch_bytes > 0) {
-            meta.profile_scratch_off = align_up(step_ws, k.launch.profile_scratch_align);
-            step_ws                  = meta.profile_scratch_off +
-                                       static_cast<size_t>(gx) * k.launch.num_ctas * k.launch.profile_scratch_bytes;
         }
         if (step_ws > max_ws) {
             max_ws = step_ws;
         }
-
-        for (size_t ai = 0; ai < k.args.size(); ++ai) {
-            const iluvatar_manifest_arg & ma  = k.args[ai];
-            iluvatar_launch_arg           arg = {};
-            arg.kind                          = ma.kind;
-            switch (ma.role) {
-                case iluvatar_arg_role::src0:
-                    arg.v.ptr_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node->src[0]->data));
-                    break;
-                case iluvatar_arg_role::src1:
-                    arg.v.ptr_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node->src[1]->data));
-                    break;
-                case iluvatar_arg_role::dst:
-                    arg.v.ptr_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node->data));
-                    break;
-                case iluvatar_arg_role::nelements:
-                    if (ma.kind == ILUVATAR_ARG_I64) {
-                        arg.v.i64 = ne;
-                    } else {
-                        if (ne > INT32_MAX) {
-                            return false;
-                        }
-                        arg.v.i32 = static_cast<int32_t>(ne);
-                    }
-                    break;
-                case iluvatar_arg_role::global_scratch:
-                    arg.v.ptr_addr          = 0;
-                    meta.global_scratch_idx = static_cast<int32_t>(ai);
-                    break;
-                case iluvatar_arg_role::profile_scratch:
-                    arg.v.ptr_addr           = 0;
-                    meta.profile_scratch_idx = static_cast<int32_t>(ai);
-                    break;
-            }
-            next_args.push_back(arg);
-        }
-
-        iluvatar_launch_desc desc = {};
-        desc.kernel               = bk->kernel;
-        desc.grid_x               = static_cast<uint32_t>(gx);
-        desc.grid_y               = 1;
-        desc.grid_z               = 1;
-        desc.block_x              = k.launch.block_x;
-        desc.block_y              = k.launch.block_y;
-        desc.block_z              = k.launch.block_z;
-        desc.shared_mem_bytes     = k.launch.shared_mem_bytes;
-        desc.n_args               = meta.n_args;
         next_steps.push_back(desc);
         next_meta.push_back(meta);
     }

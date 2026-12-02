@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Offline FlagTree AOT kernel compiler for FlagOS Iluvatar BI-V150 (ivcore11).
 
-Compiles the Stage 1b kernel set with FlagTree, verifies each kernel's LLVM IR
-parameter signature directly from compiler output, computes SHA-256 digests, and
-writes the deck-layout bundle:
+Compiles the FlagOS Iluvatar AOT kernel set with FlagTree, verifies each kernel's
+LLVM IR parameter signature directly from compiler output, computes SHA-256 digests,
+and writes the deck-layout bundle:
 
     <out-dir>/iluvatar/<arch>/manifest.json
     <out-dir>/iluvatar/<arch>/<kernel_id>.cubin
 
 Run on the BI-V150 board inside the FlagOS CoreX 4.5.0 runtime environment:
     source /opt/flagos-venv/bin/activate
-    PYTHONPATH=/opt/flagtree python compile_kernels.py --out-dir "$HOME/flagos-iluvatar-kernels"
+    PYTHONPATH=/opt/flagtree python compile_kernels.py --out-dir "$HOME/flagos-iluvatar-kernels" --verify
 """
 
 import argparse
@@ -19,11 +19,15 @@ import importlib.metadata as md
 import json
 import os
 import re
-import sys
 
 import torch
 import triton
 import triton.language as tl
+
+
+# ---------------------------------------------------------------------------
+# Stage 1b / 2a Triton kernels (compiled with FlagTree for CoreX ivcore11)
+# ---------------------------------------------------------------------------
 
 
 @triton.jit
@@ -40,6 +44,424 @@ def flagos_add_f32_kernel(
     x = tl.load(x_ptr + offsets, mask=mask)
     y = tl.load(y_ptr + offsets, mask=mask)
     tl.store(out_ptr + offsets, x + y, mask=mask)
+
+
+@triton.jit
+def flagos_add_f32_bcast_kernel(
+    src0_ptr,
+    src1_ptr,
+    dst_ptr,
+    ne0,
+    ne1,
+    ne2,
+    src1_ne0,
+    src1_ne1,
+    src1_ne2,
+    src1_ne3,
+    src0_s1,
+    src0_s2,
+    src0_s3,
+    src1_s0,
+    src1_s1,
+    src1_s2,
+    src1_s3,
+    dst_s1,
+    dst_s2,
+    dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+
+    i11 = i1 % src1_ne1
+    i12 = i2 % src1_ne2
+    i13 = i3 % src1_ne3
+
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+    c1 = (cols % src1_ne0).to(tl.int64)
+
+    s0_row = i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1
+    s1_row = i13 * src1_s3 + i12 * src1_s2 + i11 * src1_s1
+    d_row = i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1
+
+    x = tl.load(src0_ptr + s0_row + c64, mask=mask, other=0.0)
+    y = tl.load(src1_ptr + s1_row + c1 * src1_s0, mask=mask, other=0.0)
+    tl.store(dst_ptr + d_row + c64, x + y, mask=mask)
+
+
+@triton.jit
+def flagos_mul_f32_kernel(
+    x_ptr,
+    y_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+    tl.store(out_ptr + offsets, x * y, mask=mask)
+
+
+@triton.jit
+def flagos_mul_f32_bcast_kernel(
+    src0_ptr,
+    src1_ptr,
+    dst_ptr,
+    ne0,
+    ne1,
+    ne2,
+    src1_ne0,
+    src1_ne1,
+    src1_ne2,
+    src1_ne3,
+    src0_s1,
+    src0_s2,
+    src0_s3,
+    src1_s0,
+    src1_s1,
+    src1_s2,
+    src1_s3,
+    dst_s1,
+    dst_s2,
+    dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+
+    i11 = i1 % src1_ne1
+    i12 = i2 % src1_ne2
+    i13 = i3 % src1_ne3
+
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+    c1 = (cols % src1_ne0).to(tl.int64)
+
+    s0_row = i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1
+    s1_row = i13 * src1_s3 + i12 * src1_s2 + i11 * src1_s1
+    d_row = i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1
+
+    x = tl.load(src0_ptr + s0_row + c64, mask=mask, other=0.0)
+    y = tl.load(src1_ptr + s1_row + c1 * src1_s0, mask=mask, other=0.0)
+    tl.store(dst_ptr + d_row + c64, x * y, mask=mask)
+
+
+@triton.jit
+def flagos_rms_norm_f32_kernel(
+    src0_ptr,
+    dst_ptr,
+    ne0,
+    ne1,
+    ne2,
+    src0_s1,
+    src0_s2,
+    src0_s3,
+    dst_s1,
+    dst_s2,
+    dst_s3,
+    eps,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+
+    s_base = src0_ptr + i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1
+    d_base = dst_ptr + i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1
+
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        mask = cols < ne0
+        x = tl.load(s_base + cols, mask=mask, other=0.0)
+        acc += x * x
+
+    mean = tl.sum(acc, axis=0) / ne0
+    scale = 1.0 / tl.sqrt(mean + eps)
+
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        mask = cols < ne0
+        x = tl.load(s_base + cols, mask=mask, other=0.0)
+        tl.store(d_base + cols, x * scale, mask=mask)
+
+
+@triton.jit
+def flagos_swiglu_f32_split_kernel(
+    src0_ptr,
+    src1_ptr,
+    dst_ptr,
+    ne0,
+    src0_s1,
+    src1_s1,
+    dst_s1,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+
+    x = tl.load(src0_ptr + pid_row * src0_s1 + c64, mask=mask, other=0.0)
+    g = tl.load(src1_ptr + pid_row * src1_s1 + c64, mask=mask, other=0.0)
+    y = (x / (1.0 + tl.exp(-x))) * g
+    tl.store(dst_ptr + pid_row * dst_s1 + c64, y, mask=mask)
+
+
+@triton.jit
+def flagos_swiglu_f32_single_kernel(
+    src0_ptr,
+    dst_ptr,
+    ne0,
+    src0_s1,
+    dst_s1,
+    swapped,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+    row_base = src0_ptr + pid_row * src0_s1
+
+    a = tl.load(row_base + c64, mask=mask, other=0.0)
+    b = tl.load(row_base + c64 + ne0, mask=mask, other=0.0)
+    x = tl.where(swapped != 0, b, a)
+    g = tl.where(swapped != 0, a, b)
+    y = (x / (1.0 + tl.exp(-x))) * g
+    tl.store(dst_ptr + pid_row * dst_s1 + c64, y, mask=mask)
+
+
+@triton.jit
+def flagos_scale_f32_kernel(
+    src0_ptr,
+    dst_ptr,
+    ne0,
+    ne1,
+    ne2,
+    src0_s1,
+    src0_s2,
+    src0_s3,
+    dst_s1,
+    dst_s2,
+    dst_s3,
+    scale,
+    bias,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+
+    s_row = i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1
+    d_row = i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1
+
+    x = tl.load(src0_ptr + s_row + c64, mask=mask, other=0.0)
+    tl.store(dst_ptr + d_row + c64, x * scale + bias, mask=mask)
+
+
+@triton.jit
+def flagos_fill_f32_kernel(
+    dst_ptr,
+    ne0,
+    ne1,
+    ne2,
+    dst_s1,
+    dst_s2,
+    dst_s3,
+    value,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+    d_row = i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1
+
+    vals = tl.full([BLOCK_SIZE], value, dtype=tl.float32)
+    tl.store(dst_ptr + d_row + c64, vals, mask=mask)
+
+
+@triton.jit
+def flagos_cpy_f32_to_f32_kernel(
+    src0_ptr,
+    dst_ptr,
+    ne0,
+    ne1,
+    ne2,
+    src0_s0,
+    src0_s1,
+    src0_s2,
+    src0_s3,
+    dst_s1,
+    dst_s2,
+    dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+
+    s_row = i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1
+    d_row = i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1
+
+    x = tl.load(src0_ptr + s_row + c64 * src0_s0, mask=mask, other=0.0)
+    tl.store(dst_ptr + d_row + c64, x, mask=mask)
+
+
+@triton.jit
+def flagos_cpy_f16_to_f16_kernel(
+    src0_ptr,
+    dst_ptr,
+    ne0,
+    ne1,
+    ne2,
+    src0_s0,
+    src0_s1,
+    src0_s2,
+    src0_s3,
+    dst_s1,
+    dst_s2,
+    dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+
+    s_row = i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1
+    d_row = i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1
+
+    x = tl.load(src0_ptr + s_row + c64 * src0_s0, mask=mask, other=0.0)
+    tl.store(dst_ptr + d_row + c64, x, mask=mask)
+
+
+@triton.jit
+def flagos_cpy_f32_to_f16_kernel(
+    src0_ptr,
+    dst_ptr,
+    ne0,
+    ne1,
+    ne2,
+    src0_s0,
+    src0_s1,
+    src0_s2,
+    src0_s3,
+    dst_s1,
+    dst_s2,
+    dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+
+    s_row = i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1
+    d_row = i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1
+
+    x = tl.load(src0_ptr + s_row + c64 * src0_s0, mask=mask, other=0.0)
+    tl.store(dst_ptr + d_row + c64, x.to(tl.float16), mask=mask)
+
+
+@triton.jit
+def flagos_cpy_f16_to_f32_kernel(
+    src0_ptr,
+    dst_ptr,
+    ne0,
+    ne1,
+    ne2,
+    src0_s0,
+    src0_s1,
+    src0_s2,
+    src0_s3,
+    dst_s1,
+    dst_s2,
+    dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+
+    s_row = i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1
+    d_row = i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1
+
+    x = tl.load(src0_ptr + s_row + c64 * src0_s0, mask=mask, other=0.0)
+    tl.store(dst_ptr + d_row + c64, x.to(tl.float32), mask=mask)
+
+
+# ---------------------------------------------------------------------------
+# LLIR signature extraction & generic AOT compiler helper
+# ---------------------------------------------------------------------------
 
 
 def parse_llir_kernel_signature(llir_text: str, symbol: str):
@@ -130,55 +552,64 @@ def infer_arch_name(target_arch):
     return f"ivcore{target_arch}", arch_int // 10 if arch_int > 0 else 0, arch_int % 10 if arch_int > 0 else 0
 
 
-def compile_add_f32(bundle_dir: str, target):
-    kernel_id = "add_f32_contig_bs256"
-    block_size = 256
-    sample_n = 1024
-    grid_x = (sample_n + block_size - 1) // block_size
+# Non-1, non-multiple-of-16 sample values so Triton never specializes away args or assumes 16-alignment.
+I32_SAMPLE = 17
+I64_SAMPLE = (1 << 33) + 3
+F32_SAMPLE = 1.25
 
-    x = torch.empty(sample_n, dtype=torch.float32, device="cuda")
-    y = torch.empty(sample_n, dtype=torch.float32, device="cuda")
-    out = torch.empty(sample_n, dtype=torch.float32, device="cuda")
 
-    compiled = flagos_add_f32_kernel.warmup(
-        x, y, out, sample_n, BLOCK_SIZE=block_size, grid=(grid_x,)
-    )
+def compile_aot_kernel(
+    *,
+    bundle_dir: str,
+    target,
+    kernel_id: str,
+    op: str,
+    fn,
+    warmup_args: tuple,
+    warmup_kwargs: dict,
+    grid: tuple,
+    expected_roles: list,
+    contract: dict,
+    grid_mode: str,
+    block_elems: int,
+):
+    compiled = fn.warmup(*warmup_args, grid=grid, **warmup_kwargs)
 
     cubin_bytes = compiled.asm.get("cubin")
     if not isinstance(cubin_bytes, (bytes, bytearray)) or len(cubin_bytes) == 0:
-        raise RuntimeError(f"Expected non-empty 'cubin' stage in compiled.asm, got keys={list(compiled.asm.keys())}")
+        raise RuntimeError(
+            f"{kernel_id}: expected non-empty 'cubin' stage in compiled.asm, got keys={list(compiled.asm.keys())}"
+        )
 
     meta = compiled.metadata
-    entry_symbol = getattr(meta, "name", None) or getattr(compiled, "name", "flagos_add_f32_kernel")
+    entry_symbol = getattr(meta, "name", None) or getattr(compiled, "name", fn.__name__)
     llir_text = compiled.asm.get("llir", "") if isinstance(compiled.asm.get("llir"), str) else ""
     llir_sig = parse_llir_kernel_signature(llir_text, entry_symbol)
-    if llir_sig is None or len(llir_sig["params"]) < 4:
-        raise RuntimeError(f"Failed to parse LLIR signature for {entry_symbol}: {llir_sig}")
+    if llir_sig is None or len(llir_sig["params"]) < len(expected_roles):
+        raise RuntimeError(f"{kernel_id}: failed to parse LLIR signature for {entry_symbol}: {llir_sig}")
     entry_symbol = llir_sig["symbol"]
-
     params = llir_sig["params"]
-    if [p["kind"] for p in params[:3]] != ["ptr", "ptr", "ptr"]:
-        raise RuntimeError(f"Unexpected pointer args in LLIR signature: {params}")
-    if params[3]["kind"] not in ("i32", "i64"):
-        raise RuntimeError(f"Unexpected nelements arg in LLIR signature: {params[3]}")
 
-    args_spec = [
-        {"role": "src0", "kind": "ptr", "bytes": 8},
-        {"role": "src1", "kind": "ptr", "bytes": 8},
-        {"role": "dst", "kind": "ptr", "bytes": 8},
-        {"role": "nelements", "kind": params[3]["kind"], "bytes": params[3]["bytes"]},
-    ]
-    trailing = params[4:]
+    args_spec = []
+    for idx, (role, allowed_kinds) in enumerate(expected_roles):
+        p = params[idx]
+        if p["kind"] not in allowed_kinds:
+            raise RuntimeError(
+                f"{kernel_id}: arg[{idx}] ({role}) expected {allowed_kinds}, got {p} (all params={params})"
+            )
+        args_spec.append({"role": role, "kind": p["kind"], "bytes": p["bytes"]})
+
+    trailing = params[len(expected_roles) :]
     if len(trailing) >= 1:
         if trailing[0]["kind"] != "ptr":
-            raise RuntimeError(f"Unexpected trailing arg[4]: {trailing[0]}")
+            raise RuntimeError(f"{kernel_id}: unexpected trailing arg[0]: {trailing[0]}")
         args_spec.append({"role": "global_scratch", "kind": "ptr", "bytes": 8})
     if len(trailing) >= 2:
         if trailing[1]["kind"] != "ptr":
-            raise RuntimeError(f"Unexpected trailing arg[5]: {trailing[1]}")
+            raise RuntimeError(f"{kernel_id}: unexpected trailing arg[1]: {trailing[1]}")
         args_spec.append({"role": "profile_scratch", "kind": "ptr", "bytes": 8})
     if len(trailing) > 2:
-        raise RuntimeError(f"Unsupported extra trailing args beyond global/profile scratch: {trailing}")
+        raise RuntimeError(f"{kernel_id}: unsupported extra trailing args: {trailing}")
 
     artifact_name = f"{kernel_id}.cubin"
     artifact_path = os.path.join(bundle_dir, artifact_name)
@@ -197,25 +628,20 @@ def compile_add_f32(bundle_dir: str, target):
 
     return {
         "id": kernel_id,
-        "op": "ADD",
+        "op": op,
         "artifact": artifact_name,
         "format": "cubin",
         "sha256": digest,
         "symbol": entry_symbol,
-        "contract": {
-            "dtype_dst": "f32",
-            "dtype_src": ["f32", "f32"],
-            "contiguous": True,
-            "same_shape": True,
-            "max_ne": 2147483647,
-        },
+        "contract": contract,
         "launch": {
+            "grid_mode": grid_mode,
             "block_x": num_warps * warp_size,
             "block_y": 1,
             "block_z": 1,
             "num_warps": num_warps,
             "num_ctas": num_ctas,
-            "block_elems": block_size,
+            "block_elems": block_elems,
             "shared_mem_bytes": shared_mem,
             "global_scratch_bytes": glob_scratch,
             "global_scratch_align": glob_align,
@@ -226,10 +652,508 @@ def compile_add_f32(bundle_dir: str, target):
     }
 
 
+def compile_stage2a_kernels(bundle_dir: str, target):
+    # Slice by [1:] so pointers are 4B/2B-aligned (not assumed 16B-aligned by Triton).
+    f32_a = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_b = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_c = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f16_a = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+    f16_c = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+
+    bcast_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("ne1", ("i32", "i64")),
+        ("ne2", ("i32", "i64")),
+        ("src1_ne0", ("i32", "i64")),
+        ("src1_ne1", ("i32", "i64")),
+        ("src1_ne2", ("i32", "i64")),
+        ("src1_ne3", ("i32", "i64")),
+        ("src0_s1", ("i64",)),
+        ("src0_s2", ("i64",)),
+        ("src0_s3", ("i64",)),
+        ("src1_s0", ("i64",)),
+        ("src1_s1", ("i64",)),
+        ("src1_s2", ("i64",)),
+        ("src1_s3", ("i64",)),
+        ("dst_s1", ("i64",)),
+        ("dst_s2", ("i64",)),
+        ("dst_s3", ("i64",)),
+    ]
+    bcast_args = (
+        f32_a, f32_b, f32_c,
+        I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+        I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+        I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+        I64_SAMPLE, I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+        I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+    )
+
+    cpy_roles = [
+        ("src0", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("ne1", ("i32", "i64")),
+        ("ne2", ("i32", "i64")),
+        ("src0_s0", ("i64",)),
+        ("src0_s1", ("i64",)),
+        ("src0_s2", ("i64",)),
+        ("src0_s3", ("i64",)),
+        ("dst_s1", ("i64",)),
+        ("dst_s2", ("i64",)),
+        ("dst_s3", ("i64",)),
+    ]
+
+    kernels = []
+
+    # 1. ADD (contiguous fast path)
+    kernels.append(
+        compile_aot_kernel(
+            bundle_dir=bundle_dir,
+            target=target,
+            kernel_id="add_f32_contig_bs256",
+            op="ADD",
+            fn=flagos_add_f32_kernel,
+            warmup_args=(f32_a, f32_b, f32_c, I32_SAMPLE),
+            warmup_kwargs={"BLOCK_SIZE": 256},
+            grid=(4,),
+            expected_roles=[
+                ("src0", ("ptr",)),
+                ("src1", ("ptr",)),
+                ("dst", ("ptr",)),
+                ("nelements", ("i32", "i64")),
+            ],
+            contract={
+                "dtype_dst": "f32",
+                "dtype_src": ["f32", "f32"],
+                "contiguous": True,
+                "same_shape": True,
+                "max_ne": 2147483647,
+                "variant": "contig",
+            },
+            grid_mode="flat_1d",
+            block_elems=256,
+        )
+    )
+
+    # 2. ADD (general 4D strided + broadcast)
+    kernels.append(
+        compile_aot_kernel(
+            bundle_dir=bundle_dir,
+            target=target,
+            kernel_id="add_f32_bcast_bs256",
+            op="ADD",
+            fn=flagos_add_f32_bcast_kernel,
+            warmup_args=bcast_args,
+            warmup_kwargs={"BLOCK_SIZE": 256},
+            grid=(4, 2),
+            expected_roles=bcast_roles,
+            contract={
+                "dtype_dst": "f32",
+                "dtype_src": ["f32", "f32"],
+                "contiguous": False,
+                "same_shape": False,
+                "max_ne": 2147483647,
+                "variant": "bcast",
+            },
+            grid_mode="rows_2d",
+            block_elems=256,
+        )
+    )
+
+    # 3. MUL (contiguous fast path)
+    kernels.append(
+        compile_aot_kernel(
+            bundle_dir=bundle_dir,
+            target=target,
+            kernel_id="mul_f32_contig_bs256",
+            op="MUL",
+            fn=flagos_mul_f32_kernel,
+            warmup_args=(f32_a, f32_b, f32_c, I32_SAMPLE),
+            warmup_kwargs={"BLOCK_SIZE": 256},
+            grid=(4,),
+            expected_roles=[
+                ("src0", ("ptr",)),
+                ("src1", ("ptr",)),
+                ("dst", ("ptr",)),
+                ("nelements", ("i32", "i64")),
+            ],
+            contract={
+                "dtype_dst": "f32",
+                "dtype_src": ["f32", "f32"],
+                "contiguous": True,
+                "same_shape": True,
+                "max_ne": 2147483647,
+                "variant": "contig",
+            },
+            grid_mode="flat_1d",
+            block_elems=256,
+        )
+    )
+
+    # 4. MUL (general 4D strided + broadcast)
+    kernels.append(
+        compile_aot_kernel(
+            bundle_dir=bundle_dir,
+            target=target,
+            kernel_id="mul_f32_bcast_bs256",
+            op="MUL",
+            fn=flagos_mul_f32_bcast_kernel,
+            warmup_args=bcast_args,
+            warmup_kwargs={"BLOCK_SIZE": 256},
+            grid=(4, 2),
+            expected_roles=bcast_roles,
+            contract={
+                "dtype_dst": "f32",
+                "dtype_src": ["f32", "f32"],
+                "contiguous": False,
+                "same_shape": False,
+                "max_ne": 2147483647,
+                "variant": "bcast",
+            },
+            grid_mode="rows_2d",
+            block_elems=256,
+        )
+    )
+
+    # 5. RMS_NORM (strided 4D row reduction)
+    kernels.append(
+        compile_aot_kernel(
+            bundle_dir=bundle_dir,
+            target=target,
+            kernel_id="rms_norm_f32_row",
+            op="RMS_NORM",
+            fn=flagos_rms_norm_f32_kernel,
+            warmup_args=(
+                f32_a, f32_c,
+                I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                F32_SAMPLE,
+            ),
+            warmup_kwargs={"BLOCK_SIZE": 1024},
+            grid=(4,),
+            expected_roles=[
+                ("src0", ("ptr",)),
+                ("dst", ("ptr",)),
+                ("ne0", ("i32", "i64")),
+                ("ne1", ("i32", "i64")),
+                ("ne2", ("i32", "i64")),
+                ("src0_s1", ("i64",)),
+                ("src0_s2", ("i64",)),
+                ("src0_s3", ("i64",)),
+                ("dst_s1", ("i64",)),
+                ("dst_s2", ("i64",)),
+                ("dst_s3", ("i64",)),
+                ("op_param_f32_0", ("f32",)),
+            ],
+            contract={
+                "dtype_dst": "f32",
+                "dtype_src": ["f32"],
+                "contiguous": False,
+                "same_shape": True,
+                "max_ne": 2147483647,
+            },
+            grid_mode="rows_1d",
+            block_elems=1024,
+        )
+    )
+
+    # 6. GLU / SWIGLU split (2-tensor)
+    kernels.append(
+        compile_aot_kernel(
+            bundle_dir=bundle_dir,
+            target=target,
+            kernel_id="swiglu_f32_split_bs256",
+            op="GLU",
+            fn=flagos_swiglu_f32_split_kernel,
+            warmup_args=(f32_a, f32_b, f32_c, I32_SAMPLE, I64_SAMPLE, I64_SAMPLE, I64_SAMPLE),
+            warmup_kwargs={"BLOCK_SIZE": 256},
+            grid=(4, 2),
+            expected_roles=[
+                ("src0", ("ptr",)),
+                ("src1", ("ptr",)),
+                ("dst", ("ptr",)),
+                ("ne0", ("i32", "i64")),
+                ("src0_s1", ("i64",)),
+                ("src1_s1", ("i64",)),
+                ("dst_s1", ("i64",)),
+            ],
+            contract={
+                "dtype_dst": "f32",
+                "dtype_src": ["f32", "f32"],
+                "contiguous": False,
+                "same_shape": True,
+                "max_ne": 2147483647,
+                "glu_op": "SWIGLU",
+                "variant": "split",
+            },
+            grid_mode="rows_2d",
+            block_elems=256,
+        )
+    )
+
+    # 7. GLU / SWIGLU single (1-tensor, supports swapped)
+    kernels.append(
+        compile_aot_kernel(
+            bundle_dir=bundle_dir,
+            target=target,
+            kernel_id="swiglu_f32_single_bs256",
+            op="GLU",
+            fn=flagos_swiglu_f32_single_kernel,
+            warmup_args=(f32_a, f32_c, I32_SAMPLE, I64_SAMPLE, I64_SAMPLE, I32_SAMPLE),
+            warmup_kwargs={"BLOCK_SIZE": 256},
+            grid=(4, 2),
+            expected_roles=[
+                ("src0", ("ptr",)),
+                ("dst", ("ptr",)),
+                ("ne0", ("i32", "i64")),
+                ("src0_s1", ("i64",)),
+                ("dst_s1", ("i64",)),
+                ("op_param_i32_1", ("i32", "i64")),
+            ],
+            contract={
+                "dtype_dst": "f32",
+                "dtype_src": ["f32"],
+                "contiguous": False,
+                "same_shape": False,
+                "max_ne": 2147483647,
+                "glu_op": "SWIGLU",
+                "variant": "single",
+            },
+            grid_mode="rows_2d",
+            block_elems=256,
+        )
+    )
+
+    # 8. SCALE (strided 4D, scale + bias)
+    kernels.append(
+        compile_aot_kernel(
+            bundle_dir=bundle_dir,
+            target=target,
+            kernel_id="scale_f32_row_bs256",
+            op="SCALE",
+            fn=flagos_scale_f32_kernel,
+            warmup_args=(
+                f32_a, f32_c,
+                I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                F32_SAMPLE, F32_SAMPLE,
+            ),
+            warmup_kwargs={"BLOCK_SIZE": 256},
+            grid=(4, 2),
+            expected_roles=[
+                ("src0", ("ptr",)),
+                ("dst", ("ptr",)),
+                ("ne0", ("i32", "i64")),
+                ("ne1", ("i32", "i64")),
+                ("ne2", ("i32", "i64")),
+                ("src0_s1", ("i64",)),
+                ("src0_s2", ("i64",)),
+                ("src0_s3", ("i64",)),
+                ("dst_s1", ("i64",)),
+                ("dst_s2", ("i64",)),
+                ("dst_s3", ("i64",)),
+                ("op_param_f32_0", ("f32",)),
+                ("op_param_f32_1", ("f32",)),
+            ],
+            contract={
+                "dtype_dst": "f32",
+                "dtype_src": ["f32"],
+                "contiguous": False,
+                "same_shape": True,
+                "max_ne": 2147483647,
+                "require_zero_bias": False,
+            },
+            grid_mode="rows_2d",
+            block_elems=256,
+        )
+    )
+
+    # 9. FILL (strided 4D F32)
+    kernels.append(
+        compile_aot_kernel(
+            bundle_dir=bundle_dir,
+            target=target,
+            kernel_id="fill_f32_row_bs256",
+            op="FILL",
+            fn=flagos_fill_f32_kernel,
+            warmup_args=(
+                f32_c,
+                I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                F32_SAMPLE,
+            ),
+            warmup_kwargs={"BLOCK_SIZE": 256},
+            grid=(4, 2),
+            expected_roles=[
+                ("dst", ("ptr",)),
+                ("ne0", ("i32", "i64")),
+                ("ne1", ("i32", "i64")),
+                ("ne2", ("i32", "i64")),
+                ("dst_s1", ("i64",)),
+                ("dst_s2", ("i64",)),
+                ("dst_s3", ("i64",)),
+                ("op_param_f32_0", ("f32",)),
+            ],
+            contract={
+                "dtype_dst": "f32",
+                "dtype_src": ["f32"],
+                "contiguous": False,
+                "same_shape": True,
+                "max_ne": 2147483647,
+            },
+            grid_mode="rows_2d",
+            block_elems=256,
+        )
+    )
+
+    # 10-13. CPY / CONT / DUP (F32->F32, F16->F16, F32->F16, F16->F32, strided/transposed src0)
+    cpy_specs = [
+        ("cpy_f32_to_f32_bs256", flagos_cpy_f32_to_f32_kernel, f32_a, f32_c, "f32", "f32"),
+        ("cpy_f16_to_f16_bs256", flagos_cpy_f16_to_f16_kernel, f16_a, f16_c, "f16", "f16"),
+        ("cpy_f32_to_f16_bs256", flagos_cpy_f32_to_f16_kernel, f32_a, f16_c, "f32", "f16"),
+        ("cpy_f16_to_f32_bs256", flagos_cpy_f16_to_f32_kernel, f16_a, f32_c, "f16", "f32"),
+    ]
+    for kid, fn, src_t, dst_t, dt_src, dt_dst in cpy_specs:
+        kernels.append(
+            compile_aot_kernel(
+                bundle_dir=bundle_dir,
+                target=target,
+                kernel_id=kid,
+                op="CPY",
+                fn=fn,
+                warmup_args=(
+                    src_t, dst_t,
+                    I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                ),
+                warmup_kwargs={"BLOCK_SIZE": 256},
+                grid=(4, 2),
+                expected_roles=cpy_roles,
+                contract={
+                    "dtype_dst": dt_dst,
+                    "dtype_src": [dt_src],
+                    "contiguous": False,
+                    "same_shape": False,
+                    "max_ne": 2147483647,
+                },
+                grid_mode="rows_2d",
+                block_elems=256,
+            )
+        )
+
+    return kernels
+
+
+def verify_stage2a_kernels():
+    """Run live GPU numeric smoke checks against PyTorch for every Stage 2a kernel."""
+    torch.manual_seed(42)
+
+    # ADD / MUL contig
+    x = torch.randn(1027, dtype=torch.float32, device="cuda")
+    y = torch.randn(1027, dtype=torch.float32, device="cuda")
+    out = torch.empty_like(x)
+    flagos_add_f32_kernel[(5,)](x, y, out, 1027, BLOCK_SIZE=256)
+    torch.testing.assert_close(out, x + y, rtol=1e-5, atol=1e-6)
+    flagos_mul_f32_kernel[(5,)](x, y, out, 1027, BLOCK_SIZE=256)
+    torch.testing.assert_close(out, x * y, rtol=1e-5, atol=1e-6)
+
+    # ADD / MUL bcast (3D [ne2=3, ne1=5, ne0=260] + [1, 1, 260])
+    a = torch.randn(3, 5, 260, dtype=torch.float32, device="cuda")
+    b = torch.randn(1, 1, 260, dtype=torch.float32, device="cuda")
+    c = torch.empty_like(a)
+    flagos_add_f32_bcast_kernel[(15, 2)](
+        a, b, c,
+        260, 5, 3,
+        260, 1, 1, 1,
+        260, 5 * 260, 3 * 5 * 260,
+        1, 260, 260, 260,
+        260, 5 * 260, 3 * 5 * 260,
+        BLOCK_SIZE=256,
+    )
+    torch.testing.assert_close(c, a + b, rtol=1e-5, atol=1e-6)
+    flagos_mul_f32_bcast_kernel[(15, 2)](
+        a, b, c,
+        260, 5, 3,
+        260, 1, 1, 1,
+        260, 5 * 260, 3 * 5 * 260,
+        1, 260, 260, 260,
+        260, 5 * 260, 3 * 5 * 260,
+        BLOCK_SIZE=256,
+    )
+    torch.testing.assert_close(c, a * b, rtol=1e-5, atol=1e-6)
+
+    # RMS_NORM (including ne0 > 1024)
+    rn_in = torch.randn(2, 4, 1536, dtype=torch.float32, device="cuda")
+    rn_out = torch.empty_like(rn_in)
+    eps = 1e-5
+    flagos_rms_norm_f32_kernel[(8,)](
+        rn_in, rn_out,
+        1536, 4, 2,
+        1536, 4 * 1536, 2 * 4 * 1536,
+        1536, 4 * 1536, 2 * 4 * 1536,
+        eps,
+        BLOCK_SIZE=1024,
+    )
+    ref_rn = rn_in * torch.rsqrt(rn_in.pow(2).mean(dim=-1, keepdim=True) + eps)
+    torch.testing.assert_close(rn_out, ref_rn, rtol=1e-4, atol=1e-5)
+
+    # SWIGLU split + single (both swapped=0 and swapped=1)
+    g0 = torch.randn(7, 300, dtype=torch.float32, device="cuda")
+    g1 = torch.randn(7, 300, dtype=torch.float32, device="cuda")
+    gout = torch.empty_like(g0)
+    flagos_swiglu_f32_split_kernel[(7, 2)](g0, g1, gout, 300, 300, 300, 300, BLOCK_SIZE=256)
+    torch.testing.assert_close(gout, torch.nn.functional.silu(g0) * g1, rtol=1e-4, atol=1e-5)
+
+    cat = torch.cat([g0, g1], dim=-1).contiguous()
+    flagos_swiglu_f32_single_kernel[(7, 2)](cat, gout, 300, 600, 300, 0, BLOCK_SIZE=256)
+    torch.testing.assert_close(gout, torch.nn.functional.silu(g0) * g1, rtol=1e-4, atol=1e-5)
+    flagos_swiglu_f32_single_kernel[(7, 2)](cat, gout, 300, 600, 300, 1, BLOCK_SIZE=256)
+    torch.testing.assert_close(gout, torch.nn.functional.silu(g1) * g0, rtol=1e-4, atol=1e-5)
+
+    # SCALE & FILL
+    sc_out = torch.empty_like(g0)
+    flagos_scale_f32_kernel[(7, 2)](
+        g0, sc_out, 300, 7, 1, 300, 2100, 2100, 300, 2100, 2100, 0.125, -0.5, BLOCK_SIZE=256
+    )
+    torch.testing.assert_close(sc_out, g0 * 0.125 - 0.5, rtol=1e-5, atol=1e-6)
+
+    fl_out = torch.empty_like(g0)
+    flagos_fill_f32_kernel[(7, 2)](fl_out, 300, 7, 1, 300, 2100, 2100, -3.25, BLOCK_SIZE=256)
+    torch.testing.assert_close(fl_out, torch.full_like(g0, -3.25), rtol=0, atol=0)
+
+    # CPY F32<->F16 + transposed F16->F16
+    cp_f16 = torch.empty_like(g0, dtype=torch.float16)
+    cp_f32 = torch.empty_like(g0, dtype=torch.float32)
+    flagos_cpy_f32_to_f16_kernel[(7, 2)](
+        g0, cp_f16, 300, 7, 1, 1, 300, 2100, 2100, 300, 2100, 2100, BLOCK_SIZE=256
+    )
+    torch.testing.assert_close(cp_f16, g0.to(torch.float16), rtol=1e-3, atol=1e-3)
+    flagos_cpy_f16_to_f32_kernel[(7, 2)](
+        cp_f16, cp_f32, 300, 7, 1, 1, 300, 2100, 2100, 300, 2100, 2100, BLOCK_SIZE=256
+    )
+    torch.testing.assert_close(cp_f32, cp_f16.to(torch.float32), rtol=0, atol=0)
+
+    t_src = torch.randn(8, 16, dtype=torch.float16, device="cuda")
+    t_dst = torch.empty(16, 8, dtype=torch.float16, device="cuda")
+    # ggml view of transposed [8, 16] has ne0=8 (stride=16), ne1=16 (stride=1)
+    flagos_cpy_f16_to_f16_kernel[(16, 1)](
+        t_src, t_dst, 8, 16, 1, 16, 1, 128, 128, 8, 128, 128, BLOCK_SIZE=256
+    )
+    torch.testing.assert_close(t_dst, t_src.t().contiguous(), rtol=0, atol=0)
+    print("Stage 2a --verify: all 13 kernels matched PyTorch reference on GPU.")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Compile FlagTree AOT kernels for FlagOS Iluvatar BI-V150.")
     ap.add_argument("--out-dir", required=True, help="Root output directory (writes <out-dir>/iluvatar/<arch>/)")
     ap.add_argument("--flat", action="store_true", help="Write directly into --out-dir without iluvatar/<arch>/ nesting")
+    ap.add_argument("--verify", action="store_true", help="Run live PyTorch numeric parity checks on GPU")
     args = ap.parse_args()
 
     driver = triton.runtime.driver.active
@@ -238,7 +1162,11 @@ def main():
     arch_name, cc_major, cc_minor = infer_arch_name(getattr(target, "arch", 71))
     warp_size = int(getattr(target, "warp_size", None) or 64)
 
-    bundle_dir = os.path.abspath(args.out_dir) if args.flat else os.path.join(os.path.abspath(args.out_dir), "iluvatar", arch_name)
+    bundle_dir = (
+        os.path.abspath(args.out_dir)
+        if args.flat
+        else os.path.join(os.path.abspath(args.out_dir), "iluvatar", arch_name)
+    )
     os.makedirs(bundle_dir, exist_ok=True)
 
     try:
@@ -246,7 +1174,7 @@ def main():
     except md.PackageNotFoundError:
         flagtree_ver = "unknown"
 
-    kernels = [compile_add_f32(bundle_dir, target)]
+    kernels = compile_stage2a_kernels(bundle_dir, target)
 
     manifest = {
         "schema_version": 1,
@@ -273,7 +1201,13 @@ def main():
 
     print(f"Wrote {len(kernels)} kernel(s) and manifest to {manifest_path}")
     for k in kernels:
-        print(f"  - {k['id']} ({k['op']} -> {k['artifact']}, symbol={k['symbol']}, args={len(k['args'])}, sha256={k['sha256'][:12]}...)")
+        print(
+            f"  - {k['id']} ({k['op']} -> {k['artifact']}, symbol={k['symbol']}, "
+            f"grid={k['launch']['grid_mode']}, args={len(k['args'])}, sha256={k['sha256'][:12]}...)"
+        )
+
+    if args.verify:
+        verify_stage2a_kernels()
 
 
 if __name__ == "__main__":

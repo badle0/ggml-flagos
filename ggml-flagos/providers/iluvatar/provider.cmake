@@ -15,5 +15,7 @@ list(APPEND FLAGOS_SOURCES
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-loader.cpp"
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-manifest.h"
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-manifest.cpp"
+    "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-ops.h"
+    "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-ops.cpp"
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar.cpp")
 list(APPEND FLAGOS_PRIVATE_DEFINITIONS GGML_FLAGOS_HAVE_ILUVATAR)

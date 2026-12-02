@@ -8,11 +8,71 @@
 #include <string>
 #include <vector>
 
+enum class iluvatar_grid_mode {
+    flat_1d,        // (ceil(nelements / block_elems), 1, 1)
+    rows_1d,        // (nrows, 1, 1)
+    rows_2d,        // (nrows, ceil(ne0 / block_elems), 1)
+    flash_attn_3d,  // (ceil(n_q / block_elems), n_head, n_stream)
+};
+
 enum class iluvatar_arg_role {
     src0,
     src1,
+    src2,
+    src3,
     dst,
     nelements,
+    nrows,
+    ne0,
+    ne1,
+    ne2,
+    ne3,
+    src0_ne0,
+    src0_ne1,
+    src0_ne2,
+    src0_ne3,
+    src1_ne0,
+    src1_ne1,
+    src1_ne2,
+    src1_ne3,
+    src2_ne0,
+    src2_ne1,
+    src2_ne2,
+    src2_ne3,
+    dst_s0,
+    dst_s1,
+    dst_s2,
+    dst_s3,
+    src0_s0,
+    src0_s1,
+    src0_s2,
+    src0_s3,
+    src1_s0,
+    src1_s1,
+    src1_s2,
+    src1_s3,
+    src2_s0,
+    src2_s1,
+    src2_s2,
+    src2_s3,
+    src3_s0,
+    src3_s1,
+    src3_s2,
+    src3_s3,
+    op_param_f32_0,
+    op_param_f32_1,
+    op_param_f32_2,
+    op_param_i32_0,
+    op_param_i32_1,
+    op_param_i32_2,
+    op_param_i32_3,
+    op_param_i32_4,
+    op_param_i32_5,
+    op_param_i32_6,
+    op_param_i32_7,
+    has_src1,
+    has_src2,
+    has_src3,
     global_scratch,
     profile_scratch,
 };
@@ -24,25 +84,29 @@ struct iluvatar_manifest_arg {
 };
 
 struct iluvatar_manifest_contract {
-    enum ggml_type              dtype_dst  = GGML_TYPE_F32;
+    enum ggml_type              dtype_dst         = GGML_TYPE_F32;
     std::vector<enum ggml_type> dtype_src;
-    bool                        contiguous = true;
-    bool                        same_shape = true;
-    int64_t                     max_ne     = 2147483647LL;
+    bool                        contiguous        = true;
+    bool                        same_shape        = true;
+    int64_t                     max_ne            = 2147483647LL;
+    int32_t                     glu_op            = -1;  // -1 = unspecified, else enum ggml_glu_op
+    bool                        require_zero_bias = false;
+    std::string                 variant;                 // optional disambiguator ("contig", "bcast", "split", "single", ...)
 };
 
 struct iluvatar_manifest_launch {
-    uint32_t block_x               = 256;
-    uint32_t block_y               = 1;
-    uint32_t block_z               = 1;
-    uint32_t num_warps             = 4;
-    uint32_t num_ctas              = 1;
-    uint32_t block_elems           = 256;
-    uint32_t shared_mem_bytes      = 0;
-    size_t   global_scratch_bytes  = 0;
-    size_t   global_scratch_align  = 1;
-    size_t   profile_scratch_bytes = 0;
-    size_t   profile_scratch_align = 1;
+    iluvatar_grid_mode grid_mode             = iluvatar_grid_mode::flat_1d;
+    uint32_t           block_x               = 256;
+    uint32_t           block_y               = 1;
+    uint32_t           block_z               = 1;
+    uint32_t           num_warps             = 4;
+    uint32_t           num_ctas              = 1;
+    uint32_t           block_elems           = 256;
+    uint32_t           shared_mem_bytes      = 0;
+    size_t             global_scratch_bytes  = 0;
+    size_t             global_scratch_align  = 1;
+    size_t             profile_scratch_bytes = 0;
+    size_t             profile_scratch_align = 1;
 };
 
 struct iluvatar_manifest_kernel {
