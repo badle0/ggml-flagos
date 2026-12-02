@@ -185,6 +185,7 @@ bool is_known_mock_symbol(const char * name) {
         "flagos_mul_f32_kernel",
         "flagos_mul_f32_bcast_kernel",
         "flagos_rms_norm_f32_kernel",
+        "flagos_l2_norm_f32_kernel",
         "flagos_swiglu_f32_split_kernel",
         "flagos_swiglu_f32_single_kernel",
         "flagos_scale_f32_kernel",
@@ -240,6 +241,8 @@ bool is_known_mock_symbol(const char * name) {
         "flagos_unary_softplus_f32_kernel",
         "flagos_concat_f32_kernel",
         "flagos_concat_f16_kernel",
+        "flagos_ssm_conv_f32_kernel",
+        "flagos_gated_delta_net_f32_kernel",
     };
     for (const char * s : k_syms) {
         if (std::strcmp(name, s) == 0) {
@@ -336,7 +339,7 @@ CUresult run_binary_bcast_locked(bool is_mul, unsigned int gridDimX, void ** p) 
     return CUDA_SUCCESS;
 }
 
-CUresult run_rms_norm_locked(unsigned int gridDimX, void ** p) {
+CUresult run_rms_norm_locked(unsigned int gridDimX, void ** p, bool is_l2 = false) {
     if (!check_params_nonnull(p, 14) || !check_scratch_pair_locked(p, 12)) {
         return CUDA_ERROR_INVALID_VALUE;
     }
@@ -374,7 +377,8 @@ CUresult run_rms_norm_locked(unsigned int gridDimX, void ** p) {
             std::memcpy(&vx, px, sizeof(float));
             sum_sq += static_cast<double>(vx) * static_cast<double>(vx);
         }
-        const float scale = 1.0f / std::sqrt(static_cast<float>(sum_sq / ne0) + eps);
+        const float scale = is_l2 ? (1.0f / std::max(std::sqrt(static_cast<float>(sum_sq)), eps))
+                                  : (1.0f / std::sqrt(static_cast<float>(sum_sq / ne0) + eps));
         for (int32_t c = 0; c < ne0; ++c) {
             uint8_t * px = resolve_elem_locked(d_s0, s_row + c, sizeof(float));
             uint8_t * pd = resolve_elem_locked(d_dst, d_row + c, sizeof(float));
@@ -1448,6 +1452,292 @@ CUresult run_concat_locked(bool is_f16, unsigned int gridDimX, void ** p) {
     return CUDA_SUCCESS;
 }
 
+CUresult run_ssm_conv_f32_locked(unsigned int gridDimX, void ** p) {
+    if (!check_params_nonnull(p, 13) || !check_scratch_pair_locked(p, 11)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    const CUdeviceptr d_s0    = *static_cast<const CUdeviceptr *>(p[0]);
+    const CUdeviceptr d_s1    = *static_cast<const CUdeviceptr *>(p[1]);
+    const CUdeviceptr d_dst   = *static_cast<const CUdeviceptr *>(p[2]);
+    const int32_t     d_inner = *static_cast<const int32_t *>(p[3]);
+    const int32_t     n_t     = *static_cast<const int32_t *>(p[4]);
+    const int32_t     d_conv  = *static_cast<const int32_t *>(p[5]);
+    const int64_t     s0_s1   = *static_cast<const int64_t *>(p[6]);
+    const int64_t     s0_s2   = *static_cast<const int64_t *>(p[7]);
+    const int64_t     s1_s1   = *static_cast<const int64_t *>(p[8]);
+    const int64_t     d_s1_st = *static_cast<const int64_t *>(p[9]);
+    const int64_t     d_s2_st = *static_cast<const int64_t *>(p[10]);
+    if (d_inner <= 0 || n_t <= 0 || d_conv <= 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    for (uint32_t r = 0; r < gridDimX; ++r) {
+        const int64_t i2    = static_cast<int64_t>(r) % n_t;
+        const int64_t i3    = static_cast<int64_t>(r) / n_t;
+        const int64_t d_row = i3 * d_s2_st + i2 * d_s1_st;
+        for (int32_t i1 = 0; i1 < d_inner; ++i1) {
+            float sum = 0.0f;
+            for (int32_t k = 0; k < d_conv; ++k) {
+                uint8_t * ps = resolve_elem_locked(d_s0, i3 * s0_s2 + static_cast<int64_t>(i1) * s0_s1 + i2 + k, sizeof(float));
+                uint8_t * pc = resolve_elem_locked(d_s1, static_cast<int64_t>(i1) * s1_s1 + k, sizeof(float));
+                if (ps == nullptr || pc == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                float vs = 0.0f, vc = 0.0f;
+                std::memcpy(&vs, ps, sizeof(float));
+                std::memcpy(&vc, pc, sizeof(float));
+                sum += vs * vc;
+            }
+            uint8_t * pd = resolve_elem_locked(d_dst, d_row + i1, sizeof(float));
+            if (pd == nullptr) return CUDA_ERROR_INVALID_VALUE;
+            std::memcpy(pd, &sum, sizeof(float));
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult run_gated_delta_net_f32_locked(unsigned int gridDimY, unsigned int gridDimZ, void ** p) {
+    if (!check_params_nonnull(p, 52) || !check_scratch_pair_locked(p, 50)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    const CUdeviceptr d_q        = *static_cast<const CUdeviceptr *>(p[0]);
+    const CUdeviceptr d_k        = *static_cast<const CUdeviceptr *>(p[1]);
+    const CUdeviceptr d_v        = *static_cast<const CUdeviceptr *>(p[2]);
+    const CUdeviceptr d_g        = *static_cast<const CUdeviceptr *>(p[3]);
+    const CUdeviceptr d_beta     = *static_cast<const CUdeviceptr *>(p[4]);
+    const CUdeviceptr d_state    = *static_cast<const CUdeviceptr *>(p[5]);
+    const CUdeviceptr d_pk       = *static_cast<const CUdeviceptr *>(p[6]);
+    const CUdeviceptr d_pv       = *static_cast<const CUdeviceptr *>(p[7]);
+    const CUdeviceptr d_pgb      = *static_cast<const CUdeviceptr *>(p[8]);
+    const CUdeviceptr d_nrep     = *static_cast<const CUdeviceptr *>(p[9]);
+    const CUdeviceptr d_dst      = *static_cast<const CUdeviceptr *>(p[10]);
+    const int32_t     s_v        = *static_cast<const int32_t *>(p[11]);
+    const int32_t     h_v        = *static_cast<const int32_t *>(p[12]);
+    const int32_t     n_tokens   = *static_cast<const int32_t *>(p[13]);
+    const int32_t     n_seqs     = *static_cast<const int32_t *>(p[14]);
+    const int32_t     neq1       = *static_cast<const int32_t *>(p[15]);
+    const int32_t     nek1       = *static_cast<const int32_t *>(p[16]);
+    const int32_t     rq3        = *static_cast<const int32_t *>(p[17]);
+    const int32_t     rk3        = *static_cast<const int32_t *>(p[18]);
+    const int64_t     q_s1       = *static_cast<const int64_t *>(p[19]);
+    const int64_t     q_s2       = *static_cast<const int64_t *>(p[20]);
+    const int64_t     q_s3       = *static_cast<const int64_t *>(p[21]);
+    const int64_t     k_s1       = *static_cast<const int64_t *>(p[22]);
+    const int64_t     k_s2       = *static_cast<const int64_t *>(p[23]);
+    const int64_t     k_s3       = *static_cast<const int64_t *>(p[24]);
+    const int64_t     v_s1       = *static_cast<const int64_t *>(p[25]);
+    const int64_t     v_s2       = *static_cast<const int64_t *>(p[26]);
+    const int64_t     v_s3       = *static_cast<const int64_t *>(p[27]);
+    const int64_t     g_s1       = *static_cast<const int64_t *>(p[28]);
+    const int64_t     g_s2       = *static_cast<const int64_t *>(p[29]);
+    const int64_t     g_s3       = *static_cast<const int64_t *>(p[30]);
+    const int64_t     b_s1       = *static_cast<const int64_t *>(p[31]);
+    const int64_t     b_s2       = *static_cast<const int64_t *>(p[32]);
+    const int64_t     b_s3       = *static_cast<const int64_t *>(p[33]);
+    const int64_t     state_s3   = *static_cast<const int64_t *>(p[34]);
+    const int64_t     pk_s1      = *static_cast<const int64_t *>(p[35]);
+    const int64_t     pk_s2      = *static_cast<const int64_t *>(p[36]);
+    const int64_t     pk_s3      = *static_cast<const int64_t *>(p[37]);
+    const int64_t     pv_s1      = *static_cast<const int64_t *>(p[38]);
+    const int64_t     pv_s2      = *static_cast<const int64_t *>(p[39]);
+    const int64_t     pv_s3      = *static_cast<const int64_t *>(p[40]);
+    const int64_t     pgb_s1     = *static_cast<const int64_t *>(p[41]);
+    const int64_t     pgb_s2     = *static_cast<const int64_t *>(p[42]);
+    const int64_t     pgb_s3     = *static_cast<const int64_t *>(p[43]);
+    const int32_t     has_replay = *static_cast<const int32_t *>(p[44]);
+    const int32_t     kda        = *static_cast<const int32_t *>(p[45]);
+    const int32_t     k_snaps    = *static_cast<const int32_t *>(p[46]);
+    const int32_t     n_pend     = *static_cast<const int32_t *>(p[47]);
+    const int32_t     keep       = *static_cast<const int32_t *>(p[48]);
+    const float       scale      = *static_cast<const float *>(p[49]);
+
+    if (s_v <= 0 || s_v > 128 || h_v <= 0 || n_tokens <= 0 || n_seqs <= 0 || neq1 <= 0 || nek1 <= 0 ||
+        rq3 <= 0 || rk3 <= 0 || k_snaps < 1 ||
+        gridDimY != static_cast<unsigned int>(h_v) || gridDimZ != static_cast<unsigned int>(n_seqs)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    auto read_f32 = [&](CUdeviceptr base, int64_t idx, float * out) -> bool {
+        uint8_t * ptr = resolve_elem_locked(base, idx, sizeof(float));
+        if (ptr == nullptr) return false;
+        std::memcpy(out, ptr, sizeof(float));
+        return true;
+    };
+    auto write_f32 = [&](CUdeviceptr base, int64_t idx, float v) -> bool {
+        uint8_t * ptr = resolve_elem_locked(base, idx, sizeof(float));
+        if (ptr == nullptr) return false;
+        std::memcpy(ptr, &v, sizeof(float));
+        return true;
+    };
+
+    const int64_t sv64                = s_v;
+    const int64_t hv64                = h_v;
+    const int64_t nt64                = n_tokens;
+    const int64_t ns64                = n_seqs;
+    const int64_t attn_score_elems    = sv64 * hv64 * nt64 * ns64;
+    const int64_t state_size_per_snap = sv64 * sv64 * hv64 * ns64;
+
+    std::vector<float> M(static_cast<size_t>(s_v * s_v), 0.0f);
+    std::vector<float> k_vec(static_cast<size_t>(s_v), 0.0f);
+    std::vector<float> q_vec(static_cast<size_t>(s_v), 0.0f);
+    std::vector<float> v_vec(static_cast<size_t>(s_v), 0.0f);
+    std::vector<float> g_exp(static_cast<size_t>(s_v), 0.0f);
+
+    for (int64_t iv3 = 0; iv3 < ns64; ++iv3) {
+        const int64_t iq3 = iv3 / rq3;
+        const int64_t ik3 = iv3 / rk3;
+        int32_t       n_r = 0;
+        if (has_replay != 0) {
+            uint8_t * pnr = resolve_elem_locked(d_nrep, iv3, sizeof(int32_t));
+            if (pnr == nullptr) return CUDA_ERROR_INVALID_VALUE;
+            std::memcpy(&n_r, pnr, sizeof(int32_t));
+            if (n_r < 0 || n_r > n_pend) return CUDA_ERROR_INVALID_VALUE;
+        }
+        for (int64_t iv1 = 0; iv1 < hv64; ++iv1) {
+            const int64_t iq1       = iv1 % neq1;
+            const int64_t ik1       = iv1 % nek1;
+            const int64_t s_in_off  = iv3 * state_s3 + iv1 * sv64 * sv64;
+            const int64_t s_out_off = attn_score_elems + (iv3 * hv64 + iv1) * sv64 * sv64;
+
+            for (int64_t j = 0; j < sv64; ++j) {
+                for (int64_t i = 0; i < sv64; ++i) {
+                    if (!read_f32(d_state, s_in_off + j * sv64 + i, &M[static_cast<size_t>(j * sv64 + i)])) {
+                        return CUDA_ERROR_INVALID_VALUE;
+                    }
+                }
+            }
+
+            auto store_state_slot = [&](int64_t slot) -> bool {
+                const int64_t base = s_out_off + slot * state_size_per_snap;
+                for (int64_t j = 0; j < sv64; ++j) {
+                    for (int64_t i = 0; i < sv64; ++i) {
+                        if (!write_f32(d_dst, base + j * sv64 + i, M[static_cast<size_t>(j * sv64 + i)])) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            };
+
+            if (has_replay != 0) {
+                const int64_t pk_base  = iv3 * pk_s3 + ik1 * pk_s1;
+                const int64_t pv_base  = iv3 * pv_s3 + iv1 * pv_s1;
+                const int64_t pgb_base = iv3 * pgb_s3 + iv1 * pgb_s1;
+                for (int32_t t = 0; t < n_r; ++t) {
+                    for (int64_t i = 0; i < sv64; ++i) {
+                        if (!read_f32(d_pk, pk_base + t * pk_s2 + i, &k_vec[static_cast<size_t>(i)])) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                    }
+                    for (int64_t j = 0; j < sv64; ++j) {
+                        if (!read_f32(d_pv, pv_base + t * pv_s2 + j, &v_vec[static_cast<size_t>(j)])) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                    }
+                    float beta_val = 0.0f;
+                    if (!read_f32(d_pgb, pgb_base + (n_pend + t) * pgb_s2, &beta_val)) {
+                        return CUDA_ERROR_INVALID_VALUE;
+                    }
+                    if (kda != 0) {
+                        for (int64_t i = 0; i < sv64; ++i) {
+                            float gv = 0.0f;
+                            if (!read_f32(d_pgb, pgb_base + t * pgb_s2 + i, &gv)) return CUDA_ERROR_INVALID_VALUE;
+                            g_exp[static_cast<size_t>(i)] = std::exp(gv);
+                        }
+                        for (int64_t j = 0; j < sv64; ++j) {
+                            for (int64_t i = 0; i < sv64; ++i) {
+                                M[static_cast<size_t>(j * sv64 + i)] *= g_exp[static_cast<size_t>(i)];
+                            }
+                        }
+                    } else {
+                        float gv = 0.0f;
+                        if (!read_f32(d_pgb, pgb_base + t * pgb_s2, &gv)) return CUDA_ERROR_INVALID_VALUE;
+                        const float gs = std::exp(gv);
+                        for (float & mv : M) mv *= gs;
+                    }
+                    for (int64_t j = 0; j < sv64; ++j) {
+                        float pred = 0.0f;
+                        for (int64_t i = 0; i < sv64; ++i) {
+                            pred += M[static_cast<size_t>(j * sv64 + i)] * k_vec[static_cast<size_t>(i)];
+                        }
+                        const float delta = (v_vec[static_cast<size_t>(j)] - pred) * beta_val;
+                        for (int64_t i = 0; i < sv64; ++i) {
+                            M[static_cast<size_t>(j * sv64 + i)] += delta * k_vec[static_cast<size_t>(i)];
+                        }
+                    }
+                }
+                if (keep != 0 && !store_state_slot(0)) {
+                    return CUDA_ERROR_INVALID_VALUE;
+                }
+            }
+
+            const int64_t q_base    = iq3 * q_s3 + iq1 * q_s1;
+            const int64_t k_base    = ik3 * k_s3 + ik1 * k_s1;
+            const int64_t v_base    = iv3 * v_s3 + iv1 * v_s1;
+            const int64_t g_base    = iv3 * g_s3 + iv1 * g_s1;
+            const int64_t b_base    = iv3 * b_s3 + iv1 * b_s1;
+            const int64_t attn_base = (iv3 * nt64 * hv64 + iv1) * sv64;
+
+            for (int64_t t = 0; t < nt64; ++t) {
+                for (int64_t i = 0; i < sv64; ++i) {
+                    if (!read_f32(d_q, q_base + t * q_s2 + i, &q_vec[static_cast<size_t>(i)]) ||
+                        !read_f32(d_k, k_base + t * k_s2 + i, &k_vec[static_cast<size_t>(i)])) {
+                        return CUDA_ERROR_INVALID_VALUE;
+                    }
+                }
+                for (int64_t j = 0; j < sv64; ++j) {
+                    if (!read_f32(d_v, v_base + t * v_s2 + j, &v_vec[static_cast<size_t>(j)])) {
+                        return CUDA_ERROR_INVALID_VALUE;
+                    }
+                }
+                float beta_val = 0.0f;
+                if (!read_f32(d_beta, b_base + t * b_s2, &beta_val)) {
+                    return CUDA_ERROR_INVALID_VALUE;
+                }
+                if (kda != 0) {
+                    for (int64_t i = 0; i < sv64; ++i) {
+                        float gv = 0.0f;
+                        if (!read_f32(d_g, g_base + t * g_s2 + i, &gv)) return CUDA_ERROR_INVALID_VALUE;
+                        g_exp[static_cast<size_t>(i)] = std::exp(gv);
+                    }
+                    for (int64_t j = 0; j < sv64; ++j) {
+                        for (int64_t i = 0; i < sv64; ++i) {
+                            M[static_cast<size_t>(j * sv64 + i)] *= g_exp[static_cast<size_t>(i)];
+                        }
+                    }
+                } else {
+                    float gv = 0.0f;
+                    if (!read_f32(d_g, g_base + t * g_s2, &gv)) return CUDA_ERROR_INVALID_VALUE;
+                    const float gs = std::exp(gv);
+                    for (float & mv : M) mv *= gs;
+                }
+                for (int64_t j = 0; j < sv64; ++j) {
+                    float pred = 0.0f;
+                    for (int64_t i = 0; i < sv64; ++i) {
+                        pred += M[static_cast<size_t>(j * sv64 + i)] * k_vec[static_cast<size_t>(i)];
+                    }
+                    const float delta = (v_vec[static_cast<size_t>(j)] - pred) * beta_val;
+                    float       out_j = 0.0f;
+                    for (int64_t i = 0; i < sv64; ++i) {
+                        M[static_cast<size_t>(j * sv64 + i)] += delta * k_vec[static_cast<size_t>(i)];
+                        out_j += M[static_cast<size_t>(j * sv64 + i)] * q_vec[static_cast<size_t>(i)];
+                    }
+                    if (!write_f32(d_dst, attn_base + t * (sv64 * hv64) + j, out_j * scale)) {
+                        return CUDA_ERROR_INVALID_VALUE;
+                    }
+                }
+                if (k_snaps > 1) {
+                    const int64_t target_slot = nt64 - 1 - t;
+                    if (target_slot >= 0 && target_slot < k_snaps) {
+                        if (!store_state_slot(target_slot)) return CUDA_ERROR_INVALID_VALUE;
+                    }
+                }
+            }
+            if (k_snaps == 1 && keep == 0) {
+                if (!store_state_slot(0)) return CUDA_ERROR_INVALID_VALUE;
+            }
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
 cublasStatus_t run_mock_gemm_single_locked(
     cublasOperation_t transa, cublasOperation_t transb,
     int m, int n, int k, float alpha, float beta,
@@ -1775,7 +2065,8 @@ CUresult cuLaunchKernel(CUfunction f,
     if (sym == "flagos_mul_f32_kernel")          return run_binary_contig_locked(true, kernelParams);
     if (sym == "flagos_add_f32_bcast_kernel")    return run_binary_bcast_locked(false, gridDimX, kernelParams);
     if (sym == "flagos_mul_f32_bcast_kernel")    return run_binary_bcast_locked(true, gridDimX, kernelParams);
-    if (sym == "flagos_rms_norm_f32_kernel")     return run_rms_norm_locked(gridDimX, kernelParams);
+    if (sym == "flagos_rms_norm_f32_kernel")     return run_rms_norm_locked(gridDimX, kernelParams, false);
+    if (sym == "flagos_l2_norm_f32_kernel")      return run_rms_norm_locked(gridDimX, kernelParams, true);
     if (sym == "flagos_swiglu_f32_split_kernel") return run_swiglu_split_locked(gridDimX, kernelParams);
     if (sym == "flagos_swiglu_f32_single_kernel") return run_swiglu_single_locked(gridDimX, kernelParams);
     if (sym == "flagos_scale_f32_kernel")        return run_scale_locked(gridDimX, kernelParams);
@@ -1831,6 +2122,8 @@ CUresult cuLaunchKernel(CUfunction f,
     if (sym == "flagos_unary_softplus_f32_kernel")    return run_unary_f32_locked(mock_unary_kind::softplus, gridDimX, kernelParams);
     if (sym == "flagos_concat_f32_kernel")            return run_concat_locked(false, gridDimX, kernelParams);
     if (sym == "flagos_concat_f16_kernel")            return run_concat_locked(true, gridDimX, kernelParams);
+    if (sym == "flagos_ssm_conv_f32_kernel")          return run_ssm_conv_f32_locked(gridDimX, kernelParams);
+    if (sym == "flagos_gated_delta_net_f32_kernel")   return run_gated_delta_net_f32_locked(gridDimY, gridDimZ, kernelParams);
     return CUDA_ERROR_NOT_FOUND;
 }
 

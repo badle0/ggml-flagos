@@ -401,6 +401,7 @@ bool parse_op(const std::string & s, enum ggml_op * out) {
     if (s == "ADD")            { *out = GGML_OP_ADD;            return true; }
     if (s == "MUL")            { *out = GGML_OP_MUL;            return true; }
     if (s == "RMS_NORM")       { *out = GGML_OP_RMS_NORM;       return true; }
+    if (s == "L2_NORM")        { *out = GGML_OP_L2_NORM;        return true; }
     if (s == "GLU")            { *out = GGML_OP_GLU;            return true; }
     if (s == "SCALE")          { *out = GGML_OP_SCALE;          return true; }
     if (s == "FILL")           { *out = GGML_OP_FILL;           return true; }
@@ -415,6 +416,8 @@ bool parse_op(const std::string & s, enum ggml_op * out) {
     if (s == "FLASH_ATTN_EXT") { *out = GGML_OP_FLASH_ATTN_EXT; return true; }
     if (s == "UNARY")          { *out = GGML_OP_UNARY;          return true; }
     if (s == "CONCAT")         { *out = GGML_OP_CONCAT;         return true; }
+    if (s == "SSM_CONV")        { *out = GGML_OP_SSM_CONV;        return true; }
+    if (s == "GATED_DELTA_NET") { *out = GGML_OP_GATED_DELTA_NET; return true; }
     return false;
 }
 
@@ -423,6 +426,7 @@ bool parse_grid_mode(const std::string & s, iluvatar_grid_mode * out) {
     if (s == "rows_1d")       { *out = iluvatar_grid_mode::rows_1d;       return true; }
     if (s == "rows_2d")       { *out = iluvatar_grid_mode::rows_2d;       return true; }
     if (s == "flash_attn_3d") { *out = iluvatar_grid_mode::flash_attn_3d; return true; }
+    if (s == "gdn_3d")        { *out = iluvatar_grid_mode::gdn_3d;        return true; }
     return false;
 }
 
@@ -461,6 +465,11 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "src2",                iluvatar_arg_role::src2                },
         { "src3",                iluvatar_arg_role::src3                },
         { "src4",                iluvatar_arg_role::src4                },
+        { "src5",                iluvatar_arg_role::src5                },
+        { "src6",                iluvatar_arg_role::src6                },
+        { "src7",                iluvatar_arg_role::src7                },
+        { "src8",                iluvatar_arg_role::src8                },
+        { "src9",                iluvatar_arg_role::src9                },
         { "dst",                 iluvatar_arg_role::dst                 },
         { "nelements",       iluvatar_arg_role::nelements       },
         { "nrows",           iluvatar_arg_role::nrows           },
@@ -500,6 +509,19 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "src3_s1",         iluvatar_arg_role::src3_s1         },
         { "src3_s2",             iluvatar_arg_role::src3_s2             },
         { "src3_s3",             iluvatar_arg_role::src3_s3             },
+        { "src4_s1",             iluvatar_arg_role::src4_s1             },
+        { "src4_s2",             iluvatar_arg_role::src4_s2             },
+        { "src4_s3",             iluvatar_arg_role::src4_s3             },
+        { "src5_s3",             iluvatar_arg_role::src5_s3             },
+        { "src6_s1",             iluvatar_arg_role::src6_s1             },
+        { "src6_s2",             iluvatar_arg_role::src6_s2             },
+        { "src6_s3",             iluvatar_arg_role::src6_s3             },
+        { "src7_s1",             iluvatar_arg_role::src7_s1             },
+        { "src7_s2",             iluvatar_arg_role::src7_s2             },
+        { "src7_s3",             iluvatar_arg_role::src7_s3             },
+        { "src8_s1",             iluvatar_arg_role::src8_s1             },
+        { "src8_s2",             iluvatar_arg_role::src8_s2             },
+        { "src8_s3",             iluvatar_arg_role::src8_s3             },
         { "src0_nb1",            iluvatar_arg_role::src0_nb1            },
         { "src0_nb2",            iluvatar_arg_role::src0_nb2            },
         { "src0_nb3",            iluvatar_arg_role::src0_nb3            },
@@ -518,6 +540,7 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "has_src2",            iluvatar_arg_role::has_src2            },
         { "has_src3",            iluvatar_arg_role::has_src3            },
         { "has_src4",            iluvatar_arg_role::has_src4            },
+        { "has_src6",            iluvatar_arg_role::has_src6            },
         { "rope_n_dims",         iluvatar_arg_role::rope_n_dims         },
         { "rope_mode",           iluvatar_arg_role::rope_mode           },
         { "rope_sec0",           iluvatar_arg_role::rope_sec0           },
@@ -546,6 +569,13 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "fa_n_head_log2",      iluvatar_arg_role::fa_n_head_log2      },
         { "fa_m0_exp",           iluvatar_arg_role::fa_m0_exp           },
         { "fa_m1_exp",           iluvatar_arg_role::fa_m1_exp           },
+        { "gdn_rq3",             iluvatar_arg_role::gdn_rq3             },
+        { "gdn_rk3",             iluvatar_arg_role::gdn_rk3             },
+        { "gdn_kda",             iluvatar_arg_role::gdn_kda             },
+        { "gdn_k_snaps",         iluvatar_arg_role::gdn_k_snaps         },
+        { "gdn_n_pend",          iluvatar_arg_role::gdn_n_pend          },
+        { "gdn_keep",            iluvatar_arg_role::gdn_keep            },
+        { "gdn_scale",           iluvatar_arg_role::gdn_scale           },
         { "global_scratch",      iluvatar_arg_role::global_scratch      },
         { "profile_scratch",     iluvatar_arg_role::profile_scratch     },
     };

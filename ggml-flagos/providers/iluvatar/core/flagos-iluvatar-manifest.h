@@ -13,6 +13,7 @@ enum class iluvatar_grid_mode {
     rows_1d,        // (nrows, 1, 1)
     rows_2d,        // (nrows, ceil(ne0 / block_elems), 1)
     flash_attn_3d,  // (ceil(n_q / block_elems), n_head, n_stream)
+    gdn_3d,         // (ceil(S_v / block_elems), H, n_seqs)
 };
 
 enum class iluvatar_arg_role {
@@ -21,6 +22,11 @@ enum class iluvatar_arg_role {
     src2,
     src3,
     src4,
+    src5,
+    src6,
+    src7,
+    src8,
+    src9,
     dst,
     nelements,
     nrows,
@@ -60,6 +66,19 @@ enum class iluvatar_arg_role {
     src3_s1,
     src3_s2,
     src3_s3,
+    src4_s1,
+    src4_s2,
+    src4_s3,
+    src5_s3,
+    src6_s1,
+    src6_s2,
+    src6_s3,
+    src7_s1,
+    src7_s2,
+    src7_s3,
+    src8_s1,
+    src8_s2,
+    src8_s3,
     src0_nb1,
     src0_nb2,
     src0_nb3,
@@ -78,6 +97,7 @@ enum class iluvatar_arg_role {
     has_src2,
     has_src3,
     has_src4,
+    has_src6,
     rope_n_dims,
     rope_mode,
     rope_sec0,
@@ -106,6 +126,13 @@ enum class iluvatar_arg_role {
     fa_n_head_log2,
     fa_m0_exp,
     fa_m1_exp,
+    gdn_rq3,
+    gdn_rk3,
+    gdn_kda,
+    gdn_k_snaps,
+    gdn_n_pend,
+    gdn_keep,
+    gdn_scale,
     global_scratch,
     profile_scratch,
 };

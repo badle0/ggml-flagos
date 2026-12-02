@@ -1495,6 +1495,178 @@ def flagos_concat_kernel(
 
 
 # ---------------------------------------------------------------------------
+# Stage 3c Triton kernels: SSM_CONV & GATED_DELTA_NET (incl. rs_replay)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def flagos_l2_norm_f32_kernel(
+    src0_ptr, dst_ptr,
+    ne0, ne1, ne2,
+    src0_s1, src0_s2, src0_s3,
+    dst_s1, dst_s2, dst_s3,
+    eps,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    i1 = pid % ne1
+    t = pid // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+    s_row = i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1
+    d_row = i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1
+    sum_sq = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        mask = cols < ne0
+        x = tl.load(src0_ptr + s_row + cols.to(tl.int64), mask=mask, other=0.0)
+        sum_sq += x * x
+    norm = tl.sqrt(tl.sum(sum_sq, axis=0))
+    scale = 1.0 / tl.maximum(norm, eps)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        mask = cols < ne0
+        x = tl.load(src0_ptr + s_row + cols.to(tl.int64), mask=mask, other=0.0)
+        tl.store(dst_ptr + d_row + cols.to(tl.int64), x * scale, mask=mask)
+
+
+@triton.jit
+def flagos_ssm_conv_f32_kernel(
+    src0_ptr, src1_ptr, dst_ptr,
+    d_inner, n_t, d_conv,
+    src0_s1, src0_s2, src1_s1,
+    dst_s1, dst_s2,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    i2 = pid_row % n_t
+    i3 = pid_row // n_t
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < d_inner
+    c64 = cols.to(tl.int64)
+    s0_base = i3.to(tl.int64) * src0_s2 + c64 * src0_s1 + i2.to(tl.int64)
+    s1_base = c64 * src1_s1
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for k in range(0, d_conv):
+        sv = tl.load(src0_ptr + s0_base + k, mask=mask, other=0.0)
+        cv = tl.load(src1_ptr + s1_base + k, mask=mask, other=0.0)
+        acc += sv * cv
+    tl.store(dst_ptr + i3.to(tl.int64) * dst_s2 + i2.to(tl.int64) * dst_s1 + c64, acc, mask=mask)
+
+
+@triton.jit
+def flagos_gated_delta_net_f32_kernel(
+    q_ptr, k_ptr, v_ptr, g_ptr, beta_ptr, state_ptr,
+    pk_ptr, pv_ptr, pgb_ptr, n_rep_ptr,
+    dst_ptr,
+    s_v, h_v, n_tokens, n_seqs,
+    neq1, nek1, rq3, rk3,
+    q_s1, q_s2, q_s3,
+    k_s1, k_s2, k_s3,
+    v_s1, v_s2, v_s3,
+    g_s1, g_s2, g_s3,
+    b_s1, b_s2, b_s3,
+    state_s3,
+    pk_s1, pk_s2, pk_s3,
+    pv_s1, pv_s2, pv_s3,
+    pgb_s1, pgb_s2, pgb_s3,
+    has_replay, kda, k_snaps, n_pend, keep,
+    scale,
+    BLOCK_J: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+):
+    pid_j = tl.program_id(axis=0)
+    iv1 = tl.program_id(axis=1)
+    iv3 = tl.program_id(axis=2)
+
+    iq1 = iv1 % neq1
+    ik1 = iv1 % nek1
+    iq3 = iv3 // rq3
+    ik3 = iv3 // rk3
+
+    offs_j = pid_j * BLOCK_J + tl.arange(0, BLOCK_J)
+    offs_i = tl.arange(0, BLOCK_I)
+    mask_j = offs_j < s_v
+    mask_i = offs_i < s_v
+    mask_ji = mask_j[:, None] & mask_i[None, :]
+
+    j64 = offs_j.to(tl.int64)
+    i64 = offs_i.to(tl.int64)
+    sv64 = s_v.to(tl.int64)
+    hv64 = h_v.to(tl.int64)
+    nt64 = n_tokens.to(tl.int64)
+    ns64 = n_seqs.to(tl.int64)
+    iv1_64 = iv1.to(tl.int64)
+    iv3_64 = iv3.to(tl.int64)
+
+    s_in_base = state_ptr + iv3_64 * state_s3 + iv1_64 * (sv64 * sv64)
+    M = tl.load(s_in_base + j64[:, None] * sv64 + i64[None, :], mask=mask_ji, other=0.0)
+
+    attn_score_elems = sv64 * hv64 * nt64 * ns64
+    state_size_per_snap = sv64 * sv64 * hv64 * ns64
+    state_out_base = dst_ptr + attn_score_elems + (iv3_64 * hv64 + iv1_64) * (sv64 * sv64)
+
+    if has_replay != 0:
+        n_r = tl.load(n_rep_ptr + iv3_64)
+        pk_base = pk_ptr + iv3_64 * pk_s3 + ik1.to(tl.int64) * pk_s1
+        pv_base = pv_ptr + iv3_64 * pv_s3 + iv1_64 * pv_s1
+        pgb_base = pgb_ptr + iv3_64 * pgb_s3 + iv1_64 * pgb_s1
+        for t in range(0, n_pend):
+            if t < n_r:
+                k_vec = tl.load(pk_base + t * pk_s2 + i64, mask=mask_i, other=0.0)
+                v_vec = tl.load(pv_base + t * pv_s2 + j64, mask=mask_j, other=0.0)
+                beta_val = tl.load(pgb_base + (n_pend + t) * pgb_s2)
+                if kda != 0:
+                    g_vec = tl.exp(tl.load(pgb_base + t * pgb_s2 + i64, mask=mask_i, other=0.0))
+                    M = M * g_vec[None, :]
+                else:
+                    g_s = tl.exp(tl.load(pgb_base + t * pgb_s2))
+                    M = M * g_s
+                pred = tl.sum(M * k_vec[None, :], axis=1)
+                delta = (v_vec - pred) * beta_val
+                M = M + delta[:, None] * k_vec[None, :]
+        if keep != 0:
+            tl.store(state_out_base + j64[:, None] * sv64 + i64[None, :], M, mask=mask_ji)
+
+    q_base = q_ptr + iq3.to(tl.int64) * q_s3 + iq1.to(tl.int64) * q_s1
+    k_base = k_ptr + ik3.to(tl.int64) * k_s3 + ik1.to(tl.int64) * k_s1
+    v_base = v_ptr + iv3_64 * v_s3 + iv1_64 * v_s1
+    g_base = g_ptr + iv3_64 * g_s3 + iv1_64 * g_s1
+    b_base = beta_ptr + iv3_64 * b_s3 + iv1_64 * b_s1
+    attn_base = dst_ptr + (iv3_64 * nt64 * hv64 + iv1_64) * sv64
+
+    for t in range(0, n_tokens):
+        q_vec = tl.load(q_base + t * q_s2 + i64, mask=mask_i, other=0.0)
+        k_vec = tl.load(k_base + t * k_s2 + i64, mask=mask_i, other=0.0)
+        v_vec = tl.load(v_base + t * v_s2 + j64, mask=mask_j, other=0.0)
+        beta_val = tl.load(b_base + t * b_s2)
+        if kda != 0:
+            g_vec = tl.exp(tl.load(g_base + t * g_s2 + i64, mask=mask_i, other=0.0))
+            M = M * g_vec[None, :]
+        else:
+            g_s = tl.exp(tl.load(g_base + t * g_s2))
+            M = M * g_s
+        pred = tl.sum(M * k_vec[None, :], axis=1)
+        delta = (v_vec - pred) * beta_val
+        M = M + delta[:, None] * k_vec[None, :]
+        attn_vec = tl.sum(M * q_vec[None, :], axis=1) * scale
+        tl.store(attn_base + t * (sv64 * hv64) + j64, attn_vec, mask=mask_j)
+        if k_snaps > 1:
+            target_slot = n_tokens - 1 - t
+            if target_slot < k_snaps:
+                tl.store(
+                    state_out_base + target_slot.to(tl.int64) * state_size_per_snap + j64[:, None] * sv64 + i64[None, :],
+                    M,
+                    mask=mask_ji,
+                )
+
+    if k_snaps == 1:
+        if keep == 0:
+            tl.store(state_out_base + j64[:, None] * sv64 + i64[None, :], M, mask=mask_ji)
+
+
+# ---------------------------------------------------------------------------
 # LLIR signature extraction & generic AOT compiler helper
 # ---------------------------------------------------------------------------
 
@@ -2668,6 +2840,193 @@ def compile_stage3b_kernels(bundle_dir: str, target):
     return kernels
 
 
+def compile_stage3c_kernels(bundle_dir: str, target):
+    f32_0 = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_1 = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_2 = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_3 = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_4 = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_5 = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_6 = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_7 = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_8 = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_d = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    i32_a = torch.empty(1025, dtype=torch.int32, device="cuda")[1:]
+
+    ssm_conv_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("ne1", ("i32", "i64")),
+        ("src1_ne0", ("i32", "i64")),
+        ("src0_s1", ("i64",)),
+        ("src0_s2", ("i64",)),
+        ("src1_s1", ("i64",)),
+        ("dst_s1", ("i64",)),
+        ("dst_s2", ("i64",)),
+    ]
+    gdn_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("src2", ("ptr",)),
+        ("src3", ("ptr",)),
+        ("src4", ("ptr",)),
+        ("src5", ("ptr",)),
+        ("src6", ("ptr",)),
+        ("src7", ("ptr",)),
+        ("src8", ("ptr",)),
+        ("src9", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("src2_ne0", ("i32", "i64")),
+        ("src2_ne1", ("i32", "i64")),
+        ("src2_ne2", ("i32", "i64")),
+        ("src2_ne3", ("i32", "i64")),
+        ("src0_ne1", ("i32", "i64")),
+        ("src1_ne1", ("i32", "i64")),
+        ("gdn_rq3", ("i32", "i64")),
+        ("gdn_rk3", ("i32", "i64")),
+        ("src0_s1", ("i64",)),
+        ("src0_s2", ("i64",)),
+        ("src0_s3", ("i64",)),
+        ("src1_s1", ("i64",)),
+        ("src1_s2", ("i64",)),
+        ("src1_s3", ("i64",)),
+        ("src2_s1", ("i64",)),
+        ("src2_s2", ("i64",)),
+        ("src2_s3", ("i64",)),
+        ("src3_s1", ("i64",)),
+        ("src3_s2", ("i64",)),
+        ("src3_s3", ("i64",)),
+        ("src4_s1", ("i64",)),
+        ("src4_s2", ("i64",)),
+        ("src4_s3", ("i64",)),
+        ("src5_s3", ("i64",)),
+        ("src6_s1", ("i64",)),
+        ("src6_s2", ("i64",)),
+        ("src6_s3", ("i64",)),
+        ("src7_s1", ("i64",)),
+        ("src7_s2", ("i64",)),
+        ("src7_s3", ("i64",)),
+        ("src8_s1", ("i64",)),
+        ("src8_s2", ("i64",)),
+        ("src8_s3", ("i64",)),
+        ("has_src6", ("i32", "i64")),
+        ("gdn_kda", ("i32", "i64")),
+        ("gdn_k_snaps", ("i32", "i64")),
+        ("gdn_n_pend", ("i32", "i64")),
+        ("gdn_keep", ("i32", "i64")),
+        ("gdn_scale", ("f32",)),
+    ]
+
+    l2_norm_roles = [
+        ("src0", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("ne1", ("i32", "i64")),
+        ("ne2", ("i32", "i64")),
+        ("src0_s1", ("i64",)),
+        ("src0_s2", ("i64",)),
+        ("src0_s3", ("i64",)),
+        ("dst_s1", ("i64",)),
+        ("dst_s2", ("i64",)),
+        ("dst_s3", ("i64",)),
+        ("op_param_f32_0", ("f32",)),
+    ]
+
+    kernels = [
+        compile_aot_kernel(
+            bundle_dir=bundle_dir,
+            target=target,
+            kernel_id="l2_norm_f32_row",
+            op="L2_NORM",
+            fn=flagos_l2_norm_f32_kernel,
+            warmup_args=(
+                f32_0, f32_d,
+                I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                F32_SAMPLE,
+            ),
+            warmup_kwargs={"BLOCK_SIZE": 1024},
+            grid=(4,),
+            expected_roles=l2_norm_roles,
+            contract={
+                "dtype_dst": "f32",
+                "dtype_src": ["f32"],
+                "contiguous": False,
+                "same_shape": True,
+                "max_ne": 2147483647,
+            },
+            grid_mode="rows_1d",
+            block_elems=1024,
+        ),
+        compile_aot_kernel(
+            bundle_dir=bundle_dir,
+            target=target,
+            kernel_id="ssm_conv_f32_bs256",
+            op="SSM_CONV",
+            fn=flagos_ssm_conv_f32_kernel,
+            warmup_args=(
+                f32_0, f32_1, f32_d,
+                I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE,
+            ),
+            warmup_kwargs={"BLOCK_SIZE": 256},
+            grid=(4, 2),
+            expected_roles=ssm_conv_roles,
+            contract={
+                "dtype_dst": "f32",
+                "dtype_src": ["f32", "f32"],
+                "contiguous": False,
+                "same_shape": False,
+                "max_ne": 2147483647,
+            },
+            grid_mode="rows_2d",
+            block_elems=256,
+        ),
+        compile_aot_kernel(
+            bundle_dir=bundle_dir,
+            target=target,
+            kernel_id="gated_delta_net_f32_s128",
+            op="GATED_DELTA_NET",
+            fn=flagos_gated_delta_net_f32_kernel,
+            warmup_args=(
+                f32_0, f32_1, f32_2, f32_3, f32_4, f32_5,
+                f32_6, f32_7, f32_8, i32_a,
+                f32_d,
+                I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                I64_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                F32_SAMPLE,
+            ),
+            warmup_kwargs={"BLOCK_J": 16, "BLOCK_I": 128},
+            grid=(8, 4, 1),
+            expected_roles=gdn_roles,
+            contract={
+                "dtype_dst": "f32",
+                "dtype_src": ["f32", "f32", "f32", "f32", "f32", "f32"],
+                "contiguous": False,
+                "same_shape": False,
+                "max_ne": 2147483647,
+            },
+            grid_mode="gdn_3d",
+            block_elems=16,
+        ),
+    ]
+    return kernels
+
+
 def verify_stage2a_kernels():
     """Run live GPU numeric smoke checks against PyTorch for every Stage 2a kernel."""
     torch.manual_seed(42)
@@ -3051,6 +3410,95 @@ def verify_stage3b_kernels():
     print("Stage 3b --verify: UNARY (SILU/SIGMOID/SOFTPLUS), strided CONCAT, IMROPE matched PyTorch reference on GPU.")
 
 
+def verify_stage3c_kernels():
+    """Run live GPU numeric smoke checks against PyTorch for Stage 3c SSM_CONV & GATED_DELTA_NET."""
+    import math
+
+    torch.manual_seed(3003)
+
+    # L2_NORM
+    l2_x = torch.randn(3, 4, 128, dtype=torch.float32, device="cuda")
+    l2_y = torch.empty_like(l2_x)
+    flagos_l2_norm_f32_kernel[(12,)](
+        l2_x, l2_y, 128, 4, 3, 128, 512, 1536, 128, 512, 1536, 1e-6, BLOCK_SIZE=1024
+    )
+    ref_l2 = l2_x / torch.clamp(torch.linalg.vector_norm(l2_x, dim=-1, keepdim=True), min=1e-6)
+    torch.testing.assert_close(l2_y, ref_l2, rtol=1e-4, atol=1e-5)
+
+    # SSM_CONV (d_conv=4, d_inner=300, n_t=7, n_s=2)
+    d_conv, d_inner, n_t, n_s = 4, 300, 7, 2
+    sx = torch.randn(n_s, d_inner, d_conv - 1 + n_t, dtype=torch.float32, device="cuda")
+    cw = torch.randn(d_inner, d_conv, dtype=torch.float32, device="cuda")
+    sout = torch.empty(n_s, n_t, d_inner, dtype=torch.float32, device="cuda")
+    flagos_ssm_conv_f32_kernel[(n_t * n_s, (d_inner + 255) // 256)](
+        sx, cw, sout,
+        d_inner, n_t, d_conv,
+        d_conv - 1 + n_t, d_inner * (d_conv - 1 + n_t), d_conv,
+        d_inner, n_t * d_inner,
+        BLOCK_SIZE=256,
+    )
+    ref_s = torch.zeros_like(sout)
+    for k in range(d_conv):
+        ref_s += sx[:, :, k : k + n_t].transpose(1, 2) * cw[:, k][None, None, :]
+    torch.testing.assert_close(sout, ref_s, rtol=1e-4, atol=1e-5)
+
+    # GATED_DELTA_NET: scalar g + GQA + K=2 snapshots + KDA
+    for kda_flag in (0, 1):
+        s_v, h_k, h_v, n_tok, n_seq, k_snaps = 64, 2, 4, 5, 2, 2
+        q = torch.nn.functional.normalize(torch.randn(n_seq, n_tok, h_k, s_v, device="cuda"), dim=-1)
+        k = torch.nn.functional.normalize(torch.randn(n_seq, n_tok, h_k, s_v, device="cuda"), dim=-1)
+        v = torch.randn(n_seq, n_tok, h_v, s_v, device="cuda")
+        g_dim = s_v if kda_flag else 1
+        g = -torch.rand(n_seq, n_tok, h_v, g_dim, device="cuda") * 2.0
+        beta = torch.sigmoid(torch.randn(n_seq, n_tok, h_v, 1, device="cuda"))
+        state0 = torch.randn(n_seq, h_v, s_v, s_v, device="cuda") * 0.1
+        dummy_i32 = torch.zeros(n_seq, dtype=torch.int32, device="cuda")
+        dst = torch.empty(s_v * h_v * n_tok * n_seq + s_v * s_v * h_v * n_seq * k_snaps, device="cuda")
+        scale = 1.0 / math.sqrt(s_v)
+
+        flagos_gated_delta_net_f32_kernel[((s_v + 15) // 16, h_v, n_seq)](
+            q, k, v, g, beta, state0,
+            k, v, g, dummy_i32,
+            dst,
+            s_v, h_v, n_tok, n_seq,
+            h_k, h_k, 1, 1,
+            s_v, h_k * s_v, n_tok * h_k * s_v,
+            s_v, h_k * s_v, n_tok * h_k * s_v,
+            s_v, h_v * s_v, n_tok * h_v * s_v,
+            g_dim, h_v * g_dim, n_tok * h_v * g_dim,
+            1, h_v, n_tok * h_v,
+            h_v * s_v * s_v,
+            0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, kda_flag, k_snaps, 0, 0,
+            scale,
+            BLOCK_J=16, BLOCK_I=128,
+        )
+        # Reference
+        attn_ref = torch.empty(n_seq, n_tok, h_v, s_v, device="cuda")
+        snaps_ref = torch.empty(k_snaps, n_seq, h_v, s_v, s_v, device="cuda")
+        M = state0.clone()
+        for t in range(n_tok):
+            for iv1 in range(h_v):
+                ik1 = iv1 % h_k
+                if kda_flag:
+                    M[:, iv1] = M[:, iv1] * torch.exp(g[:, t, iv1, :])[:, None, :]
+                else:
+                    M[:, iv1] = M[:, iv1] * torch.exp(g[:, t, iv1, 0])[:, None, None]
+                kv = k[:, t, ik1, :]
+                vv = v[:, t, iv1, :]
+                bv = beta[:, t, iv1, 0]
+                pred = (M[:, iv1] * kv[:, None, :]).sum(dim=-1)
+                delta = (vv - pred) * bv[:, None]
+                M[:, iv1] = M[:, iv1] + delta[:, :, None] * kv[:, None, :]
+                attn_ref[:, t, iv1, :] = (M[:, iv1] * q[:, t, ik1, :][:, None, :]).sum(dim=-1) * scale
+            slot = n_tok - 1 - t
+            if 0 <= slot < k_snaps:
+                snaps_ref[slot] = M
+        ref_flat = torch.cat([attn_ref.reshape(-1), snaps_ref.reshape(-1)])
+        torch.testing.assert_close(dst, ref_flat, rtol=1e-3, atol=1e-4)
+    print("Stage 3c --verify: SSM_CONV and GATED_DELTA_NET (scalar + KDA + GQA + K>1) matched PyTorch reference on GPU.")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Compile FlagTree AOT kernels for FlagOS Iluvatar BI-V150.")
     ap.add_argument("--out-dir", required=True, help="Root output directory (writes <out-dir>/iluvatar/<arch>/)")
@@ -3082,6 +3530,7 @@ def main():
         + compile_stage2c_kernels(bundle_dir, target)
         + compile_stage2d_kernels(bundle_dir, target)
         + compile_stage3b_kernels(bundle_dir, target)
+        + compile_stage3c_kernels(bundle_dir, target)
     )
 
     manifest = {
@@ -3121,6 +3570,7 @@ def main():
         verify_stage2d_kernels()
         verify_stage3a_kernels()
         verify_stage3b_kernels()
+        verify_stage3c_kernels()
 
 
 if __name__ == "__main__":
