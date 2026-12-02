@@ -10,9 +10,12 @@
 
 namespace {
 
-constexpr uint64_t k_max_grid_x = 0x7fffffffULL;
-constexpr uint64_t k_max_grid_y = 65535ULL;
-constexpr uint64_t k_max_grid_z = 65535ULL;
+constexpr uint64_t k_max_grid_x         = 0x7fffffffULL;
+constexpr uint64_t k_max_grid_y         = 65535ULL;
+constexpr uint64_t k_max_grid_z         = 65535ULL;
+constexpr size_t   k_mm_tile_ws_budget  = 32ULL * 1024ULL * 1024ULL;
+constexpr size_t   k_mm_bcast_ws_budget = 256ULL * 1024ULL * 1024ULL;
+constexpr uint64_t k_blas_step_id       = 0x80000000ULL;
 
 size_t align_up(size_t value, size_t alignment, size_t min_alignment) {
     const size_t a = std::max(alignment, min_alignment);
@@ -586,11 +589,166 @@ int64_t elem_stride(const ggml_tensor * t, int dim) {
     return static_cast<int64_t>(t->nb[dim] / es);
 }
 
-}  // namespace
+const iluvatar_bound_kernel * find_kernel_by_id(const std::vector<iluvatar_bound_kernel> & kernels, const char * id) {
+    for (const iluvatar_bound_kernel & bk : kernels) {
+        if (bk.spec.id == id) {
+            return &bk;
+        }
+    }
+    return nullptr;
+}
 
-const iluvatar_bound_kernel * iluvatar_find_bound_kernel(const std::vector<iluvatar_bound_kernel> & kernels,
-                                                         ggml_backend_buffer_type_t                 own_buft,
-                                                         const ggml_tensor *                        op) {
+bool src1_allows_f16(const ggml_tensor * op) {
+    const enum ggml_prec p = ggml_prec_get_src(op, 1);
+    return p == GGML_PREC_UNDEFINED || p >= GGML_PREC_F16;
+}
+
+enum class mul_mat_route {
+    none,
+    gemv_f16,
+    gemv_bf16,
+    gemv_q8_0,
+    gemv_q4_0,
+    blas_f32_f32,
+    blas_f16_f16,
+    blas_f16_cast_b,
+    blas_f16_cast_a_f32,
+    blas_bf16_cast_a_f32,
+    blas_q8_0_f16,
+    blas_q8_0_f32,
+    blas_q4_0_f16,
+    blas_q4_0_f32,
+};
+
+mul_mat_route choose_mul_mat_route(const std::vector<iluvatar_bound_kernel> & kernels, const iluvatar_blas_v1 * blas,
+                                   const ggml_tensor * op) {
+    if (op == nullptr || op->op != GGML_OP_MUL_MAT || op->type != GGML_TYPE_F32 || op->src[0] == nullptr ||
+        op->src[1] == nullptr || op->src[2] != nullptr || op->src[3] != nullptr) {
+        return mul_mat_route::none;
+    }
+    const ggml_tensor * s0 = op->src[0];
+    const ggml_tensor * s1 = op->src[1];
+    if (!dims_fit_i32(op) || !dims_fit_i32(s0) || !dims_fit_i32(s1)) {
+        return mul_mat_route::none;
+    }
+    const int64_t K = s0->ne[0];
+    const int64_t M = s0->ne[1];
+    const int64_t N = s1->ne[1];
+    if (K <= 0 || M <= 0 || N <= 0 || s1->ne[0] != K || op->ne[0] != M || op->ne[1] != N || op->ne[2] != s1->ne[2] ||
+        op->ne[3] != s1->ne[3] || s0->ne[2] <= 0 || s0->ne[3] <= 0 || (s1->ne[2] % s0->ne[2]) != 0 ||
+        (s1->ne[3] % s0->ne[3]) != 0) {
+        return mul_mat_route::none;
+    }
+    if (!elem_strides_aligned(op, true) || elem_stride(op, 1) < M || elem_stride(op, 1) > INT32_MAX) {
+        return mul_mat_route::none;
+    }
+    if ((s1->type != GGML_TYPE_F32 && s1->type != GGML_TYPE_F16) || !elem_strides_aligned(s1, true) ||
+        elem_stride(s1, 1) < K || elem_stride(s1, 1) > INT32_MAX) {
+        return mul_mat_route::none;
+    }
+    if (has_any_overlap(op, s0) || has_any_overlap(op, s1)) {
+        return mul_mat_route::none;
+    }
+
+    const bool s0_quant = ggml_is_quantized(s0->type);
+    if (s0_quant) {
+        if (s0->type != GGML_TYPE_Q8_0 && s0->type != GGML_TYPE_Q4_0) {
+            return mul_mat_route::none;
+        }
+        if (s0->nb[0] != ggml_type_size(s0->type) || (K % ggml_blck_size(s0->type)) != 0 ||
+            s0->nb[1] < ggml_row_size(s0->type, K)) {
+            return mul_mat_route::none;
+        }
+    } else {
+        if (s0->type != GGML_TYPE_F32 && s0->type != GGML_TYPE_F16 && s0->type != GGML_TYPE_BF16) {
+            return mul_mat_route::none;
+        }
+        if (!elem_strides_aligned(s0, true) || elem_stride(s0, 1) < K || elem_stride(s0, 1) > INT32_MAX) {
+            return mul_mat_route::none;
+        }
+    }
+
+    // Fused decode GEMV (N == 1, 2D, F32 activations) — zero workspace, exact F32 accumulation.
+    if (N == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 && s1->type == GGML_TYPE_F32 &&
+        static_cast<uint64_t>(M) <= k_max_grid_x) {
+        if (s0->type == GGML_TYPE_F16 && find_kernel_by_id(kernels, "gemv_f16_f32_row") != nullptr) {
+            return mul_mat_route::gemv_f16;
+        }
+        if (s0->type == GGML_TYPE_BF16 && find_kernel_by_id(kernels, "gemv_bf16_f32_row") != nullptr) {
+            return mul_mat_route::gemv_bf16;
+        }
+        if (s0->type == GGML_TYPE_Q8_0 && find_kernel_by_id(kernels, "gemv_q8_0_f32_row") != nullptr) {
+            return mul_mat_route::gemv_q8_0;
+        }
+        if (s0->type == GGML_TYPE_Q4_0 && find_kernel_by_id(kernels, "gemv_q4_0_f32_row") != nullptr) {
+            return mul_mat_route::gemv_q4_0;
+        }
+    }
+
+    if (blas == nullptr) {
+        return mul_mat_route::none;
+    }
+
+    if (s0->type == GGML_TYPE_F32 && s1->type == GGML_TYPE_F32) {
+        return mul_mat_route::blas_f32_f32;
+    }
+    if (s0->type == GGML_TYPE_F16 && s1->type == GGML_TYPE_F16) {
+        return mul_mat_route::blas_f16_f16;
+    }
+    if (s1->type != GGML_TYPE_F32) {
+        return mul_mat_route::none;
+    }
+
+    const bool   allow_f16  = src1_allows_f16(op);
+    const size_t b_f16_need = static_cast<size_t>(ggml_nelements(s1)) * sizeof(uint16_t);
+    const bool   can_cast_b = allow_f16 && b_f16_need <= k_mm_bcast_ws_budget &&
+                              find_kernel_by_id(kernels, "cpy_f32_to_f16_bs256") != nullptr &&
+                              static_cast<uint64_t>(ggml_nrows(s1)) <= k_max_grid_x &&
+                              static_cast<uint64_t>((K + 255) / 256) <= k_max_grid_y;
+    const bool   k_fits_tile_f32 = static_cast<size_t>(K) * sizeof(float) <= k_mm_tile_ws_budget &&
+                                   static_cast<uint64_t>((K + 255) / 256) <= k_max_grid_y;
+    const bool   k_fits_tile_f16 = static_cast<size_t>(K) * sizeof(uint16_t) <= k_mm_tile_ws_budget &&
+                                   static_cast<uint64_t>((K + 255) / 256) <= k_max_grid_y;
+
+    if (s0->type == GGML_TYPE_F16) {
+        if (can_cast_b) {
+            return mul_mat_route::blas_f16_cast_b;
+        }
+        if (k_fits_tile_f32 && find_kernel_by_id(kernels, "dequant_f16_to_f32_bs256") != nullptr) {
+            return mul_mat_route::blas_f16_cast_a_f32;
+        }
+        return mul_mat_route::none;
+    }
+    if (s0->type == GGML_TYPE_BF16) {
+        if (k_fits_tile_f32 && find_kernel_by_id(kernels, "dequant_bf16_to_f32_bs256") != nullptr) {
+            return mul_mat_route::blas_bf16_cast_a_f32;
+        }
+        return mul_mat_route::none;
+    }
+    if (s0->type == GGML_TYPE_Q8_0) {
+        if (can_cast_b && k_fits_tile_f16 && find_kernel_by_id(kernels, "dequant_q8_0_to_f16_bs256") != nullptr) {
+            return mul_mat_route::blas_q8_0_f16;
+        }
+        if (k_fits_tile_f32 && find_kernel_by_id(kernels, "dequant_q8_0_to_f32_bs256") != nullptr) {
+            return mul_mat_route::blas_q8_0_f32;
+        }
+        return mul_mat_route::none;
+    }
+    if (s0->type == GGML_TYPE_Q4_0) {
+        if (can_cast_b && k_fits_tile_f16 && find_kernel_by_id(kernels, "dequant_q4_0_to_f16_bs256") != nullptr) {
+            return mul_mat_route::blas_q4_0_f16;
+        }
+        if (k_fits_tile_f32 && find_kernel_by_id(kernels, "dequant_q4_0_to_f32_bs256") != nullptr) {
+            return mul_mat_route::blas_q4_0_f32;
+        }
+        return mul_mat_route::none;
+    }
+    return mul_mat_route::none;
+}
+
+const iluvatar_bound_kernel * find_bound_kernel_only(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                     ggml_backend_buffer_type_t                 own_buft,
+                                                     const ggml_tensor *                        op) {
     if (op == nullptr) {
         return nullptr;
     }
@@ -687,7 +845,7 @@ const iluvatar_bound_kernel * iluvatar_find_bound_kernel(const std::vector<iluva
     }
 }
 
-bool iluvatar_build_launch_step(const iluvatar_bound_kernel * bk, const ggml_tensor * node, size_t buffer_alignment,
+bool build_kernel_step_internal(const iluvatar_bound_kernel * bk, const ggml_tensor * node, size_t buffer_alignment,
                                 std::vector<iluvatar_launch_arg> & out_args, iluvatar_launch_desc * out_desc,
                                 iluvatar_plan_step_meta * out_meta, size_t * out_step_ws) {
     if (bk == nullptr || node == nullptr || out_desc == nullptr || out_meta == nullptr || out_step_ws == nullptr) {
@@ -701,10 +859,12 @@ bool iluvatar_build_launch_step(const iluvatar_bound_kernel * bk, const ggml_ten
     }
 
     iluvatar_plan_step_meta meta = {};
-    meta.node                    = node;
-    meta.bound                   = bk;
-    meta.arg_offset              = out_args.size();
-    meta.n_args                  = static_cast<uint32_t>(k.args.size());
+    meta.node       = node;
+    meta.bound      = bk;
+    meta.label      = bk->spec.id.c_str();
+    meta.id_num     = bk->id_num;
+    meta.arg_offset = out_args.size();
+    meta.n_args     = static_cast<uint32_t>(k.args.size());
 
     const uint64_t total_ctas = static_cast<uint64_t>(gx) * static_cast<uint64_t>(gy) * static_cast<uint64_t>(gz) *
                                 static_cast<uint64_t>(k.launch.num_ctas);
@@ -951,5 +1111,422 @@ bool iluvatar_build_launch_step(const iluvatar_bound_kernel * bk, const ggml_ten
     *out_desc    = desc;
     *out_meta    = meta;
     *out_step_ws = step_ws;
+    return true;
+}
+
+// Helper: append a custom FlagTree kernel step (used for MUL_MAT cast, dequant tile, and GEMV steps).
+bool append_custom_kernel_step(const iluvatar_bound_kernel * bk, const ggml_tensor * node, uint32_t gx, uint32_t gy,
+                               uint32_t gz, const std::vector<iluvatar_launch_arg> & fixed_args, int32_t ws_arg_idx,
+                               size_t ws_arg_off, size_t buffer_alignment,
+                               std::vector<iluvatar_plan_step> & out_steps,
+                               std::vector<iluvatar_launch_arg> & out_args,
+                               std::vector<iluvatar_plan_step_meta> & out_meta, size_t * io_max_ws) {
+    if (bk == nullptr || gx == 0 || gy == 0 || gz == 0 || gx > k_max_grid_x || gy > k_max_grid_y || gz > k_max_grid_z) {
+        return false;
+    }
+    const iluvatar_manifest_kernel & k = bk->spec;
+    iluvatar_plan_step_meta          m = {};
+    m.node                             = node;
+    m.bound                            = bk;
+    m.label                            = k.id.c_str();
+    m.id_num                           = bk->id_num;
+    m.arg_offset                       = out_args.size();
+    m.ws_arg_idx                       = ws_arg_idx;
+    m.ws_arg_off                       = ws_arg_off;
+
+    // Copy fixed args and append trailing scratch pointers matching the manifest ABI.
+    for (const iluvatar_launch_arg & a : fixed_args) {
+        out_args.push_back(a);
+    }
+    const size_t base_count = fixed_args.size();
+    for (size_t ai = base_count; ai < k.args.size(); ++ai) {
+        iluvatar_launch_arg a = {};
+        a.kind                = k.args[ai].kind;
+        a.v.ptr_addr          = 0;
+        if (k.args[ai].role == iluvatar_arg_role::global_scratch) {
+            m.global_scratch_idx = static_cast<int32_t>(ai);
+        } else if (k.args[ai].role == iluvatar_arg_role::profile_scratch) {
+            m.profile_scratch_idx = static_cast<int32_t>(ai);
+        } else {
+            return false;
+        }
+        out_args.push_back(a);
+    }
+    if (out_args.size() - m.arg_offset != k.args.size()) {
+        return false;
+    }
+    m.n_args = static_cast<uint32_t>(k.args.size());
+
+    const uint64_t total_ctas = static_cast<uint64_t>(gx) * gy * gz * k.launch.num_ctas;
+    size_t         scratch_ws = *io_max_ws;
+    if (k.launch.global_scratch_bytes > 0) {
+        m.global_scratch_off = align_up(scratch_ws, k.launch.global_scratch_align, buffer_alignment);
+        scratch_ws           = m.global_scratch_off + static_cast<size_t>(total_ctas) * k.launch.global_scratch_bytes;
+    }
+    if (k.launch.profile_scratch_bytes > 0) {
+        m.profile_scratch_off = align_up(scratch_ws, k.launch.profile_scratch_align, buffer_alignment);
+        scratch_ws = m.profile_scratch_off + static_cast<size_t>(total_ctas) * k.launch.profile_scratch_bytes;
+    }
+    if (scratch_ws > *io_max_ws) {
+        *io_max_ws = scratch_ws;
+    }
+
+    iluvatar_plan_step step   = {};
+    step.kind                 = iluvatar_step_kind::kernel;
+    step.launch.kernel        = bk->kernel;
+    step.launch.grid_x        = gx;
+    step.launch.grid_y        = gy;
+    step.launch.grid_z        = gz;
+    step.launch.block_x       = k.launch.block_x;
+    step.launch.block_y       = k.launch.block_y;
+    step.launch.block_z       = k.launch.block_z;
+    step.launch.shared_mem_bytes = k.launch.shared_mem_bytes;
+    step.launch.n_args        = m.n_args;
+
+    out_steps.push_back(step);
+    out_meta.push_back(m);
+    return true;
+}
+
+iluvatar_launch_arg make_ptr_arg(uint64_t addr) {
+    iluvatar_launch_arg a = {};
+    a.kind                = ILUVATAR_ARG_PTR_DEVICE;
+    a.v.ptr_addr          = addr;
+    return a;
+}
+
+iluvatar_launch_arg make_i32_arg(int32_t v) {
+    iluvatar_launch_arg a = {};
+    a.kind                = ILUVATAR_ARG_I32;
+    a.v.i32               = v;
+    return a;
+}
+
+iluvatar_launch_arg make_i64_arg(int64_t v) {
+    iluvatar_launch_arg a = {};
+    a.kind                = ILUVATAR_ARG_I64;
+    a.v.i64               = v;
+    return a;
+}
+
+bool append_mul_mat_steps(const std::vector<iluvatar_bound_kernel> & kernels, const iluvatar_blas_v1 * blas,
+                          const ggml_tensor * node, size_t buffer_alignment,
+                          std::vector<iluvatar_plan_step> & out_steps, std::vector<iluvatar_launch_arg> & out_args,
+                          std::vector<iluvatar_plan_step_meta> & out_meta, size_t * out_node_ws) {
+    const mul_mat_route route = choose_mul_mat_route(kernels, blas, node);
+    if (route == mul_mat_route::none) {
+        return false;
+    }
+
+    const ggml_tensor * s0     = node->src[0];
+    const ggml_tensor * s1     = node->src[1];
+    const int32_t       K      = static_cast<int32_t>(s0->ne[0]);
+    const int32_t       M      = static_cast<int32_t>(s0->ne[1]);
+    const int32_t       N      = static_cast<int32_t>(s1->ne[1]);
+    const int32_t       ne02   = static_cast<int32_t>(s0->ne[2]);
+    const int32_t       ne03   = static_cast<int32_t>(s0->ne[3]);
+    const int32_t       ne12   = static_cast<int32_t>(s1->ne[2]);
+    const int32_t       ne13   = static_cast<int32_t>(s1->ne[3]);
+    const int32_t       r2     = ne12 / ne02;
+    const int32_t       r3     = ne13 / ne03;
+    const uint64_t      a_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s0->data));
+    const uint64_t      b_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s1->data));
+    const uint64_t      c_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node->data));
+
+    size_t node_ws = 0;
+
+    // 1. Fused GEMV routes (N == 1, 2D)
+    if (route == mul_mat_route::gemv_f16 || route == mul_mat_route::gemv_bf16 || route == mul_mat_route::gemv_q8_0 ||
+        route == mul_mat_route::gemv_q4_0) {
+        const char * kid = route == mul_mat_route::gemv_f16  ? "gemv_f16_f32_row" :
+                           route == mul_mat_route::gemv_bf16 ? "gemv_bf16_f32_row" :
+                           route == mul_mat_route::gemv_q8_0 ? "gemv_q8_0_f32_row" :
+                                                               "gemv_q4_0_f32_row";
+        const iluvatar_bound_kernel * bk = find_kernel_by_id(kernels, kid);
+        const int64_t                 st = ggml_is_quantized(s0->type) ? static_cast<int64_t>(s0->nb[1])
+                                                                       : elem_stride(s0, 1);
+        const std::vector<iluvatar_launch_arg> fixed = {
+            make_ptr_arg(a_base), make_ptr_arg(b_base), make_ptr_arg(c_base), make_i32_arg(K), make_i64_arg(st),
+        };
+        if (!append_custom_kernel_step(bk, node, static_cast<uint32_t>(M), 1, 1, fixed, -1, 0, buffer_alignment,
+                                       out_steps, out_args, out_meta, &node_ws)) {
+            return false;
+        }
+        *out_node_ws = node_ws;
+        return true;
+    }
+
+    // 2. Direct BLAS routes (F32xF32, F16xF16)
+    if (route == mul_mat_route::blas_f32_f32 || route == mul_mat_route::blas_f16_f16) {
+        const enum iluvatar_blas_dtype dt =
+            route == mul_mat_route::blas_f32_f32 ? ILUVATAR_BLAS_F32 : ILUVATAR_BLAS_F16;
+        iluvatar_plan_step step = {};
+        step.kind               = iluvatar_step_kind::blas_gemm;
+        step.gemm.a_addr        = a_base;
+        step.gemm.b_addr        = b_base;
+        step.gemm.c_addr        = c_base;
+        step.gemm.a_type        = dt;
+        step.gemm.b_type        = dt;
+        step.gemm.c_type        = ILUVATAR_BLAS_F32;
+        step.gemm.m             = M;
+        step.gemm.n             = N;
+        step.gemm.k             = K;
+        step.gemm.lda           = static_cast<int32_t>(elem_stride(s0, 1));
+        step.gemm.ldb           = static_cast<int32_t>(elem_stride(s1, 1));
+        step.gemm.ldc           = static_cast<int32_t>(elem_stride(node, 1));
+        step.gemm.stride_a2     = elem_stride(s0, 2);
+        step.gemm.stride_a3     = elem_stride(s0, 3);
+        step.gemm.stride_b2     = elem_stride(s1, 2);
+        step.gemm.stride_b3     = elem_stride(s1, 3);
+        step.gemm.stride_c2     = elem_stride(node, 2);
+        step.gemm.stride_c3     = elem_stride(node, 3);
+        step.gemm.batch_ne2     = ne12;
+        step.gemm.batch_ne3     = ne13;
+        step.gemm.r2            = r2;
+        step.gemm.r3            = r3;
+        step.gemm.alpha         = 1.0f;
+        step.gemm.beta          = 0.0f;
+
+        iluvatar_plan_step_meta meta = {};
+        meta.node                    = node;
+        meta.label = route == mul_mat_route::blas_f32_f32 ? "cublas_gemm_f32" : "cublas_gemm_f16";
+        meta.id_num = k_blas_step_id;
+        out_steps.push_back(step);
+        out_meta.push_back(meta);
+        *out_node_ws = 0;
+        return true;
+    }
+
+    // 3. Optional cast of src1 (F32 -> F16) into workspace offset 0
+    const bool use_f16_gemm = (route == mul_mat_route::blas_f16_cast_b || route == mul_mat_route::blas_q8_0_f16 ||
+                               route == mul_mat_route::blas_q4_0_f16);
+    size_t     tile_a_off   = 0;
+    if (use_f16_gemm) {
+        const iluvatar_bound_kernel * cast_b_k = find_kernel_by_id(kernels, "cpy_f32_to_f16_bs256");
+        const uint32_t                b_rows   = static_cast<uint32_t>(ggml_nrows(s1));
+        const uint32_t                b_gy     = static_cast<uint32_t>((K + 255) / 256);
+        const int64_t                 b_d_s1   = K;
+        const int64_t                 b_d_s2   = static_cast<int64_t>(K) * N;
+        const int64_t                 b_d_s3   = b_d_s2 * ne12;
+        const std::vector<iluvatar_launch_arg> fixed = {
+            make_ptr_arg(b_base),
+            make_ptr_arg(0),  // patched to ws + 0
+            make_i32_arg(K),
+            make_i32_arg(N),
+            make_i32_arg(ne12),
+            make_i64_arg(elem_stride(s1, 0)),
+            make_i64_arg(elem_stride(s1, 1)),
+            make_i64_arg(elem_stride(s1, 2)),
+            make_i64_arg(elem_stride(s1, 3)),
+            make_i64_arg(b_d_s1),
+            make_i64_arg(b_d_s2),
+            make_i64_arg(b_d_s3),
+        };
+        const size_t b_bytes = static_cast<size_t>(ggml_nelements(s1)) * sizeof(uint16_t);
+        node_ws              = align_up(b_bytes, buffer_alignment, buffer_alignment);
+        tile_a_off           = node_ws;
+        if (!append_custom_kernel_step(cast_b_k, node, b_rows, b_gy, 1, fixed, /*ws_arg_idx=*/1, /*ws_arg_off=*/0,
+                                       buffer_alignment, out_steps, out_args, out_meta, &node_ws)) {
+            return false;
+        }
+    }
+
+    // 4. F16 weight with cast B (single BLAS call, no weight dequant needed)
+    if (route == mul_mat_route::blas_f16_cast_b) {
+        iluvatar_plan_step step = {};
+        step.kind               = iluvatar_step_kind::blas_gemm;
+        step.gemm.a_addr        = a_base;
+        step.gemm.b_addr        = 0;
+        step.gemm.c_addr        = c_base;
+        step.gemm.a_type        = ILUVATAR_BLAS_F16;
+        step.gemm.b_type        = ILUVATAR_BLAS_F16;
+        step.gemm.c_type        = ILUVATAR_BLAS_F32;
+        step.gemm.m             = M;
+        step.gemm.n             = N;
+        step.gemm.k             = K;
+        step.gemm.lda           = static_cast<int32_t>(elem_stride(s0, 1));
+        step.gemm.ldb           = K;
+        step.gemm.ldc           = static_cast<int32_t>(elem_stride(node, 1));
+        step.gemm.stride_a2     = elem_stride(s0, 2);
+        step.gemm.stride_a3     = elem_stride(s0, 3);
+        step.gemm.stride_b2     = static_cast<int64_t>(K) * N;
+        step.gemm.stride_b3     = static_cast<int64_t>(K) * N * ne12;
+        step.gemm.stride_c2     = elem_stride(node, 2);
+        step.gemm.stride_c3     = elem_stride(node, 3);
+        step.gemm.batch_ne2     = ne12;
+        step.gemm.batch_ne3     = ne13;
+        step.gemm.r2            = r2;
+        step.gemm.r3            = r3;
+        step.gemm.alpha         = 1.0f;
+        step.gemm.beta          = 0.0f;
+
+        iluvatar_plan_step_meta meta = {};
+        meta.node                    = node;
+        meta.label                   = "cublas_gemm_f16";
+        meta.id_num                  = k_blas_step_id;
+        meta.gemm_b_uses_ws          = true;
+        meta.gemm_b_ws_off           = 0;
+        out_steps.push_back(step);
+        out_meta.push_back(meta);
+        *out_node_ws = node_ws;
+        return true;
+    }
+
+    // 5. M-tiled weight cast/dequant into bounded workspace + BLAS GEMM (F16(PREC_F32), BF16, Q8_0, Q4_0)
+    const char * deq_id = route == mul_mat_route::blas_f16_cast_a_f32  ? "dequant_f16_to_f32_bs256" :
+                          route == mul_mat_route::blas_bf16_cast_a_f32 ? "dequant_bf16_to_f32_bs256" :
+                          route == mul_mat_route::blas_q8_0_f16        ? "dequant_q8_0_to_f16_bs256" :
+                          route == mul_mat_route::blas_q8_0_f32        ? "dequant_q8_0_to_f32_bs256" :
+                          route == mul_mat_route::blas_q4_0_f16        ? "dequant_q4_0_to_f16_bs256" :
+                                                                         "dequant_q4_0_to_f32_bs256";
+    const iluvatar_bound_kernel * deq_k     = find_kernel_by_id(kernels, deq_id);
+    const size_t                  tile_es   = use_f16_gemm ? sizeof(uint16_t) : sizeof(float);
+    const enum iluvatar_blas_dtype gemm_dt  = use_f16_gemm ? ILUVATAR_BLAS_F16 : ILUVATAR_BLAS_F32;
+    const int32_t                 max_tm    = static_cast<int32_t>(
+        std::max<size_t>(1, k_mm_tile_ws_budget / (static_cast<size_t>(K) * tile_es)));
+    const int32_t                 tile_m    = std::min(M, max_tm);
+    const size_t                  tile_sz   = static_cast<size_t>(tile_m) * static_cast<size_t>(K) * tile_es;
+    node_ws = std::max(node_ws, tile_a_off + align_up(tile_sz, buffer_alignment, buffer_alignment));
+
+    const int64_t a_row_st    = ggml_is_quantized(s0->type) ? static_cast<int64_t>(s0->nb[1]) : elem_stride(s0, 1);
+    const int64_t b_s2_eff    = use_f16_gemm ? static_cast<int64_t>(K) * N : elem_stride(s1, 2);
+    const int64_t b_s3_eff    = use_f16_gemm ? static_cast<int64_t>(K) * N * ne12 : elem_stride(s1, 3);
+    const int32_t b_ldb_eff   = use_f16_gemm ? K : static_cast<int32_t>(elem_stride(s1, 1));
+    const size_t  b_es_eff    = use_f16_gemm ? sizeof(uint16_t) : sizeof(float);
+    const int64_t c_s2        = elem_stride(node, 2);
+    const int64_t c_s3        = elem_stride(node, 3);
+    const int32_t c_ldc       = static_cast<int32_t>(elem_stride(node, 1));
+    const uint32_t deq_gy     = static_cast<uint32_t>((K + 255) / 256);
+
+    for (int32_t i03 = 0; i03 < ne03; ++i03) {
+        for (int32_t i02 = 0; i02 < ne02; ++i02) {
+            const uint64_t a_slice = a_base + static_cast<uint64_t>(i03) * s0->nb[3] +
+                                     static_cast<uint64_t>(i02) * s0->nb[2];
+            const size_t   b_slice_bytes =
+                static_cast<size_t>(static_cast<int64_t>(i03) * r3 * b_s3_eff +
+                                    static_cast<int64_t>(i02) * r2 * b_s2_eff) *
+                b_es_eff;
+            const uint64_t c_slice =
+                c_base + static_cast<uint64_t>(static_cast<int64_t>(i03) * r3 * c_s3 +
+                                               static_cast<int64_t>(i02) * r2 * c_s2) *
+                             sizeof(float);
+
+            for (int32_t m0 = 0; m0 < M; m0 += tile_m) {
+                const int32_t  tm     = std::min(tile_m, M - m0);
+                const uint64_t a_tile = a_slice + static_cast<uint64_t>(m0) * s0->nb[1];
+                const std::vector<iluvatar_launch_arg> fixed = {
+                    make_ptr_arg(a_tile),
+                    make_ptr_arg(0),  // patched to ws + tile_a_off
+                    make_i32_arg(K),
+                    make_i64_arg(a_row_st),
+                    make_i64_arg(K),
+                };
+                if (!append_custom_kernel_step(deq_k, node, static_cast<uint32_t>(tm), deq_gy, 1, fixed,
+                                               /*ws_arg_idx=*/1, tile_a_off, buffer_alignment, out_steps, out_args,
+                                               out_meta, &node_ws)) {
+                    return false;
+                }
+
+                iluvatar_plan_step step = {};
+                step.kind               = iluvatar_step_kind::blas_gemm;
+                step.gemm.a_addr        = 0;
+                step.gemm.b_addr        = use_f16_gemm ? 0 : (b_base + b_slice_bytes);
+                step.gemm.c_addr        = c_slice + static_cast<uint64_t>(m0) * sizeof(float);
+                step.gemm.a_type        = gemm_dt;
+                step.gemm.b_type        = gemm_dt;
+                step.gemm.c_type        = ILUVATAR_BLAS_F32;
+                step.gemm.m             = tm;
+                step.gemm.n             = N;
+                step.gemm.k             = K;
+                step.gemm.lda           = K;
+                step.gemm.ldb           = b_ldb_eff;
+                step.gemm.ldc           = c_ldc;
+                step.gemm.stride_a2     = 0;
+                step.gemm.stride_a3     = 0;
+                step.gemm.stride_b2     = b_s2_eff;
+                step.gemm.stride_b3     = b_s3_eff;
+                step.gemm.stride_c2     = c_s2;
+                step.gemm.stride_c3     = c_s3;
+                step.gemm.batch_ne2     = r2;
+                step.gemm.batch_ne3     = r3;
+                step.gemm.r2            = r2;
+                step.gemm.r3            = r3;
+                step.gemm.alpha         = 1.0f;
+                step.gemm.beta          = 0.0f;
+
+                iluvatar_plan_step_meta meta = {};
+                meta.node                    = node;
+                meta.label                   = use_f16_gemm ? "cublas_gemm_f16_tile" : "cublas_gemm_f32_tile";
+                meta.id_num                  = k_blas_step_id;
+                meta.gemm_a_uses_ws          = true;
+                meta.gemm_a_ws_off           = tile_a_off;
+                meta.gemm_b_uses_ws          = use_f16_gemm;
+                meta.gemm_b_ws_off           = b_slice_bytes;
+                out_steps.push_back(step);
+                out_meta.push_back(meta);
+            }
+        }
+    }
+
+    *out_node_ws = node_ws;
+    return true;
+}
+
+}  // namespace
+
+bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels, const iluvatar_blas_v1 * blas,
+                          ggml_backend_buffer_type_t own_buft, const ggml_tensor * op) {
+    if (op == nullptr) {
+        return false;
+    }
+    if (!flagos_core_buffer_usable(op, own_buft, /*accepts_host_buffers=*/false)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] != nullptr && !flagos_core_buffer_usable(op->src[i], own_buft, /*accepts_host_buffers=*/false)) {
+            return false;
+        }
+    }
+    if (op->op == GGML_OP_MUL_MAT) {
+        return choose_mul_mat_route(kernels, blas, op) != mul_mat_route::none;
+    }
+    return find_bound_kernel_only(kernels, own_buft, op) != nullptr;
+}
+
+bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernels, const iluvatar_blas_v1 * blas,
+                               ggml_backend_buffer_type_t own_buft, const ggml_tensor * node, size_t buffer_alignment,
+                               std::vector<iluvatar_plan_step> & out_steps,
+                               std::vector<iluvatar_launch_arg> & out_args,
+                               std::vector<iluvatar_plan_step_meta> & out_meta, size_t * out_node_ws) {
+    if (node == nullptr || out_node_ws == nullptr) {
+        return false;
+    }
+    if (!flagos_core_buffer_usable(node, own_buft, /*accepts_host_buffers=*/false)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (node->src[i] != nullptr &&
+            !flagos_core_buffer_usable(node->src[i], own_buft, /*accepts_host_buffers=*/false)) {
+            return false;
+        }
+    }
+    if (node->op == GGML_OP_MUL_MAT) {
+        return append_mul_mat_steps(kernels, blas, node, buffer_alignment, out_steps, out_args, out_meta, out_node_ws);
+    }
+
+    const iluvatar_bound_kernel * bk = find_bound_kernel_only(kernels, own_buft, node);
+    if (bk == nullptr) {
+        return false;
+    }
+    iluvatar_plan_step      step = {};
+    step.kind                    = iluvatar_step_kind::kernel;
+    iluvatar_plan_step_meta meta = {};
+    size_t                  ws   = 0;
+    if (!build_kernel_step_internal(bk, node, buffer_alignment, out_args, &step.launch, &meta, &ws)) {
+        return false;
+    }
+    out_steps.push_back(step);
+    out_meta.push_back(meta);
+    *out_node_ws = ws;
     return true;
 }

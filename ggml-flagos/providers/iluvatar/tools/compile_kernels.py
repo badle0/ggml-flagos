@@ -748,6 +748,155 @@ def flagos_soft_max_f32_kernel(
 
 
 # ---------------------------------------------------------------------------
+# Stage 2c Triton kernels: MUL_MAT weight dequant/cast tiles & fused decode GEMV
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def flagos_dequant_f16_to_f32_kernel(
+    src0_ptr, dst_ptr, ne0, src0_s1, dst_s1, BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+    x = tl.load(src0_ptr + pid_row * src0_s1 + c64, mask=mask, other=0.0)
+    tl.store(dst_ptr + pid_row * dst_s1 + c64, x.to(tl.float32), mask=mask)
+
+
+@triton.jit
+def flagos_dequant_bf16_to_f32_kernel(
+    src0_ptr, dst_ptr, ne0, src0_s1, dst_s1, BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+    u16 = tl.load(src0_ptr + pid_row * src0_s1 + c64, mask=mask, other=0)
+    f32 = (u16.to(tl.uint32) << 16).to(tl.float32, bitcast=True)
+    tl.store(dst_ptr + pid_row * dst_s1 + c64, f32, mask=mask)
+
+
+@triton.jit
+def flagos_dequant_q8_0_kernel(
+    src0_ptr, dst_ptr, ne0, src0_nb1, dst_s1, DST_IS_F16: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    blk = pid_row * src0_nb1 + (cols // 32).to(tl.int64) * 34
+    lane = (cols % 32).to(tl.int64)
+    d_lo = tl.load(src0_ptr + blk, mask=mask, other=0).to(tl.uint16)
+    d_hi = tl.load(src0_ptr + blk + 1, mask=mask, other=0).to(tl.uint16)
+    d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+    q = tl.load(src0_ptr + blk + 2 + lane, mask=mask, other=0).to(tl.int8, bitcast=True).to(tl.float32)
+    val = (q * d).to(tl.float16) if DST_IS_F16 else (q * d)
+    tl.store(dst_ptr + pid_row * dst_s1 + cols.to(tl.int64), val, mask=mask)
+
+
+@triton.jit
+def flagos_dequant_q4_0_kernel(
+    src0_ptr, dst_ptr, ne0, src0_nb1, dst_s1, DST_IS_F16: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    blk = pid_row * src0_nb1 + (cols // 32).to(tl.int64) * 18
+    lane = cols % 32
+    byte_idx = (lane % 16).to(tl.int64)
+    is_hi = lane >= 16
+    d_lo = tl.load(src0_ptr + blk, mask=mask, other=0).to(tl.uint16)
+    d_hi = tl.load(src0_ptr + blk + 1, mask=mask, other=0).to(tl.uint16)
+    d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+    qb = tl.load(src0_ptr + blk + 2 + byte_idx, mask=mask, other=0)
+    nib = tl.where(is_hi, (qb >> 4) & 0x0F, qb & 0x0F).to(tl.int32) - 8
+    val = (nib.to(tl.float32) * d).to(tl.float16) if DST_IS_F16 else (nib.to(tl.float32) * d)
+    tl.store(dst_ptr + pid_row * dst_s1 + cols.to(tl.int64), val, mask=mask)
+
+
+@triton.jit
+def flagos_gemv_f16_f32_kernel(
+    src0_ptr, src1_ptr, dst_ptr, ne0, src0_s1, BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    row_base = src0_ptr + pid_row * src0_s1
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        mask = cols < ne0
+        w = tl.load(row_base + cols, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(src1_ptr + cols, mask=mask, other=0.0)
+        acc += w * x
+    tl.store(dst_ptr + pid_row, tl.sum(acc, axis=0))
+
+
+@triton.jit
+def flagos_gemv_bf16_f32_kernel(
+    src0_ptr, src1_ptr, dst_ptr, ne0, src0_s1, BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    row_base = src0_ptr + pid_row * src0_s1
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        mask = cols < ne0
+        u16 = tl.load(row_base + cols, mask=mask, other=0)
+        w = (u16.to(tl.uint32) << 16).to(tl.float32, bitcast=True)
+        x = tl.load(src1_ptr + cols, mask=mask, other=0.0)
+        acc += w * x
+    tl.store(dst_ptr + pid_row, tl.sum(acc, axis=0))
+
+
+@triton.jit
+def flagos_gemv_q8_0_f32_kernel(
+    src0_ptr, src1_ptr, dst_ptr, ne0, src0_nb1, BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    row_bytes = pid_row * src0_nb1
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        mask = cols < ne0
+        blk = row_bytes + (cols // 32).to(tl.int64) * 34
+        lane = (cols % 32).to(tl.int64)
+        d_lo = tl.load(src0_ptr + blk, mask=mask, other=0).to(tl.uint16)
+        d_hi = tl.load(src0_ptr + blk + 1, mask=mask, other=0).to(tl.uint16)
+        d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+        q = tl.load(src0_ptr + blk + 2 + lane, mask=mask, other=0).to(tl.int8, bitcast=True).to(tl.float32)
+        x = tl.load(src1_ptr + cols, mask=mask, other=0.0)
+        acc += (q * d) * x
+    tl.store(dst_ptr + pid_row, tl.sum(acc, axis=0))
+
+
+@triton.jit
+def flagos_gemv_q4_0_f32_kernel(
+    src0_ptr, src1_ptr, dst_ptr, ne0, src0_nb1, BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    row_bytes = pid_row * src0_nb1
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        mask = cols < ne0
+        blk = row_bytes + (cols // 32).to(tl.int64) * 18
+        lane = cols % 32
+        byte_idx = (lane % 16).to(tl.int64)
+        is_hi = lane >= 16
+        d_lo = tl.load(src0_ptr + blk, mask=mask, other=0).to(tl.uint16)
+        d_hi = tl.load(src0_ptr + blk + 1, mask=mask, other=0).to(tl.uint16)
+        d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+        qb = tl.load(src0_ptr + blk + 2 + byte_idx, mask=mask, other=0)
+        nib = tl.where(is_hi, (qb >> 4) & 0x0F, qb & 0x0F).to(tl.int32) - 8
+        x = tl.load(src1_ptr + cols, mask=mask, other=0.0)
+        acc += (nib.to(tl.float32) * d) * x
+    tl.store(dst_ptr + pid_row, tl.sum(acc, axis=0))
+
+
+# ---------------------------------------------------------------------------
 # LLIR signature extraction & generic AOT compiler helper
 # ---------------------------------------------------------------------------
 
@@ -1597,6 +1746,110 @@ def compile_stage2b_kernels(bundle_dir: str, target):
     return kernels
 
 
+def compile_stage2c_kernels(bundle_dir: str, target):
+    f32_a = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_c = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f16_a = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+    f16_c = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+    u16_a = torch.empty(1025, dtype=torch.uint16, device="cuda")[1:]
+    u8_a = torch.empty(4097, dtype=torch.uint8, device="cuda")[1:]
+
+    kernels = []
+
+    deq_elem_roles = [
+        ("src0", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("src0_s1", ("i64",)),
+        ("dst_s1", ("i64",)),
+    ]
+    deq_q_roles = [
+        ("src0", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("src0_nb1", ("i64",)),
+        ("dst_s1", ("i64",)),
+    ]
+    for kid, fn, src_t, dst_t, src_dt, dst_dt, roles, extra_kw in [
+        ("dequant_f16_to_f32_bs256", flagos_dequant_f16_to_f32_kernel, f16_a, f32_c, "f16", "f32", deq_elem_roles, {}),
+        ("dequant_bf16_to_f32_bs256", flagos_dequant_bf16_to_f32_kernel, u16_a, f32_c, "bf16", "f32", deq_elem_roles, {}),
+        ("dequant_q8_0_to_f16_bs256", flagos_dequant_q8_0_kernel, u8_a, f16_c, "q8_0", "f16", deq_q_roles, {"DST_IS_F16": True}),
+        ("dequant_q8_0_to_f32_bs256", flagos_dequant_q8_0_kernel, u8_a, f32_c, "q8_0", "f32", deq_q_roles, {"DST_IS_F16": False}),
+        ("dequant_q4_0_to_f16_bs256", flagos_dequant_q4_0_kernel, u8_a, f16_c, "q4_0", "f16", deq_q_roles, {"DST_IS_F16": True}),
+        ("dequant_q4_0_to_f32_bs256", flagos_dequant_q4_0_kernel, u8_a, f32_c, "q4_0", "f32", deq_q_roles, {"DST_IS_F16": False}),
+    ]:
+        kw = {"BLOCK_SIZE": 256, **extra_kw}
+        kernels.append(
+            compile_aot_kernel(
+                bundle_dir=bundle_dir,
+                target=target,
+                kernel_id=kid,
+                op="MUL_MAT",
+                fn=fn,
+                warmup_args=(src_t, dst_t, I32_SAMPLE, I64_SAMPLE, I64_SAMPLE),
+                warmup_kwargs=kw,
+                grid=(4, 2),
+                expected_roles=roles,
+                contract={
+                    "dtype_dst": dst_dt,
+                    "dtype_src": [src_dt],
+                    "contiguous": False,
+                    "same_shape": False,
+                    "max_ne": 2147483647,
+                    "variant": kid,
+                },
+                grid_mode="rows_2d",
+                block_elems=256,
+            )
+        )
+
+    gemv_elem_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("src0_s1", ("i64",)),
+    ]
+    gemv_q_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("src0_nb1", ("i64",)),
+    ]
+    for kid, fn, src_t, src_dt, roles in [
+        ("gemv_f16_f32_row", flagos_gemv_f16_f32_kernel, f16_a, "f16", gemv_elem_roles),
+        ("gemv_bf16_f32_row", flagos_gemv_bf16_f32_kernel, u16_a, "bf16", gemv_elem_roles),
+        ("gemv_q8_0_f32_row", flagos_gemv_q8_0_f32_kernel, u8_a, "q8_0", gemv_q_roles),
+        ("gemv_q4_0_f32_row", flagos_gemv_q4_0_f32_kernel, u8_a, "q4_0", gemv_q_roles),
+    ]:
+        kernels.append(
+            compile_aot_kernel(
+                bundle_dir=bundle_dir,
+                target=target,
+                kernel_id=kid,
+                op="MUL_MAT",
+                fn=fn,
+                warmup_args=(src_t, f32_a, f32_c, I32_SAMPLE, I64_SAMPLE),
+                warmup_kwargs={"BLOCK_SIZE": 1024},
+                grid=(4,),
+                expected_roles=roles,
+                contract={
+                    "dtype_dst": "f32",
+                    "dtype_src": [src_dt, "f32"],
+                    "contiguous": False,
+                    "same_shape": False,
+                    "max_ne": 2147483647,
+                    "variant": kid,
+                },
+                grid_mode="rows_1d",
+                block_elems=1024,
+            )
+        )
+
+    return kernels
+
+
 def verify_stage2a_kernels():
     """Run live GPU numeric smoke checks against PyTorch for every Stage 2a kernel."""
     torch.manual_seed(42)
@@ -1761,6 +2014,29 @@ def verify_stage2b_kernels():
     print("Stage 2b --verify: GET_ROWS, SET_ROWS, ROPE, SOFT_MAX matched PyTorch reference on GPU.")
 
 
+def verify_stage2c_kernels():
+    """Run live GPU numeric smoke checks against PyTorch for Stage 2c dequant & GEMV kernels."""
+    torch.manual_seed(2026)
+    M, K = 32, 1536
+    w_f16 = torch.randn(M, K, dtype=torch.float16, device="cuda")
+    x_f32 = torch.randn(K, dtype=torch.float32, device="cuda")
+    y = torch.empty(M, dtype=torch.float32, device="cuda")
+
+    flagos_gemv_f16_f32_kernel[(M,)](w_f16, x_f32, y, K, K, BLOCK_SIZE=1024)
+    torch.testing.assert_close(y, w_f16.float() @ x_f32, rtol=1e-3, atol=1e-3)
+
+    w_bf16 = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
+    flagos_gemv_bf16_f32_kernel[(M,)](w_bf16.view(torch.uint16), x_f32, y, K, K, BLOCK_SIZE=1024)
+    torch.testing.assert_close(y, w_bf16.float() @ x_f32, rtol=1e-3, atol=1e-3)
+
+    deq = torch.empty(M, K, dtype=torch.float32, device="cuda")
+    flagos_dequant_f16_to_f32_kernel[(M, (K + 255) // 256)](w_f16, deq, K, K, K, BLOCK_SIZE=256)
+    torch.testing.assert_close(deq, w_f16.float(), rtol=0, atol=0)
+    flagos_dequant_bf16_to_f32_kernel[(M, (K + 255) // 256)](w_bf16.view(torch.uint16), deq, K, K, K, BLOCK_SIZE=256)
+    torch.testing.assert_close(deq, w_bf16.float(), rtol=0, atol=0)
+    print("Stage 2c --verify: dequant & GEMV kernels matched PyTorch reference on GPU.")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Compile FlagTree AOT kernels for FlagOS Iluvatar BI-V150.")
     ap.add_argument("--out-dir", required=True, help="Root output directory (writes <out-dir>/iluvatar/<arch>/)")
@@ -1786,7 +2062,11 @@ def main():
     except md.PackageNotFoundError:
         flagtree_ver = "unknown"
 
-    kernels = compile_stage2a_kernels(bundle_dir, target) + compile_stage2b_kernels(bundle_dir, target)
+    kernels = (
+        compile_stage2a_kernels(bundle_dir, target)
+        + compile_stage2b_kernels(bundle_dir, target)
+        + compile_stage2c_kernels(bundle_dir, target)
+    )
 
     manifest = {
         "schema_version": 1,
@@ -1821,6 +2101,7 @@ def main():
     if args.verify:
         verify_stage2a_kernels()
         verify_stage2b_kernels()
+        verify_stage2c_kernels()
 
 
 if __name__ == "__main__":

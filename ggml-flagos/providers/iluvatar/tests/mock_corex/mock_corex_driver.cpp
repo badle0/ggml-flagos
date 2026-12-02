@@ -3,6 +3,7 @@
 // accidental host dereference triggers an immediate SIGSEGV, stores real bytes in a shadow
 // table, and executes reference kernels by symbol name directly from cuLaunchKernel params[].
 
+#include "cublas_v2.h"
 #include "cuda.h"
 
 #include <cmath>
@@ -209,6 +210,16 @@ bool is_known_mock_symbol(const char * name) {
         "flagos_rope_f16_kernel",
         "flagos_soft_max_f32_mask_f32_kernel",
         "flagos_soft_max_f32_mask_f16_kernel",
+        "flagos_dequant_f16_to_f32_kernel",
+        "flagos_dequant_bf16_to_f32_kernel",
+        "flagos_dequant_q8_0_to_f16_kernel",
+        "flagos_dequant_q8_0_to_f32_kernel",
+        "flagos_dequant_q4_0_to_f16_kernel",
+        "flagos_dequant_q4_0_to_f32_kernel",
+        "flagos_gemv_f16_f32_kernel",
+        "flagos_gemv_bf16_f32_kernel",
+        "flagos_gemv_q8_0_f32_kernel",
+        "flagos_gemv_q4_0_f32_kernel",
     };
     for (const char * s : k_syms) {
         if (std::strcmp(name, s) == 0) {
@@ -934,6 +945,174 @@ CUresult run_soft_max_locked(bool mask_f16, unsigned int gridDimX, void ** p) {
     return CUDA_SUCCESS;
 }
 
+bool load_src_val_locked(mock_src_fmt fmt, CUdeviceptr d_s0, int64_t row_idx, int64_t row_stride, int32_t col,
+                         float * out) {
+    if (fmt == mock_src_fmt::f16) {
+        uint8_t * px = resolve_elem_locked(d_s0, row_idx * row_stride + col, sizeof(uint16_t));
+        if (px == nullptr) return false;
+        uint16_t h = 0;
+        std::memcpy(&h, px, sizeof(uint16_t));
+        *out = fp16_to_fp32(h);
+        return true;
+    }
+    if (fmt == mock_src_fmt::bf16) {
+        uint8_t * px = resolve_elem_locked(d_s0, row_idx * row_stride + col, sizeof(uint16_t));
+        if (px == nullptr) return false;
+        uint16_t b = 0;
+        std::memcpy(&b, px, sizeof(uint16_t));
+        const uint32_t bits = static_cast<uint32_t>(b) << 16;
+        std::memcpy(out, &bits, sizeof(float));
+        return true;
+    }
+    if (fmt == mock_src_fmt::q8_0) {
+        const int64_t blk_off = row_idx * row_stride + static_cast<int64_t>(col / 32) * 34;
+        uint8_t *     pb      = resolve_shadow_locked(d_s0 + static_cast<uint64_t>(blk_off), 34);
+        if (pb == nullptr) return false;
+        uint16_t dh = 0;
+        std::memcpy(&dh, pb, sizeof(uint16_t));
+        *out = static_cast<float>(static_cast<int8_t>(pb[2 + (col % 32)])) * fp16_to_fp32(dh);
+        return true;
+    }
+    if (fmt == mock_src_fmt::q4_0) {
+        const int64_t blk_off = row_idx * row_stride + static_cast<int64_t>(col / 32) * 18;
+        uint8_t *     pb      = resolve_shadow_locked(d_s0 + static_cast<uint64_t>(blk_off), 18);
+        if (pb == nullptr) return false;
+        uint16_t dh = 0;
+        std::memcpy(&dh, pb, sizeof(uint16_t));
+        const int32_t lane = col % 32;
+        const uint8_t qb   = pb[2 + (lane % 16)];
+        const int32_t nib  = (lane >= 16 ? ((qb >> 4) & 0x0f) : (qb & 0x0f)) - 8;
+        *out               = static_cast<float>(nib) * fp16_to_fp32(dh);
+        return true;
+    }
+    return false;
+}
+
+CUresult run_dequant_locked(mock_src_fmt fmt, bool dst_f16, unsigned int gridDimX, void ** p) {
+    if (!check_params_nonnull(p, 7) || !check_scratch_pair_locked(p, 5)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    const CUdeviceptr d_s0   = *static_cast<const CUdeviceptr *>(p[0]);
+    const CUdeviceptr d_dst  = *static_cast<const CUdeviceptr *>(p[1]);
+    const int32_t     ne0    = *static_cast<const int32_t *>(p[2]);
+    const int64_t     s0_st  = *static_cast<const int64_t *>(p[3]);
+    const int64_t     dst_s1 = *static_cast<const int64_t *>(p[4]);
+    if (ne0 <= 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    const size_t dst_es = dst_f16 ? sizeof(uint16_t) : sizeof(float);
+    for (uint32_t r = 0; r < gridDimX; ++r) {
+        for (int32_t c = 0; c < ne0; ++c) {
+            float val = 0.0f;
+            if (!load_src_val_locked(fmt, d_s0, static_cast<int64_t>(r), s0_st, c, &val)) {
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+            uint8_t * pd = resolve_elem_locked(d_dst, static_cast<int64_t>(r) * dst_s1 + c, dst_es);
+            if (pd == nullptr) return CUDA_ERROR_INVALID_VALUE;
+            if (dst_f16) {
+                const uint16_t h = fp32_to_fp16(val);
+                std::memcpy(pd, &h, sizeof(uint16_t));
+            } else {
+                std::memcpy(pd, &val, sizeof(float));
+            }
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult run_gemv_locked(mock_src_fmt fmt, unsigned int gridDimX, void ** p) {
+    if (!check_params_nonnull(p, 7) || !check_scratch_pair_locked(p, 5)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    const CUdeviceptr d_s0  = *static_cast<const CUdeviceptr *>(p[0]);
+    const CUdeviceptr d_s1  = *static_cast<const CUdeviceptr *>(p[1]);
+    const CUdeviceptr d_dst = *static_cast<const CUdeviceptr *>(p[2]);
+    const int32_t     ne0   = *static_cast<const int32_t *>(p[3]);
+    const int64_t     s0_st = *static_cast<const int64_t *>(p[4]);
+    if (ne0 <= 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    for (uint32_t r = 0; r < gridDimX; ++r) {
+        double acc = 0.0;
+        for (int32_t c = 0; c < ne0; ++c) {
+            float w = 0.0f;
+            if (!load_src_val_locked(fmt, d_s0, static_cast<int64_t>(r), s0_st, c, &w)) {
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+            uint8_t * px = resolve_elem_locked(d_s1, c, sizeof(float));
+            if (px == nullptr) return CUDA_ERROR_INVALID_VALUE;
+            float x = 0.0f;
+            std::memcpy(&x, px, sizeof(float));
+            acc += static_cast<double>(w) * static_cast<double>(x);
+        }
+        uint8_t * pd = resolve_elem_locked(d_dst, static_cast<int64_t>(r), sizeof(float));
+        if (pd == nullptr) return CUDA_ERROR_INVALID_VALUE;
+        const float out = static_cast<float>(acc);
+        std::memcpy(pd, &out, sizeof(float));
+    }
+    return CUDA_SUCCESS;
+}
+
+cublasStatus_t run_mock_gemm_single_locked(
+    cublasOperation_t transa, cublasOperation_t transb,
+    int m, int n, int k, float alpha, float beta,
+    CUdeviceptr dA, cudaDataType_t Atype, int lda,
+    CUdeviceptr dB, cudaDataType_t Btype, int ldb,
+    CUdeviceptr dC, cudaDataType_t Ctype, int ldc) {
+    if (transa != CUBLAS_OP_T || transb != CUBLAS_OP_N || Ctype != CUDA_R_32F) {
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    }
+    auto load_mat = [&](CUdeviceptr base, cudaDataType_t dt, int64_t idx, float * out) -> bool {
+        if (dt == CUDA_R_32F) {
+            uint8_t * ptr = resolve_elem_locked(base, idx, sizeof(float));
+            if (ptr == nullptr) return false;
+            std::memcpy(out, ptr, sizeof(float));
+            return true;
+        }
+        if (dt == CUDA_R_16F) {
+            uint8_t * ptr = resolve_elem_locked(base, idx, sizeof(uint16_t));
+            if (ptr == nullptr) return false;
+            uint16_t h = 0;
+            std::memcpy(&h, ptr, sizeof(uint16_t));
+            *out = fp16_to_fp32(h);
+            return true;
+        }
+        if (dt == CUDA_R_16BF) {
+            uint8_t * ptr = resolve_elem_locked(base, idx, sizeof(uint16_t));
+            if (ptr == nullptr) return false;
+            uint16_t b = 0;
+            std::memcpy(&b, ptr, sizeof(uint16_t));
+            const uint32_t bits = static_cast<uint32_t>(b) << 16;
+            std::memcpy(out, &bits, sizeof(float));
+            return true;
+        }
+        return false;
+    };
+
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < m; ++i) {
+            double acc = 0.0;
+            for (int p = 0; p < k; ++p) {
+                float va = 0.0f, vb = 0.0f;
+                if (!load_mat(dA, Atype, static_cast<int64_t>(i) * lda + p, &va) ||
+                    !load_mat(dB, Btype, static_cast<int64_t>(j) * ldb + p, &vb)) {
+                    return CUBLAS_STATUS_INVALID_VALUE;
+                }
+                acc += static_cast<double>(va) * static_cast<double>(vb);
+            }
+            uint8_t * pc = resolve_elem_locked(dC, static_cast<int64_t>(j) * ldc + i, sizeof(float));
+            if (pc == nullptr) return CUBLAS_STATUS_INVALID_VALUE;
+            float prev = 0.0f;
+            if (beta != 0.0f) {
+                std::memcpy(&prev, pc, sizeof(float));
+            }
+            const float out = alpha * static_cast<float>(acc) + beta * prev;
+            std::memcpy(pc, &out, sizeof(float));
+        }
+    }
+    return CUBLAS_STATUS_SUCCESS;
+}
+
 }  // namespace
 
 extern "C" {
@@ -1227,7 +1406,100 @@ CUresult cuLaunchKernel(CUfunction f,
     if (sym == "flagos_rope_f16_kernel")         return run_rope_locked(true, gridDimX, kernelParams);
     if (sym == "flagos_soft_max_f32_mask_f32_kernel") return run_soft_max_locked(false, gridDimX, kernelParams);
     if (sym == "flagos_soft_max_f32_mask_f16_kernel") return run_soft_max_locked(true, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_f16_to_f32_kernel")    return run_dequant_locked(mock_src_fmt::f16, false, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_bf16_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::bf16, false, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q8_0_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q8_0, true, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q8_0_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q8_0, false, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q4_0_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q4_0, true, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q4_0_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q4_0, false, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_f16_f32_kernel")          return run_gemv_locked(mock_src_fmt::f16, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_bf16_f32_kernel")         return run_gemv_locked(mock_src_fmt::bf16, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q8_0_f32_kernel")         return run_gemv_locked(mock_src_fmt::q8_0, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q4_0_f32_kernel")         return run_gemv_locked(mock_src_fmt::q4_0, gridDimX, kernelParams);
     return CUDA_ERROR_NOT_FOUND;
+}
+
+cublasStatus_t cublasCreate(cublasHandle_t * handle) {
+    if (handle == nullptr) {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    *handle = new int(0x42);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t cublasDestroy(cublasHandle_t handle) {
+    delete static_cast<int *>(handle);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t cublasSetStream(cublasHandle_t handle, cudaStream_t) {
+    return handle != nullptr ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_NOT_INITIALIZED;
+}
+
+cublasStatus_t cublasGemmEx(
+    cublasHandle_t handle,
+    cublasOperation_t transa, cublasOperation_t transb,
+    int m, int n, int k,
+    const void * alpha,
+    const void * A, cudaDataType_t Atype, int lda,
+    const void * B, cudaDataType_t Btype, int ldb,
+    const void * beta,
+    void * C, cudaDataType_t Ctype, int ldc,
+    cudaDataType_t computeType, cublasGemmAlgo_t) {
+    if (handle == nullptr || alpha == nullptr || beta == nullptr || computeType != CUDA_R_32F) {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (g_current_ctx == nullptr) {
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    const float a = *static_cast<const float *>(alpha);
+    const float b = *static_cast<const float *>(beta);
+    return run_mock_gemm_single_locked(
+        transa, transb, m, n, k, a, b,
+        static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(A)), Atype, lda,
+        static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(B)), Btype, ldb,
+        static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(C)), Ctype, ldc);
+}
+
+cublasStatus_t cublasGemmStridedBatchedEx(
+    cublasHandle_t handle,
+    cublasOperation_t transa, cublasOperation_t transb,
+    int m, int n, int k,
+    const void * alpha,
+    const void * A, cudaDataType_t Atype, int lda, long long int strideA,
+    const void * B, cudaDataType_t Btype, int ldb, long long int strideB,
+    const void * beta,
+    void * C, cudaDataType_t Ctype, int ldc, long long int strideC,
+    int batchCount,
+    cudaDataType_t computeType, cublasGemmAlgo_t) {
+    if (handle == nullptr || alpha == nullptr || beta == nullptr || batchCount <= 0 || computeType != CUDA_R_32F) {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (g_current_ctx == nullptr) {
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    const size_t a_es = Atype == CUDA_R_32F ? sizeof(float) : sizeof(uint16_t);
+    const size_t b_es = Btype == CUDA_R_32F ? sizeof(float) : sizeof(uint16_t);
+    const size_t c_es = Ctype == CUDA_R_32F ? sizeof(float) : sizeof(uint16_t);
+    const float  a    = *static_cast<const float *>(alpha);
+    const float  b    = *static_cast<const float *>(beta);
+    const CUdeviceptr baseA = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(A));
+    const CUdeviceptr baseB = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(B));
+    const CUdeviceptr baseC = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(C));
+
+    for (int bi = 0; bi < batchCount; ++bi) {
+        const cublasStatus_t st = run_mock_gemm_single_locked(
+            transa, transb, m, n, k, a, b,
+            baseA + static_cast<uint64_t>(static_cast<int64_t>(bi) * strideA) * a_es, Atype, lda,
+            baseB + static_cast<uint64_t>(static_cast<int64_t>(bi) * strideB) * b_es, Btype, ldb,
+            baseC + static_cast<uint64_t>(static_cast<int64_t>(bi) * strideC) * c_es, Ctype, ldc);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            return st;
+        }
+    }
+    return CUBLAS_STATUS_SUCCESS;
 }
 
 }  // extern "C"

@@ -33,7 +33,7 @@ const ggml_guid k_backend_guid = { 0x46, 0x6c, 0x61, 0x67, 0x4f, 0x53, 0x2d, 0x4
                                    0x4c, 0x55, 0x56, 0x00, 0x00, 0x00, 0x00, 0x01 };
 
 struct iluvatar_plan_payload {
-    std::vector<iluvatar_launch_desc>    steps;
+    std::vector<iluvatar_plan_step>      steps;
     std::vector<iluvatar_launch_arg>     args;
     std::vector<iluvatar_plan_step_meta> meta;
     size_t                               workspace_size = 0;
@@ -42,6 +42,7 @@ struct iluvatar_plan_payload {
 struct iluvatar_adapter_context {
     iluvatar_plugin *                  plugin   = nullptr;
     const iluvatar_plugin_v1 *         table    = nullptr;
+    const iluvatar_blas_v1 *           blas     = nullptr;
     iluvatar_plugin_device *           dev      = nullptr;
     iluvatar_device_info               dev_info = {};
     std::string                        runtime;
@@ -77,11 +78,6 @@ bool data_ready(const ggml_tensor * node) {
         }
     }
     return true;
-}
-
-const iluvatar_bound_kernel * find_bound_kernel(const iluvatar_adapter_context & d, const ggml_tensor * op) {
-    ggml_backend_buffer_type_t own_buft = const_cast<ggml_backend_buffer_type_t>(&d.core_dev.buffer_type);
-    return iluvatar_find_bound_kernel(d.kernels, own_buft, op);
 }
 
 //
@@ -157,7 +153,8 @@ enum flagos_core_status rt_stream_synchronize(void * p, void * stream) {
 
 bool rt_supports_op(void * p, const ggml_tensor * op) {
     auto * d = static_cast<iluvatar_adapter_context *>(p);
-    return find_bound_kernel(*d, op) != nullptr;
+    ggml_backend_buffer_type_t own_buft = const_cast<ggml_backend_buffer_type_t>(&d->core_dev.buffer_type);
+    return iluvatar_supports_op(d->kernels, d->blas, own_buft, op);
 }
 
 void * rt_plan_create(void *) {
@@ -181,10 +178,11 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool /*wa
     auto * d  = static_cast<iluvatar_adapter_context *>(p);
     auto * pl = static_cast<iluvatar_plan_payload *>(plan_opaque);
 
-    const int n_nodes = ggml_graph_n_nodes(cgraph);
+    const int                  n_nodes  = ggml_graph_n_nodes(cgraph);
+    ggml_backend_buffer_type_t own_buft = const_cast<ggml_backend_buffer_type_t>(&d->core_dev.buffer_type);
 
     // Fail-closed: build into temporary vectors first; commit only after every node validates.
-    std::vector<iluvatar_launch_desc>    next_steps;
+    std::vector<iluvatar_plan_step>      next_steps;
     std::vector<iluvatar_launch_arg>     next_args;
     std::vector<iluvatar_plan_step_meta> next_meta;
     size_t                               max_ws = 0;
@@ -200,22 +198,17 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool /*wa
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        const iluvatar_bound_kernel * bk = find_bound_kernel(*d, node);
-        if (bk == nullptr || !data_ready(node)) {
+        if (!data_ready(node)) {
             return false;
         }
-
-        iluvatar_launch_desc    desc    = {};
-        iluvatar_plan_step_meta meta    = {};
-        size_t                  step_ws = 0;
-        if (!iluvatar_build_launch_step(bk, node, ILUVATAR_BUFFER_ALIGNMENT, next_args, &desc, &meta, &step_ws)) {
+        size_t node_ws = 0;
+        if (!iluvatar_plan_append_node(d->kernels, d->blas, own_buft, node, ILUVATAR_BUFFER_ALIGNMENT, next_steps,
+                                       next_args, next_meta, &node_ws)) {
             return false;
         }
-        if (step_ws > max_ws) {
-            max_ws = step_ws;
+        if (node_ws > max_ws) {
+            max_ws = node_ws;
         }
-        next_steps.push_back(desc);
-        next_meta.push_back(meta);
     }
 
     pl->steps          = std::move(next_steps);
@@ -223,7 +216,9 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool /*wa
     pl->meta           = std::move(next_meta);
     pl->workspace_size = max_ws;
     for (size_t i = 0; i < pl->steps.size(); ++i) {
-        pl->steps[i].args = pl->meta[i].n_args > 0 ? pl->args.data() + pl->meta[i].arg_offset : nullptr;
+        if (pl->steps[i].kind == iluvatar_step_kind::kernel) {
+            pl->steps[i].launch.args = pl->meta[i].n_args > 0 ? pl->args.data() + pl->meta[i].arg_offset : nullptr;
+        }
     }
 
     if (out != nullptr) {
@@ -239,14 +234,15 @@ void rt_plan_diag_steps(void *, void * plan_opaque, std::vector<flagos_core_diag
     out.clear();
     out.reserve(pl->meta.size());
     for (const iluvatar_plan_step_meta & m : pl->meta) {
-        out.push_back({ m.bound->id_num, m.node, m.bound->spec.id.c_str() });
+        out.push_back({ m.id_num, m.node, m.label });
     }
 }
 
-enum flagos_core_status rt_replay(void * p, void * stream, void * plan_opaque, size_t first, size_t count,
+enum flagos_core_status rt_replay(void * p, void * stream_opaque, void * plan_opaque, size_t first, size_t count,
                                   void * /*ws_buf*/, void * ws_base, size_t ws_size, uint32_t flags) {
-    auto * d  = static_cast<iluvatar_adapter_context *>(p);
-    auto * pl = static_cast<iluvatar_plan_payload *>(plan_opaque);
+    auto * d      = static_cast<iluvatar_adapter_context *>(p);
+    auto * pl     = static_cast<iluvatar_plan_payload *>(plan_opaque);
+    auto * stream = static_cast<iluvatar_plugin_stream *>(stream_opaque);
     if (count == 0) {
         return FLAGOS_CORE_STATUS_SUCCESS;
     }
@@ -260,22 +256,60 @@ enum flagos_core_status rt_replay(void * p, void * stream, void * plan_opaque, s
     const uint64_t ws_addr      = ws_base != nullptr ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ws_base)) : 0;
     const uint32_t launch_flags = (flags & FLAGOS_CORE_REPLAY_SYNC_LAUNCH) != 0 ? FLAGOS_ILUVATAR_LAUNCH_SYNC : 0;
 
+    std::vector<iluvatar_launch_desc> batch;
+    batch.reserve(count);
+
+    auto flush_batch = [&]() -> enum flagos_core_status {
+        if (batch.empty()) {
+            return FLAGOS_CORE_STATUS_SUCCESS;
+        }
+        const enum iluvatar_status st = d->table->launch_batch(stream, batch.data(), batch.size());
+        batch.clear();
+        return to_core_status(st);
+    };
+
     for (size_t i = first; i < first + count; ++i) {
         const iluvatar_plan_step_meta & m = pl->meta[i];
-        const iluvatar_manifest_launch & l = m.bound->spec.launch;
-        if (m.global_scratch_idx >= 0) {
-            pl->args[m.arg_offset + static_cast<size_t>(m.global_scratch_idx)].v.ptr_addr =
-                l.global_scratch_bytes > 0 ? ws_addr + m.global_scratch_off : 0;
+        iluvatar_plan_step &            s = pl->steps[i];
+        if (s.kind == iluvatar_step_kind::kernel) {
+            const iluvatar_manifest_launch & l = m.bound->spec.launch;
+            if (m.ws_arg_idx >= 0) {
+                pl->args[m.arg_offset + static_cast<size_t>(m.ws_arg_idx)].v.ptr_addr = ws_addr + m.ws_arg_off;
+            }
+            if (m.global_scratch_idx >= 0) {
+                pl->args[m.arg_offset + static_cast<size_t>(m.global_scratch_idx)].v.ptr_addr =
+                    l.global_scratch_bytes > 0 ? ws_addr + m.global_scratch_off : 0;
+            }
+            if (m.profile_scratch_idx >= 0) {
+                pl->args[m.arg_offset + static_cast<size_t>(m.profile_scratch_idx)].v.ptr_addr =
+                    l.profile_scratch_bytes > 0 ? ws_addr + m.profile_scratch_off : 0;
+            }
+            s.launch.flags = launch_flags;
+            batch.push_back(s.launch);
+        } else {
+            const enum flagos_core_status f_st = flush_batch();
+            if (f_st != FLAGOS_CORE_STATUS_SUCCESS) {
+                return f_st;
+            }
+            if (d->blas == nullptr) {
+                return FLAGOS_CORE_STATUS_UNSUPPORTED;
+            }
+            iluvatar_gemm_desc gd = s.gemm;
+            if (m.gemm_a_uses_ws) {
+                gd.a_addr = ws_addr + m.gemm_a_ws_off;
+            }
+            if (m.gemm_b_uses_ws) {
+                gd.b_addr = ws_addr + m.gemm_b_ws_off;
+            }
+            gd.flags = launch_flags;
+            const enum iluvatar_status bst = d->blas->gemm_strided_batched(stream, &gd);
+            if (bst != ILUVATAR_STATUS_SUCCESS) {
+                return to_core_status(bst);
+            }
         }
-        if (m.profile_scratch_idx >= 0) {
-            pl->args[m.arg_offset + static_cast<size_t>(m.profile_scratch_idx)].v.ptr_addr =
-                l.profile_scratch_bytes > 0 ? ws_addr + m.profile_scratch_off : 0;
-        }
-        pl->steps[i].flags = launch_flags;
     }
 
-    return to_core_status(d->table->launch_batch(static_cast<iluvatar_plugin_stream *>(stream),
-                                                 pl->steps.data() + first, count));
+    return flush_batch();
 }
 
 //
@@ -383,8 +417,18 @@ bool iluvatar_probe_impl(ggml_backend_reg_t owner_reg) {
         return false;
     }
 
+    const iluvatar_blas_v1 * blas_tbl = nullptr;
+    if (table->get_proc_address != nullptr) {
+        const auto * cand = static_cast<const iluvatar_blas_v1 *>(table->get_proc_address(FLAGOS_ILUVATAR_BLAS_V1_NAME));
+        if (cand != nullptr && cand->api_version == FLAGOS_ILUVATAR_BLAS_API_VERSION &&
+            cand->struct_size >= sizeof(iluvatar_blas_v1) && cand->gemm_strided_batched != nullptr) {
+            blas_tbl = cand;
+        }
+    }
+
     g_device.plugin   = plugin;
     g_device.table    = table;
+    g_device.blas     = blas_tbl;
     g_device.dev      = pdev;
     g_device.dev_info = info;
     g_device.runtime  = info.runtime[0] != '\0' ? std::string(info.runtime) : std::string("corex");
