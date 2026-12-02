@@ -76,6 +76,18 @@ target_include_directories(flagos-check-registry PRIVATE "${CMAKE_CURRENT_SOURCE
 target_compile_definitions(flagos-check-registry PRIVATE GGML_FLAGOS_HAVE_DENGLIN GGML_FLAGOS_HAVE_AMD)
 target_link_libraries(flagos-check-registry PRIVATE ggml)
 
+add_executable(flagos-check-core EXCLUDE_FROM_ALL
+    flagos-provider.cpp
+    flagos-target.cpp
+    flagos-registry.cpp
+    core/flagos-core-plan.cpp
+    core/flagos-core-diagnostics.cpp
+    core/flagos-core-loader.cpp
+    core/flagos-core-backend.cpp
+    tests/check_core.cpp)
+target_include_directories(flagos-check-core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${GGML_SRC_DIR}")
+target_link_libraries(flagos-check-core PRIVATE ggml ${CMAKE_DL_LIBS} Threads::Threads)
+
 if (GGML_FLAGOS_SPACEMIT)
     if (GGML_BACKEND_DL)
         # ggml-flagos and ggml-cpu are modules here: the core is compiled in, as Common's checks do, and the program
