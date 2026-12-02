@@ -42,6 +42,9 @@ target_compile_definitions(ggml-flagos PRIVATE ${FLAGOS_PRIVATE_DEFINITIONS})
 if (GGML_FLAGOS_SPACEMIT)
     include(providers/spacemit/plugin.cmake)
 endif()
+if (GGML_FLAGOS_ILUVATAR)
+    include(providers/iluvatar/plugin.cmake)
+endif()
 
 # In static mode ggml-backend-reg.cpp includes the backend's public registry
 # header while compiling the core ggml target.  Keep that include path private

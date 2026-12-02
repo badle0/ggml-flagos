@@ -1,0 +1,548 @@
+// Iluvatar BI-V150 CoreX Driver API plugin (libflagos-provider-iluvatar.{so,dylib}).
+// Implements the frozen C11 typed-launch ABI v1 strictly over <cuda.h> Driver API.
+// Zero test #ifdefs and zero test-only exports: runs identically on BI-V150 (CoreX libcuda.so.1)
+// and on non-CoreX hosts when linked against tests/mock_corex/mock_corex_driver.cpp.
+
+#include "../core/flagos-iluvatar-plugin.h"
+
+#include <cuda.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+struct iluvatar_plugin_device {
+    uint32_t  ordinal = 0;
+    CUdevice  cu_dev  = 0;
+    CUcontext cu_ctx  = nullptr;
+};
+
+struct iluvatar_plugin_buffer {
+    iluvatar_plugin_device * dev  = nullptr;
+    CUdeviceptr              dptr = 0;
+    size_t                   size = 0;
+};
+
+struct iluvatar_plugin_stream {
+    iluvatar_plugin_device * dev       = nullptr;
+    CUstream                 cu_stream = nullptr;
+};
+
+struct iluvatar_plugin_module {
+    iluvatar_plugin_device *              dev    = nullptr;
+    CUmodule                              cu_mod = nullptr;
+    std::vector<iluvatar_plugin_kernel *> kernels;
+};
+
+struct iluvatar_plugin_kernel {
+    iluvatar_plugin_module * mod   = nullptr;
+    CUfunction               cu_fn = nullptr;
+};
+
+namespace {
+
+constexpr size_t k_min_alloc_bytes = 256;
+
+enum iluvatar_status map_cu_error(CUresult st) {
+    if (st == CUDA_SUCCESS) {
+        return ILUVATAR_STATUS_SUCCESS;
+    }
+    if (st == CUDA_ERROR_OUT_OF_MEMORY) {
+        return ILUVATAR_STATUS_ALLOC_FAILED;
+    }
+    if (st == CUDA_ERROR_INVALID_VALUE) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    return ILUVATAR_STATUS_FAILED;
+}
+
+bool bind_ctx(iluvatar_plugin_device * dev) {
+    return dev != nullptr && dev->cu_ctx != nullptr && cuCtxSetCurrent(dev->cu_ctx) == CUDA_SUCCESS;
+}
+
+bool check_range(const iluvatar_plugin_buffer * buf, size_t off, size_t size) {
+    return buf != nullptr && buf->dptr != 0 && off <= buf->size && size <= buf->size - off;
+}
+
+void infer_arch_name(int cc_major, int cc_minor, char * out, size_t out_sz) {
+    if (cc_major == 7 && cc_minor == 0) {
+        std::snprintf(out, out_sz, "ivcore10");
+    } else if (cc_major == 7 && cc_minor == 1) {
+        std::snprintf(out, out_sz, "ivcore11");
+    } else if (cc_major == 8 && cc_minor == 0) {
+        std::snprintf(out, out_sz, "ivcore20");
+    } else if (cc_major == 9 && cc_minor == 0) {
+        std::snprintf(out, out_sz, "ivcore30");
+    } else {
+        std::snprintf(out, out_sz, "ivcore%d%d", cc_major, cc_minor);
+    }
+}
+
+enum iluvatar_status plugin_device_probe(uint32_t * out_count) {
+    if (out_count == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    *out_count = 0;
+    if (cuInit(0) != CUDA_SUCCESS) {
+        return ILUVATAR_STATUS_SUCCESS;
+    }
+    int count = 0;
+    if (cuDeviceGetCount(&count) != CUDA_SUCCESS || count <= 0) {
+        return ILUVATAR_STATUS_SUCCESS;
+    }
+    *out_count = static_cast<uint32_t>(count);
+    return ILUVATAR_STATUS_SUCCESS;
+}
+
+enum iluvatar_status plugin_device_open(uint32_t ordinal, iluvatar_plugin_device ** out_dev) {
+    if (out_dev == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    *out_dev = nullptr;
+
+    CUresult st = cuInit(0);
+    if (st != CUDA_SUCCESS) {
+        return map_cu_error(st);
+    }
+    CUdevice dev = 0;
+    st           = cuDeviceGet(&dev, static_cast<int>(ordinal));
+    if (st != CUDA_SUCCESS) {
+        return map_cu_error(st);
+    }
+    CUcontext ctx = nullptr;
+    st            = cuDevicePrimaryCtxRetain(&ctx, dev);
+    if (st != CUDA_SUCCESS) {
+        return map_cu_error(st);
+    }
+    st = cuCtxSetCurrent(ctx);
+    if (st != CUDA_SUCCESS) {
+        cuDevicePrimaryCtxRelease(dev);
+        return map_cu_error(st);
+    }
+
+    auto * h   = new iluvatar_plugin_device;
+    h->ordinal = ordinal;
+    h->cu_dev  = dev;
+    h->cu_ctx  = ctx;
+    *out_dev   = h;
+    return ILUVATAR_STATUS_SUCCESS;
+}
+
+void plugin_device_close(iluvatar_plugin_device * dev) {
+    if (dev == nullptr) {
+        return;
+    }
+    cuDevicePrimaryCtxRelease(dev->cu_dev);
+    delete dev;
+}
+
+enum iluvatar_status plugin_device_info(iluvatar_plugin_device * dev, struct iluvatar_device_info * out_info) {
+    if (dev == nullptr || out_info == nullptr || out_info->struct_size < sizeof(struct iluvatar_device_info)) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    if (!bind_ctx(dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+
+    const uint32_t saved_size = out_info->struct_size;
+    std::memset(out_info, 0, sizeof(*out_info));
+    out_info->struct_size = saved_size;
+    out_info->ordinal     = dev->ordinal;
+
+    int cc_major = 0, cc_minor = 0, sm_count = 0, warp_size = 0;
+    if (cuDeviceGetAttribute(&cc_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev->cu_dev) != CUDA_SUCCESS ||
+        cuDeviceGetAttribute(&cc_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev->cu_dev) != CUDA_SUCCESS ||
+        cuDeviceGetAttribute(&sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev->cu_dev) != CUDA_SUCCESS ||
+        cuDeviceGetAttribute(&warp_size, CU_DEVICE_ATTRIBUTE_WARP_SIZE, dev->cu_dev) != CUDA_SUCCESS) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+
+    out_info->cc_major  = cc_major > 0 ? static_cast<uint32_t>(cc_major) : 0;
+    out_info->cc_minor  = cc_minor >= 0 ? static_cast<uint32_t>(cc_minor) : 0;
+    out_info->sm_count  = sm_count > 0 ? static_cast<uint32_t>(sm_count) : 0;
+    out_info->warp_size = warp_size > 0 ? static_cast<uint32_t>(warp_size) : 0;
+
+    size_t total_bytes = 0;
+    if (cuDeviceTotalMem(&total_bytes, dev->cu_dev) == CUDA_SUCCESS) {
+        out_info->total_mem_bytes = static_cast<uint64_t>(total_bytes);
+    }
+
+    if (cuDeviceGetName(out_info->name, static_cast<int>(sizeof(out_info->name)), dev->cu_dev) != CUDA_SUCCESS ||
+        out_info->name[0] == '\0') {
+        std::snprintf(out_info->name, sizeof(out_info->name), "Iluvatar BI-V150");
+    }
+    infer_arch_name(cc_major, cc_minor, out_info->arch, sizeof(out_info->arch));
+
+    if (cuDeviceGetPCIBusId(out_info->pci_bus_id, static_cast<int>(sizeof(out_info->pci_bus_id)), dev->cu_dev) !=
+        CUDA_SUCCESS) {
+        out_info->pci_bus_id[0] = '\0';
+    }
+
+    int drv_ver = 0;
+    if (cuDriverGetVersion(&drv_ver) == CUDA_SUCCESS && drv_ver > 0) {
+        std::snprintf(out_info->runtime, sizeof(out_info->runtime), "corex-cu%d.%d", drv_ver / 1000,
+                      (drv_ver % 1000) / 10);
+    } else {
+        std::snprintf(out_info->runtime, sizeof(out_info->runtime), "corex");
+    }
+
+    out_info->uuid_hi = 0x494C555642495631ULL;
+    out_info->uuid_lo = (static_cast<uint64_t>(out_info->cc_major) << 32) |
+                        (static_cast<uint64_t>(out_info->cc_minor) << 24) |
+                        static_cast<uint64_t>(dev->ordinal + 1u);
+    return ILUVATAR_STATUS_SUCCESS;
+}
+
+enum iluvatar_status plugin_device_memory(iluvatar_plugin_device * dev, size_t * out_free, size_t * out_total) {
+    if (dev == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    if (!bind_ctx(dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    size_t   f  = 0;
+    size_t   t  = 0;
+    CUresult st = cuMemGetInfo(&f, &t);
+    if (st != CUDA_SUCCESS) {
+        return map_cu_error(st);
+    }
+    if (out_free != nullptr) {
+        *out_free = f;
+    }
+    if (out_total != nullptr) {
+        *out_total = t;
+    }
+    return ILUVATAR_STATUS_SUCCESS;
+}
+
+enum iluvatar_status plugin_buffer_alloc(iluvatar_plugin_device * dev, size_t size, iluvatar_plugin_buffer ** out_buf) {
+    if (dev == nullptr || out_buf == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    *out_buf = nullptr;
+    if (!bind_ctx(dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    const size_t alloc_size = size > 0 ? size : k_min_alloc_bytes;
+    CUdeviceptr  dptr       = 0;
+    CUresult     st         = cuMemAlloc(&dptr, alloc_size);
+    if (st != CUDA_SUCCESS || dptr == 0) {
+        return map_cu_error(st != CUDA_SUCCESS ? st : CUDA_ERROR_OUT_OF_MEMORY);
+    }
+    auto * b = new iluvatar_plugin_buffer;
+    b->dev   = dev;
+    b->dptr  = dptr;
+    b->size  = alloc_size;
+    *out_buf = b;
+    return ILUVATAR_STATUS_SUCCESS;
+}
+
+void plugin_buffer_free(iluvatar_plugin_buffer * buf) {
+    if (buf == nullptr) {
+        return;
+    }
+    if (buf->dptr != 0 && bind_ctx(buf->dev)) {
+        cuMemFree(buf->dptr);
+    }
+    delete buf;
+}
+
+void * plugin_buffer_base(iluvatar_plugin_buffer * buf) {
+    return buf != nullptr ? reinterpret_cast<void *>(static_cast<uintptr_t>(buf->dptr)) : nullptr;
+}
+
+enum iluvatar_status plugin_buffer_clear(iluvatar_plugin_buffer * buf, uint8_t value, size_t size) {
+    if (buf == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    const size_t n = size > 0 ? size : buf->size;
+    if (n == 0) {
+        return ILUVATAR_STATUS_SUCCESS;
+    }
+    if (!check_range(buf, 0, n)) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    if (!bind_ctx(buf->dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    return map_cu_error(cuMemsetD8(buf->dptr, value, n));
+}
+
+enum iluvatar_status plugin_mem_write(iluvatar_plugin_buffer * buf, size_t off, const void * src, size_t size) {
+    if (size == 0) {
+        return ILUVATAR_STATUS_SUCCESS;
+    }
+    if (src == nullptr || !check_range(buf, off, size)) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    if (!bind_ctx(buf->dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    return map_cu_error(cuMemcpyHtoD(buf->dptr + off, src, size));
+}
+
+enum iluvatar_status plugin_mem_read(iluvatar_plugin_buffer * buf, size_t off, void * dst, size_t size) {
+    if (size == 0) {
+        return ILUVATAR_STATUS_SUCCESS;
+    }
+    if (dst == nullptr || !check_range(buf, off, size)) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    if (!bind_ctx(buf->dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    return map_cu_error(cuMemcpyDtoH(dst, buf->dptr + off, size));
+}
+
+enum iluvatar_status plugin_mem_fill(iluvatar_plugin_buffer * buf, size_t off, uint8_t value, size_t size) {
+    if (size == 0) {
+        return ILUVATAR_STATUS_SUCCESS;
+    }
+    if (!check_range(buf, off, size)) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    if (!bind_ctx(buf->dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    return map_cu_error(cuMemsetD8(buf->dptr + off, value, size));
+}
+
+enum iluvatar_status plugin_mem_copy_d2d(iluvatar_plugin_buffer * dst, size_t dst_off, iluvatar_plugin_buffer * src,
+                                         size_t src_off, size_t size) {
+    if (size == 0) {
+        return ILUVATAR_STATUS_SUCCESS;
+    }
+    if (!check_range(dst, dst_off, size) || !check_range(src, src_off, size) || dst->dev != src->dev) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    if (!bind_ctx(dst->dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    return map_cu_error(cuMemcpyDtoD(dst->dptr + dst_off, src->dptr + src_off, size));
+}
+
+enum iluvatar_status plugin_stream_create(iluvatar_plugin_device * dev, iluvatar_plugin_stream ** out_stream) {
+    if (dev == nullptr || out_stream == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    *out_stream = nullptr;
+    if (!bind_ctx(dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    CUstream cu_s = nullptr;
+    CUresult st   = cuStreamCreate(&cu_s, CU_STREAM_NON_BLOCKING);
+    if (st != CUDA_SUCCESS) {
+        return map_cu_error(st);
+    }
+    auto * s     = new iluvatar_plugin_stream;
+    s->dev       = dev;
+    s->cu_stream = cu_s;
+    *out_stream  = s;
+    return ILUVATAR_STATUS_SUCCESS;
+}
+
+void plugin_stream_destroy(iluvatar_plugin_stream * stream) {
+    if (stream == nullptr) {
+        return;
+    }
+    if (stream->cu_stream != nullptr && bind_ctx(stream->dev)) {
+        cuStreamDestroy(stream->cu_stream);
+    }
+    delete stream;
+}
+
+enum iluvatar_status plugin_stream_synchronize(iluvatar_plugin_stream * stream) {
+    if (stream == nullptr || stream->cu_stream == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    if (!bind_ctx(stream->dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    return map_cu_error(cuStreamSynchronize(stream->cu_stream));
+}
+
+enum iluvatar_status plugin_module_load_data(iluvatar_plugin_device * dev, const void * data, size_t size,
+                                             iluvatar_plugin_module ** out_mod) {
+    if (dev == nullptr || data == nullptr || size == 0 || out_mod == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    *out_mod = nullptr;
+    if (!bind_ctx(dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    std::vector<uint8_t> image(size + 1, 0);
+    std::memcpy(image.data(), data, size);
+
+    CUmodule cu_mod = nullptr;
+    CUresult st     = cuModuleLoadData(&cu_mod, image.data());
+    if (st != CUDA_SUCCESS || cu_mod == nullptr) {
+        return map_cu_error(st != CUDA_SUCCESS ? st : CUDA_ERROR_UNKNOWN);
+    }
+    auto * m  = new iluvatar_plugin_module;
+    m->dev    = dev;
+    m->cu_mod = cu_mod;
+    *out_mod  = m;
+    return ILUVATAR_STATUS_SUCCESS;
+}
+
+void plugin_module_unload(iluvatar_plugin_module * mod) {
+    if (mod == nullptr) {
+        return;
+    }
+    for (iluvatar_plugin_kernel * k : mod->kernels) {
+        delete k;
+    }
+    mod->kernels.clear();
+    if (mod->cu_mod != nullptr && bind_ctx(mod->dev)) {
+        cuModuleUnload(mod->cu_mod);
+    }
+    delete mod;
+}
+
+enum iluvatar_status plugin_kernel_get(iluvatar_plugin_module * mod, const char * symbol,
+                                       iluvatar_plugin_kernel ** out_kernel) {
+    if (mod == nullptr || symbol == nullptr || *symbol == '\0' || out_kernel == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    *out_kernel = nullptr;
+    if (!bind_ctx(mod->dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    CUfunction fn = nullptr;
+    CUresult   st = cuModuleGetFunction(&fn, mod->cu_mod, symbol);
+    if (st != CUDA_SUCCESS || fn == nullptr) {
+        return map_cu_error(st != CUDA_SUCCESS ? st : CUDA_ERROR_NOT_FOUND);
+    }
+    auto * k = new iluvatar_plugin_kernel;
+    k->mod   = mod;
+    k->cu_fn = fn;
+    mod->kernels.push_back(k);
+    *out_kernel = k;
+    return ILUVATAR_STATUS_SUCCESS;
+}
+
+struct packed_arg_slot {
+    union {
+        CUdeviceptr ptr;
+        int32_t     i32;
+        int64_t     i64;
+        float       f32;
+        double      f64;
+        int16_t     i16;
+        int8_t      i8;
+    } u;
+};
+
+enum iluvatar_status plugin_launch_batch(iluvatar_plugin_stream * stream, const struct iluvatar_launch_desc * steps,
+                                         size_t count) {
+    if (count == 0) {
+        return ILUVATAR_STATUS_SUCCESS;
+    }
+    if (stream == nullptr || stream->cu_stream == nullptr || steps == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    if (!bind_ctx(stream->dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+
+    std::vector<packed_arg_slot> storage;
+    std::vector<void *>          params;
+
+    for (size_t i = 0; i < count; ++i) {
+        const struct iluvatar_launch_desc & s = steps[i];
+        if (s.kernel == nullptr || s.kernel->cu_fn == nullptr || s.grid_x == 0 || s.grid_y == 0 || s.grid_z == 0 ||
+            s.block_x == 0 || s.block_y == 0 || s.block_z == 0 || (s.n_args > 0 && s.args == nullptr)) {
+            return ILUVATAR_STATUS_INVALID_ARGUMENT;
+        }
+
+        storage.resize(s.n_args);
+        params.resize(s.n_args);
+        for (uint32_t a = 0; a < s.n_args; ++a) {
+            const struct iluvatar_launch_arg & arg = s.args[a];
+            switch (arg.kind) {
+                case ILUVATAR_ARG_PTR_DEVICE:
+                    storage[a].u.ptr = static_cast<CUdeviceptr>(arg.v.ptr_addr);
+                    params[a]        = &storage[a].u.ptr;
+                    break;
+                case ILUVATAR_ARG_I32:
+                    storage[a].u.i32 = arg.v.i32;
+                    params[a]        = &storage[a].u.i32;
+                    break;
+                case ILUVATAR_ARG_I64:
+                    storage[a].u.i64 = arg.v.i64;
+                    params[a]        = &storage[a].u.i64;
+                    break;
+                case ILUVATAR_ARG_F32:
+                    storage[a].u.f32 = arg.v.f32;
+                    params[a]        = &storage[a].u.f32;
+                    break;
+                case ILUVATAR_ARG_F64:
+                    storage[a].u.f64 = arg.v.f64;
+                    params[a]        = &storage[a].u.f64;
+                    break;
+                case ILUVATAR_ARG_I16:
+                    storage[a].u.i16 = arg.v.i16;
+                    params[a]        = &storage[a].u.i16;
+                    break;
+                case ILUVATAR_ARG_I8:
+                    storage[a].u.i8 = arg.v.i8;
+                    params[a]       = &storage[a].u.i8;
+                    break;
+                default:
+                    return ILUVATAR_STATUS_INVALID_ARGUMENT;
+            }
+        }
+
+        CUresult st = cuLaunchKernel(s.kernel->cu_fn, s.grid_x, s.grid_y, s.grid_z, s.block_x, s.block_y, s.block_z,
+                                     s.shared_mem_bytes, stream->cu_stream, s.n_args > 0 ? params.data() : nullptr,
+                                     nullptr);
+        if (st != CUDA_SUCCESS) {
+            return map_cu_error(st);
+        }
+        if ((s.flags & FLAGOS_ILUVATAR_LAUNCH_SYNC) != 0) {
+            st = cuStreamSynchronize(stream->cu_stream);
+            if (st != CUDA_SUCCESS) {
+                return map_cu_error(st);
+            }
+        }
+    }
+    return ILUVATAR_STATUS_SUCCESS;
+}
+
+void * plugin_get_proc_address(const char * /*name*/) {
+    return nullptr;
+}
+
+const iluvatar_plugin_v1 k_plugin_table = {
+    /* .api_version        = */ FLAGOS_ILUVATAR_PLUGIN_API_VERSION,
+    /* .struct_size        = */ sizeof(iluvatar_plugin_v1),
+    /* .device_probe       = */ plugin_device_probe,
+    /* .device_open        = */ plugin_device_open,
+    /* .device_close       = */ plugin_device_close,
+    /* .device_info        = */ plugin_device_info,
+    /* .device_memory      = */ plugin_device_memory,
+    /* .buffer_alloc       = */ plugin_buffer_alloc,
+    /* .buffer_free        = */ plugin_buffer_free,
+    /* .buffer_base        = */ plugin_buffer_base,
+    /* .buffer_clear       = */ plugin_buffer_clear,
+    /* .mem_write          = */ plugin_mem_write,
+    /* .mem_read           = */ plugin_mem_read,
+    /* .mem_fill           = */ plugin_mem_fill,
+    /* .mem_copy_d2d       = */ plugin_mem_copy_d2d,
+    /* .stream_create      = */ plugin_stream_create,
+    /* .stream_destroy     = */ plugin_stream_destroy,
+    /* .stream_synchronize = */ plugin_stream_synchronize,
+    /* .module_load_data   = */ plugin_module_load_data,
+    /* .module_unload      = */ plugin_module_unload,
+    /* .kernel_get         = */ plugin_kernel_get,
+    /* .launch_batch       = */ plugin_launch_batch,
+    /* .get_proc_address   = */ plugin_get_proc_address,
+};
+
+}  // namespace
+
+extern "C" FLAGOS_ILUVATAR_PLUGIN_EXPORT const iluvatar_plugin_v1 * flagos_iluvatar_plugin_v1(void) {
+    return &k_plugin_table;
+}
