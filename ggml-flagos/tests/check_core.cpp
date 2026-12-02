@@ -1149,18 +1149,46 @@ void test_host_only_stats_and_loader_helpers() {
     }
     std::remove(path.c_str());
 
-    // Loader default path: GGML_FLAGOS_PROVIDER_PATH override vs sibling dladdr fallback.
-    setenv("GGML_FLAGOS_PROVIDER_PATH", "/custom/plugin/libtest.so", 1);
-    CHECK(flagos_core_default_plugin_path("flagos-provider-test") == "/custom/plugin/libtest.so");
+    // Loader default path: single-file GGML_FLAGOS_PROVIDER_PATH override applies to every provider
+    // (non-matching providers get no_entry cleanly), while unset resolves distinct sibling libraries.
+    setenv("GGML_FLAGOS_PROVIDER_PATH", "/custom/plugin/libflagos-provider-iluvatar.so", 1);
+    CHECK(flagos_core_default_plugin_path("flagos-provider-iluvatar") ==
+          "/custom/plugin/libflagos-provider-iluvatar.so");
+    CHECK(flagos_core_default_plugin_path("flagos-provider-spacemit") ==
+          "/custom/plugin/libflagos-provider-iluvatar.so");
     unsetenv("GGML_FLAGOS_PROVIDER_PATH");
-    const std::string sib = flagos_core_default_plugin_path("flagos-provider-test");
+    const std::string sib_a = flagos_core_default_plugin_path("flagos-provider-spacemit");
+    const std::string sib_b = flagos_core_default_plugin_path("flagos-provider-iluvatar");
 #if defined(__APPLE__)
-    const std::string want_suffix = "libflagos-provider-test.dylib";
+    const std::string want_suffix_a = "libflagos-provider-spacemit.dylib";
+    const std::string want_suffix_b = "libflagos-provider-iluvatar.dylib";
 #else
-    const std::string want_suffix = "libflagos-provider-test.so";
+    const std::string want_suffix_a = "libflagos-provider-spacemit.so";
+    const std::string want_suffix_b = "libflagos-provider-iluvatar.so";
 #endif
-    CHECK(sib.size() >= want_suffix.size() &&
-          sib.compare(sib.size() - want_suffix.size(), want_suffix.size(), want_suffix) == 0);
+    CHECK(sib_a.size() >= want_suffix_a.size() &&
+          sib_a.compare(sib_a.size() - want_suffix_a.size(), want_suffix_a.size(), want_suffix_a) == 0);
+    CHECK(sib_b.size() >= want_suffix_b.size() &&
+          sib_b.compare(sib_b.size() - want_suffix_b.size(), want_suffix_b.size(), want_suffix_b) == 0);
+    CHECK(sib_a != sib_b);
+
+    // Missing library returns not_found; missing entry symbol in an existing binary returns no_entry.
+    {
+        void *      handle = nullptr;
+        void *      sym    = nullptr;
+        std::string detail;
+        CHECK(flagos_core_dl_open("/nonexistent/flagos-provider-missing.so", "flagos_missing_v1", &handle, &sym,
+                                  &detail) == flagos_core_dl_status::not_found);
+        CHECK(handle == nullptr && sym == nullptr && !detail.empty());
+
+        const size_t cut = sib_a.find_last_of('/');
+        if (cut != std::string::npos) {
+            const std::string self_exe = sib_a.substr(0, cut + 1) + "flagos-check-core";
+            CHECK(flagos_core_dl_open(self_exe.c_str(), "flagos_definitely_absent_entry_v1", &handle, &sym, &detail) ==
+                  flagos_core_dl_status::no_entry);
+            CHECK(handle == nullptr && sym == nullptr && !detail.empty());
+        }
+    }
 
     // Table member null checker.
     const flagos_core_table_member ok_members[] = { { "a", true }, { "b", true } };

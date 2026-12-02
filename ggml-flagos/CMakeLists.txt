@@ -28,7 +28,7 @@ if (GGML_FLAGOS_SPACEMIT)
     include(providers/spacemit/provider.cmake)
 endif()
 
-if (NOT GGML_FLAGOS_SPACEMIT)
+if (NOT GGML_FLAGOS_SPACEMIT AND NOT GGML_FLAGOS_ILUVATAR)
     message(STATUS "FlagOS: building provider-neutral core with no device provider")
 endif()
 

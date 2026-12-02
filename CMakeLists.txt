@@ -24,6 +24,7 @@ option(GGML_BACKEND_DL   "Build ggml backends as dynamically loaded modules" ON)
 
 option(GGML_FLAGOS          "Build the FlagOS ggml backend" ON)
 option(GGML_FLAGOS_SPACEMIT "Build the FlagOS SpacemiT K3 provider" ON)
+option(GGML_FLAGOS_ILUVATAR "Build the FlagOS Iluvatar BI-V150 provider" OFF)
 
 # Enable stock llama.cpp tools, tests, and server when included as a subdirectory
 option(LLAMA_BUILD_COMMON   "llama: build common utils library" ON)
