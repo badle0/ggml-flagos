@@ -46,6 +46,10 @@ STAGE2_OPS = [
     "ADD", "MUL", "RMS_NORM", "SWIGLU", "SCALE", "FILL", "CPY", "CONT", "DUP",
     "GET_ROWS", "SET_ROWS", "ROPE", "SOFT_MAX", "MUL_MAT", "FLASH_ATTN_EXT",
 ]
+STAGE3_OPS = [
+    "SILU", "SIGMOID", "SOFTPLUS", "CONCAT", "L2_NORM",
+    "SSM_CONV", "SSM_CONV_BIAS_SILU", "SSM_CONV_CONCAT_FUSION", "GATED_DELTA_NET",
+]
 STAGE2_GRAPHS = [
     "RMS_NORM_MUL_ADD", "ADD_RMS_NORM", "RMS_NORM_MUL_ROPE", "ROPE_SET_ROWS",
 ]
@@ -205,13 +209,13 @@ def check_unit_tests(bdir, logs, kernel_env):
 
 def check_backend_ops(bdir, logs, kernel_env):
     tbo = bdir / "bin" / "test-backend-ops"
-    pattern = ",".join(STAGE2_OPS + STAGE2_GRAPHS)
+    pattern = ",".join(STAGE2_OPS + STAGE3_OPS + STAGE2_GRAPHS)
     rc, out, err = run([str(tbo), "test", "-b", DEVICE, "-o", pattern], logs / "test-backend-ops",
                        env_extra=kernel_env, env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=3600)
     m = re.search(r"(\d+)/(\d+)\s+tests passed", out + err)
     passed = int(m.group(1)) if m else 0
     total = int(m.group(2)) if m else 0
-    report("test-backend-ops (Stage 2 ops + graphs)", rc == 0 and total > 0 and passed == total,
+    report("test-backend-ops (Stage 2+3 ops + graphs)", rc == 0 and total > 0 and passed == total,
            f"{passed}/{total} passed" if m else f"rc={rc}: {last_line(err or out)}")
 
 
@@ -242,7 +246,7 @@ def check_model_completion(bdir, logs, model, kernel_env):
         report(
             f"completion -fa {fa_mode}",
             ok,
-            f"splits={splits[:4]}, device={on_dev}, text={out.strip()[:80]!r}"
+            f"splits={splits[:4]}, device={on_dev}, text={out.strip()[:120]!r}"
             if rc == 0 else f"rc={rc}: {last_line(err or out)}",
         )
         if fa_mode == "on":
@@ -291,13 +295,30 @@ def check_perplexity_and_kld(bdir, logs, model, ppl_text, kernel_env, chunks):
     splits = graph_splits(err_d)
     m_lay = re.search(r"print_info: n_layer\s+=\s+(\d+)", err_d)
     layers = int(m_lay.group(1)) if m_lay else 0
+    is_hybrid = ("qwen35" in (err_d + fa_on_log).lower()) or ("ssm." in (err_d + fa_on_log).lower())
+    min_fa_splits = max(3, layers // 4) if is_hybrid else layers
     m_d = re.search(r"Final estimate: PPL = ([0-9.]+)", out_d + err_d)
     m_ref2 = re.search(r"\[2\]([0-9.]+)", fa_on_log)
     val_d = float(m_d.group(1)) if rc_d == 0 and m_d else None
     ref_2 = float(m_ref2.group(1)) if m_ref2 else None
-    ok_d = bool(splits) and layers > 0 and max(splits) >= layers and val_d is not None and ref_2 is not None and abs(val_d / ref_2 - 1.0) <= 0.01
+    ok_d = bool(splits) and layers > 0 and max(splits) >= min_fa_splits and val_d is not None and ref_2 is not None and abs(val_d / ref_2 - 1.0) <= 0.01
     report("GGML_FLAGOS_DISABLE_OPS=FLASH_ATTN_EXT fallback", ok_d,
            f"splits={splits[-2:] if splits else []}, layers={layers}, PPL={val_d} vs ref2={ref_2}")
+
+    if is_hybrid:
+        rc_g, out_g, err_g = run(
+            [str(ppl_bin), "-m", model, "-f", ppl_text, "-c", "512", "--chunks", "2",
+             "-ngl", "999", "-fa", "on", "-lv", "4"],
+            logs / "ppl-disable-gdn",
+            env_extra={**kernel_env, "GGML_FLAGOS_DISABLE_OPS": "GATED_DELTA_NET"},
+            env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=3600,
+        )
+        splits_g = graph_splits(err_g)
+        m_g = re.search(r"Final estimate: PPL = ([0-9.]+)", out_g + err_g)
+        val_g = float(m_g.group(1)) if rc_g == 0 and m_g else None
+        ok_g = bool(splits_g) and max(splits_g) >= max(3, layers // 2) and val_g is not None and ref_2 is not None and abs(val_g / ref_2 - 1.0) <= 0.01
+        report("GGML_FLAGOS_DISABLE_OPS=GATED_DELTA_NET fallback", ok_g,
+               f"splits={splits_g[-2:] if splits_g else []}, layers={layers}, PPL={val_g} vs ref2={ref_2}")
 
     # KLD < 0.01 vs CPU (batched 512 and single-token -ub 1 -b 512)
     if kld_base.is_file():
@@ -316,7 +337,7 @@ def check_perplexity_and_kld(bdir, logs, model, ppl_text, kernel_env, chunks):
         report("KLD vs CPU", False, f"CPU logits file not generated: {kld_base}")
 
 
-def check_bench(bdir, logs, model, kernel_env, depth):
+def check_bench(bdir, logs, model, kernel_env, depth, compare_graph_capture=False):
     bench = bdir / "bin" / "llama-bench"
     base_args = ["-m", model, "-ngl", "999", "-p", "128", "-n", "128", "-ub", "128", "-fa", "1", "-r", "3", "-o", "csv"]
     rc, out, err = run([str(bench), *base_args], logs / "bench-gpu",
@@ -330,6 +351,25 @@ def check_bench(bdir, logs, model, kernel_env, depth):
             speeds["tg128"] = float(row["avg_ts"])
     report("llama-bench pp128/tg128", rc == 0 and "pp128" in speeds and "tg128" in speeds,
            ", ".join(f"{k}={v:.2f} t/s" for k, v in speeds.items()) or f"rc={rc}: {last_line(err or out)}")
+
+    if compare_graph_capture:
+        rc_g, out_g, err_g = run(
+            [str(bench), *base_args], logs / "bench-gpu-graph-capture",
+            env_extra={**kernel_env, "GGML_FLAGOS_GRAPH_CAPTURE": "on"},
+            env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=1800,
+        )
+        g_speeds = {}
+        for row in csv.DictReader(io.StringIO(out_g)):
+            if row.get("n_prompt") == "128" and row.get("n_gen") == "0":
+                g_speeds["pp128"] = float(row["avg_ts"])
+            elif row.get("n_prompt") == "0" and row.get("n_gen") == "128":
+                g_speeds["tg128"] = float(row["avg_ts"])
+        delta = ""
+        if "tg128" in speeds and "tg128" in g_speeds and speeds["tg128"] > 0:
+            delta = f" (tg128 {g_speeds['tg128'] / speeds['tg128']:.2f}x vs off)"
+        report("llama-bench GGML_FLAGOS_GRAPH_CAPTURE=on", rc_g == 0 and "pp128" in g_speeds and "tg128" in g_speeds,
+               (", ".join(f"{k}={v:.2f} t/s" for k, v in g_speeds.items()) + delta)
+               if g_speeds else f"rc={rc_g}: {last_line(err_g or out_g)}")
 
     if not depth:
         return
@@ -424,6 +464,7 @@ def main():
     ap.add_argument("--ppl-text", default="", help="Perplexity corpus path (e.g. wikitext-2.raw)")
     ap.add_argument("--chunks", type=int, default=8, help="Perplexity/KLD chunk count (default 8)")
     ap.add_argument("--depth", action="store_true", help="Run depth-sweep llama-bench (d=0,1024,4096)")
+    ap.add_argument("--compare-graph-capture", action="store_true", help="Run A/B llama-bench with GGML_FLAGOS_GRAPH_CAPTURE=on")
     ap.add_argument("--skip-ops", action="store_true", help="Skip test-backend-ops")
     ap.add_argument("--skip-server", action="store_true", help="Skip llama-server smoke check")
     args = ap.parse_args()
@@ -465,7 +506,7 @@ def main():
                 check_perplexity_and_kld(bdir, logs, args.model, args.ppl_text, kernel_env, args.chunks)
             elif args.ppl_text:
                 report("ppl-text file", False, f"not found: {args.ppl_text}")
-            check_bench(bdir, logs, args.model, kernel_env, args.depth)
+            check_bench(bdir, logs, args.model, kernel_env, args.depth, args.compare_graph_capture)
             if not args.skip_server:
                 check_server(bdir, logs, args.model, kernel_env, greedy)
 
