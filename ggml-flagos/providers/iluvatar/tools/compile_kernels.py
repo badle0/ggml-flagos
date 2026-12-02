@@ -1483,9 +1483,9 @@ def flagos_concat_kernel(
     off0 = i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1 + c0 * src0_s0
 
     j0 = tl.where(dim == 0, cols - src0_ne0, cols).to(tl.int64)
-    j1 = tl.where(dim == 1, i1 - src0_ne1, i1).to(tl.int64)
-    j2 = tl.where(dim == 2, i2 - src0_ne2, i2).to(tl.int64)
-    j3 = tl.where(dim == 3, i3 - src0_ne3, i3).to(tl.int64)
+    j1 = tl.where(dim == 1, i1 - src0_ne1, i1)
+    j2 = tl.where(dim == 2, i2 - src0_ne2, i2)
+    j3 = tl.where(dim == 3, i3 - src0_ne3, i3)
     off1 = j3 * src1_s3 + j2 * src1_s2 + j1 * src1_s1 + j0 * src1_s0
 
     v0 = tl.load(src0_ptr + off0, mask=mask & in_s0, other=0.0)
@@ -1545,14 +1545,14 @@ def flagos_ssm_conv_f32_kernel(
     cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = cols < d_inner
     c64 = cols.to(tl.int64)
-    s0_base = i3.to(tl.int64) * src0_s2 + c64 * src0_s1 + i2.to(tl.int64)
+    s0_base = i3 * src0_s2 + c64 * src0_s1 + i2
     s1_base = c64 * src1_s1
     acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
     for k in range(0, d_conv):
         sv = tl.load(src0_ptr + s0_base + k, mask=mask, other=0.0)
         cv = tl.load(src1_ptr + s1_base + k, mask=mask, other=0.0)
         acc += sv * cv
-    tl.store(dst_ptr + i3.to(tl.int64) * dst_s2 + i2.to(tl.int64) * dst_s1 + c64, acc, mask=mask)
+    tl.store(dst_ptr + i3 * dst_s2 + i2 * dst_s1 + c64, acc, mask=mask)
 
 
 @triton.jit
@@ -1593,12 +1593,13 @@ def flagos_gated_delta_net_f32_kernel(
 
     j64 = offs_j.to(tl.int64)
     i64 = offs_i.to(tl.int64)
-    sv64 = s_v.to(tl.int64)
-    hv64 = h_v.to(tl.int64)
-    nt64 = n_tokens.to(tl.int64)
-    ns64 = n_seqs.to(tl.int64)
-    iv1_64 = iv1.to(tl.int64)
-    iv3_64 = iv3.to(tl.int64)
+    z64 = pid_j.to(tl.int64) * 0
+    sv64 = z64 + s_v
+    hv64 = z64 + h_v
+    nt64 = z64 + n_tokens
+    ns64 = z64 + n_seqs
+    iv1_64 = z64 + iv1
+    iv3_64 = z64 + iv3
 
     s_in_base = state_ptr + iv3_64 * state_s3 + iv1_64 * (sv64 * sv64)
     M = tl.load(s_in_base + j64[:, None] * sv64 + i64[None, :], mask=mask_ji, other=0.0)
@@ -1609,7 +1610,7 @@ def flagos_gated_delta_net_f32_kernel(
 
     if has_replay != 0:
         n_r = tl.load(n_rep_ptr + iv3_64)
-        pk_base = pk_ptr + iv3_64 * pk_s3 + ik1.to(tl.int64) * pk_s1
+        pk_base = pk_ptr + iv3_64 * pk_s3 + ik1 * pk_s1
         pv_base = pv_ptr + iv3_64 * pv_s3 + iv1_64 * pv_s1
         pgb_base = pgb_ptr + iv3_64 * pgb_s3 + iv1_64 * pgb_s1
         for t in range(0, n_pend):
@@ -1629,8 +1630,8 @@ def flagos_gated_delta_net_f32_kernel(
         if keep != 0:
             tl.store(state_out_base + j64[:, None] * sv64 + i64[None, :], M, mask=mask_ji)
 
-    q_base = q_ptr + iq3.to(tl.int64) * q_s3 + iq1.to(tl.int64) * q_s1
-    k_base = k_ptr + ik3.to(tl.int64) * k_s3 + ik1.to(tl.int64) * k_s1
+    q_base = q_ptr + iq3 * q_s3 + iq1 * q_s1
+    k_base = k_ptr + ik3 * k_s3 + ik1 * k_s1
     v_base = v_ptr + iv3_64 * v_s3 + iv1_64 * v_s1
     g_base = g_ptr + iv3_64 * g_s3 + iv1_64 * g_s1
     b_base = beta_ptr + iv3_64 * b_s3 + iv1_64 * b_s1
@@ -1656,7 +1657,7 @@ def flagos_gated_delta_net_f32_kernel(
             target_slot = n_tokens - 1 - t
             if target_slot < k_snaps:
                 tl.store(
-                    state_out_base + target_slot.to(tl.int64) * state_size_per_snap + j64[:, None] * sv64 + i64[None, :],
+                    state_out_base + (z64 + target_slot) * state_size_per_snap + j64[:, None] * sv64 + i64[None, :],
                     M,
                     mask=mask_ji,
                 )
@@ -1913,10 +1914,10 @@ def flagos_flash_attn_splitkv_kernel(
     offs_d = tl.arange(0, HEAD_DIM)
     q_mask = offs_m < n_q
 
-    q_base = q_ptr + iq3.to(tl.int64) * q_s3 + iq2.to(tl.int64) * q_s2
-    k_base = k_ptr + ik3.to(tl.int64) * k_s3 + ik2.to(tl.int64) * k_s2
-    v_base = v_ptr + iv3.to(tl.int64) * v_s3 + iv2.to(tl.int64) * v_s2
-    m_base = mask_ptr + im3.to(tl.int64) * m_s3 + im2.to(tl.int64) * m_s2
+    q_base = q_ptr + iq3 * q_s3 + iq2 * q_s2
+    k_base = k_ptr + ik3 * k_s3 + ik2 * k_s2
+    v_base = v_ptr + iv3 * v_s3 + iv2 * v_s2
+    m_base = mask_ptr + im3 * m_s3 + im2 * m_s2
 
     q = tl.load(
         q_base + offs_m[:, None].to(tl.int64) * q_s1 + offs_d[None, :].to(tl.int64),
@@ -1971,19 +1972,24 @@ def flagos_flash_attn_splitkv_kernel(
         l_i = l_i * alpha + tl.sum(p, axis=1)
         m_i = m_new
 
-    row_ids = (iq3.to(tl.int64) * n_head.to(tl.int64) + iq2.to(tl.int64)) * n_q.to(tl.int64) + offs_m.to(tl.int64)
-    total_rows = n_stream.to(tl.int64) * n_head.to(tl.int64) * n_q.to(tl.int64)
-    ns64 = n_splits.to(tl.int64)
+    z64 = pid_s.to(tl.int64) * 0
+    nh64 = z64 + n_head
+    nq64 = z64 + n_q
+    nst64 = z64 + n_stream
+    ns64 = z64 + n_splits
+    ps64 = z64 + pid_s
+    row_ids = ((z64 + iq3) * nh64 + (z64 + iq2)) * nq64 + offs_m.to(tl.int64)
+    total_rows = nst64 * nh64 * nq64
     m_off = total_rows * ns64 * HEAD_DIM
     l_off = m_off + total_rows * ns64
 
     tl.store(
-        ws_ptr + (row_ids[:, None] * ns64 + pid_s.to(tl.int64)) * HEAD_DIM + offs_d[None, :].to(tl.int64),
+        ws_ptr + (row_ids[:, None] * ns64 + ps64) * HEAD_DIM + offs_d[None, :].to(tl.int64),
         acc,
         mask=q_mask[:, None],
     )
-    tl.store(ws_ptr + m_off + row_ids * ns64 + pid_s.to(tl.int64), m_i, mask=q_mask)
-    tl.store(ws_ptr + l_off + row_ids * ns64 + pid_s.to(tl.int64), l_i, mask=q_mask)
+    tl.store(ws_ptr + m_off + row_ids * ns64 + ps64, m_i, mask=q_mask)
+    tl.store(ws_ptr + l_off + row_ids * ns64 + ps64, l_i, mask=q_mask)
 
 
 @triton.jit
@@ -2003,19 +2009,24 @@ def flagos_flash_attn_combine_kernel(
     s_mask = offs_s < n_splits
     offs_d = tl.arange(0, HEAD_DIM)
 
-    row_id = (iq3.to(tl.int64) * n_head.to(tl.int64) + iq2.to(tl.int64)) * n_q.to(tl.int64) + q_idx.to(tl.int64)
-    total_rows = n_stream.to(tl.int64) * n_head.to(tl.int64) * n_q.to(tl.int64)
-    ns64 = n_splits.to(tl.int64)
+    z64 = q_idx.to(tl.int64) * 0
+    nh64 = z64 + n_head
+    nq64 = z64 + n_q
+    nst64 = z64 + n_stream
+    ns64 = z64 + n_splits
+    row_id = ((z64 + iq3) * nh64 + (z64 + iq2)) * nq64 + (z64 + q_idx)
+    total_rows = nst64 * nh64 * nq64
     m_off = total_rows * ns64 * HEAD_DIM
     l_off = m_off + total_rows * ns64
 
+    has_sinks_b = (z64 + has_sinks) != 0
     m_s = tl.load(ws_ptr + m_off + row_id * ns64 + offs_s.to(tl.int64), mask=s_mask, other=-float("inf"))
     l_s = tl.load(ws_ptr + l_off + row_id * ns64 + offs_s.to(tl.int64), mask=s_mask, other=0.0)
-    sink_v = tl.load(sinks_ptr + iq2, mask=(has_sinks != 0), other=-float("inf")).to(tl.float32)
+    sink_v = tl.load(sinks_ptr + iq2, mask=has_sinks_b, other=-float("inf")).to(tl.float32)
 
     m_max = tl.maximum(tl.max(m_s, axis=0), sink_v)
     w_s = tl.where(s_mask & (m_s > -float("inf")), tl.exp(m_s - m_max), 0.0)
-    p_sink = tl.where((has_sinks != 0) & (sink_v > -float("inf")), tl.exp(sink_v - m_max), 0.0)
+    p_sink = tl.where(has_sinks_b & (sink_v > -float("inf")), tl.exp(sink_v - m_max), 0.0)
     l_tot = tl.sum(l_s * w_s, axis=0) + p_sink
 
     acc_s = tl.load(
@@ -2027,7 +2038,7 @@ def flagos_flash_attn_combine_kernel(
     inv_l = tl.where(l_tot > 0.0, 1.0 / l_tot, 0.0)
     out = acc_tot * inv_l
     tl.store(
-        dst_ptr + iq3.to(tl.int64) * d_s3 + q_idx.to(tl.int64) * d_s2 + iq2.to(tl.int64) * d_s1 + offs_d.to(tl.int64),
+        dst_ptr + iq3 * d_s3 + q_idx * d_s2 + iq2 * d_s1 + offs_d.to(tl.int64),
         out,
     )
 
