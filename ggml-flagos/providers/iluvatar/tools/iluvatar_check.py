@@ -148,19 +148,27 @@ def compile_kernels(kernel_dir, logs, venv_python, flagtree_path):
 def check_link_hygiene(bdir, logs):
     core_so = bdir / "bin" / "libggml-flagos.so"
     plug_so = bdir / "bin" / ("libflagos-provider-iluvatar.dylib" if sys.platform == "darwin" else "libflagos-provider-iluvatar.so")
-    tool = ["otool", "-L"] if sys.platform == "darwin" else ["ldd"]
+    core_tool = ["otool", "-L"] if sys.platform == "darwin" else ["ldd"]
 
-    rc1, out1, err1 = run([*tool, str(core_so)], logs / "ldd-core", timeout=60)
+    rc1, out1, _ = run([*core_tool, str(core_so)], logs / "ldd-core", timeout=60)
     bad_core = [s for s in ("libcuda", "libcublas", "libcudart", "corex") if s in out1.lower()]
     report("core zero-SDK link hygiene", rc1 == 0 and not bad_core,
            "clean (zero vendor SDKs)" if not bad_core else f"unexpected links: {bad_core}")
 
-    rc2, out2, err2 = run([*tool, str(plug_so)], logs / "ldd-plugin", timeout=60)
-    bad_plug = [s for s in ("libcudart",) if s in out2.lower()]
-    has_cuda = ("libcuda" in out2.lower()) if sys.platform != "darwin" else True
-    has_cublas = ("libcublas" in out2.lower()) if sys.platform != "darwin" else True
+    # Check direct DT_NEEDED on Linux via readelf -d (libcublas.so.10 transitively pulls libcudart.so.10.2,
+    # which ldd prints even though our plugin only links libcuda + libcublas directly).
+    if sys.platform == "darwin":
+        rc2, out2, _ = run(["otool", "-L", str(plug_so)], logs / "ldd-plugin", timeout=60)
+        direct_lines = out2.lower()
+    else:
+        rc2, out2, _ = run(["readelf", "-d", str(plug_so)], logs / "ldd-plugin", timeout=60)
+        direct_lines = "\n".join(ln.lower() for ln in out2.splitlines() if "(needed)" in ln.lower())
+    bad_plug = [s for s in ("libcudart",) if s in direct_lines]
+    has_cuda = ("libcuda" in direct_lines) if sys.platform != "darwin" else True
+    has_cublas = ("libcublas" in direct_lines) if sys.platform != "darwin" else True
     report("plugin CoreX link hygiene", rc2 == 0 and not bad_plug and has_cuda and has_cublas,
-           "libcuda + libcublas only (no libcudart)" if (has_cuda and has_cublas and not bad_plug)
+           "direct DT_NEEDED: libcuda + libcublas only (no direct libcudart)"
+           if (has_cuda and has_cublas and not bad_plug)
            else f"rc={rc2}, cuda={has_cuda}, cublas={has_cublas}, bad={bad_plug}")
 
 

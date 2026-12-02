@@ -1183,9 +1183,10 @@ void test_host_only_stats_and_loader_helpers() {
 
         const size_t cut = sib_a.find_last_of('/');
         if (cut != std::string::npos) {
-            const std::string self_exe = sib_a.substr(0, cut + 1) + "flagos-check-core";
-            CHECK(flagos_core_dl_open(self_exe.c_str(), "flagos_definitely_absent_entry_v1", &handle, &sym, &detail) ==
-                  flagos_core_dl_status::no_entry);
+            // Open a real shared module (glibc >= 2.30 rejects dlopen on PIE executables).
+            const std::string existing_so = sib_a.substr(0, cut + 1) + "libggml-flagos.so";
+            CHECK(flagos_core_dl_open(existing_so.c_str(), "flagos_definitely_absent_entry_v1", &handle, &sym,
+                                      &detail) == flagos_core_dl_status::no_entry);
             CHECK(handle == nullptr && sym == nullptr && !detail.empty());
         }
     }
