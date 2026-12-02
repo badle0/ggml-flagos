@@ -671,6 +671,9 @@ enum class mul_mat_route {
     gemv_bf16,
     gemv_q8_0,
     gemv_q4_0,
+    gemv_q4_k,
+    gemv_q5_k,
+    gemv_q6_k,
     blas_f32_f32,
     blas_f16_f16,
     blas_f16_cast_b,
@@ -680,6 +683,12 @@ enum class mul_mat_route {
     blas_q8_0_f32,
     blas_q4_0_f16,
     blas_q4_0_f32,
+    blas_q4_k_f16,
+    blas_q4_k_f32,
+    blas_q5_k_f16,
+    blas_q5_k_f32,
+    blas_q6_k_f16,
+    blas_q6_k_f32,
 };
 
 mul_mat_route choose_mul_mat_route(const std::vector<iluvatar_bound_kernel> & kernels, const iluvatar_blas_v1 * blas,
@@ -714,7 +723,8 @@ mul_mat_route choose_mul_mat_route(const std::vector<iluvatar_bound_kernel> & ke
 
     const bool s0_quant = ggml_is_quantized(s0->type);
     if (s0_quant) {
-        if (s0->type != GGML_TYPE_Q8_0 && s0->type != GGML_TYPE_Q4_0) {
+        if (s0->type != GGML_TYPE_Q8_0 && s0->type != GGML_TYPE_Q4_0 && s0->type != GGML_TYPE_Q4_K &&
+            s0->type != GGML_TYPE_Q5_K && s0->type != GGML_TYPE_Q6_K) {
             return mul_mat_route::none;
         }
         if (s0->nb[0] != ggml_type_size(s0->type) || (K % ggml_blck_size(s0->type)) != 0 ||
@@ -744,6 +754,15 @@ mul_mat_route choose_mul_mat_route(const std::vector<iluvatar_bound_kernel> & ke
         }
         if (s0->type == GGML_TYPE_Q4_0 && find_kernel_by_id(kernels, "gemv_q4_0_f32_row") != nullptr) {
             return mul_mat_route::gemv_q4_0;
+        }
+        if (s0->type == GGML_TYPE_Q4_K && find_kernel_by_id(kernels, "gemv_q4_k_f32_row") != nullptr) {
+            return mul_mat_route::gemv_q4_k;
+        }
+        if (s0->type == GGML_TYPE_Q5_K && find_kernel_by_id(kernels, "gemv_q5_k_f32_row") != nullptr) {
+            return mul_mat_route::gemv_q5_k;
+        }
+        if (s0->type == GGML_TYPE_Q6_K && find_kernel_by_id(kernels, "gemv_q6_k_f32_row") != nullptr) {
+            return mul_mat_route::gemv_q6_k;
         }
     }
 
@@ -802,6 +821,33 @@ mul_mat_route choose_mul_mat_route(const std::vector<iluvatar_bound_kernel> & ke
         }
         if (k_fits_tile_f32 && find_kernel_by_id(kernels, "dequant_q4_0_to_f32_bs256") != nullptr) {
             return mul_mat_route::blas_q4_0_f32;
+        }
+        return mul_mat_route::none;
+    }
+    if (s0->type == GGML_TYPE_Q4_K) {
+        if (can_cast_b && k_fits_tile_f16 && find_kernel_by_id(kernels, "dequant_q4_k_to_f16_bs256") != nullptr) {
+            return mul_mat_route::blas_q4_k_f16;
+        }
+        if (k_fits_tile_f32 && find_kernel_by_id(kernels, "dequant_q4_k_to_f32_bs256") != nullptr) {
+            return mul_mat_route::blas_q4_k_f32;
+        }
+        return mul_mat_route::none;
+    }
+    if (s0->type == GGML_TYPE_Q5_K) {
+        if (can_cast_b && k_fits_tile_f16 && find_kernel_by_id(kernels, "dequant_q5_k_to_f16_bs256") != nullptr) {
+            return mul_mat_route::blas_q5_k_f16;
+        }
+        if (k_fits_tile_f32 && find_kernel_by_id(kernels, "dequant_q5_k_to_f32_bs256") != nullptr) {
+            return mul_mat_route::blas_q5_k_f32;
+        }
+        return mul_mat_route::none;
+    }
+    if (s0->type == GGML_TYPE_Q6_K) {
+        if (can_cast_b && k_fits_tile_f16 && find_kernel_by_id(kernels, "dequant_q6_k_to_f16_bs256") != nullptr) {
+            return mul_mat_route::blas_q6_k_f16;
+        }
+        if (k_fits_tile_f32 && find_kernel_by_id(kernels, "dequant_q6_k_to_f32_bs256") != nullptr) {
+            return mul_mat_route::blas_q6_k_f32;
         }
         return mul_mat_route::none;
     }
@@ -1356,11 +1402,15 @@ bool append_mul_mat_steps(const std::vector<iluvatar_bound_kernel> & kernels, co
 
     // 1. Fused GEMV routes (N == 1, 2D)
     if (route == mul_mat_route::gemv_f16 || route == mul_mat_route::gemv_bf16 || route == mul_mat_route::gemv_q8_0 ||
-        route == mul_mat_route::gemv_q4_0) {
+        route == mul_mat_route::gemv_q4_0 || route == mul_mat_route::gemv_q4_k || route == mul_mat_route::gemv_q5_k ||
+        route == mul_mat_route::gemv_q6_k) {
         const char * kid = route == mul_mat_route::gemv_f16  ? "gemv_f16_f32_row" :
                            route == mul_mat_route::gemv_bf16 ? "gemv_bf16_f32_row" :
                            route == mul_mat_route::gemv_q8_0 ? "gemv_q8_0_f32_row" :
-                                                               "gemv_q4_0_f32_row";
+                           route == mul_mat_route::gemv_q4_0 ? "gemv_q4_0_f32_row" :
+                           route == mul_mat_route::gemv_q4_k ? "gemv_q4_k_f32_row" :
+                           route == mul_mat_route::gemv_q5_k ? "gemv_q5_k_f32_row" :
+                                                               "gemv_q6_k_f32_row";
         const iluvatar_bound_kernel * bk = find_kernel_by_id(kernels, kid);
         const int64_t                 st = ggml_is_quantized(s0->type) ? static_cast<int64_t>(s0->nb[1])
                                                                        : elem_stride(s0, 1);
@@ -1418,7 +1468,8 @@ bool append_mul_mat_steps(const std::vector<iluvatar_bound_kernel> & kernels, co
 
     // 3. Optional cast of src1 (F32 -> F16) into workspace offset 0
     const bool use_f16_gemm = (route == mul_mat_route::blas_f16_cast_b || route == mul_mat_route::blas_q8_0_f16 ||
-                               route == mul_mat_route::blas_q4_0_f16);
+                               route == mul_mat_route::blas_q4_0_f16 || route == mul_mat_route::blas_q4_k_f16 ||
+                               route == mul_mat_route::blas_q5_k_f16 || route == mul_mat_route::blas_q6_k_f16);
     size_t     tile_a_off   = 0;
     if (use_f16_gemm) {
         const iluvatar_bound_kernel * cast_b_k = find_kernel_by_id(kernels, "cpy_f32_to_f16_bs256");
@@ -1491,13 +1542,19 @@ bool append_mul_mat_steps(const std::vector<iluvatar_bound_kernel> & kernels, co
         return true;
     }
 
-    // 5. M-tiled weight cast/dequant into bounded workspace + BLAS GEMM (F16(PREC_F32), BF16, Q8_0, Q4_0)
+    // 5. M-tiled weight cast/dequant into bounded workspace + BLAS GEMM (F16(PREC_F32), BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K)
     const char * deq_id = route == mul_mat_route::blas_f16_cast_a_f32  ? "dequant_f16_to_f32_bs256" :
                           route == mul_mat_route::blas_bf16_cast_a_f32 ? "dequant_bf16_to_f32_bs256" :
                           route == mul_mat_route::blas_q8_0_f16        ? "dequant_q8_0_to_f16_bs256" :
                           route == mul_mat_route::blas_q8_0_f32        ? "dequant_q8_0_to_f32_bs256" :
                           route == mul_mat_route::blas_q4_0_f16        ? "dequant_q4_0_to_f16_bs256" :
-                                                                         "dequant_q4_0_to_f32_bs256";
+                          route == mul_mat_route::blas_q4_0_f32        ? "dequant_q4_0_to_f32_bs256" :
+                          route == mul_mat_route::blas_q4_k_f16        ? "dequant_q4_k_to_f16_bs256" :
+                          route == mul_mat_route::blas_q4_k_f32        ? "dequant_q4_k_to_f32_bs256" :
+                          route == mul_mat_route::blas_q5_k_f16        ? "dequant_q5_k_to_f16_bs256" :
+                          route == mul_mat_route::blas_q5_k_f32        ? "dequant_q5_k_to_f32_bs256" :
+                          route == mul_mat_route::blas_q6_k_f16        ? "dequant_q6_k_to_f16_bs256" :
+                                                                         "dequant_q6_k_to_f32_bs256";
     const iluvatar_bound_kernel * deq_k     = find_kernel_by_id(kernels, deq_id);
     const size_t                  tile_es   = use_f16_gemm ? sizeof(uint16_t) : sizeof(float);
     const enum iluvatar_blas_dtype gemm_dt  = use_f16_gemm ? ILUVATAR_BLAS_F16 : ILUVATAR_BLAS_F32;

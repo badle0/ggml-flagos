@@ -382,6 +382,18 @@ bool parse_dtype(const std::string & s, enum ggml_type * out) {
         *out = GGML_TYPE_Q4_0;
         return true;
     }
+    if (s == "q4_k") {
+        *out = GGML_TYPE_Q4_K;
+        return true;
+    }
+    if (s == "q5_k") {
+        *out = GGML_TYPE_Q5_K;
+        return true;
+    }
+    if (s == "q6_k") {
+        *out = GGML_TYPE_Q6_K;
+        return true;
+    }
     return false;
 }
 

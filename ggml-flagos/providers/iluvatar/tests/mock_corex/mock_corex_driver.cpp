@@ -198,6 +198,9 @@ bool is_known_mock_symbol(const char * name) {
         "flagos_get_rows_bf16_kernel",
         "flagos_get_rows_q8_0_kernel",
         "flagos_get_rows_q4_0_kernel",
+        "flagos_get_rows_q4_k_kernel",
+        "flagos_get_rows_q5_k_kernel",
+        "flagos_get_rows_q6_k_kernel",
         "flagos_set_rows_f32_to_f32_i64_kernel",
         "flagos_set_rows_f32_to_f32_i32_kernel",
         "flagos_set_rows_f32_to_f16_i64_kernel",
@@ -216,10 +219,19 @@ bool is_known_mock_symbol(const char * name) {
         "flagos_dequant_q8_0_to_f32_kernel",
         "flagos_dequant_q4_0_to_f16_kernel",
         "flagos_dequant_q4_0_to_f32_kernel",
+        "flagos_dequant_q4_k_to_f16_kernel",
+        "flagos_dequant_q4_k_to_f32_kernel",
+        "flagos_dequant_q5_k_to_f16_kernel",
+        "flagos_dequant_q5_k_to_f32_kernel",
+        "flagos_dequant_q6_k_to_f16_kernel",
+        "flagos_dequant_q6_k_to_f32_kernel",
         "flagos_gemv_f16_f32_kernel",
         "flagos_gemv_bf16_f32_kernel",
         "flagos_gemv_q8_0_f32_kernel",
         "flagos_gemv_q4_0_f32_kernel",
+        "flagos_gemv_q4_k_f32_kernel",
+        "flagos_gemv_q5_k_f32_kernel",
+        "flagos_gemv_q6_k_f32_kernel",
         "flagos_flash_attn_ext_d64_kernel",
         "flagos_flash_attn_ext_d128_kernel",
     };
@@ -570,7 +582,78 @@ CUresult run_cpy_locked(bool src_f16, bool dst_f16, unsigned int gridDimX, void 
     return CUDA_SUCCESS;
 }
 
-enum class mock_src_fmt { f32, f16, bf16, q8_0, q4_0 };
+enum class mock_src_fmt { f32, f16, bf16, q8_0, q4_0, q4_k, q5_k, q6_k };
+
+void mock_get_scale_min_k4(int j, const uint8_t * sc, uint8_t * d_out, uint8_t * m_out) {
+    if (j < 4) {
+        *d_out = sc[j] & 63u;
+        *m_out = sc[j + 4] & 63u;
+    } else {
+        *d_out = static_cast<uint8_t>((sc[j + 4] & 0x0fu) | ((sc[j - 4] >> 6) << 4));
+        *m_out = static_cast<uint8_t>((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4));
+    }
+}
+
+bool load_kquant_val_locked(mock_src_fmt fmt, CUdeviceptr row_base_addr, int32_t col, float * out) {
+    const int64_t sb   = static_cast<int64_t>(col / 256);
+    const int32_t lane = col % 256;
+    if (fmt == mock_src_fmt::q4_k) {
+        uint8_t * pb = resolve_shadow_locked(row_base_addr + static_cast<uint64_t>(sb) * 144u, 144u);
+        if (pb == nullptr) return false;
+        uint16_t dh = 0, dmh = 0;
+        std::memcpy(&dh, pb + 0, sizeof(uint16_t));
+        std::memcpy(&dmh, pb + 2, sizeof(uint16_t));
+        const int     j  = lane / 32;
+        uint8_t       sc = 0, m = 0;
+        mock_get_scale_min_k4(j, pb + 4, &sc, &m);
+        const int     chunk = lane / 64;
+        const int     sub   = lane % 64;
+        const uint8_t qb    = pb[16 + chunk * 32 + (sub % 32)];
+        const int32_t q     = (sub >= 32) ? ((qb >> 4) & 0x0f) : (qb & 0x0f);
+        *out                = fp16_to_fp32(dh) * static_cast<float>(sc) * static_cast<float>(q) -
+                              fp16_to_fp32(dmh) * static_cast<float>(m);
+        return true;
+    }
+    if (fmt == mock_src_fmt::q5_k) {
+        uint8_t * pb = resolve_shadow_locked(row_base_addr + static_cast<uint64_t>(sb) * 176u, 176u);
+        if (pb == nullptr) return false;
+        uint16_t dh = 0, dmh = 0;
+        std::memcpy(&dh, pb + 0, sizeof(uint16_t));
+        std::memcpy(&dmh, pb + 2, sizeof(uint16_t));
+        const int     j  = lane / 32;
+        uint8_t       sc = 0, m = 0;
+        mock_get_scale_min_k4(j, pb + 4, &sc, &m);
+        const int     chunk = lane / 64;
+        const int     sub   = lane % 64;
+        const int     l     = sub % 32;
+        const uint8_t qb    = pb[48 + chunk * 32 + l];
+        const int32_t low4  = (sub >= 32) ? ((qb >> 4) & 0x0f) : (qb & 0x0f);
+        const int32_t hi1   = ((pb[16 + l] >> j) & 1) << 4;
+        const int32_t q     = low4 + hi1;
+        *out                = fp16_to_fp32(dh) * static_cast<float>(sc) * static_cast<float>(q) -
+                              fp16_to_fp32(dmh) * static_cast<float>(m);
+        return true;
+    }
+    if (fmt == mock_src_fmt::q6_k) {
+        uint8_t * pb = resolve_shadow_locked(row_base_addr + static_cast<uint64_t>(sb) * 210u, 210u);
+        if (pb == nullptr) return false;
+        uint16_t dh = 0;
+        std::memcpy(&dh, pb + 208, sizeof(uint16_t));
+        const int     half   = lane / 128;
+        const int     rem    = lane % 128;
+        const int     quad   = rem / 32;
+        const int     l      = rem % 32;
+        const uint8_t qlb    = pb[half * 64 + (quad & 1) * 32 + l];
+        const int32_t low4   = (quad >= 2) ? ((qlb >> 4) & 0x0f) : (qlb & 0x0f);
+        const uint8_t qhb    = pb[128 + half * 32 + l];
+        const int32_t hi2    = (qhb >> (2 * quad)) & 0x03;
+        const int32_t q      = (low4 | (hi2 << 4)) - 32;
+        const int8_t  sc     = static_cast<int8_t>(pb[192 + (lane / 16)]);
+        *out                 = fp16_to_fp32(dh) * static_cast<float>(sc) * static_cast<float>(q);
+        return true;
+    }
+    return false;
+}
 
 CUresult run_get_rows_locked(mock_src_fmt fmt, unsigned int gridDimX, void ** p) {
     if (!check_params_nonnull(p, 17) || !check_scratch_pair_locked(p, 15)) {
@@ -651,6 +734,11 @@ CUresult run_get_rows_locked(mock_src_fmt fmt, unsigned int gridDimX, void ** p)
                 const uint8_t qb   = pb[2 + (lane % 16)];
                 const int32_t nib  = (lane >= 16 ? ((qb >> 4) & 0x0f) : (qb & 0x0f)) - 8;
                 val                = static_cast<float>(nib) * d;
+            } else {
+                const uint64_t row_addr = d_s0 + static_cast<uint64_t>(i01 * s0_st1 + i11 * s0_st2 + i12 * s0_st3);
+                if (!load_kquant_val_locked(fmt, row_addr, c, &val)) {
+                    return CUDA_ERROR_INVALID_VALUE;
+                }
             }
             uint8_t * pd = resolve_elem_locked(d_dst, d_row + c, sizeof(float));
             if (pd == nullptr) return CUDA_ERROR_INVALID_VALUE;
@@ -987,7 +1075,7 @@ bool load_src_val_locked(mock_src_fmt fmt, CUdeviceptr d_s0, int64_t row_idx, in
         *out               = static_cast<float>(nib) * fp16_to_fp32(dh);
         return true;
     }
-    return false;
+    return load_kquant_val_locked(fmt, d_s0 + static_cast<uint64_t>(row_idx * row_stride), col, out);
 }
 
 CUresult run_dequant_locked(mock_src_fmt fmt, bool dst_f16, unsigned int gridDimX, void ** p) {
@@ -1546,6 +1634,9 @@ CUresult cuLaunchKernel(CUfunction f,
     if (sym == "flagos_get_rows_bf16_kernel")    return run_get_rows_locked(mock_src_fmt::bf16, gridDimX, kernelParams);
     if (sym == "flagos_get_rows_q8_0_kernel")    return run_get_rows_locked(mock_src_fmt::q8_0, gridDimX, kernelParams);
     if (sym == "flagos_get_rows_q4_0_kernel")    return run_get_rows_locked(mock_src_fmt::q4_0, gridDimX, kernelParams);
+    if (sym == "flagos_get_rows_q4_k_kernel")    return run_get_rows_locked(mock_src_fmt::q4_k, gridDimX, kernelParams);
+    if (sym == "flagos_get_rows_q5_k_kernel")    return run_get_rows_locked(mock_src_fmt::q5_k, gridDimX, kernelParams);
+    if (sym == "flagos_get_rows_q6_k_kernel")    return run_get_rows_locked(mock_src_fmt::q6_k, gridDimX, kernelParams);
     if (sym == "flagos_set_rows_f32_to_f32_i64_kernel") return run_set_rows_locked(false, false, true, gridDimX, kernelParams);
     if (sym == "flagos_set_rows_f32_to_f32_i32_kernel") return run_set_rows_locked(false, false, false, gridDimX, kernelParams);
     if (sym == "flagos_set_rows_f32_to_f16_i64_kernel") return run_set_rows_locked(false, true, true, gridDimX, kernelParams);
@@ -1564,10 +1655,19 @@ CUresult cuLaunchKernel(CUfunction f,
     if (sym == "flagos_dequant_q8_0_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q8_0, false, gridDimX, kernelParams);
     if (sym == "flagos_dequant_q4_0_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q4_0, true, gridDimX, kernelParams);
     if (sym == "flagos_dequant_q4_0_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q4_0, false, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q4_k_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q4_k, true, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q4_k_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q4_k, false, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q5_k_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q5_k, true, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q5_k_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q5_k, false, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q6_k_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q6_k, true, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q6_k_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q6_k, false, gridDimX, kernelParams);
     if (sym == "flagos_gemv_f16_f32_kernel")          return run_gemv_locked(mock_src_fmt::f16, gridDimX, kernelParams);
     if (sym == "flagos_gemv_bf16_f32_kernel")         return run_gemv_locked(mock_src_fmt::bf16, gridDimX, kernelParams);
     if (sym == "flagos_gemv_q8_0_f32_kernel")         return run_gemv_locked(mock_src_fmt::q8_0, gridDimX, kernelParams);
     if (sym == "flagos_gemv_q4_0_f32_kernel")         return run_gemv_locked(mock_src_fmt::q4_0, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q4_k_f32_kernel")         return run_gemv_locked(mock_src_fmt::q4_k, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q5_k_f32_kernel")         return run_gemv_locked(mock_src_fmt::q5_k, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q6_k_f32_kernel")         return run_gemv_locked(mock_src_fmt::q6_k, gridDimX, kernelParams);
     if (sym == "flagos_flash_attn_ext_d64_kernel")    return run_flash_attn_ext_locked(64, gridDimY, gridDimZ, kernelParams);
     if (sym == "flagos_flash_attn_ext_d128_kernel")   return run_flash_attn_ext_locked(128, gridDimY, gridDimZ, kernelParams);
     return CUDA_ERROR_NOT_FOUND;
