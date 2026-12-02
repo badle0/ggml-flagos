@@ -112,6 +112,22 @@ if (GGML_FLAGOS_SPACEMIT)
     include(providers/spacemit/tests.cmake)
 endif()
 
+if (GGML_FLAGOS_ILUVATAR)
+    if (GGML_BACKEND_DL)
+        add_executable(flagos-check-iluvatar EXCLUDE_FROM_ALL providers/iluvatar/tests/check_iluvatar.cpp ${FLAGOS_SOURCES})
+        target_include_directories(flagos-check-iluvatar PRIVATE ${FLAGOS_PRIVATE_INCLUDE_DIRS})
+        target_compile_definitions(flagos-check-iluvatar PRIVATE ${FLAGOS_PRIVATE_DEFINITIONS}
+            FLAGOS_ILUVATAR_CPU_MODULE="$<TARGET_FILE:ggml-cpu>")
+        target_link_libraries(flagos-check-iluvatar PRIVATE ggml ${FLAGOS_PRIVATE_LIBRARIES} Threads::Threads)
+        add_dependencies(flagos-check-iluvatar ggml-cpu flagos-provider-iluvatar)
+    else()
+        add_executable(flagos-check-iluvatar EXCLUDE_FROM_ALL providers/iluvatar/tests/check_iluvatar.cpp)
+        target_link_libraries(flagos-check-iluvatar PRIVATE ggml ggml-flagos Threads::Threads)
+    endif()
+    target_include_directories(flagos-check-iluvatar PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${GGML_SRC_DIR}")
+    include(providers/iluvatar/tests.cmake)
+endif()
+
 install(FILES
     ggml-flagos.h
     flagos-provider.h

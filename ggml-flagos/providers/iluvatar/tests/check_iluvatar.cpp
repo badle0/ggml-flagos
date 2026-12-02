@@ -1,0 +1,581 @@
+// Standalone checks for the FlagOS Iluvatar BI-V150 provider:
+// - SHA-256 test vectors
+// - C11 plugin loader negative matrix (5 malformed fake C11 plugins + missing file)
+// - Manifest v1 positive & negative validation + GGML_FLAGOS_KERNEL_DIR path resolution
+// - Live provider checks (--expect-device / --expect-none): identity/profile/caps,
+//   buffer_clear, nonzero-offset views, D2D copy, synchronize, 5-case ggml_backend_sched
+//   acceptance/rejection/split suite, GGML_FLAGOS_DISABLE_OPS, and host-only GGML_FLAGOS_STATS.
+
+#include "ggml-flagos.h"
+#include "flagos-registry.h"
+#include "core/flagos-core-diagnostics.h"
+#include "core/flagos-core-plan.h"
+#include "providers/iluvatar/core/flagos-iluvatar-loader.h"
+#include "providers/iluvatar/core/flagos-iluvatar-manifest.h"
+
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                   \
+            std::exit(1);                                                                          \
+        }                                                                                          \
+    } while (0)
+
+void write_file_str(const std::string & path, const std::string & content) {
+    std::ofstream ofs(path, std::ios::binary);
+    CHECK(ofs.good());
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    CHECK(ofs.good());
+}
+
+void mkdir_p(const std::string & path) {
+    size_t pos = 0;
+    while ((pos = path.find('/', pos + 1)) != std::string::npos) {
+        ::mkdir(path.substr(0, pos).c_str(), 0700);
+    }
+    ::mkdir(path.c_str(), 0700);
+}
+
+std::string make_manifest_json(int schema_version, const std::string & arch, int warp_size,
+                               const std::string & artifact, const std::string & sha256) {
+    return std::string("{\n") +
+           "  \"schema_version\": " + std::to_string(schema_version) + ",\n" +
+           "  \"target\": { \"backend\": \"corex\", \"arch\": \"" + arch +
+           "\", \"cc_major\": 7, \"cc_minor\": 1, \"warp_size\": " + std::to_string(warp_size) + " },\n" +
+           "  \"compiler\": { \"name\": \"flagtree\", \"version\": \"0.7.1a1+iluvatar3.6\" },\n" +
+           "  \"kernels\": [\n" +
+           "    {\n" +
+           "      \"id\": \"add_f32_contig_bs256\",\n" +
+           "      \"op\": \"ADD\",\n" +
+           "      \"artifact\": \"" + artifact + "\",\n" +
+           "      \"format\": \"cubin\",\n" +
+           "      \"sha256\": \"" + sha256 + "\",\n" +
+           "      \"symbol\": \"flagos_add_f32_kernel\",\n" +
+           "      \"contract\": { \"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f32\"], "
+           "\"contiguous\": true, \"same_shape\": true, \"max_ne\": 2147483647 },\n" +
+           "      \"launch\": { \"block_x\": 256, \"block_y\": 1, \"block_z\": 1, \"num_warps\": 4, "
+           "\"num_ctas\": 1, \"block_elems\": 256, \"shared_mem_bytes\": 0, "
+           "\"global_scratch_bytes\": 0, \"global_scratch_align\": 1, "
+           "\"profile_scratch_bytes\": 0, \"profile_scratch_align\": 1 },\n" +
+           "      \"args\": [\n" +
+           "        { \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 },\n" +
+           "        { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 },\n" +
+           "        { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 },\n" +
+           "        { \"role\": \"nelements\", \"kind\": \"i32\", \"bytes\": 4 },\n" +
+           "        { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 },\n" +
+           "        { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }\n" +
+           "      ]\n" +
+           "    }\n" +
+           "  ]\n" +
+           "}\n";
+}
+
+void test_sha256_vectors() {
+    CHECK(iluvatar_sha256_hex(nullptr, 0) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    const uint8_t abc[3] = { 'a', 'b', 'c' };
+    CHECK(iluvatar_sha256_hex(abc, 3) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
+void test_loader_negative_matrix() {
+    const std::string dir    = FLAGOS_ILUVATAR_TEST_PLUGIN_DIR;
+    const std::string suffix = FLAGOS_ILUVATAR_TEST_PLUGIN_SUFFIX;
+    iluvatar_plugin * plugin = nullptr;
+    std::string       detail;
+
+    CHECK(iluvatar_plugin_load("/nonexistent/flagos-iluvatar-missing.so", &plugin, &detail) ==
+          iluvatar_load_result::not_found);
+    CHECK(plugin == nullptr && !detail.empty());
+
+    CHECK(iluvatar_plugin_load((dir + "/no-entry" + suffix).c_str(), &plugin, &detail) ==
+          iluvatar_load_result::no_entry);
+    CHECK(plugin == nullptr && !detail.empty());
+
+    CHECK(iluvatar_plugin_load((dir + "/bad-version" + suffix).c_str(), &plugin, &detail) ==
+          iluvatar_load_result::bad_version);
+    CHECK(plugin == nullptr && detail.find("api_version") != std::string::npos);
+
+    CHECK(iluvatar_plugin_load((dir + "/short-struct" + suffix).c_str(), &plugin, &detail) ==
+          iluvatar_load_result::short_struct);
+    CHECK(plugin == nullptr && detail.find("struct_size") != std::string::npos);
+
+    CHECK(iluvatar_plugin_load((dir + "/null-member" + suffix).c_str(), &plugin, &detail) ==
+          iluvatar_load_result::null_member);
+    CHECK(plugin == nullptr && detail.find("launch_batch") != std::string::npos);
+
+    CHECK(iluvatar_plugin_load((dir + "/no-device" + suffix).c_str(), &plugin, &detail) ==
+          iluvatar_load_result::no_device);
+    CHECK(plugin == nullptr && !detail.empty());
+}
+
+void test_manifest_validation_and_resolution() {
+    const std::string root   = "/tmp/flagos-iluvatar-manifest-test-" + std::to_string(::getpid());
+    const std::string nested = root + "/iluvatar/ivcore11";
+    mkdir_p(nested);
+
+    const std::string cubin_payload = "\x7f" "ELF-test-cubin-payload";
+    const std::string cubin_path    = nested + "/add_f32_contig_bs256.cubin";
+    write_file_str(cubin_path, cubin_payload);
+    const std::string good_sha = iluvatar_sha256_hex(reinterpret_cast<const uint8_t *>(cubin_payload.data()),
+                                                     cubin_payload.size());
+
+    const std::string mpath = nested + "/manifest.json";
+    write_file_str(mpath, make_manifest_json(1, "ivcore11", 64, "add_f32_contig_bs256.cubin", good_sha));
+
+    // Positive load
+    iluvatar_manifest m;
+    std::string       detail;
+    CHECK(iluvatar_manifest_load(mpath, "ivcore11", 64, &m, &detail));
+    CHECK(m.schema_version == 1 && m.target_arch == "ivcore11" && m.target_warp_size == 64);
+    CHECK(m.kernels.size() == 1);
+    CHECK(m.kernels[0].id == "add_f32_contig_bs256" && m.kernels[0].args.size() == 6);
+    CHECK(m.kernels[0].artifact_bytes.size() == cubin_payload.size());
+
+    // Env resolution: nested root under GGML_FLAGOS_KERNEL_DIR
+    const char * saved_env = std::getenv("GGML_FLAGOS_KERNEL_DIR");
+    std::string  saved_val = saved_env != nullptr ? std::string(saved_env) : std::string();
+    const bool   had_env   = saved_env != nullptr;
+
+    setenv("GGML_FLAGOS_KERNEL_DIR", root.c_str(), 1);
+    CHECK(iluvatar_resolve_manifest_path("/unused/libflagos-provider-iluvatar.so", "ivcore11") == mpath);
+    setenv("GGML_FLAGOS_KERNEL_DIR", nested.c_str(), 1);
+    CHECK(iluvatar_resolve_manifest_path("/unused/libflagos-provider-iluvatar.so", "ivcore11") == mpath);
+
+    if (had_env) {
+        setenv("GGML_FLAGOS_KERNEL_DIR", saved_val.c_str(), 1);
+    } else {
+        unsetenv("GGML_FLAGOS_KERNEL_DIR");
+    }
+
+    // Negative manifest checks
+    const std::string bad_path = nested + "/bad.json";
+
+    write_file_str(bad_path, make_manifest_json(2, "ivcore11", 64, "add_f32_contig_bs256.cubin", good_sha));
+    CHECK(!iluvatar_manifest_load(bad_path, "ivcore11", 64, &m, &detail));
+
+    write_file_str(bad_path, make_manifest_json(1, "ivcore10", 64, "add_f32_contig_bs256.cubin", good_sha));
+    CHECK(!iluvatar_manifest_load(bad_path, "ivcore11", 64, &m, &detail));
+
+    write_file_str(bad_path, make_manifest_json(1, "ivcore11", 32, "add_f32_contig_bs256.cubin", good_sha));
+    CHECK(!iluvatar_manifest_load(bad_path, "ivcore11", 64, &m, &detail));
+
+    write_file_str(bad_path, make_manifest_json(1, "ivcore11", 64, "add_f32_contig_bs256.cubin",
+                                                "0000000000000000000000000000000000000000000000000000000000000000"));
+    CHECK(!iluvatar_manifest_load(bad_path, "ivcore11", 64, &m, &detail));
+    CHECK(detail.find("sha256") != std::string::npos);
+
+    write_file_str(bad_path, make_manifest_json(1, "ivcore11", 64, "../escape.cubin", good_sha));
+    CHECK(!iluvatar_manifest_load(bad_path, "ivcore11", 64, &m, &detail));
+
+    write_file_str(bad_path, make_manifest_json(1, "ivcore11", 64, "missing.cubin", good_sha));
+    CHECK(!iluvatar_manifest_load(bad_path, "ivcore11", 64, &m, &detail));
+
+    std::remove(bad_path.c_str());
+    std::remove(mpath.c_str());
+    std::remove(cubin_path.c_str());
+    ::rmdir(nested.c_str());
+    ::rmdir((root + "/iluvatar").c_str());
+    ::rmdir(root.c_str());
+}
+
+float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    CHECK(a.size() == b.size());
+    float m = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const float d = std::fabs(a[i] - b[i]);
+        if (d > m) {
+            m = d;
+        }
+    }
+    return m;
+}
+
+void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
+    // Verify device properties, profile, and strict memory capabilities
+    ggml_backend_dev_props props = {};
+    ggml_backend_dev_get_props(dev_iluv, &props);
+    CHECK(std::strcmp(props.name, "FlagOS:Iluvatar:0") == 0);
+    CHECK(props.type == GGML_BACKEND_DEVICE_TYPE_GPU);
+    CHECK(props.memory_total > 0);
+    CHECK(!props.caps.mmap_support);
+    CHECK(!props.caps.buffer_from_host_ptr);
+
+    flagos_device_profile profile = {};
+    CHECK(flagos_registry_get_device_profile(dev_index, &profile));
+    CHECK(profile.engine == flagos_engine_kind::gpu);
+    CHECK((profile.features & FLAGOS_FEATURE_WAVE64) != 0);
+    CHECK(profile.lane_count == 64);
+    CHECK(profile.aot_format != nullptr && std::strcmp(profile.aot_format, "cubin") == 0);
+
+    // Load CPU backend for scheduler acceptance/rejection checks
+    ggml_backend_reg_t reg_cpu = ggml_backend_load(FLAGOS_ILUVATAR_CPU_MODULE);
+    CHECK(reg_cpu != nullptr && ggml_backend_reg_dev_count(reg_cpu) >= 1);
+    ggml_backend_dev_t dev_cpu = ggml_backend_reg_dev_get(reg_cpu, 0);
+    CHECK(dev_cpu != nullptr);
+
+    // Discrete GPU must reject CPU host buffer type
+    CHECK(ggml_backend_dev_supports_buft(dev_iluv, ggml_backend_dev_buffer_type(dev_iluv)));
+    CHECK(!ggml_backend_dev_supports_buft(dev_iluv, ggml_backend_dev_buffer_type(dev_cpu)));
+
+    ggml_backend_t be_iluv = ggml_backend_dev_init(dev_iluv, nullptr);
+    ggml_backend_t be_cpu  = ggml_backend_dev_init(dev_cpu, nullptr);
+    CHECK(be_iluv != nullptr && be_cpu != nullptr);
+    CHECK(ggml_backend_is_flagos(be_iluv));
+
+    // Buffer clear, nonzero view offset transfer, D2D copy, and synchronize
+    {
+        std::vector<uint8_t> mem(2 * 1024 * 1024);
+        ggml_init_params     p{ mem.size(), mem.data(), true };
+        ggml_context *       ctx  = ggml_init(p);
+        ggml_tensor *        t0   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
+        ggml_tensor *        t1   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
+        ggml_tensor *        v0   = ggml_view_1d(ctx, t0, 32, 16 * sizeof(float));
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be_iluv);
+        CHECK(buf != nullptr);
+
+        ggml_backend_buffer_clear(buf, 0);
+        std::vector<float> slice_in(32), slice_out(32, -1.0f), full_out(128, -1.0f);
+        for (int i = 0; i < 32; ++i) {
+            slice_in[static_cast<size_t>(i)] = static_cast<float>(i + 1) * 0.5f;
+        }
+        ggml_backend_tensor_set(v0, slice_in.data(), 0, slice_in.size() * sizeof(float));
+        ggml_backend_tensor_get(v0, slice_out.data(), 0, slice_out.size() * sizeof(float));
+        CHECK(max_abs_diff(slice_in, slice_out) == 0.0f);
+
+        ggml_backend_tensor_copy(t0, t1);
+        ggml_backend_tensor_get(t1, full_out.data(), 0, full_out.size() * sizeof(float));
+        for (int i = 0; i < 16; ++i) {
+            CHECK(full_out[static_cast<size_t>(i)] == 0.0f);
+        }
+        for (int i = 0; i < 32; ++i) {
+            CHECK(full_out[static_cast<size_t>(16 + i)] == slice_in[static_cast<size_t>(i)]);
+        }
+
+        ggml_backend_synchronize(be_iluv);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    // 5-case scheduler suite
+    ggml_backend_t       backends[2] = { be_iluv, be_cpu };
+    ggml_backend_sched_t sched       = ggml_backend_sched_new(backends, nullptr, 2, 1024, false, true);
+    CHECK(sched != nullptr);
+
+    const size_t         ctx_mem = 4 * 1024 * 1024;
+    std::vector<uint8_t> ctx_in_buf(ctx_mem);
+    std::vector<uint8_t> ctx_buf(ctx_mem);
+
+    // Case 1: Accepted chained contiguous FP32 ADD -> FlagOS:Iluvatar:0
+    {
+        ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
+        ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
+        ggml_context *        ctx_in = ggml_init(pin);
+        ggml_context *        ctx    = ggml_init(p);
+        constexpr int         N      = 1024;
+        ggml_tensor *         a      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 64, 16);
+        ggml_tensor *         b      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 64, 16);
+        ggml_tensor *         c      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 64, 16);
+        ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+        CHECK(in_buf != nullptr);
+
+        ggml_tensor * t1  = ggml_add(ctx, a, b);
+        ggml_tensor * out = ggml_add(ctx, t1, c);
+        ggml_set_output(out);
+        CHECK(ggml_backend_dev_supports_op(dev_iluv, t1));
+        CHECK(ggml_backend_dev_supports_op(dev_iluv, out));
+
+        // GGML_FLAGOS_DISABLE_OPS check
+        setenv("GGML_FLAGOS_DISABLE_OPS", "ADD", 1);
+        flagos_core_diagnostics_reset();
+        CHECK(!ggml_backend_dev_supports_op(dev_iluv, t1));
+        unsetenv("GGML_FLAGOS_DISABLE_OPS");
+        flagos_core_diagnostics_reset();
+        CHECK(ggml_backend_dev_supports_op(dev_iluv, t1));
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_sched_reset(sched);
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, t1) == be_iluv);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, out) == be_iluv);
+
+        std::vector<float> hA(N), hB(N), hC(N), hOut(N, 0.0f), ref(N);
+        for (int i = 0; i < N; ++i) {
+            hA[static_cast<size_t>(i)]  = float((i * 7) % 17 - 8) * 0.25f;
+            hB[static_cast<size_t>(i)]  = float((i * 5) % 13 - 6) * 0.25f;
+            hC[static_cast<size_t>(i)]  = float((i * 3) % 11 - 5) * 0.25f;
+            ref[static_cast<size_t>(i)] = (hA[static_cast<size_t>(i)] + hB[static_cast<size_t>(i)]) +
+                                          hC[static_cast<size_t>(i)];
+        }
+        ggml_backend_tensor_set(a, hA.data(), 0, N * sizeof(float));
+        ggml_backend_tensor_set(b, hB.data(), 0, N * sizeof(float));
+        ggml_backend_tensor_set(c, hC.data(), 0, N * sizeof(float));
+        flagos_core_plan_counters_take();
+        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+        const flagos_core_plan_counters pc1 = flagos_core_plan_counters_take();
+        CHECK(pc1.misses == 1 && pc1.hits_uid == 0);
+        ggml_backend_tensor_get(out, hOut.data(), 0, N * sizeof(float));
+        CHECK(max_abs_diff(hOut, ref) == 0.0f);
+
+        ggml_backend_buffer_free(in_buf);
+        ggml_free(ctx);
+        ggml_free(ctx_in);
+    }
+
+    // Case 2: Rejected non-contiguous transposed FP32 ADD -> CPU
+    {
+        ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
+        ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
+        ggml_context *        ctx_in = ggml_init(pin);
+        ggml_context *        ctx    = ggml_init(p);
+        constexpr int         R = 8, C = 16, N = R * C;
+        ggml_tensor *         a      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, C, R);
+        ggml_tensor *         b_base = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, R, C);
+        ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+        CHECK(in_buf != nullptr);
+
+        ggml_tensor * b_nc = ggml_transpose(ctx, b_base);
+        CHECK(!ggml_is_contiguous(b_nc));
+        ggml_tensor * out = ggml_add(ctx, a, b_nc);
+        ggml_set_output(out);
+        CHECK(!ggml_backend_dev_supports_op(dev_iluv, out));
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_sched_reset(sched);
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, out) == be_cpu);
+
+        std::vector<float> hA(N), hB(N), hOut(N, 0.0f), ref(N);
+        for (int i = 0; i < N; ++i) {
+            hA[static_cast<size_t>(i)] = float(i % 11) * 0.5f;
+            hB[static_cast<size_t>(i)] = float((i * 3) % 7) * 0.25f;
+        }
+        for (int r = 0; r < R; ++r) {
+            for (int c = 0; c < C; ++c) {
+                ref[static_cast<size_t>(r * C + c)] =
+                    hA[static_cast<size_t>(r * C + c)] + hB[static_cast<size_t>(c * R + r)];
+            }
+        }
+        ggml_backend_tensor_set(a, hA.data(), 0, N * sizeof(float));
+        ggml_backend_tensor_set(b_base, hB.data(), 0, N * sizeof(float));
+        flagos_core_plan_counters_take();
+        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+        const flagos_core_plan_counters pc2 = flagos_core_plan_counters_take();
+        CHECK(pc2.misses == 0 && pc2.hits_uid == 0);
+        ggml_backend_tensor_get(out, hOut.data(), 0, N * sizeof(float));
+        CHECK(max_abs_diff(hOut, ref) == 0.0f);
+
+        ggml_backend_buffer_free(in_buf);
+        ggml_free(ctx);
+        ggml_free(ctx_in);
+    }
+
+    // Case 3: Rejected broadcast FP32 ADD -> CPU
+    {
+        ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
+        ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
+        ggml_context *        ctx_in = ggml_init(pin);
+        ggml_context *        ctx    = ggml_init(p);
+        ggml_tensor *         a      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 32, 8);
+        ggml_tensor *         b      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 32, 1);
+        ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+        CHECK(in_buf != nullptr);
+
+        ggml_tensor * out = ggml_add(ctx, a, b);
+        ggml_set_output(out);
+        CHECK(!ggml_backend_dev_supports_op(dev_iluv, out));
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_sched_reset(sched);
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, out) == be_cpu);
+
+        std::vector<float> hA(256), hB(32), hOut(256, 0.0f), ref(256);
+        for (size_t i = 0; i < 256; ++i) hA[i] = float(i) * 0.25f;
+        for (size_t i = 0; i < 32; ++i)  hB[i] = float(int(i) - 16) * 0.5f;
+        for (size_t r = 0; r < 8; ++r) {
+            for (size_t c = 0; c < 32; ++c) {
+                ref[r * 32 + c] = hA[r * 32 + c] + hB[c];
+            }
+        }
+        ggml_backend_tensor_set(a, hA.data(), 0, hA.size() * sizeof(float));
+        ggml_backend_tensor_set(b, hB.data(), 0, hB.size() * sizeof(float));
+        flagos_core_plan_counters_take();
+        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+        const flagos_core_plan_counters pc3 = flagos_core_plan_counters_take();
+        CHECK(pc3.misses == 0 && pc3.hits_uid == 0);
+        ggml_backend_tensor_get(out, hOut.data(), 0, hOut.size() * sizeof(float));
+        CHECK(max_abs_diff(hOut, ref) == 0.0f);
+
+        ggml_backend_buffer_free(in_buf);
+        ggml_free(ctx);
+        ggml_free(ctx_in);
+    }
+
+    // Case 4: Rejected FP16 ADD -> CPU
+    {
+        ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
+        ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
+        ggml_context *        ctx_in = ggml_init(pin);
+        ggml_context *        ctx    = ggml_init(p);
+        ggml_tensor *         a      = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F16, 64);
+        ggml_tensor *         b      = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F16, 64);
+        ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+        CHECK(in_buf != nullptr);
+
+        ggml_tensor * out = ggml_add(ctx, a, b);
+        ggml_set_output(out);
+        CHECK(!ggml_backend_dev_supports_op(dev_iluv, out));
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_sched_reset(sched);
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, out) == be_cpu);
+
+        std::vector<ggml_fp16_t> hA(64), hB(64), hOut(64);
+        for (size_t i = 0; i < 64; ++i) {
+            hA[i] = ggml_fp32_to_fp16(float(i) * 0.25f);
+            hB[i] = ggml_fp32_to_fp16(1.5f);
+        }
+        ggml_backend_tensor_set(a, hA.data(), 0, hA.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(b, hB.data(), 0, hB.size() * sizeof(ggml_fp16_t));
+        flagos_core_plan_counters_take();
+        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+        const flagos_core_plan_counters pc4 = flagos_core_plan_counters_take();
+        CHECK(pc4.misses == 0 && pc4.hits_uid == 0);
+        ggml_backend_tensor_get(out, hOut.data(), 0, hOut.size() * sizeof(ggml_fp16_t));
+        for (size_t i = 0; i < 64; ++i) {
+            CHECK(std::fabs(ggml_fp16_to_fp32(hOut[i]) - (float(i) * 0.25f + 1.5f)) < 1e-3f);
+        }
+
+        ggml_backend_buffer_free(in_buf);
+        ggml_free(ctx);
+        ggml_free(ctx_in);
+    }
+
+    // Case 5: Mixed graph (Iluvatar contiguous ADD -> CPU broadcast ADD)
+    {
+        ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
+        ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
+        ggml_context *        ctx_in = ggml_init(pin);
+        ggml_context *        ctx    = ggml_init(p);
+        ggml_tensor *         a      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 32, 8);
+        ggml_tensor *         b      = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 32, 8);
+        ggml_tensor *         bias   = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 32, 1);
+        ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+        CHECK(in_buf != nullptr);
+
+        ggml_tensor * sum = ggml_add(ctx, a, b);
+        ggml_tensor * out = ggml_add(ctx, sum, bias);
+        ggml_set_output(out);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_sched_reset(sched);
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, sum) == be_iluv);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, out) == be_cpu);
+
+        std::vector<float> hA(256), hB(256), hBias(32), hOut(256, 0.0f), ref(256);
+        for (size_t i = 0; i < 256; ++i) {
+            hA[i] = float(i % 9) * 0.25f;
+            hB[i] = float((i * 5) % 11) * 0.25f;
+        }
+        for (size_t c = 0; c < 32; ++c) hBias[c] = float(int(c) - 10) * 0.5f;
+        for (size_t r = 0; r < 8; ++r) {
+            for (size_t c = 0; c < 32; ++c) {
+                ref[r * 32 + c] = (hA[r * 32 + c] + hB[r * 32 + c]) + hBias[c];
+            }
+        }
+        ggml_backend_tensor_set(a, hA.data(), 0, hA.size() * sizeof(float));
+        ggml_backend_tensor_set(b, hB.data(), 0, hB.size() * sizeof(float));
+        ggml_backend_tensor_set(bias, hBias.data(), 0, hBias.size() * sizeof(float));
+        flagos_core_plan_counters_take();
+        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+        const flagos_core_plan_counters pc5 = flagos_core_plan_counters_take();
+        CHECK(pc5.misses == 1 && pc5.hits_uid == 0);
+        ggml_backend_tensor_get(out, hOut.data(), 0, hOut.size() * sizeof(float));
+        CHECK(max_abs_diff(hOut, ref) == 0.0f);
+
+        ggml_backend_buffer_free(in_buf);
+        ggml_free(ctx);
+        ggml_free(ctx_in);
+    }
+
+    ggml_backend_sched_free(sched);
+    ggml_backend_free(be_iluv);
+    ggml_backend_free(be_cpu);
+}
+
+}  // namespace
+
+int main(int argc, char ** argv) {
+    bool expect_device = false;
+    bool expect_none   = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--expect-device") == 0) {
+            expect_device = true;
+        } else if (std::strcmp(argv[i], "--expect-none") == 0) {
+            expect_none = true;
+        } else {
+            std::fprintf(stderr, "Usage: %s [--expect-device|--expect-none]\n", argv[0]);
+            return 1;
+        }
+    }
+    CHECK(!(expect_device && expect_none));
+
+    test_sha256_vectors();
+    test_loader_negative_matrix();
+    test_manifest_validation_and_resolution();
+
+    ggml_backend_reg_t reg = ggml_backend_flagos_reg();
+    CHECK(reg != nullptr);
+
+    ggml_backend_dev_t dev_iluv  = nullptr;
+    size_t             dev_index = 0;
+    const size_t       n_devs    = ggml_backend_reg_dev_count(reg);
+    for (size_t i = 0; i < n_devs; ++i) {
+        ggml_backend_dev_t d = ggml_backend_reg_dev_get(reg, i);
+        if (d != nullptr && std::strcmp(ggml_backend_dev_name(d), "FlagOS:Iluvatar:0") == 0) {
+            dev_iluv  = d;
+            dev_index = i;
+            break;
+        }
+    }
+
+    if (expect_none) {
+        CHECK(dev_iluv == nullptr);
+        std::printf("FlagOS Iluvatar checks passed (expected no device)\n");
+        return 0;
+    }
+    if (expect_device) {
+        CHECK(dev_iluv != nullptr);
+    }
+
+    if (dev_iluv != nullptr) {
+        test_live_device(dev_iluv, dev_index);
+        std::printf("FlagOS Iluvatar checks passed (device active)\n");
+    } else {
+        std::printf("FlagOS Iluvatar checks passed (offline checks only; no device)\n");
+    }
+    return 0;
+}
