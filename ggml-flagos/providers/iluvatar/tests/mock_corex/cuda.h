@@ -14,6 +14,10 @@ typedef int      CUresult;
 typedef int      CUdevice;
 typedef void *   CUcontext;
 typedef void *   CUstream;
+typedef void *   CUevent;
+typedef void *   CUgraph;
+typedef void *   CUgraphExec;
+typedef void *   CUgraphNode;
 typedef void *   CUmodule;
 typedef void *   CUfunction;
 typedef uint64_t CUdeviceptr;
@@ -34,6 +38,13 @@ typedef enum CUdevice_attribute_enum {
 
 #define CU_STREAM_DEFAULT        0x0u
 #define CU_STREAM_NON_BLOCKING   0x1u
+#define CU_EVENT_DEFAULT         0x0u
+
+typedef enum CUstreamCaptureMode_enum {
+    CU_STREAM_CAPTURE_MODE_GLOBAL       = 0,
+    CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1,
+    CU_STREAM_CAPTURE_MODE_RELAXED      = 2,
+} CUstreamCaptureMode;
 
 CUresult cuInit(unsigned int flags);
 CUresult cuDriverGetVersion(int * driverVersion);
@@ -56,6 +67,17 @@ CUresult cuMemcpyDtoD(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteC
 CUresult cuStreamCreate(CUstream * phStream, unsigned int flags);
 CUresult cuStreamDestroy(CUstream hStream);
 CUresult cuStreamSynchronize(CUstream hStream);
+CUresult cuEventCreate(CUevent * phEvent, unsigned int flags);
+CUresult cuEventDestroy(CUevent hEvent);
+CUresult cuEventRecord(CUevent hEvent, CUstream hStream);
+CUresult cuEventElapsedTime(float * pMilliseconds, CUevent hStart, CUevent hEnd);
+CUresult cuStreamBeginCapture(CUstream hStream, CUstreamCaptureMode mode);
+CUresult cuStreamEndCapture(CUstream hStream, CUgraph * phGraph);
+CUresult cuGraphInstantiate(CUgraphExec * phGraphExec, CUgraph hGraph, CUgraphNode * phErrorNode, char * logBuffer,
+                            size_t bufferSize);
+CUresult cuGraphDestroy(CUgraph hGraph);
+CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream);
+CUresult cuGraphExecDestroy(CUgraphExec hGraphExec);
 CUresult cuModuleLoadData(CUmodule * module, const void * image);
 CUresult cuModuleUnload(CUmodule hmod);
 CUresult cuModuleGetFunction(CUfunction * hfunc, CUmodule hmod, const char * name);

@@ -6,6 +6,7 @@
 #include "cublas_v2.h"
 #include "cuda.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -26,7 +27,6 @@ namespace {
 
 constexpr uint64_t k_total_vram_bytes = 32ULL << 30;
 constexpr int      k_mock_ctx_token   = 0x1;
-constexpr int      k_mock_stream_tok  = 0x2;
 
 struct shadow_allocation {
     void *               guard_addr = nullptr;
@@ -42,6 +42,45 @@ struct mock_function {
 struct mock_module {
     bool                         loaded = true;
     std::vector<mock_function *> fns;
+};
+
+struct mock_event {
+    std::chrono::steady_clock::time_point ts;
+    bool                                  recorded = false;
+};
+
+struct mock_captured_op {
+    bool                  is_gemm = false;
+    std::string           symbol;
+    unsigned int          gx = 0, gy = 0, gz = 0;
+    std::vector<uint64_t> arg_slots;
+    // GEMM fields (when is_gemm == true)
+    cublasOperation_t transa = CUBLAS_OP_N;
+    cublasOperation_t transb = CUBLAS_OP_N;
+    int               m = 0, n = 0, k = 0;
+    float             alpha = 1.0f, beta = 0.0f;
+    CUdeviceptr       dA = 0, dB = 0, dC = 0;
+    cudaDataType_t    Atype = CUDA_R_32F, Btype = CUDA_R_32F, Ctype = CUDA_R_32F;
+    int               lda = 0, ldb = 0, ldc = 0;
+    long long int     strideA = 0, strideB = 0, strideC = 0;
+    int               batchCount = 1;
+};
+
+struct mock_stream {
+    bool                          capturing = false;
+    std::vector<mock_captured_op> captured;
+};
+
+struct mock_graph {
+    std::vector<mock_captured_op> ops;
+};
+
+struct mock_graph_exec {
+    std::vector<mock_captured_op> ops;
+};
+
+struct mock_cublas_handle {
+    mock_stream * stream = nullptr;
 };
 
 std::mutex                             g_mu;
@@ -178,6 +217,33 @@ uint16_t fp32_to_fp16(float f) {
     return static_cast<uint16_t>(sign | res);
 }
 
+size_t mock_symbol_nparams(const std::string & sym) {
+    if (sym == "flagos_add_f32_kernel" || sym == "flagos_mul_f32_kernel") return 6;
+    if (sym == "flagos_add_f32_bcast_kernel" || sym == "flagos_mul_f32_bcast_kernel") return 22;
+    if (sym == "flagos_rms_norm_f32_kernel" || sym == "flagos_l2_norm_f32_kernel") return 14;
+    if (sym == "flagos_swiglu_f32_split_kernel") return 9;
+    if (sym == "flagos_swiglu_f32_single_kernel") return 8;
+    if (sym == "flagos_scale_f32_kernel") return 15;
+    if (sym == "flagos_fill_f32_kernel") return 10;
+    if (sym.rfind("flagos_cpy_", 0) == 0) return 14;
+    if (sym.rfind("flagos_get_rows_", 0) == 0) return 17;
+    if (sym.rfind("flagos_set_rows_", 0) == 0) return 19;
+    if (sym.rfind("flagos_rope_", 0) == 0) return 28;
+    if (sym.rfind("flagos_soft_max_", 0) == 0) return 27;
+    if (sym.rfind("flagos_dequant_", 0) == 0) return 7;
+    if (sym.rfind("flagos_gemv_", 0) == 0) {
+        return sym.find("_mr4_") != std::string::npos ? 8 : 7;
+    }
+    if (sym.rfind("flagos_flash_attn_splitkv_", 0) == 0) return 37;
+    if (sym.rfind("flagos_flash_attn_combine_", 0) == 0) return 13;
+    if (sym.rfind("flagos_flash_attn_ext_", 0) == 0) return 39;
+    if (sym.rfind("flagos_unary_", 0) == 0) return 14;
+    if (sym.rfind("flagos_concat_", 0) == 0) return 24;
+    if (sym == "flagos_ssm_conv_f32_kernel") return 13;
+    if (sym == "flagos_gated_delta_net_f32_kernel") return 52;
+    return 0;
+}
+
 bool is_known_mock_symbol(const char * name) {
     static const char * const k_syms[] = {
         "flagos_add_f32_kernel",
@@ -233,9 +299,22 @@ bool is_known_mock_symbol(const char * name) {
         "flagos_gemv_q4_k_f32_kernel",
         "flagos_gemv_q5_k_f32_kernel",
         "flagos_gemv_q6_k_f32_kernel",
+        "flagos_gemv_f16_f32_mr4_kernel",
+        "flagos_gemv_bf16_f32_mr4_kernel",
+        "flagos_gemv_q8_0_f32_mr4_kernel",
+        "flagos_gemv_q4_0_f32_mr4_kernel",
+        "flagos_gemv_q4_k_f32_mr4_kernel",
+        "flagos_gemv_q5_k_f32_mr4_kernel",
+        "flagos_gemv_q6_k_f32_mr4_kernel",
         "flagos_flash_attn_ext_d64_kernel",
         "flagos_flash_attn_ext_d128_kernel",
         "flagos_flash_attn_ext_d256_kernel",
+        "flagos_flash_attn_splitkv_d64_kernel",
+        "flagos_flash_attn_splitkv_d128_kernel",
+        "flagos_flash_attn_splitkv_d256_kernel",
+        "flagos_flash_attn_combine_d64_kernel",
+        "flagos_flash_attn_combine_d128_kernel",
+        "flagos_flash_attn_combine_d256_kernel",
         "flagos_unary_silu_f32_kernel",
         "flagos_unary_sigmoid_f32_kernel",
         "flagos_unary_softplus_f32_kernel",
@@ -1197,6 +1276,247 @@ CUresult run_gemv_locked(mock_src_fmt fmt, unsigned int gridDimX, void ** p) {
     return CUDA_SUCCESS;
 }
 
+CUresult run_gemv_mr4_locked(mock_src_fmt fmt, unsigned int gridDimX, void ** p) {
+    if (!check_params_nonnull(p, 8) || !check_scratch_pair_locked(p, 6)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    const CUdeviceptr d_s0  = *static_cast<const CUdeviceptr *>(p[0]);
+    const CUdeviceptr d_s1  = *static_cast<const CUdeviceptr *>(p[1]);
+    const CUdeviceptr d_dst = *static_cast<const CUdeviceptr *>(p[2]);
+    const int32_t     ne0   = *static_cast<const int32_t *>(p[3]);
+    const int32_t     ne1   = *static_cast<const int32_t *>(p[4]);
+    const int64_t     s0_st = *static_cast<const int64_t *>(p[5]);
+    if (ne0 <= 0 || ne1 <= 0 || gridDimX * 4u < static_cast<unsigned int>(ne1)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    for (int32_t r = 0; r < ne1; ++r) {
+        double acc = 0.0;
+        for (int32_t c = 0; c < ne0; ++c) {
+            float w = 0.0f;
+            if (!load_src_val_locked(fmt, d_s0, static_cast<int64_t>(r), s0_st, c, &w)) {
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+            uint8_t * px = resolve_elem_locked(d_s1, c, sizeof(float));
+            if (px == nullptr) return CUDA_ERROR_INVALID_VALUE;
+            float x = 0.0f;
+            std::memcpy(&x, px, sizeof(float));
+            acc += static_cast<double>(w) * static_cast<double>(x);
+        }
+        uint8_t * pd = resolve_elem_locked(d_dst, static_cast<int64_t>(r), sizeof(float));
+        if (pd == nullptr) return CUDA_ERROR_INVALID_VALUE;
+        const float out = static_cast<float>(acc);
+        std::memcpy(pd, &out, sizeof(float));
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult run_flash_attn_splitkv_locked(int32_t head_dim, unsigned int gridDimX, unsigned int gridDimY,
+                                       unsigned int gridDimZ, void ** p) {
+    if (!check_params_nonnull(p, 37) || !check_scratch_pair_locked(p, 35)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    const CUdeviceptr d_q        = *static_cast<const CUdeviceptr *>(p[0]);
+    const CUdeviceptr d_k        = *static_cast<const CUdeviceptr *>(p[1]);
+    const CUdeviceptr d_v        = *static_cast<const CUdeviceptr *>(p[2]);
+    const CUdeviceptr d_m        = *static_cast<const CUdeviceptr *>(p[3]);
+    const CUdeviceptr d_ws       = *static_cast<const CUdeviceptr *>(p[4]);
+    const int32_t     n_q        = *static_cast<const int32_t *>(p[5]);
+    const int32_t     n_head     = *static_cast<const int32_t *>(p[6]);
+    const int32_t     n_stream   = *static_cast<const int32_t *>(p[7]);
+    const int32_t     n_kv       = *static_cast<const int32_t *>(p[8]);
+    const int32_t     n_splits   = *static_cast<const int32_t *>(p[9]);
+    const int32_t     rk2        = *static_cast<const int32_t *>(p[10]);
+    const int32_t     rk3        = *static_cast<const int32_t *>(p[11]);
+    const int32_t     rv2        = *static_cast<const int32_t *>(p[12]);
+    const int32_t     rv3        = *static_cast<const int32_t *>(p[13]);
+    const int32_t     m_ne2      = *static_cast<const int32_t *>(p[14]);
+    const int32_t     m_ne3      = *static_cast<const int32_t *>(p[15]);
+    const int64_t     q_s1       = *static_cast<const int64_t *>(p[16]);
+    const int64_t     q_s2       = *static_cast<const int64_t *>(p[17]);
+    const int64_t     q_s3       = *static_cast<const int64_t *>(p[18]);
+    const int64_t     k_s1       = *static_cast<const int64_t *>(p[19]);
+    const int64_t     k_s2       = *static_cast<const int64_t *>(p[20]);
+    const int64_t     k_s3       = *static_cast<const int64_t *>(p[21]);
+    const int64_t     v_s1       = *static_cast<const int64_t *>(p[22]);
+    const int64_t     v_s2       = *static_cast<const int64_t *>(p[23]);
+    const int64_t     v_s3       = *static_cast<const int64_t *>(p[24]);
+    const int64_t     m_s1       = *static_cast<const int64_t *>(p[25]);
+    const int64_t     m_s2       = *static_cast<const int64_t *>(p[26]);
+    const int64_t     m_s3       = *static_cast<const int64_t *>(p[27]);
+    const int32_t     has_mask   = *static_cast<const int32_t *>(p[28]);
+    const float       eff_scale  = *static_cast<const float *>(p[29]);
+    const float       max_bias   = *static_cast<const float *>(p[30]);
+    const float       softcap    = *static_cast<const float *>(p[31]);
+    const int32_t     nh_log2    = *static_cast<const int32_t *>(p[32]);
+    const float       m0_exp     = *static_cast<const float *>(p[33]);
+    const float       m1_exp     = *static_cast<const float *>(p[34]);
+    if (n_q <= 0 || n_kv <= 0 || n_splits <= 0 || static_cast<int32_t>(gridDimX) != n_splits ||
+        static_cast<int32_t>(gridDimY) != n_head || static_cast<int32_t>(gridDimZ) != n_stream) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    const int64_t total_rows = static_cast<int64_t>(n_stream) * n_head * n_q;
+    const int64_t m_off      = total_rows * n_splits * head_dim;
+    const int64_t l_off      = m_off + total_rows * n_splits;
+    const int32_t chunk      = (n_kv + n_splits - 1) / n_splits;
+
+    std::vector<float> qv(static_cast<size_t>(head_dim));
+    std::vector<float> acc(static_cast<size_t>(head_dim));
+
+    for (int32_t iq3 = 0; iq3 < n_stream; ++iq3) {
+        for (int32_t iq2 = 0; iq2 < n_head; ++iq2) {
+            const int64_t ik2 = iq2 / rk2, ik3 = iq3 / rk3;
+            const int64_t iv2 = iq2 / rv2, iv3 = iq3 / rv3;
+            const int64_t im2 = iq2 % m_ne2, im3 = iq3 % m_ne3;
+            const float   slope = max_bias > 0.0f
+                                      ? std::exp2(iq2 < nh_log2 ? m0_exp * static_cast<float>(iq2 + 1)
+                                                                : m1_exp * static_cast<float>(2 * (iq2 - nh_log2) + 1))
+                                      : 1.0f;
+            for (int32_t iq1 = 0; iq1 < n_q; ++iq1) {
+                for (int32_t d = 0; d < head_dim; ++d) {
+                    uint8_t * pq = resolve_elem_locked(d_q, iq3 * q_s3 + iq2 * q_s2 + iq1 * q_s1 + d, sizeof(float));
+                    if (pq == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                    std::memcpy(&qv[static_cast<size_t>(d)], pq, sizeof(float));
+                }
+                const int64_t row_id = (static_cast<int64_t>(iq3) * n_head + iq2) * n_q + iq1;
+                for (int32_t s = 0; s < n_splits; ++s) {
+                    const int32_t kv0 = s * chunk;
+                    const int32_t kv1 = std::min(kv0 + chunk, n_kv);
+                    float         m_i = -std::numeric_limits<float>::infinity();
+                    float         l_i = 0.0f;
+                    std::fill(acc.begin(), acc.end(), 0.0f);
+                    for (int32_t j = kv0; j < kv1; ++j) {
+                        float dot = 0.0f;
+                        for (int32_t d = 0; d < head_dim; ++d) {
+                            uint8_t * pk = resolve_elem_locked(d_k, ik3 * k_s3 + ik2 * k_s2 + j * k_s1 + d, sizeof(uint16_t));
+                            if (pk == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                            uint16_t kh = 0;
+                            std::memcpy(&kh, pk, sizeof(uint16_t));
+                            dot += qv[static_cast<size_t>(d)] * fp16_to_fp32(kh);
+                        }
+                        float qk = dot * eff_scale;
+                        if (softcap != 0.0f) {
+                            qk = softcap * std::tanh(qk);
+                        }
+                        if (has_mask != 0) {
+                            uint8_t * pm = resolve_elem_locked(d_m, im3 * m_s3 + im2 * m_s2 + iq1 * m_s1 + j, sizeof(uint16_t));
+                            if (pm == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                            uint16_t mh = 0;
+                            std::memcpy(&mh, pm, sizeof(uint16_t));
+                            qk += fp16_to_fp32(mh) * slope;
+                        }
+                        const float m_new = std::max(m_i, qk);
+                        const float alpha = m_i > -std::numeric_limits<float>::infinity() ? std::exp(m_i - m_new) : 0.0f;
+                        const float pval  = qk > -std::numeric_limits<float>::infinity() ? std::exp(qk - m_new) : 0.0f;
+                        for (int32_t d = 0; d < head_dim; ++d) {
+                            uint8_t * pv = resolve_elem_locked(d_v, iv3 * v_s3 + iv2 * v_s2 + j * v_s1 + d, sizeof(uint16_t));
+                            if (pv == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                            uint16_t vh = 0;
+                            std::memcpy(&vh, pv, sizeof(uint16_t));
+                            acc[static_cast<size_t>(d)] = acc[static_cast<size_t>(d)] * alpha + pval * fp16_to_fp32(vh);
+                        }
+                        l_i = l_i * alpha + pval;
+                        m_i = m_new;
+                    }
+                    const int64_t a_off = (row_id * n_splits + s) * head_dim;
+                    for (int32_t d = 0; d < head_dim; ++d) {
+                        uint8_t * pw = resolve_elem_locked(d_ws, a_off + d, sizeof(float));
+                        if (pw == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                        std::memcpy(pw, &acc[static_cast<size_t>(d)], sizeof(float));
+                    }
+                    uint8_t * pwm = resolve_elem_locked(d_ws, m_off + row_id * n_splits + s, sizeof(float));
+                    uint8_t * pwl = resolve_elem_locked(d_ws, l_off + row_id * n_splits + s, sizeof(float));
+                    if (pwm == nullptr || pwl == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                    std::memcpy(pwm, &m_i, sizeof(float));
+                    std::memcpy(pwl, &l_i, sizeof(float));
+                }
+            }
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult run_flash_attn_combine_locked(int32_t head_dim, unsigned int gridDimX, unsigned int gridDimY,
+                                       unsigned int gridDimZ, void ** p) {
+    if (!check_params_nonnull(p, 13) || !check_scratch_pair_locked(p, 11)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    const CUdeviceptr d_ws      = *static_cast<const CUdeviceptr *>(p[0]);
+    const CUdeviceptr d_sinks   = *static_cast<const CUdeviceptr *>(p[1]);
+    const CUdeviceptr d_dst     = *static_cast<const CUdeviceptr *>(p[2]);
+    const int32_t     n_q       = *static_cast<const int32_t *>(p[3]);
+    const int32_t     n_head    = *static_cast<const int32_t *>(p[4]);
+    const int32_t     n_stream  = *static_cast<const int32_t *>(p[5]);
+    const int32_t     n_splits  = *static_cast<const int32_t *>(p[6]);
+    const int64_t     d_s1      = *static_cast<const int64_t *>(p[7]);
+    const int64_t     d_s2      = *static_cast<const int64_t *>(p[8]);
+    const int64_t     d_s3      = *static_cast<const int64_t *>(p[9]);
+    const int32_t     has_sinks = *static_cast<const int32_t *>(p[10]);
+    if (n_q <= 0 || n_head <= 0 || n_stream <= 0 || n_splits <= 0 ||
+        static_cast<int32_t>(gridDimX) != n_q || static_cast<int32_t>(gridDimY) != n_head ||
+        static_cast<int32_t>(gridDimZ) != n_stream) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    const int64_t total_rows = static_cast<int64_t>(n_stream) * n_head * n_q;
+    const int64_t m_off      = total_rows * n_splits * head_dim;
+    const int64_t l_off      = m_off + total_rows * n_splits;
+    std::vector<float> ms(static_cast<size_t>(n_splits));
+    std::vector<float> ls(static_cast<size_t>(n_splits));
+    std::vector<float> acc(static_cast<size_t>(head_dim));
+
+    for (int32_t iq3 = 0; iq3 < n_stream; ++iq3) {
+        for (int32_t iq2 = 0; iq2 < n_head; ++iq2) {
+            float sink_v = -std::numeric_limits<float>::infinity();
+            if (has_sinks != 0) {
+                uint8_t * ps = resolve_elem_locked(d_sinks, iq2, sizeof(float));
+                if (ps == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                std::memcpy(&sink_v, ps, sizeof(float));
+            }
+            for (int32_t iq1 = 0; iq1 < n_q; ++iq1) {
+                const int64_t row_id = (static_cast<int64_t>(iq3) * n_head + iq2) * n_q + iq1;
+                float         m_max  = sink_v;
+                for (int32_t s = 0; s < n_splits; ++s) {
+                    uint8_t * pm = resolve_elem_locked(d_ws, m_off + row_id * n_splits + s, sizeof(float));
+                    uint8_t * pl = resolve_elem_locked(d_ws, l_off + row_id * n_splits + s, sizeof(float));
+                    if (pm == nullptr || pl == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                    std::memcpy(&ms[static_cast<size_t>(s)], pm, sizeof(float));
+                    std::memcpy(&ls[static_cast<size_t>(s)], pl, sizeof(float));
+                    m_max = std::max(m_max, ms[static_cast<size_t>(s)]);
+                }
+                std::fill(acc.begin(), acc.end(), 0.0f);
+                float l_tot = (has_sinks != 0 && sink_v > -std::numeric_limits<float>::infinity())
+                                  ? std::exp(sink_v - m_max)
+                                  : 0.0f;
+                for (int32_t s = 0; s < n_splits; ++s) {
+                    const float w = ms[static_cast<size_t>(s)] > -std::numeric_limits<float>::infinity()
+                                        ? std::exp(ms[static_cast<size_t>(s)] - m_max)
+                                        : 0.0f;
+                    l_tot += ls[static_cast<size_t>(s)] * w;
+                    if (w != 0.0f) {
+                        const int64_t a_off = (row_id * n_splits + s) * head_dim;
+                        for (int32_t d = 0; d < head_dim; ++d) {
+                            uint8_t * pa = resolve_elem_locked(d_ws, a_off + d, sizeof(float));
+                            if (pa == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                            float av = 0.0f;
+                            std::memcpy(&av, pa, sizeof(float));
+                            acc[static_cast<size_t>(d)] += av * w;
+                        }
+                    }
+                }
+                const float inv_l = l_tot > 0.0f ? (1.0f / l_tot) : 0.0f;
+                for (int32_t d = 0; d < head_dim; ++d) {
+                    uint8_t * pd = resolve_elem_locked(d_dst, iq3 * d_s3 + iq1 * d_s2 + iq2 * d_s1 + d, sizeof(float));
+                    if (pd == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                    const float out = acc[static_cast<size_t>(d)] * inv_l;
+                    std::memcpy(pd, &out, sizeof(float));
+                }
+            }
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
 CUresult run_flash_attn_ext_locked(int32_t head_dim, unsigned int gridDimY, unsigned int gridDimZ, void ** p) {
     if (!check_params_nonnull(p, 39) || !check_scratch_pair_locked(p, 37)) {
         return CUDA_ERROR_INVALID_VALUE;
@@ -1994,19 +2314,228 @@ CUresult cuMemcpyDtoD(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteC
     return CUDA_SUCCESS;
 }
 
+CUresult dispatch_mock_kernel_locked(const std::string & sym, unsigned int gridDimX, unsigned int gridDimY,
+                                     unsigned int gridDimZ, void ** kernelParams) {
+    if (sym == "flagos_add_f32_kernel")          return run_binary_contig_locked(false, kernelParams);
+    if (sym == "flagos_mul_f32_kernel")          return run_binary_contig_locked(true, kernelParams);
+    if (sym == "flagos_add_f32_bcast_kernel")    return run_binary_bcast_locked(false, gridDimX, kernelParams);
+    if (sym == "flagos_mul_f32_bcast_kernel")    return run_binary_bcast_locked(true, gridDimX, kernelParams);
+    if (sym == "flagos_rms_norm_f32_kernel")     return run_rms_norm_locked(gridDimX, kernelParams, false);
+    if (sym == "flagos_l2_norm_f32_kernel")      return run_rms_norm_locked(gridDimX, kernelParams, true);
+    if (sym == "flagos_swiglu_f32_split_kernel") return run_swiglu_split_locked(gridDimX, kernelParams);
+    if (sym == "flagos_swiglu_f32_single_kernel") return run_swiglu_single_locked(gridDimX, kernelParams);
+    if (sym == "flagos_scale_f32_kernel")        return run_scale_locked(gridDimX, kernelParams);
+    if (sym == "flagos_fill_f32_kernel")         return run_fill_locked(gridDimX, kernelParams);
+    if (sym == "flagos_cpy_f32_to_f32_kernel")   return run_cpy_locked(false, false, gridDimX, kernelParams);
+    if (sym == "flagos_cpy_f16_to_f16_kernel")   return run_cpy_locked(true, true, gridDimX, kernelParams);
+    if (sym == "flagos_cpy_f32_to_f16_kernel")   return run_cpy_locked(false, true, gridDimX, kernelParams);
+    if (sym == "flagos_cpy_f16_to_f32_kernel")   return run_cpy_locked(true, false, gridDimX, kernelParams);
+    if (sym == "flagos_get_rows_f32_kernel")     return run_get_rows_locked(mock_src_fmt::f32, gridDimX, kernelParams);
+    if (sym == "flagos_get_rows_f16_kernel")     return run_get_rows_locked(mock_src_fmt::f16, gridDimX, kernelParams);
+    if (sym == "flagos_get_rows_bf16_kernel")    return run_get_rows_locked(mock_src_fmt::bf16, gridDimX, kernelParams);
+    if (sym == "flagos_get_rows_q8_0_kernel")    return run_get_rows_locked(mock_src_fmt::q8_0, gridDimX, kernelParams);
+    if (sym == "flagos_get_rows_q4_0_kernel")    return run_get_rows_locked(mock_src_fmt::q4_0, gridDimX, kernelParams);
+    if (sym == "flagos_get_rows_q4_k_kernel")    return run_get_rows_locked(mock_src_fmt::q4_k, gridDimX, kernelParams);
+    if (sym == "flagos_get_rows_q5_k_kernel")    return run_get_rows_locked(mock_src_fmt::q5_k, gridDimX, kernelParams);
+    if (sym == "flagos_get_rows_q6_k_kernel")    return run_get_rows_locked(mock_src_fmt::q6_k, gridDimX, kernelParams);
+    if (sym == "flagos_set_rows_f32_to_f32_i64_kernel") return run_set_rows_locked(false, false, true, gridDimX, kernelParams);
+    if (sym == "flagos_set_rows_f32_to_f32_i32_kernel") return run_set_rows_locked(false, false, false, gridDimX, kernelParams);
+    if (sym == "flagos_set_rows_f32_to_f16_i64_kernel") return run_set_rows_locked(false, true, true, gridDimX, kernelParams);
+    if (sym == "flagos_set_rows_f32_to_f16_i32_kernel") return run_set_rows_locked(false, true, false, gridDimX, kernelParams);
+    if (sym == "flagos_set_rows_f16_to_f32_i64_kernel") return run_set_rows_locked(true, false, true, gridDimX, kernelParams);
+    if (sym == "flagos_set_rows_f16_to_f32_i32_kernel") return run_set_rows_locked(true, false, false, gridDimX, kernelParams);
+    if (sym == "flagos_set_rows_f16_to_f16_i64_kernel") return run_set_rows_locked(true, true, true, gridDimX, kernelParams);
+    if (sym == "flagos_set_rows_f16_to_f16_i32_kernel") return run_set_rows_locked(true, true, false, gridDimX, kernelParams);
+    if (sym == "flagos_rope_f32_kernel")         return run_rope_locked(false, gridDimX, kernelParams);
+    if (sym == "flagos_rope_f16_kernel")         return run_rope_locked(true, gridDimX, kernelParams);
+    if (sym == "flagos_soft_max_f32_mask_f32_kernel") return run_soft_max_locked(false, gridDimX, kernelParams);
+    if (sym == "flagos_soft_max_f32_mask_f16_kernel") return run_soft_max_locked(true, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_f16_to_f32_kernel")    return run_dequant_locked(mock_src_fmt::f16, false, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_bf16_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::bf16, false, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q8_0_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q8_0, true, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q8_0_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q8_0, false, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q4_0_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q4_0, true, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q4_0_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q4_0, false, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q4_k_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q4_k, true, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q4_k_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q4_k, false, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q5_k_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q5_k, true, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q5_k_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q5_k, false, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q6_k_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q6_k, true, gridDimX, kernelParams);
+    if (sym == "flagos_dequant_q6_k_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q6_k, false, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_f16_f32_kernel")          return run_gemv_locked(mock_src_fmt::f16, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_bf16_f32_kernel")         return run_gemv_locked(mock_src_fmt::bf16, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q8_0_f32_kernel")         return run_gemv_locked(mock_src_fmt::q8_0, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q4_0_f32_kernel")         return run_gemv_locked(mock_src_fmt::q4_0, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q4_k_f32_kernel")         return run_gemv_locked(mock_src_fmt::q4_k, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q5_k_f32_kernel")         return run_gemv_locked(mock_src_fmt::q5_k, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q6_k_f32_kernel")         return run_gemv_locked(mock_src_fmt::q6_k, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_f16_f32_mr4_kernel")      return run_gemv_mr4_locked(mock_src_fmt::f16, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_bf16_f32_mr4_kernel")     return run_gemv_mr4_locked(mock_src_fmt::bf16, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q8_0_f32_mr4_kernel")     return run_gemv_mr4_locked(mock_src_fmt::q8_0, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q4_0_f32_mr4_kernel")     return run_gemv_mr4_locked(mock_src_fmt::q4_0, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q4_k_f32_mr4_kernel")     return run_gemv_mr4_locked(mock_src_fmt::q4_k, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q5_k_f32_mr4_kernel")     return run_gemv_mr4_locked(mock_src_fmt::q5_k, gridDimX, kernelParams);
+    if (sym == "flagos_gemv_q6_k_f32_mr4_kernel")     return run_gemv_mr4_locked(mock_src_fmt::q6_k, gridDimX, kernelParams);
+    if (sym == "flagos_flash_attn_ext_d64_kernel")    return run_flash_attn_ext_locked(64, gridDimY, gridDimZ, kernelParams);
+    if (sym == "flagos_flash_attn_ext_d128_kernel")   return run_flash_attn_ext_locked(128, gridDimY, gridDimZ, kernelParams);
+    if (sym == "flagos_flash_attn_ext_d256_kernel")   return run_flash_attn_ext_locked(256, gridDimY, gridDimZ, kernelParams);
+    if (sym == "flagos_flash_attn_splitkv_d64_kernel")  return run_flash_attn_splitkv_locked(64, gridDimX, gridDimY, gridDimZ, kernelParams);
+    if (sym == "flagos_flash_attn_splitkv_d128_kernel") return run_flash_attn_splitkv_locked(128, gridDimX, gridDimY, gridDimZ, kernelParams);
+    if (sym == "flagos_flash_attn_splitkv_d256_kernel") return run_flash_attn_splitkv_locked(256, gridDimX, gridDimY, gridDimZ, kernelParams);
+    if (sym == "flagos_flash_attn_combine_d64_kernel")  return run_flash_attn_combine_locked(64, gridDimX, gridDimY, gridDimZ, kernelParams);
+    if (sym == "flagos_flash_attn_combine_d128_kernel") return run_flash_attn_combine_locked(128, gridDimX, gridDimY, gridDimZ, kernelParams);
+    if (sym == "flagos_flash_attn_combine_d256_kernel") return run_flash_attn_combine_locked(256, gridDimX, gridDimY, gridDimZ, kernelParams);
+    if (sym == "flagos_unary_silu_f32_kernel")        return run_unary_f32_locked(mock_unary_kind::silu, gridDimX, kernelParams);
+    if (sym == "flagos_unary_sigmoid_f32_kernel")     return run_unary_f32_locked(mock_unary_kind::sigmoid, gridDimX, kernelParams);
+    if (sym == "flagos_unary_softplus_f32_kernel")    return run_unary_f32_locked(mock_unary_kind::softplus, gridDimX, kernelParams);
+    if (sym == "flagos_concat_f32_kernel")            return run_concat_locked(false, gridDimX, kernelParams);
+    if (sym == "flagos_concat_f16_kernel")            return run_concat_locked(true, gridDimX, kernelParams);
+    if (sym == "flagos_ssm_conv_f32_kernel")          return run_ssm_conv_f32_locked(gridDimX, kernelParams);
+    if (sym == "flagos_gated_delta_net_f32_kernel")   return run_gated_delta_net_f32_locked(gridDimY, gridDimZ, kernelParams);
+    return CUDA_ERROR_NOT_FOUND;
+}
+
 CUresult cuStreamCreate(CUstream * phStream, unsigned int) {
     if (phStream == nullptr) {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    *phStream = const_cast<int *>(&k_mock_stream_tok);
+    *phStream = new mock_stream;
     return CUDA_SUCCESS;
 }
 
-CUresult cuStreamDestroy(CUstream) {
+CUresult cuStreamDestroy(CUstream hStream) {
+    delete static_cast<mock_stream *>(hStream);
     return CUDA_SUCCESS;
 }
 
 CUresult cuStreamSynchronize(CUstream) {
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventCreate(CUevent * phEvent, unsigned int) {
+    if (phEvent == nullptr) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    *phEvent = new mock_event;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventDestroy(CUevent hEvent) {
+    delete static_cast<mock_event *>(hEvent);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
+    if (hEvent == nullptr || hStream == nullptr) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    auto * ev    = static_cast<mock_event *>(hEvent);
+    ev->ts       = std::chrono::steady_clock::now();
+    ev->recorded = true;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventElapsedTime(float * pMilliseconds, CUevent hStart, CUevent hEnd) {
+    if (pMilliseconds == nullptr || hStart == nullptr || hEnd == nullptr) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    const auto * s = static_cast<const mock_event *>(hStart);
+    const auto * e = static_cast<const mock_event *>(hEnd);
+    if (!s->recorded || !e->recorded) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(e->ts - s->ts).count();
+    *pMilliseconds  = static_cast<float>(ms >= 0.0 ? ms : 0.0);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamBeginCapture(CUstream hStream, CUstreamCaptureMode) {
+    if (hStream == nullptr) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto *                      st = static_cast<mock_stream *>(hStream);
+    if (st->capturing) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    st->capturing = true;
+    st->captured.clear();
+    return CUDA_SUCCESS;
+}
+
+CUresult cuStreamEndCapture(CUstream hStream, CUgraph * phGraph) {
+    if (hStream == nullptr || phGraph == nullptr) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto *                      st = static_cast<mock_stream *>(hStream);
+    if (!st->capturing) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    st->capturing = false;
+    auto * g      = new mock_graph;
+    g->ops        = std::move(st->captured);
+    st->captured.clear();
+    *phGraph = g;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphInstantiate(CUgraphExec * phGraphExec, CUgraph hGraph, CUgraphNode *, char *, size_t) {
+    if (phGraphExec == nullptr || hGraph == nullptr) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    const auto * g  = static_cast<const mock_graph *>(hGraph);
+    auto *       ex = new mock_graph_exec;
+    ex->ops         = g->ops;
+    *phGraphExec    = ex;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphDestroy(CUgraph hGraph) {
+    delete static_cast<mock_graph *>(hGraph);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
+    if (hGraphExec == nullptr || hStream == nullptr) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (g_current_ctx == nullptr) {
+        return CUDA_ERROR_UNKNOWN;
+    }
+    const auto * ex = static_cast<const mock_graph_exec *>(hGraphExec);
+    for (const mock_captured_op & op : ex->ops) {
+        if (!op.is_gemm) {
+            std::vector<void *> ptrs(op.arg_slots.size());
+            for (size_t i = 0; i < op.arg_slots.size(); ++i) {
+                ptrs[i] = const_cast<uint64_t *>(&op.arg_slots[i]);
+            }
+            const CUresult st = dispatch_mock_kernel_locked(op.symbol, op.gx, op.gy, op.gz, ptrs.data());
+            if (st != CUDA_SUCCESS) {
+                return st;
+            }
+        } else {
+            const size_t a_es = op.Atype == CUDA_R_32F ? sizeof(float) : sizeof(uint16_t);
+            const size_t b_es = op.Btype == CUDA_R_32F ? sizeof(float) : sizeof(uint16_t);
+            const size_t c_es = op.Ctype == CUDA_R_32F ? sizeof(float) : sizeof(uint16_t);
+            for (int bi = 0; bi < op.batchCount; ++bi) {
+                const cublasStatus_t st = run_mock_gemm_single_locked(
+                    op.transa, op.transb, op.m, op.n, op.k, op.alpha, op.beta,
+                    op.dA + static_cast<uint64_t>(static_cast<int64_t>(bi) * op.strideA) * a_es, op.Atype, op.lda,
+                    op.dB + static_cast<uint64_t>(static_cast<int64_t>(bi) * op.strideB) * b_es, op.Btype, op.ldb,
+                    op.dC + static_cast<uint64_t>(static_cast<int64_t>(bi) * op.strideC) * c_es, op.Ctype, op.ldc);
+                if (st != CUBLAS_STATUS_SUCCESS) {
+                    return CUDA_ERROR_UNKNOWN;
+                }
+            }
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuGraphExecDestroy(CUgraphExec hGraphExec) {
+    delete static_cast<mock_graph_exec *>(hGraphExec);
     return CUDA_SUCCESS;
 }
 
@@ -2061,87 +2590,51 @@ CUresult cuLaunchKernel(CUfunction f,
 
     const auto *        fn  = static_cast<const mock_function *>(f);
     const std::string & sym = fn->symbol;
-    if (sym == "flagos_add_f32_kernel")          return run_binary_contig_locked(false, kernelParams);
-    if (sym == "flagos_mul_f32_kernel")          return run_binary_contig_locked(true, kernelParams);
-    if (sym == "flagos_add_f32_bcast_kernel")    return run_binary_bcast_locked(false, gridDimX, kernelParams);
-    if (sym == "flagos_mul_f32_bcast_kernel")    return run_binary_bcast_locked(true, gridDimX, kernelParams);
-    if (sym == "flagos_rms_norm_f32_kernel")     return run_rms_norm_locked(gridDimX, kernelParams, false);
-    if (sym == "flagos_l2_norm_f32_kernel")      return run_rms_norm_locked(gridDimX, kernelParams, true);
-    if (sym == "flagos_swiglu_f32_split_kernel") return run_swiglu_split_locked(gridDimX, kernelParams);
-    if (sym == "flagos_swiglu_f32_single_kernel") return run_swiglu_single_locked(gridDimX, kernelParams);
-    if (sym == "flagos_scale_f32_kernel")        return run_scale_locked(gridDimX, kernelParams);
-    if (sym == "flagos_fill_f32_kernel")         return run_fill_locked(gridDimX, kernelParams);
-    if (sym == "flagos_cpy_f32_to_f32_kernel")   return run_cpy_locked(false, false, gridDimX, kernelParams);
-    if (sym == "flagos_cpy_f16_to_f16_kernel")   return run_cpy_locked(true, true, gridDimX, kernelParams);
-    if (sym == "flagos_cpy_f32_to_f16_kernel")   return run_cpy_locked(false, true, gridDimX, kernelParams);
-    if (sym == "flagos_cpy_f16_to_f32_kernel")   return run_cpy_locked(true, false, gridDimX, kernelParams);
-    if (sym == "flagos_get_rows_f32_kernel")     return run_get_rows_locked(mock_src_fmt::f32, gridDimX, kernelParams);
-    if (sym == "flagos_get_rows_f16_kernel")     return run_get_rows_locked(mock_src_fmt::f16, gridDimX, kernelParams);
-    if (sym == "flagos_get_rows_bf16_kernel")    return run_get_rows_locked(mock_src_fmt::bf16, gridDimX, kernelParams);
-    if (sym == "flagos_get_rows_q8_0_kernel")    return run_get_rows_locked(mock_src_fmt::q8_0, gridDimX, kernelParams);
-    if (sym == "flagos_get_rows_q4_0_kernel")    return run_get_rows_locked(mock_src_fmt::q4_0, gridDimX, kernelParams);
-    if (sym == "flagos_get_rows_q4_k_kernel")    return run_get_rows_locked(mock_src_fmt::q4_k, gridDimX, kernelParams);
-    if (sym == "flagos_get_rows_q5_k_kernel")    return run_get_rows_locked(mock_src_fmt::q5_k, gridDimX, kernelParams);
-    if (sym == "flagos_get_rows_q6_k_kernel")    return run_get_rows_locked(mock_src_fmt::q6_k, gridDimX, kernelParams);
-    if (sym == "flagos_set_rows_f32_to_f32_i64_kernel") return run_set_rows_locked(false, false, true, gridDimX, kernelParams);
-    if (sym == "flagos_set_rows_f32_to_f32_i32_kernel") return run_set_rows_locked(false, false, false, gridDimX, kernelParams);
-    if (sym == "flagos_set_rows_f32_to_f16_i64_kernel") return run_set_rows_locked(false, true, true, gridDimX, kernelParams);
-    if (sym == "flagos_set_rows_f32_to_f16_i32_kernel") return run_set_rows_locked(false, true, false, gridDimX, kernelParams);
-    if (sym == "flagos_set_rows_f16_to_f32_i64_kernel") return run_set_rows_locked(true, false, true, gridDimX, kernelParams);
-    if (sym == "flagos_set_rows_f16_to_f32_i32_kernel") return run_set_rows_locked(true, false, false, gridDimX, kernelParams);
-    if (sym == "flagos_set_rows_f16_to_f16_i64_kernel") return run_set_rows_locked(true, true, true, gridDimX, kernelParams);
-    if (sym == "flagos_set_rows_f16_to_f16_i32_kernel") return run_set_rows_locked(true, true, false, gridDimX, kernelParams);
-    if (sym == "flagos_rope_f32_kernel")         return run_rope_locked(false, gridDimX, kernelParams);
-    if (sym == "flagos_rope_f16_kernel")         return run_rope_locked(true, gridDimX, kernelParams);
-    if (sym == "flagos_soft_max_f32_mask_f32_kernel") return run_soft_max_locked(false, gridDimX, kernelParams);
-    if (sym == "flagos_soft_max_f32_mask_f16_kernel") return run_soft_max_locked(true, gridDimX, kernelParams);
-    if (sym == "flagos_dequant_f16_to_f32_kernel")    return run_dequant_locked(mock_src_fmt::f16, false, gridDimX, kernelParams);
-    if (sym == "flagos_dequant_bf16_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::bf16, false, gridDimX, kernelParams);
-    if (sym == "flagos_dequant_q8_0_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q8_0, true, gridDimX, kernelParams);
-    if (sym == "flagos_dequant_q8_0_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q8_0, false, gridDimX, kernelParams);
-    if (sym == "flagos_dequant_q4_0_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q4_0, true, gridDimX, kernelParams);
-    if (sym == "flagos_dequant_q4_0_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q4_0, false, gridDimX, kernelParams);
-    if (sym == "flagos_dequant_q4_k_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q4_k, true, gridDimX, kernelParams);
-    if (sym == "flagos_dequant_q4_k_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q4_k, false, gridDimX, kernelParams);
-    if (sym == "flagos_dequant_q5_k_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q5_k, true, gridDimX, kernelParams);
-    if (sym == "flagos_dequant_q5_k_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q5_k, false, gridDimX, kernelParams);
-    if (sym == "flagos_dequant_q6_k_to_f16_kernel")   return run_dequant_locked(mock_src_fmt::q6_k, true, gridDimX, kernelParams);
-    if (sym == "flagos_dequant_q6_k_to_f32_kernel")   return run_dequant_locked(mock_src_fmt::q6_k, false, gridDimX, kernelParams);
-    if (sym == "flagos_gemv_f16_f32_kernel")          return run_gemv_locked(mock_src_fmt::f16, gridDimX, kernelParams);
-    if (sym == "flagos_gemv_bf16_f32_kernel")         return run_gemv_locked(mock_src_fmt::bf16, gridDimX, kernelParams);
-    if (sym == "flagos_gemv_q8_0_f32_kernel")         return run_gemv_locked(mock_src_fmt::q8_0, gridDimX, kernelParams);
-    if (sym == "flagos_gemv_q4_0_f32_kernel")         return run_gemv_locked(mock_src_fmt::q4_0, gridDimX, kernelParams);
-    if (sym == "flagos_gemv_q4_k_f32_kernel")         return run_gemv_locked(mock_src_fmt::q4_k, gridDimX, kernelParams);
-    if (sym == "flagos_gemv_q5_k_f32_kernel")         return run_gemv_locked(mock_src_fmt::q5_k, gridDimX, kernelParams);
-    if (sym == "flagos_gemv_q6_k_f32_kernel")         return run_gemv_locked(mock_src_fmt::q6_k, gridDimX, kernelParams);
-    if (sym == "flagos_flash_attn_ext_d64_kernel")    return run_flash_attn_ext_locked(64, gridDimY, gridDimZ, kernelParams);
-    if (sym == "flagos_flash_attn_ext_d128_kernel")   return run_flash_attn_ext_locked(128, gridDimY, gridDimZ, kernelParams);
-    if (sym == "flagos_flash_attn_ext_d256_kernel")   return run_flash_attn_ext_locked(256, gridDimY, gridDimZ, kernelParams);
-    if (sym == "flagos_unary_silu_f32_kernel")        return run_unary_f32_locked(mock_unary_kind::silu, gridDimX, kernelParams);
-    if (sym == "flagos_unary_sigmoid_f32_kernel")     return run_unary_f32_locked(mock_unary_kind::sigmoid, gridDimX, kernelParams);
-    if (sym == "flagos_unary_softplus_f32_kernel")    return run_unary_f32_locked(mock_unary_kind::softplus, gridDimX, kernelParams);
-    if (sym == "flagos_concat_f32_kernel")            return run_concat_locked(false, gridDimX, kernelParams);
-    if (sym == "flagos_concat_f16_kernel")            return run_concat_locked(true, gridDimX, kernelParams);
-    if (sym == "flagos_ssm_conv_f32_kernel")          return run_ssm_conv_f32_locked(gridDimX, kernelParams);
-    if (sym == "flagos_gated_delta_net_f32_kernel")   return run_gated_delta_net_f32_locked(gridDimY, gridDimZ, kernelParams);
-    return CUDA_ERROR_NOT_FOUND;
+    auto *              st  = static_cast<mock_stream *>(hStream);
+    if (st->capturing) {
+        const size_t np = mock_symbol_nparams(sym);
+        if (np == 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        mock_captured_op op;
+        op.is_gemm = false;
+        op.symbol  = sym;
+        op.gx      = gridDimX;
+        op.gy      = gridDimY;
+        op.gz      = gridDimZ;
+        op.arg_slots.resize(np, 0);
+        for (size_t i = 0; i < np; ++i) {
+            if (kernelParams[i] == nullptr) {
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+            std::memcpy(&op.arg_slots[i], kernelParams[i], sizeof(uint64_t));
+        }
+        st->captured.push_back(std::move(op));
+        return CUDA_SUCCESS;
+    }
+
+    return dispatch_mock_kernel_locked(sym, gridDimX, gridDimY, gridDimZ, kernelParams);
 }
 
 cublasStatus_t cublasCreate(cublasHandle_t * handle) {
     if (handle == nullptr) {
         return CUBLAS_STATUS_INVALID_VALUE;
     }
-    *handle = new int(0x42);
+    *handle = new mock_cublas_handle;
     return CUBLAS_STATUS_SUCCESS;
 }
 
 cublasStatus_t cublasDestroy(cublasHandle_t handle) {
-    delete static_cast<int *>(handle);
+    delete static_cast<mock_cublas_handle *>(handle);
     return CUBLAS_STATUS_SUCCESS;
 }
 
-cublasStatus_t cublasSetStream(cublasHandle_t handle, cudaStream_t) {
-    return handle != nullptr ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_NOT_INITIALIZED;
+cublasStatus_t cublasSetStream(cublasHandle_t handle, cudaStream_t stream) {
+    if (handle == nullptr) {
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+    }
+    static_cast<mock_cublas_handle *>(handle)->stream = static_cast<mock_stream *>(stream);
+    return CUBLAS_STATUS_SUCCESS;
 }
 
 cublasStatus_t cublasGemmEx(
@@ -2163,6 +2656,30 @@ cublasStatus_t cublasGemmEx(
     }
     const float a = *static_cast<const float *>(alpha);
     const float b = *static_cast<const float *>(beta);
+    auto *      h = static_cast<mock_cublas_handle *>(handle);
+    if (h->stream != nullptr && h->stream->capturing) {
+        mock_captured_op op;
+        op.is_gemm    = true;
+        op.transa     = transa;
+        op.transb     = transb;
+        op.m          = m;
+        op.n          = n;
+        op.k          = k;
+        op.alpha      = a;
+        op.beta       = b;
+        op.dA         = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(A));
+        op.dB         = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(B));
+        op.dC         = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(C));
+        op.Atype      = Atype;
+        op.Btype      = Btype;
+        op.Ctype      = Ctype;
+        op.lda        = lda;
+        op.ldb        = ldb;
+        op.ldc        = ldc;
+        op.batchCount = 1;
+        h->stream->captured.push_back(std::move(op));
+        return CUBLAS_STATUS_SUCCESS;
+    }
     return run_mock_gemm_single_locked(
         transa, transb, m, n, k, a, b,
         static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(A)), Atype, lda,
@@ -2196,6 +2713,34 @@ cublasStatus_t cublasGemmStridedBatchedEx(
     const CUdeviceptr baseA = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(A));
     const CUdeviceptr baseB = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(B));
     const CUdeviceptr baseC = static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(C));
+
+    auto * h = static_cast<mock_cublas_handle *>(handle);
+    if (h->stream != nullptr && h->stream->capturing) {
+        mock_captured_op op;
+        op.is_gemm    = true;
+        op.transa     = transa;
+        op.transb     = transb;
+        op.m          = m;
+        op.n          = n;
+        op.k          = k;
+        op.alpha      = a;
+        op.beta       = b;
+        op.dA         = baseA;
+        op.dB         = baseB;
+        op.dC         = baseC;
+        op.Atype      = Atype;
+        op.Btype      = Btype;
+        op.Ctype      = Ctype;
+        op.lda        = lda;
+        op.ldb        = ldb;
+        op.ldc        = ldc;
+        op.strideA    = strideA;
+        op.strideB    = strideB;
+        op.strideC    = strideC;
+        op.batchCount = batchCount;
+        h->stream->captured.push_back(std::move(op));
+        return CUBLAS_STATUS_SUCCESS;
+    }
 
     for (int bi = 0; bi < batchCount; ++bi) {
         const cublasStatus_t st = run_mock_gemm_single_locked(

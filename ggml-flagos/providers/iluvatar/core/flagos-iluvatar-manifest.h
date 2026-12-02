@@ -126,6 +126,8 @@ enum class iluvatar_arg_role {
     fa_n_head_log2,
     fa_m0_exp,
     fa_m1_exp,
+    fa_n_splits,
+    ws_ptr,
     gdn_rq3,
     gdn_rk3,
     gdn_kda,

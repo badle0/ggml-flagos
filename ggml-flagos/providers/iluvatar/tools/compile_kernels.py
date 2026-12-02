@@ -1667,6 +1667,372 @@ def flagos_gated_delta_net_f32_kernel(
 
 
 # ---------------------------------------------------------------------------
+# Stage 3d Triton kernels: Wave64 multi-row GEMV (mr4) & Split-KV FlashDecoding
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def flagos_gemv_f16_f32_mr4_kernel(
+    src0_ptr, src1_ptr, dst_ptr, ne0, ne1, src0_s1,
+    ROWS_PER_CTA: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+):
+    rows = tl.program_id(axis=0) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    row_mask = rows < ne1
+    row_offs = rows[:, None].to(tl.int64) * src0_s1
+    acc = tl.zeros([ROWS_PER_CTA, BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        col_mask = cols < ne0
+        mask2d = row_mask[:, None] & col_mask[None, :]
+        w = tl.load(src0_ptr + row_offs + cols[None, :].to(tl.int64), mask=mask2d, other=0.0).to(tl.float32)
+        x = tl.load(src1_ptr + cols.to(tl.int64), mask=col_mask, other=0.0)
+        acc += w * x[None, :]
+    tl.store(dst_ptr + rows.to(tl.int64), tl.sum(acc, axis=1), mask=row_mask)
+
+
+@triton.jit
+def flagos_gemv_bf16_f32_mr4_kernel(
+    src0_ptr, src1_ptr, dst_ptr, ne0, ne1, src0_s1,
+    ROWS_PER_CTA: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+):
+    rows = tl.program_id(axis=0) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    row_mask = rows < ne1
+    row_offs = rows[:, None].to(tl.int64) * src0_s1
+    acc = tl.zeros([ROWS_PER_CTA, BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        col_mask = cols < ne0
+        mask2d = row_mask[:, None] & col_mask[None, :]
+        u16 = tl.load(src0_ptr + row_offs + cols[None, :].to(tl.int64), mask=mask2d, other=0)
+        w = (u16.to(tl.uint32) << 16).to(tl.float32, bitcast=True)
+        x = tl.load(src1_ptr + cols.to(tl.int64), mask=col_mask, other=0.0)
+        acc += w * x[None, :]
+    tl.store(dst_ptr + rows.to(tl.int64), tl.sum(acc, axis=1), mask=row_mask)
+
+
+@triton.jit
+def flagos_gemv_q8_0_f32_mr4_kernel(
+    src0_ptr, src1_ptr, dst_ptr, ne0, ne1, src0_nb1,
+    ROWS_PER_CTA: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+):
+    rows = tl.program_id(axis=0) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    row_mask = rows < ne1
+    row_bytes = rows[:, None].to(tl.int64) * src0_nb1
+    acc = tl.zeros([ROWS_PER_CTA, BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        col_mask = cols < ne0
+        mask2d = row_mask[:, None] & col_mask[None, :]
+        blk = row_bytes + (cols[None, :] // 32).to(tl.int64) * 34
+        lane = (cols[None, :] % 32).to(tl.int64)
+        d_lo = tl.load(src0_ptr + blk, mask=mask2d, other=0).to(tl.uint16)
+        d_hi = tl.load(src0_ptr + blk + 1, mask=mask2d, other=0).to(tl.uint16)
+        d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+        q = tl.load(src0_ptr + blk + 2 + lane, mask=mask2d, other=0).to(tl.int8, bitcast=True).to(tl.float32)
+        x = tl.load(src1_ptr + cols.to(tl.int64), mask=col_mask, other=0.0)
+        acc += (q * d) * x[None, :]
+    tl.store(dst_ptr + rows.to(tl.int64), tl.sum(acc, axis=1), mask=row_mask)
+
+
+@triton.jit
+def flagos_gemv_q4_0_f32_mr4_kernel(
+    src0_ptr, src1_ptr, dst_ptr, ne0, ne1, src0_nb1,
+    ROWS_PER_CTA: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+):
+    rows = tl.program_id(axis=0) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    row_mask = rows < ne1
+    row_bytes = rows[:, None].to(tl.int64) * src0_nb1
+    acc = tl.zeros([ROWS_PER_CTA, BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        col_mask = cols < ne0
+        mask2d = row_mask[:, None] & col_mask[None, :]
+        blk = row_bytes + (cols[None, :] // 32).to(tl.int64) * 18
+        lane = cols[None, :] % 32
+        byte_idx = (lane % 16).to(tl.int64)
+        is_hi = lane >= 16
+        d_lo = tl.load(src0_ptr + blk, mask=mask2d, other=0).to(tl.uint16)
+        d_hi = tl.load(src0_ptr + blk + 1, mask=mask2d, other=0).to(tl.uint16)
+        d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+        qb = tl.load(src0_ptr + blk + 2 + byte_idx, mask=mask2d, other=0)
+        nib = tl.where(is_hi, (qb >> 4) & 0x0F, qb & 0x0F).to(tl.int32) - 8
+        x = tl.load(src1_ptr + cols.to(tl.int64), mask=col_mask, other=0.0)
+        acc += (nib.to(tl.float32) * d) * x[None, :]
+    tl.store(dst_ptr + rows.to(tl.int64), tl.sum(acc, axis=1), mask=row_mask)
+
+
+@triton.jit
+def flagos_gemv_q4_k_f32_mr4_kernel(
+    src0_ptr, src1_ptr, dst_ptr, ne0, ne1, src0_nb1,
+    ROWS_PER_CTA: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+):
+    rows = tl.program_id(axis=0) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    row_mask = rows < ne1
+    row_bytes = rows[:, None].to(tl.int64) * src0_nb1
+    acc = tl.zeros([ROWS_PER_CTA, BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        col_mask = cols < ne0
+        mask2d = row_mask[:, None] & col_mask[None, :]
+        blk = row_bytes + (cols[None, :] // 256).to(tl.int64) * 144
+        lane = cols[None, :] % 256
+        j = lane // 32
+        j_lo = (j & 3).to(tl.int64)
+        d_lo = tl.load(src0_ptr + blk, mask=mask2d, other=0).to(tl.uint16)
+        d_hi = tl.load(src0_ptr + blk + 1, mask=mask2d, other=0).to(tl.uint16)
+        d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+        dm_lo = tl.load(src0_ptr + blk + 2, mask=mask2d, other=0).to(tl.uint16)
+        dm_hi = tl.load(src0_ptr + blk + 3, mask=mask2d, other=0).to(tl.uint16)
+        dmin = (dm_lo | (dm_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+        sc_lo = tl.load(src0_ptr + blk + 4 + j_lo, mask=mask2d, other=0).to(tl.int32)
+        sc_mid = tl.load(src0_ptr + blk + 8 + j_lo, mask=mask2d, other=0).to(tl.int32)
+        sc_hi = tl.load(src0_ptr + blk + 12 + j_lo, mask=mask2d, other=0).to(tl.int32)
+        sc = tl.where(j < 4, sc_lo & 63, (sc_hi & 0x0F) | ((sc_lo >> 6) << 4)).to(tl.float32)
+        mn = tl.where(j < 4, sc_mid & 63, ((sc_hi >> 4) & 0x0F) | ((sc_mid >> 6) << 4)).to(tl.float32)
+        chunk = lane // 64
+        sub = lane % 64
+        qb = tl.load(src0_ptr + blk + 16 + (chunk * 32 + (sub % 32)).to(tl.int64), mask=mask2d, other=0).to(tl.int32)
+        q = tl.where(sub >= 32, (qb >> 4) & 0x0F, qb & 0x0F).to(tl.float32)
+        w = (d * sc) * q - (dmin * mn)
+        x = tl.load(src1_ptr + cols.to(tl.int64), mask=col_mask, other=0.0)
+        acc += w * x[None, :]
+    tl.store(dst_ptr + rows.to(tl.int64), tl.sum(acc, axis=1), mask=row_mask)
+
+
+@triton.jit
+def flagos_gemv_q5_k_f32_mr4_kernel(
+    src0_ptr, src1_ptr, dst_ptr, ne0, ne1, src0_nb1,
+    ROWS_PER_CTA: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+):
+    rows = tl.program_id(axis=0) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    row_mask = rows < ne1
+    row_bytes = rows[:, None].to(tl.int64) * src0_nb1
+    acc = tl.zeros([ROWS_PER_CTA, BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        col_mask = cols < ne0
+        mask2d = row_mask[:, None] & col_mask[None, :]
+        blk = row_bytes + (cols[None, :] // 256).to(tl.int64) * 176
+        lane = cols[None, :] % 256
+        j = lane // 32
+        j_lo = (j & 3).to(tl.int64)
+        d_lo = tl.load(src0_ptr + blk, mask=mask2d, other=0).to(tl.uint16)
+        d_hi = tl.load(src0_ptr + blk + 1, mask=mask2d, other=0).to(tl.uint16)
+        d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+        dm_lo = tl.load(src0_ptr + blk + 2, mask=mask2d, other=0).to(tl.uint16)
+        dm_hi = tl.load(src0_ptr + blk + 3, mask=mask2d, other=0).to(tl.uint16)
+        dmin = (dm_lo | (dm_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+        sc_lo = tl.load(src0_ptr + blk + 4 + j_lo, mask=mask2d, other=0).to(tl.int32)
+        sc_mid = tl.load(src0_ptr + blk + 8 + j_lo, mask=mask2d, other=0).to(tl.int32)
+        sc_hi = tl.load(src0_ptr + blk + 12 + j_lo, mask=mask2d, other=0).to(tl.int32)
+        sc = tl.where(j < 4, sc_lo & 63, (sc_hi & 0x0F) | ((sc_lo >> 6) << 4)).to(tl.float32)
+        mn = tl.where(j < 4, sc_mid & 63, ((sc_hi >> 4) & 0x0F) | ((sc_mid >> 6) << 4)).to(tl.float32)
+        chunk = lane // 64
+        sub = lane % 64
+        l_idx = sub % 32
+        qb = tl.load(src0_ptr + blk + 48 + (chunk * 32 + l_idx).to(tl.int64), mask=mask2d, other=0).to(tl.int32)
+        qhb = tl.load(src0_ptr + blk + 16 + l_idx.to(tl.int64), mask=mask2d, other=0).to(tl.int32)
+        low4 = tl.where(sub >= 32, (qb >> 4) & 0x0F, qb & 0x0F)
+        hi1 = ((qhb >> j) & 1) << 4
+        q = (low4 + hi1).to(tl.float32)
+        w = (d * sc) * q - (dmin * mn)
+        x = tl.load(src1_ptr + cols.to(tl.int64), mask=col_mask, other=0.0)
+        acc += w * x[None, :]
+    tl.store(dst_ptr + rows.to(tl.int64), tl.sum(acc, axis=1), mask=row_mask)
+
+
+@triton.jit
+def flagos_gemv_q6_k_f32_mr4_kernel(
+    src0_ptr, src1_ptr, dst_ptr, ne0, ne1, src0_nb1,
+    ROWS_PER_CTA: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+):
+    rows = tl.program_id(axis=0) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    row_mask = rows < ne1
+    row_bytes = rows[:, None].to(tl.int64) * src0_nb1
+    acc = tl.zeros([ROWS_PER_CTA, BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        col_mask = cols < ne0
+        mask2d = row_mask[:, None] & col_mask[None, :]
+        blk = row_bytes + (cols[None, :] // 256).to(tl.int64) * 210
+        lane = cols[None, :] % 256
+        half = lane // 128
+        rem = lane % 128
+        quad = rem // 32
+        l_idx = rem % 32
+        qlb = tl.load(src0_ptr + blk + (half * 64 + (quad & 1) * 32 + l_idx).to(tl.int64), mask=mask2d, other=0).to(tl.int32)
+        low4 = tl.where(quad >= 2, (qlb >> 4) & 0x0F, qlb & 0x0F)
+        qhb = tl.load(src0_ptr + blk + 128 + (half * 32 + l_idx).to(tl.int64), mask=mask2d, other=0).to(tl.int32)
+        hi2 = (qhb >> (2 * quad)) & 0x03
+        q = ((low4 | (hi2 << 4)) - 32).to(tl.float32)
+        sc = tl.load(src0_ptr + blk + 192 + (lane // 16).to(tl.int64), mask=mask2d, other=0).to(tl.int8, bitcast=True).to(tl.float32)
+        d_lo = tl.load(src0_ptr + blk + 208, mask=mask2d, other=0).to(tl.uint16)
+        d_hi = tl.load(src0_ptr + blk + 209, mask=mask2d, other=0).to(tl.uint16)
+        d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+        w = (d * sc) * q
+        x = tl.load(src1_ptr + cols.to(tl.int64), mask=col_mask, other=0.0)
+        acc += w * x[None, :]
+    tl.store(dst_ptr + rows.to(tl.int64), tl.sum(acc, axis=1), mask=row_mask)
+
+
+@triton.jit
+def flagos_flash_attn_splitkv_kernel(
+    q_ptr, k_ptr, v_ptr, mask_ptr, ws_ptr,
+    n_q, n_head, n_stream, n_kv, n_splits,
+    rk2, rk3, rv2, rv3, mask_ne2, mask_ne3,
+    q_s1, q_s2, q_s3,
+    k_s1, k_s2, k_s3,
+    v_s1, v_s2, v_s3,
+    m_s1, m_s2, m_s3,
+    has_mask,
+    eff_scale, max_bias, logit_softcap,
+    n_head_log2, m0_exp, m1_exp,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_s = tl.program_id(axis=0)
+    iq2 = tl.program_id(axis=1)
+    iq3 = tl.program_id(axis=2)
+
+    ik2 = iq2 // rk2
+    ik3 = iq3 // rk3
+    iv2 = iq2 // rv2
+    iv3 = iq3 // rv3
+    im2 = iq2 % mask_ne2
+    im3 = iq3 % mask_ne3
+
+    alibi_exp = tl.where(
+        iq2 < n_head_log2,
+        m0_exp * (iq2 + 1).to(tl.float32),
+        m1_exp * (2 * (iq2 - n_head_log2) + 1).to(tl.float32),
+    )
+    slope = tl.where(max_bias > 0.0, tl.exp2(alibi_exp), 1.0)
+
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    q_mask = offs_m < n_q
+
+    q_base = q_ptr + iq3.to(tl.int64) * q_s3 + iq2.to(tl.int64) * q_s2
+    k_base = k_ptr + ik3.to(tl.int64) * k_s3 + ik2.to(tl.int64) * k_s2
+    v_base = v_ptr + iv3.to(tl.int64) * v_s3 + iv2.to(tl.int64) * v_s2
+    m_base = mask_ptr + im3.to(tl.int64) * m_s3 + im2.to(tl.int64) * m_s2
+
+    q = tl.load(
+        q_base + offs_m[:, None].to(tl.int64) * q_s1 + offs_d[None, :].to(tl.int64),
+        mask=q_mask[:, None],
+        other=0.0,
+    ).to(tl.float16)
+
+    chunk = (n_kv + n_splits - 1) // n_splits
+    kv_start = pid_s * chunk
+    kv_end = tl.minimum(kv_start + chunk, n_kv)
+
+    m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+
+    for start_n in range(kv_start, kv_end, BLOCK_N):
+        offs_n = start_n + tl.arange(0, BLOCK_N)
+        kv_mask = offs_n < kv_end
+
+        k = tl.load(
+            k_base + offs_n[:, None].to(tl.int64) * k_s1 + offs_d[None, :].to(tl.int64),
+            mask=kv_mask[:, None],
+            other=0.0,
+        )
+        qk = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * eff_scale
+
+        ax = tl.abs(qk)
+        e2 = tl.exp(-2.0 * ax)
+        t = (1.0 - e2) / (1.0 + e2)
+        qk_cap = logit_softcap * tl.where(qk >= 0.0, t, -t)
+        qk = tl.where(logit_softcap != 0.0, qk_cap, qk)
+
+        mv = tl.load(
+            m_base + offs_m[:, None].to(tl.int64) * m_s1 + offs_n[None, :].to(tl.int64),
+            mask=(q_mask[:, None] & kv_mask[None, :] & (has_mask != 0)),
+            other=0.0,
+        ).to(tl.float32)
+        qk = qk + mv * slope
+        qk = tl.where(kv_mask[None, :], qk, -float("inf"))
+
+        m_ij = tl.max(qk, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.where(m_i > -float("inf"), tl.exp(m_i - m_new), 0.0)
+        p = tl.where(qk > -float("inf"), tl.exp(qk - m_new[:, None]), 0.0)
+
+        v = tl.load(
+            v_base + offs_n[:, None].to(tl.int64) * v_s1 + offs_d[None, :].to(tl.int64),
+            mask=kv_mask[:, None],
+            other=0.0,
+        )
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v, out_dtype=tl.float32)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        m_i = m_new
+
+    row_ids = (iq3.to(tl.int64) * n_head.to(tl.int64) + iq2.to(tl.int64)) * n_q.to(tl.int64) + offs_m.to(tl.int64)
+    total_rows = n_stream.to(tl.int64) * n_head.to(tl.int64) * n_q.to(tl.int64)
+    ns64 = n_splits.to(tl.int64)
+    m_off = total_rows * ns64 * HEAD_DIM
+    l_off = m_off + total_rows * ns64
+
+    tl.store(
+        ws_ptr + (row_ids[:, None] * ns64 + pid_s.to(tl.int64)) * HEAD_DIM + offs_d[None, :].to(tl.int64),
+        acc,
+        mask=q_mask[:, None],
+    )
+    tl.store(ws_ptr + m_off + row_ids * ns64 + pid_s.to(tl.int64), m_i, mask=q_mask)
+    tl.store(ws_ptr + l_off + row_ids * ns64 + pid_s.to(tl.int64), l_i, mask=q_mask)
+
+
+@triton.jit
+def flagos_flash_attn_combine_kernel(
+    ws_ptr, sinks_ptr, dst_ptr,
+    n_q, n_head, n_stream, n_splits,
+    d_s1, d_s2, d_s3,
+    has_sinks,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+):
+    q_idx = tl.program_id(axis=0)
+    iq2 = tl.program_id(axis=1)
+    iq3 = tl.program_id(axis=2)
+
+    offs_s = tl.arange(0, BLOCK_S)
+    s_mask = offs_s < n_splits
+    offs_d = tl.arange(0, HEAD_DIM)
+
+    row_id = (iq3.to(tl.int64) * n_head.to(tl.int64) + iq2.to(tl.int64)) * n_q.to(tl.int64) + q_idx.to(tl.int64)
+    total_rows = n_stream.to(tl.int64) * n_head.to(tl.int64) * n_q.to(tl.int64)
+    ns64 = n_splits.to(tl.int64)
+    m_off = total_rows * ns64 * HEAD_DIM
+    l_off = m_off + total_rows * ns64
+
+    m_s = tl.load(ws_ptr + m_off + row_id * ns64 + offs_s.to(tl.int64), mask=s_mask, other=-float("inf"))
+    l_s = tl.load(ws_ptr + l_off + row_id * ns64 + offs_s.to(tl.int64), mask=s_mask, other=0.0)
+    sink_v = tl.load(sinks_ptr + iq2, mask=(has_sinks != 0), other=-float("inf")).to(tl.float32)
+
+    m_max = tl.maximum(tl.max(m_s, axis=0), sink_v)
+    w_s = tl.where(s_mask & (m_s > -float("inf")), tl.exp(m_s - m_max), 0.0)
+    p_sink = tl.where((has_sinks != 0) & (sink_v > -float("inf")), tl.exp(sink_v - m_max), 0.0)
+    l_tot = tl.sum(l_s * w_s, axis=0) + p_sink
+
+    acc_s = tl.load(
+        ws_ptr + (row_id * ns64 + offs_s[:, None].to(tl.int64)) * HEAD_DIM + offs_d[None, :].to(tl.int64),
+        mask=s_mask[:, None],
+        other=0.0,
+    )
+    acc_tot = tl.sum(acc_s * w_s[:, None], axis=0)
+    inv_l = tl.where(l_tot > 0.0, 1.0 / l_tot, 0.0)
+    out = acc_tot * inv_l
+    tl.store(
+        dst_ptr + iq3.to(tl.int64) * d_s3 + q_idx.to(tl.int64) * d_s2 + iq2.to(tl.int64) * d_s1 + offs_d.to(tl.int64),
+        out,
+    )
+
+
+# ---------------------------------------------------------------------------
 # LLIR signature extraction & generic AOT compiler helper
 # ---------------------------------------------------------------------------
 
@@ -3027,6 +3393,186 @@ def compile_stage3c_kernels(bundle_dir: str, target):
     return kernels
 
 
+def compile_stage3d_kernels(bundle_dir: str, target):
+    f32_0 = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_1 = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_2 = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f16_0 = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+    f16_1 = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+    f16_2 = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+    u16_0 = torch.empty(1025, dtype=torch.uint16, device="cuda")[1:]
+    u8_0 = torch.empty(4097, dtype=torch.uint8, device="cuda")[1:]
+
+    gemv_mr4_elem_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("ne1", ("i32", "i64")),
+        ("src0_s1", ("i64",)),
+    ]
+    gemv_mr4_q_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("ne1", ("i32", "i64")),
+        ("src0_nb1", ("i64",)),
+    ]
+
+    kernels = []
+    for kid, fn, src_t, dt, roles in [
+        ("gemv_f16_f32_mr4", flagos_gemv_f16_f32_mr4_kernel, f16_0, "f16", gemv_mr4_elem_roles),
+        ("gemv_bf16_f32_mr4", flagos_gemv_bf16_f32_mr4_kernel, u16_0, "bf16", gemv_mr4_elem_roles),
+        ("gemv_q8_0_f32_mr4", flagos_gemv_q8_0_f32_mr4_kernel, u8_0, "q8_0", gemv_mr4_q_roles),
+        ("gemv_q4_0_f32_mr4", flagos_gemv_q4_0_f32_mr4_kernel, u8_0, "q4_0", gemv_mr4_q_roles),
+        ("gemv_q4_k_f32_mr4", flagos_gemv_q4_k_f32_mr4_kernel, u8_0, "q4_k", gemv_mr4_q_roles),
+        ("gemv_q5_k_f32_mr4", flagos_gemv_q5_k_f32_mr4_kernel, u8_0, "q5_k", gemv_mr4_q_roles),
+        ("gemv_q6_k_f32_mr4", flagos_gemv_q6_k_f32_mr4_kernel, u8_0, "q6_k", gemv_mr4_q_roles),
+    ]:
+        kernels.append(
+            compile_aot_kernel(
+                bundle_dir=bundle_dir,
+                target=target,
+                kernel_id=kid,
+                op="MUL_MAT",
+                fn=fn,
+                warmup_args=(src_t, f32_0, f32_1, I32_SAMPLE, I32_SAMPLE, I64_SAMPLE),
+                warmup_kwargs={"ROWS_PER_CTA": 4, "BLOCK_SIZE": 256},
+                grid=(4,),
+                expected_roles=roles,
+                contract={
+                    "dtype_dst": "f32",
+                    "dtype_src": [dt, "f32"],
+                    "contiguous": False,
+                    "same_shape": False,
+                    "max_ne": 2147483647,
+                    "variant": kid,
+                },
+                grid_mode="rows_1d",
+                block_elems=256,
+            )
+        )
+
+    splitkv_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("src2", ("ptr",)),
+        ("src3", ("ptr",)),
+        ("ws_ptr", ("ptr",)),
+        ("src0_ne1", ("i32", "i64")),
+        ("src0_ne2", ("i32", "i64")),
+        ("src0_ne3", ("i32", "i64")),
+        ("fa_n_kv", ("i32", "i64")),
+        ("fa_n_splits", ("i32", "i64")),
+        ("fa_rk2", ("i32", "i64")),
+        ("fa_rk3", ("i32", "i64")),
+        ("fa_rv2", ("i32", "i64")),
+        ("fa_rv3", ("i32", "i64")),
+        ("fa_mask_ne2", ("i32", "i64")),
+        ("fa_mask_ne3", ("i32", "i64")),
+        ("src0_s1", ("i64",)),
+        ("src0_s2", ("i64",)),
+        ("src0_s3", ("i64",)),
+        ("src1_s1", ("i64",)),
+        ("src1_s2", ("i64",)),
+        ("src1_s3", ("i64",)),
+        ("src2_s1", ("i64",)),
+        ("src2_s2", ("i64",)),
+        ("src2_s3", ("i64",)),
+        ("src3_s1", ("i64",)),
+        ("src3_s2", ("i64",)),
+        ("src3_s3", ("i64",)),
+        ("has_src3", ("i32", "i64")),
+        ("fa_eff_scale", ("f32",)),
+        ("fa_max_bias", ("f32",)),
+        ("fa_logit_softcap", ("f32",)),
+        ("fa_n_head_log2", ("i32", "i64")),
+        ("fa_m0_exp", ("f32",)),
+        ("fa_m1_exp", ("f32",)),
+    ]
+    combine_roles = [
+        ("ws_ptr", ("ptr",)),
+        ("src4", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("src0_ne1", ("i32", "i64")),
+        ("src0_ne2", ("i32", "i64")),
+        ("src0_ne3", ("i32", "i64")),
+        ("fa_n_splits", ("i32", "i64")),
+        ("dst_s1", ("i64",)),
+        ("dst_s2", ("i64",)),
+        ("dst_s3", ("i64",)),
+        ("has_src4", ("i32", "i64")),
+    ]
+
+    for head_dim in (64, 128, 256):
+        kernels.append(
+            compile_aot_kernel(
+                bundle_dir=bundle_dir,
+                target=target,
+                kernel_id=f"flash_attn_splitkv_d{head_dim}",
+                op="FLASH_ATTN_EXT",
+                fn=flagos_flash_attn_splitkv_kernel,
+                warmup_args=(
+                    f32_0, f16_0, f16_1, f16_2, f32_1,
+                    I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                    I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I32_SAMPLE,
+                    F32_SAMPLE, F32_SAMPLE, F32_SAMPLE,
+                    I32_SAMPLE, F32_SAMPLE, F32_SAMPLE,
+                ),
+                warmup_kwargs={"HEAD_DIM": head_dim, "BLOCK_M": 16, "BLOCK_N": 32},
+                grid=(8, 4, 1),
+                expected_roles=splitkv_roles,
+                contract={
+                    "dtype_dst": "f32",
+                    "dtype_src": ["f32", "f16", "f16"],
+                    "contiguous": False,
+                    "same_shape": False,
+                    "max_ne": 2147483647,
+                    "head_dim": head_dim,
+                    "variant": "splitkv",
+                },
+                grid_mode="flash_attn_3d",
+                block_elems=16,
+            )
+        )
+        kernels.append(
+            compile_aot_kernel(
+                bundle_dir=bundle_dir,
+                target=target,
+                kernel_id=f"flash_attn_combine_d{head_dim}",
+                op="FLASH_ATTN_EXT",
+                fn=flagos_flash_attn_combine_kernel,
+                warmup_args=(
+                    f32_1, f32_0, f32_2,
+                    I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I32_SAMPLE,
+                ),
+                warmup_kwargs={"HEAD_DIM": head_dim, "BLOCK_S": 16},
+                grid=(1, 4, 1),
+                expected_roles=combine_roles,
+                contract={
+                    "dtype_dst": "f32",
+                    "dtype_src": ["f32", "f16", "f16"],
+                    "contiguous": False,
+                    "same_shape": False,
+                    "max_ne": 2147483647,
+                    "head_dim": head_dim,
+                    "variant": "combine",
+                },
+                grid_mode="flash_attn_3d",
+                block_elems=16,
+            )
+        )
+    return kernels
+
+
 def verify_stage2a_kernels():
     """Run live GPU numeric smoke checks against PyTorch for every Stage 2a kernel."""
     torch.manual_seed(42)
@@ -3499,6 +4045,61 @@ def verify_stage3c_kernels():
     print("Stage 3c --verify: SSM_CONV and GATED_DELTA_NET (scalar + KDA + GQA + K>1) matched PyTorch reference on GPU.")
 
 
+def verify_stage3d_kernels():
+    """Run live GPU numeric smoke checks against PyTorch for Stage 3d mr4 GEMV & Split-KV FlashDecoding."""
+    import math
+
+    torch.manual_seed(3004)
+
+    # Multi-row GEMV (non-multiple-of-4 M=37)
+    M, K = 37, 1024
+    w_f16 = torch.randn(M, K, dtype=torch.float16, device="cuda")
+    x_f32 = torch.randn(K, dtype=torch.float32, device="cuda")
+    y = torch.empty(M, dtype=torch.float32, device="cuda")
+    flagos_gemv_f16_f32_mr4_kernel[((M + 3) // 4,)](w_f16, x_f32, y, K, M, K, ROWS_PER_CTA=4, BLOCK_SIZE=256)
+    torch.testing.assert_close(y, w_f16.float() @ x_f32, rtol=1e-3, atol=1e-3)
+
+    # 2-pass Split-KV FlashDecoding (d=64, 128, 256) at decode n_q=2, n_kv=640, n_splits=8 with sinks
+    for head_dim in (64, 128, 256):
+        n_q, n_kv, n_head, n_head_kv, n_splits = 2, 640, 8, 4, 8
+        scale = 1.0 / math.sqrt(head_dim)
+        q = torch.randn(1, n_head, n_q, head_dim, dtype=torch.float32, device="cuda")
+        k = torch.randn(1, n_head_kv, n_kv, head_dim, dtype=torch.float16, device="cuda")
+        v = torch.randn(1, n_head_kv, n_kv, head_dim, dtype=torch.float16, device="cuda")
+        mask = torch.zeros(1, 1, n_q, n_kv, dtype=torch.float16, device="cuda")
+        mask[..., 500:] = float("-inf")
+        sinks = torch.randn(n_head, dtype=torch.float32, device="cuda")
+        ws = torch.empty(n_head * n_q * n_splits * (head_dim + 2), dtype=torch.float32, device="cuda")
+        out = torch.empty(1, n_q, n_head, head_dim, dtype=torch.float32, device="cuda")
+
+        flagos_flash_attn_splitkv_kernel[(n_splits, n_head, 1)](
+            q, k, v, mask, ws,
+            n_q, n_head, 1, n_kv, n_splits,
+            n_head // n_head_kv, 1, n_head // n_head_kv, 1, 1, 1,
+            head_dim, n_q * head_dim, n_head * n_q * head_dim,
+            head_dim, n_kv * head_dim, n_head_kv * n_kv * head_dim,
+            head_dim, n_kv * head_dim, n_head_kv * n_kv * head_dim,
+            n_kv, n_q * n_kv, n_q * n_kv,
+            1, scale, 0.0, 0.0, n_head, 0.0, 0.0,
+            HEAD_DIM=head_dim, BLOCK_M=16, BLOCK_N=32,
+        )
+        flagos_flash_attn_combine_kernel[(n_q, n_head, 1)](
+            ws, sinks, out,
+            n_q, n_head, 1, n_splits,
+            head_dim, n_head * head_dim, n_q * n_head * head_dim,
+            1,
+            HEAD_DIM=head_dim, BLOCK_S=16,
+        )
+        k_rep = k.float().repeat_interleave(n_head // n_head_kv, dim=1)
+        v_rep = v.float().repeat_interleave(n_head // n_head_kv, dim=1)
+        scores = torch.matmul(q, k_rep.transpose(-2, -1)) * scale + mask.float()
+        sink_col = sinks[None, :, None, None].expand(1, n_head, n_q, 1)
+        probs = torch.softmax(torch.cat([scores, sink_col], dim=-1), dim=-1)[..., :-1]
+        ref = torch.matmul(probs, v_rep).permute(0, 2, 1, 3).contiguous()
+        torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+    print("Stage 3d --verify: Wave64 mr4 GEMV & Split-KV FlashDecoding (d=64, 128, 256) matched PyTorch reference.")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Compile FlagTree AOT kernels for FlagOS Iluvatar BI-V150.")
     ap.add_argument("--out-dir", required=True, help="Root output directory (writes <out-dir>/iluvatar/<arch>/)")
@@ -3531,6 +4132,7 @@ def main():
         + compile_stage2d_kernels(bundle_dir, target)
         + compile_stage3b_kernels(bundle_dir, target)
         + compile_stage3c_kernels(bundle_dir, target)
+        + compile_stage3d_kernels(bundle_dir, target)
     )
 
     manifest = {
@@ -3571,6 +4173,7 @@ def main():
         verify_stage3a_kernels()
         verify_stage3b_kernels()
         verify_stage3c_kernels()
+        verify_stage3d_kernels()
 
 
 if __name__ == "__main__":

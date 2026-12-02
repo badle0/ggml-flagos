@@ -302,6 +302,35 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f32\", \"f32\", \"f32\", \"f32\", \"f32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647"
         "${_args_gdn}")
 
+    # Stage 3d mock entries: Wave64 multi-row GEMV (ROWS_PER_CTA=4) & 2-pass Split-KV FlashDecoding
+    set(_args_gemv_mr4_elem
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
+    set(_args_gemv_mr4_q
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_nb1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
+    set(_args_fa_splitkv
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src3\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ws_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0_ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_ne2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_ne3\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_n_kv\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_n_splits\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_rk2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_rk3\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_rv2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_rv3\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_mask_ne2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_mask_ne3\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"has_src3\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_eff_scale\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"fa_max_bias\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"fa_logit_softcap\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"fa_n_head_log2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_m0_exp\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"fa_m1_exp\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
+    set(_args_fa_combine
+        "{ \"role\": \"ws_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src4\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0_ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_ne2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_ne3\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_n_splits\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"has_src4\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
+
+    foreach (_gdt f16 bf16)
+        flagos_iluvatar_add_mock_kernel("gemv_${_gdt}_f32_mr4" "MUL_MAT" "flagos_gemv_${_gdt}_f32_mr4_kernel" "rows_1d" 256
+            "\"dtype_dst\": \"f32\", \"dtype_src\": [\"${_gdt}\", \"f32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"gemv_${_gdt}_f32_mr4\""
+            "${_args_gemv_mr4_elem}")
+    endforeach()
+    foreach (_gdt q8_0 q4_0 q4_k q5_k q6_k)
+        flagos_iluvatar_add_mock_kernel("gemv_${_gdt}_f32_mr4" "MUL_MAT" "flagos_gemv_${_gdt}_f32_mr4_kernel" "rows_1d" 256
+            "\"dtype_dst\": \"f32\", \"dtype_src\": [\"${_gdt}\", \"f32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"gemv_${_gdt}_f32_mr4\""
+            "${_args_gemv_mr4_q}")
+    endforeach()
+    foreach (_hd 64 128 256)
+        flagos_iluvatar_add_mock_kernel("flash_attn_splitkv_d${_hd}" "FLASH_ATTN_EXT" "flagos_flash_attn_splitkv_d${_hd}_kernel" "flash_attn_3d" 16
+            "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f16\", \"f16\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": ${_hd}, \"variant\": \"splitkv\""
+            "${_args_fa_splitkv}")
+        flagos_iluvatar_add_mock_kernel("flash_attn_combine_d${_hd}" "FLASH_ATTN_EXT" "flagos_flash_attn_combine_d${_hd}_kernel" "flash_attn_3d" 16
+            "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f16\", \"f16\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": ${_hd}, \"variant\": \"combine\""
+            "${_args_fa_combine}")
+    endforeach()
+
     file(WRITE "${FLAGOS_ILUVATAR_MOCK_BUNDLE_DIR}/manifest.json"
 "{
   \"schema_version\": 1,

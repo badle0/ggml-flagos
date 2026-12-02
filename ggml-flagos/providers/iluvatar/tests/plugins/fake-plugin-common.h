@@ -1,6 +1,7 @@
 #pragma once
 
 #include "flagos-iluvatar-blas.h"
+#include "flagos-iluvatar-ext.h"
 #include "flagos-iluvatar-plugin.h"
 
 static enum iluvatar_status fake_device_probe(uint32_t * out_count) {

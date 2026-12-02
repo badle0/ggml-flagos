@@ -3,6 +3,7 @@
 // described by manifest.json through the frozen C11 typed-launch ABI v1.
 
 #include "flagos-iluvatar-api.h"
+#include "flagos-iluvatar-ext.h"
 #include "flagos-iluvatar-loader.h"
 #include "flagos-iluvatar-manifest.h"
 #include "flagos-iluvatar-ops.h"
@@ -12,6 +13,8 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
@@ -32,17 +35,55 @@ constexpr size_t   ILUVATAR_BUFFER_ALIGNMENT  = 256;
 const ggml_guid k_backend_guid = { 0x46, 0x6c, 0x61, 0x67, 0x4f, 0x53, 0x2d, 0x49,
                                    0x4c, 0x55, 0x56, 0x00, 0x00, 0x00, 0x00, 0x01 };
 
+enum class iluvatar_graph_capture_mode {
+    off,
+    auto_mode,
+    on,
+};
+
+iluvatar_graph_capture_mode get_graph_capture_mode() {
+    const char * v = std::getenv("GGML_FLAGOS_GRAPH_CAPTURE");
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 ||
+        std::strcmp(v, "OFF") == 0 || std::strcmp(v, "false") == 0) {
+        return iluvatar_graph_capture_mode::off;
+    }
+    if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0) {
+        return iluvatar_graph_capture_mode::auto_mode;
+    }
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0 ||
+        std::strcmp(v, "true") == 0) {
+        return iluvatar_graph_capture_mode::on;
+    }
+    return iluvatar_graph_capture_mode::off;
+}
+
+struct iluvatar_stream_wrap {
+    iluvatar_plugin_stream *             stream          = nullptr;
+    uint64_t                             stream_id       = 0;
+    flagos_core_run_stats *              attached_stats  = nullptr;
+    std::vector<iluvatar_plugin_event *> events;
+    size_t                               recorded_steps  = 0;
+    uint64_t                             launches_issued = 0;
+    double                               host_launch_us  = 0.0;
+};
+
 struct iluvatar_plan_payload {
     std::vector<iluvatar_plan_step>      steps;
     std::vector<iluvatar_launch_arg>     args;
     std::vector<iluvatar_plan_step_meta> meta;
-    size_t                               workspace_size = 0;
+    size_t                               workspace_size     = 0;
+    iluvatar_plugin_graph_exec *         captured_exec      = nullptr;
+    uint64_t                             captured_stream_id = 0;
+    uint64_t                             captured_ws_addr   = 0;
+    bool                                 capture_failed     = false;
 };
 
 struct iluvatar_adapter_context {
     iluvatar_plugin *                  plugin   = nullptr;
     const iluvatar_plugin_v1 *         table    = nullptr;
     const iluvatar_blas_v1 *           blas     = nullptr;
+    const iluvatar_profile_v1 *        profile  = nullptr;
+    const iluvatar_graph_v1 *          graph    = nullptr;
     iluvatar_plugin_device *           dev      = nullptr;
     iluvatar_device_info               dev_info = {};
     std::string                        runtime;
@@ -53,9 +94,23 @@ struct iluvatar_adapter_context {
 };
 
 std::mutex               g_mutex;
+std::atomic<uint64_t>    g_next_stream_id{ 1 };
 bool                     g_probed  = false;
 bool                     g_present = false;
 iluvatar_adapter_context g_device;
+
+void invalidate_plan_graph(const iluvatar_graph_v1 * graph, iluvatar_plan_payload * pl) {
+    if (pl == nullptr) {
+        return;
+    }
+    if (pl->captured_exec != nullptr && graph != nullptr) {
+        graph->graph_destroy(pl->captured_exec);
+    }
+    pl->captured_exec      = nullptr;
+    pl->captured_stream_id = 0;
+    pl->captured_ws_addr   = 0;
+    pl->capture_failed     = false;
+}
 
 enum flagos_core_status to_core_status(enum iluvatar_status s) {
     switch (s) {
@@ -134,21 +189,44 @@ enum flagos_core_status rt_mem_copy_d2d(void * p, void * dst, size_t doff, void 
 }
 
 enum flagos_core_status rt_stream_create(void * p, void * dev, void ** out) {
-    auto *                     d      = static_cast<iluvatar_adapter_context *>(p);
-    iluvatar_plugin_stream *   stream = nullptr;
+    auto *                   d      = static_cast<iluvatar_adapter_context *>(p);
+    iluvatar_plugin_stream * stream = nullptr;
     const enum iluvatar_status s = d->table->stream_create(static_cast<iluvatar_plugin_device *>(dev), &stream);
-    *out                         = stream;
-    return to_core_status(s);
+    if (s != ILUVATAR_STATUS_SUCCESS || stream == nullptr) {
+        *out = nullptr;
+        return to_core_status(s != ILUVATAR_STATUS_SUCCESS ? s : ILUVATAR_STATUS_FAILED);
+    }
+    auto * sw     = new iluvatar_stream_wrap;
+    sw->stream    = stream;
+    sw->stream_id = g_next_stream_id.fetch_add(1, std::memory_order_relaxed);
+    *out          = sw;
+    return FLAGOS_CORE_STATUS_SUCCESS;
 }
 
-void rt_stream_destroy(void * p, void * stream) {
-    auto * d = static_cast<iluvatar_adapter_context *>(p);
-    d->table->stream_destroy(static_cast<iluvatar_plugin_stream *>(stream));
+void rt_stream_destroy(void * p, void * stream_opaque) {
+    auto * d  = static_cast<iluvatar_adapter_context *>(p);
+    auto * sw = static_cast<iluvatar_stream_wrap *>(stream_opaque);
+    if (sw == nullptr) {
+        return;
+    }
+    if (d->profile != nullptr) {
+        for (iluvatar_plugin_event * ev : sw->events) {
+            if (ev != nullptr) {
+                d->profile->event_destroy(ev);
+            }
+        }
+    }
+    sw->events.clear();
+    if (sw->stream != nullptr) {
+        d->table->stream_destroy(sw->stream);
+    }
+    delete sw;
 }
 
-enum flagos_core_status rt_stream_synchronize(void * p, void * stream) {
-    auto * d = static_cast<iluvatar_adapter_context *>(p);
-    return to_core_status(d->table->stream_synchronize(static_cast<iluvatar_plugin_stream *>(stream)));
+enum flagos_core_status rt_stream_synchronize(void * p, void * stream_opaque) {
+    auto * d  = static_cast<iluvatar_adapter_context *>(p);
+    auto * sw = static_cast<iluvatar_stream_wrap *>(stream_opaque);
+    return to_core_status(d->table->stream_synchronize(sw != nullptr ? sw->stream : nullptr));
 }
 
 bool rt_supports_op(void * p, const ggml_tensor * op) {
@@ -161,12 +239,17 @@ void * rt_plan_create(void *) {
     return new iluvatar_plan_payload;
 }
 
-void rt_plan_destroy(void *, void * plan) {
-    delete static_cast<iluvatar_plan_payload *>(plan);
+void rt_plan_destroy(void * p, void * plan) {
+    auto * d  = static_cast<iluvatar_adapter_context *>(p);
+    auto * pl = static_cast<iluvatar_plan_payload *>(plan);
+    invalidate_plan_graph(d->graph, pl);
+    delete pl;
 }
 
-void rt_plan_reset(void *, void * plan) {
+void rt_plan_reset(void * p, void * plan) {
+    auto * d  = static_cast<iluvatar_adapter_context *>(p);
     auto * pl = static_cast<iluvatar_plan_payload *>(plan);
+    invalidate_plan_graph(d->graph, pl);
     pl->steps.clear();
     pl->args.clear();
     pl->meta.clear();
@@ -211,6 +294,7 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool /*wa
         }
     }
 
+    invalidate_plan_graph(d->graph, pl);
     pl->steps          = std::move(next_steps);
     pl->args           = std::move(next_args);
     pl->meta           = std::move(next_meta);
@@ -238,37 +322,91 @@ void rt_plan_diag_steps(void *, void * plan_opaque, std::vector<flagos_core_diag
     }
 }
 
-enum flagos_core_status rt_replay(void * p, void * stream_opaque, void * plan_opaque, size_t first, size_t count,
-                                  void * /*ws_buf*/, void * ws_base, size_t ws_size, uint32_t flags) {
-    auto * d      = static_cast<iluvatar_adapter_context *>(p);
-    auto * pl     = static_cast<iluvatar_plan_payload *>(plan_opaque);
-    auto * stream = static_cast<iluvatar_plugin_stream *>(stream_opaque);
-    if (count == 0) {
-        return FLAGOS_CORE_STATUS_SUCCESS;
+void rt_stats_attach(void *, void * stream_opaque, flagos_core_run_stats * stats) {
+    auto * sw = static_cast<iluvatar_stream_wrap *>(stream_opaque);
+    if (sw == nullptr) {
+        return;
     }
-    if (first > pl->steps.size() || count > pl->steps.size() - first) {
-        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
-    }
-    if (pl->workspace_size > 0 && (ws_base == nullptr || ws_size < pl->workspace_size)) {
-        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
-    }
+    sw->attached_stats  = stats;
+    sw->recorded_steps  = 0;
+    sw->launches_issued = 0;
+    sw->host_launch_us  = 0.0;
+}
 
-    const uint64_t ws_addr      = ws_base != nullptr ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ws_base)) : 0;
-    const uint32_t launch_flags = (flags & FLAGOS_CORE_REPLAY_SYNC_LAUNCH) != 0 ? FLAGOS_ILUVATAR_LAUNCH_SYNC : 0;
+void rt_stats_finish(void * p, void * stream_opaque, flagos_core_run_stats * stats) {
+    auto * d  = static_cast<iluvatar_adapter_context *>(p);
+    auto * sw = static_cast<iluvatar_stream_wrap *>(stream_opaque);
+    if (d == nullptr || sw == nullptr || stats == nullptr) {
+        return;
+    }
+    stats->launches  = sw->launches_issued;
+    stats->launch_us = sw->host_launch_us;
+    if (d->profile == nullptr || sw->recorded_steps == 0 || stats->kernel_ns == nullptr || stats->max_tiles == 0) {
+        return;
+    }
+    const size_t n = std::min(sw->recorded_steps, stats->stride);
+    stats->n_steps = n;
+    stats->n_tiles = 1;
+    for (size_t i = 0; i < n; ++i) {
+        float ms = 0.0f;
+        if (i + 1 < sw->events.size() &&
+            d->profile->event_elapsed_ms(sw->events[i], sw->events[i + 1], &ms) == ILUVATAR_STATUS_SUCCESS &&
+            ms >= 0.0f) {
+            const double ns = static_cast<double>(ms) * 1e6;
+            stats->kernel_ns[i] =
+                ns >= static_cast<double>(UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(ns);
+        } else {
+            stats->kernel_ns[i] = 0;
+        }
+        if (stats->step_barrier_ns != nullptr) {
+            stats->step_barrier_ns[i] = 0;
+        }
+    }
+}
 
+std::string rt_step_label(const std::vector<flagos_core_diag_step> & steps, size_t index) {
+    if (index < steps.size() && steps[index].name != nullptr && steps[index].name[0] != '\0') {
+        return steps[index].name;
+    }
+    return "unknown";
+}
+
+enum flagos_core_status replay_steps_direct(iluvatar_adapter_context * d, iluvatar_stream_wrap * sw,
+                                            iluvatar_plan_payload * pl, size_t first, size_t count,
+                                            uint64_t ws_addr, uint32_t launch_flags, bool record_events) {
+    iluvatar_plugin_stream * stream = sw->stream;
     std::vector<iluvatar_launch_desc> batch;
-    batch.reserve(count);
+    batch.reserve(record_events ? 1 : count);
 
     auto flush_batch = [&]() -> enum flagos_core_status {
         if (batch.empty()) {
             return FLAGOS_CORE_STATUS_SUCCESS;
         }
         const enum iluvatar_status st = d->table->launch_batch(stream, batch.data(), batch.size());
+        sw->launches_issued += 1;
         batch.clear();
         return to_core_status(st);
     };
 
-    for (size_t i = first; i < first + count; ++i) {
+    if (record_events) {
+        if (sw->events.size() < count + 1) {
+            const size_t old_n = sw->events.size();
+            sw->events.resize(count + 1, nullptr);
+            for (size_t e = old_n; e < count + 1; ++e) {
+                if (d->profile->event_create(d->dev, &sw->events[e]) != ILUVATAR_STATUS_SUCCESS) {
+                    record_events = false;
+                    break;
+                }
+            }
+        }
+        if (record_events &&
+            d->profile->event_record(sw->events[0], stream) != ILUVATAR_STATUS_SUCCESS) {
+            record_events = false;
+        }
+    }
+
+    for (size_t idx = 0; idx < count; ++idx) {
+        const size_t                    i = first + idx;
         const iluvatar_plan_step_meta & m = pl->meta[i];
         iluvatar_plan_step &            s = pl->steps[i];
         if (s.kind == iluvatar_step_kind::kernel) {
@@ -286,6 +424,15 @@ enum flagos_core_status rt_replay(void * p, void * stream_opaque, void * plan_op
             }
             s.launch.flags = launch_flags;
             batch.push_back(s.launch);
+            if (record_events) {
+                const enum flagos_core_status f_st = flush_batch();
+                if (f_st != FLAGOS_CORE_STATUS_SUCCESS) {
+                    return f_st;
+                }
+                if (d->profile->event_record(sw->events[idx + 1], stream) != ILUVATAR_STATUS_SUCCESS) {
+                    record_events = false;
+                }
+            }
         } else {
             const enum flagos_core_status f_st = flush_batch();
             if (f_st != FLAGOS_CORE_STATUS_SUCCESS) {
@@ -303,13 +450,93 @@ enum flagos_core_status rt_replay(void * p, void * stream_opaque, void * plan_op
             }
             gd.flags = launch_flags;
             const enum iluvatar_status bst = d->blas->gemm_strided_batched(stream, &gd);
+            sw->launches_issued += 1;
             if (bst != ILUVATAR_STATUS_SUCCESS) {
                 return to_core_status(bst);
+            }
+            if (record_events) {
+                if (d->profile->event_record(sw->events[idx + 1], stream) != ILUVATAR_STATUS_SUCCESS) {
+                    record_events = false;
+                }
             }
         }
     }
 
-    return flush_batch();
+    const enum flagos_core_status final_st = flush_batch();
+    if (final_st == FLAGOS_CORE_STATUS_SUCCESS && record_events) {
+        sw->recorded_steps = count;
+    }
+    return final_st;
+}
+
+enum flagos_core_status rt_replay(void * p, void * stream_opaque, void * plan_opaque, size_t first, size_t count,
+                                  void * /*ws_buf*/, void * ws_base, size_t ws_size, uint32_t flags) {
+    auto * d  = static_cast<iluvatar_adapter_context *>(p);
+    auto * pl = static_cast<iluvatar_plan_payload *>(plan_opaque);
+    auto * sw = static_cast<iluvatar_stream_wrap *>(stream_opaque);
+    if (count == 0) {
+        return FLAGOS_CORE_STATUS_SUCCESS;
+    }
+    if (sw == nullptr || sw->stream == nullptr || first > pl->steps.size() || count > pl->steps.size() - first) {
+        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+    }
+    if (pl->workspace_size > 0 && (ws_base == nullptr || ws_size < pl->workspace_size)) {
+        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+    }
+
+    const auto     t0           = std::chrono::steady_clock::now();
+    const uint64_t ws_addr      = ws_base != nullptr ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ws_base)) : 0;
+    const bool     sync_launch  = (flags & FLAGOS_CORE_REPLAY_SYNC_LAUNCH) != 0;
+    const uint32_t launch_flags = sync_launch ? FLAGOS_ILUVATAR_LAUNCH_SYNC : 0;
+    const bool     want_events  = sw->attached_stats != nullptr && d->profile != nullptr;
+    const bool     full_plan    = (first == 0 && count == pl->steps.size());
+
+    const iluvatar_graph_capture_mode gmode = get_graph_capture_mode();
+    const bool allow_graph = d->graph != nullptr && full_plan && !sync_launch && !want_events &&
+                             !pl->capture_failed &&
+                             (gmode == iluvatar_graph_capture_mode::on ||
+                              (gmode == iluvatar_graph_capture_mode::auto_mode && count >= 4));
+
+    if (pl->captured_exec != nullptr &&
+        (!allow_graph || pl->captured_stream_id != sw->stream_id || pl->captured_ws_addr != ws_addr)) {
+        invalidate_plan_graph(d->graph, pl);
+    }
+
+    if (allow_graph && pl->captured_exec != nullptr) {
+        const enum iluvatar_status lst = d->graph->graph_launch(pl->captured_exec, sw->stream);
+        sw->launches_issued += 1;
+        sw->host_launch_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        return to_core_status(lst);
+    }
+
+    if (allow_graph) {
+        if (d->graph->capture_begin(sw->stream) == ILUVATAR_STATUS_SUCCESS) {
+            const enum flagos_core_status r_st =
+                replay_steps_direct(d, sw, pl, first, count, ws_addr, /*launch_flags=*/0, /*record_events=*/false);
+            iluvatar_plugin_graph_exec * exec = nullptr;
+            const enum iluvatar_status   e_st = d->graph->capture_end(sw->stream, &exec);
+            if (r_st == FLAGOS_CORE_STATUS_SUCCESS && e_st == ILUVATAR_STATUS_SUCCESS && exec != nullptr) {
+                pl->captured_exec      = exec;
+                pl->captured_stream_id = sw->stream_id;
+                pl->captured_ws_addr   = ws_addr;
+                const enum iluvatar_status lst = d->graph->graph_launch(exec, sw->stream);
+                sw->launches_issued += 1;
+                sw->host_launch_us +=
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                return to_core_status(lst);
+            }
+            if (exec != nullptr) {
+                d->graph->graph_destroy(exec);
+            }
+        }
+        // CoreX stream capture failed or unsupported for this plan: fall back permanently to eager replay.
+        pl->capture_failed = true;
+    }
+
+    const enum flagos_core_status st =
+        replay_steps_direct(d, sw, pl, first, count, ws_addr, launch_flags, want_events);
+    sw->host_launch_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    return st;
 }
 
 //
@@ -417,18 +644,36 @@ bool iluvatar_probe_impl(ggml_backend_reg_t owner_reg) {
         return false;
     }
 
-    const iluvatar_blas_v1 * blas_tbl = nullptr;
+    const iluvatar_blas_v1 *    blas_tbl    = nullptr;
+    const iluvatar_profile_v1 * profile_tbl = nullptr;
+    const iluvatar_graph_v1 *   graph_tbl   = nullptr;
     if (table->get_proc_address != nullptr) {
         const auto * cand = static_cast<const iluvatar_blas_v1 *>(table->get_proc_address(FLAGOS_ILUVATAR_BLAS_V1_NAME));
         if (cand != nullptr && cand->api_version == FLAGOS_ILUVATAR_BLAS_API_VERSION &&
             cand->struct_size >= sizeof(iluvatar_blas_v1) && cand->gemm_strided_batched != nullptr) {
             blas_tbl = cand;
         }
+        const auto * pcand =
+            static_cast<const iluvatar_profile_v1 *>(table->get_proc_address(FLAGOS_ILUVATAR_PROFILE_V1_NAME));
+        if (pcand != nullptr && pcand->api_version == FLAGOS_ILUVATAR_PROFILE_API_VERSION &&
+            pcand->struct_size >= sizeof(iluvatar_profile_v1) && pcand->event_create != nullptr &&
+            pcand->event_destroy != nullptr && pcand->event_record != nullptr && pcand->event_elapsed_ms != nullptr) {
+            profile_tbl = pcand;
+        }
+        const auto * gcand =
+            static_cast<const iluvatar_graph_v1 *>(table->get_proc_address(FLAGOS_ILUVATAR_GRAPH_V1_NAME));
+        if (gcand != nullptr && gcand->api_version == FLAGOS_ILUVATAR_GRAPH_API_VERSION &&
+            gcand->struct_size >= sizeof(iluvatar_graph_v1) && gcand->capture_begin != nullptr &&
+            gcand->capture_end != nullptr && gcand->graph_launch != nullptr && gcand->graph_destroy != nullptr) {
+            graph_tbl = gcand;
+        }
     }
 
     g_device.plugin   = plugin;
     g_device.table    = table;
     g_device.blas     = blas_tbl;
+    g_device.profile  = profile_tbl;
+    g_device.graph    = graph_tbl;
     g_device.dev      = pdev;
     g_device.dev_info = info;
     g_device.runtime  = info.runtime[0] != '\0' ? std::string(info.runtime) : std::string("corex");
@@ -443,7 +688,7 @@ bool iluvatar_probe_impl(ggml_backend_reg_t owner_reg) {
     cd.log_prefix                   = "FlagOS Iluvatar";
     cd.device_id                    = info.pci_bus_id;
     cd.ordinal                      = 0;
-    cd.n_tiles                      = 0;
+    cd.n_tiles                      = profile_tbl != nullptr ? 1 : 0;
     cd.dev_type                     = GGML_BACKEND_DEVICE_TYPE_GPU;
     cd.buffer_alignment             = ILUVATAR_BUFFER_ALIGNMENT;
     std::memcpy(&cd.backend_guid, &k_backend_guid, sizeof(k_backend_guid));
@@ -481,6 +726,11 @@ bool iluvatar_probe_impl(ggml_backend_reg_t owner_reg) {
     rt.plan_build                = rt_plan_build;
     rt.plan_diag_steps           = rt_plan_diag_steps;
     rt.replay                    = rt_replay;
+    if (profile_tbl != nullptr) {
+        rt.stats_attach = rt_stats_attach;
+        rt.stats_finish = rt_stats_finish;
+        rt.step_label   = rt_step_label;
+    }
 
     if (!flagos_core_device_init(&cd, owner_reg)) {
         GGML_LOG_WARN("FlagOS Iluvatar: failed to initialize shared core device\n");

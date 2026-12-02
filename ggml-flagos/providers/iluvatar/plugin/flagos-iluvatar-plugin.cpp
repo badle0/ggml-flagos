@@ -4,6 +4,7 @@
 // and on non-CoreX hosts when linked against tests/mock_corex/mock_corex_driver.cpp.
 
 #include "../core/flagos-iluvatar-blas.h"
+#include "../core/flagos-iluvatar-ext.h"
 #include "../core/flagos-iluvatar-plugin.h"
 
 #include <cublas_v2.h>
@@ -43,6 +44,16 @@ struct iluvatar_plugin_module {
 struct iluvatar_plugin_kernel {
     iluvatar_plugin_module * mod   = nullptr;
     CUfunction               cu_fn = nullptr;
+};
+
+struct iluvatar_plugin_event {
+    iluvatar_plugin_device * dev      = nullptr;
+    CUevent                  cu_event = nullptr;
+};
+
+struct iluvatar_plugin_graph_exec {
+    iluvatar_plugin_device * dev     = nullptr;
+    CUgraphExec              cu_exec = nullptr;
 };
 
 namespace {
@@ -703,9 +714,159 @@ const iluvatar_blas_v1 k_blas_table = {
     /* .gemm_strided_batched = */ blas_gemm_strided_batched,
 };
 
+enum iluvatar_status profile_event_create(iluvatar_plugin_device * dev, iluvatar_plugin_event ** out_event) {
+    if (dev == nullptr || out_event == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    *out_event = nullptr;
+    if (!bind_ctx(dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    CUevent        ev = nullptr;
+    const CUresult st = cuEventCreate(&ev, CU_EVENT_DEFAULT);
+    if (st != CUDA_SUCCESS || ev == nullptr) {
+        return map_cu_error(st != CUDA_SUCCESS ? st : CUDA_ERROR_UNKNOWN);
+    }
+    auto * wrap    = new iluvatar_plugin_event;
+    wrap->dev      = dev;
+    wrap->cu_event = ev;
+    *out_event     = wrap;
+    return ILUVATAR_STATUS_SUCCESS;
+}
+
+void profile_event_destroy(iluvatar_plugin_event * event) {
+    if (event == nullptr) {
+        return;
+    }
+    if (event->dev != nullptr && event->cu_event != nullptr && bind_ctx(event->dev)) {
+        cuEventDestroy(event->cu_event);
+    }
+    delete event;
+}
+
+enum iluvatar_status profile_event_record(iluvatar_plugin_event * event, iluvatar_plugin_stream * stream) {
+    if (event == nullptr || event->cu_event == nullptr || stream == nullptr || stream->cu_stream == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    if (!bind_ctx(stream->dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    return map_cu_error(cuEventRecord(event->cu_event, stream->cu_stream));
+}
+
+enum iluvatar_status profile_event_elapsed_ms(iluvatar_plugin_event * start, iluvatar_plugin_event * end,
+                                              float * out_ms) {
+    if (start == nullptr || start->cu_event == nullptr || end == nullptr || end->cu_event == nullptr ||
+        out_ms == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    if (!bind_ctx(start->dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    float          ms = 0.0f;
+    const CUresult st = cuEventElapsedTime(&ms, start->cu_event, end->cu_event);
+    if (st != CUDA_SUCCESS) {
+        return map_cu_error(st);
+    }
+    *out_ms = ms;
+    return ILUVATAR_STATUS_SUCCESS;
+}
+
+const iluvatar_profile_v1 k_profile_table = {
+    /* .api_version      = */ FLAGOS_ILUVATAR_PROFILE_API_VERSION,
+    /* .struct_size      = */ sizeof(iluvatar_profile_v1),
+    /* .event_create     = */ profile_event_create,
+    /* .event_destroy    = */ profile_event_destroy,
+    /* .event_record     = */ profile_event_record,
+    /* .event_elapsed_ms = */ profile_event_elapsed_ms,
+};
+
+enum iluvatar_status graph_capture_begin(iluvatar_plugin_stream * stream) {
+    if (stream == nullptr || stream->cu_stream == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    if (!bind_ctx(stream->dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    // Pre-initialize cuBLAS handle outside capture so cuBLAS GEMMs inside capture never allocate lazily.
+    const enum iluvatar_status hst = ensure_blas_handle(stream);
+    if (hst != ILUVATAR_STATUS_SUCCESS) {
+        return hst;
+    }
+    return map_cu_error(cuStreamBeginCapture(stream->cu_stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
+}
+
+enum iluvatar_status graph_capture_end(iluvatar_plugin_stream * stream, iluvatar_plugin_graph_exec ** out_exec) {
+    if (stream == nullptr || stream->cu_stream == nullptr || out_exec == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    *out_exec = nullptr;
+    if (!bind_ctx(stream->dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    CUgraph        graph = nullptr;
+    const CUresult est   = cuStreamEndCapture(stream->cu_stream, &graph);
+    if (est != CUDA_SUCCESS || graph == nullptr) {
+        return map_cu_error(est != CUDA_SUCCESS ? est : CUDA_ERROR_UNKNOWN);
+    }
+    CUgraphExec exec = nullptr;
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12000
+    const CUresult ist = cuGraphInstantiate(&exec, graph, 0);
+#else
+    const CUresult ist = cuGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+#endif
+    cuGraphDestroy(graph);
+    if (ist != CUDA_SUCCESS || exec == nullptr) {
+        return map_cu_error(ist != CUDA_SUCCESS ? ist : CUDA_ERROR_UNKNOWN);
+    }
+    auto * wrap   = new iluvatar_plugin_graph_exec;
+    wrap->dev     = stream->dev;
+    wrap->cu_exec = exec;
+    *out_exec     = wrap;
+    return ILUVATAR_STATUS_SUCCESS;
+}
+
+enum iluvatar_status graph_launch(iluvatar_plugin_graph_exec * exec, iluvatar_plugin_stream * stream) {
+    if (exec == nullptr || exec->cu_exec == nullptr || stream == nullptr || stream->cu_stream == nullptr) {
+        return ILUVATAR_STATUS_INVALID_ARGUMENT;
+    }
+    if (!bind_ctx(stream->dev)) {
+        return ILUVATAR_STATUS_FAILED;
+    }
+    return map_cu_error(cuGraphLaunch(exec->cu_exec, stream->cu_stream));
+}
+
+void graph_destroy(iluvatar_plugin_graph_exec * exec) {
+    if (exec == nullptr) {
+        return;
+    }
+    if (exec->dev != nullptr && exec->cu_exec != nullptr && bind_ctx(exec->dev)) {
+        cuGraphExecDestroy(exec->cu_exec);
+    }
+    delete exec;
+}
+
+const iluvatar_graph_v1 k_graph_table = {
+    /* .api_version   = */ FLAGOS_ILUVATAR_GRAPH_API_VERSION,
+    /* .struct_size   = */ sizeof(iluvatar_graph_v1),
+    /* .capture_begin = */ graph_capture_begin,
+    /* .capture_end   = */ graph_capture_end,
+    /* .graph_launch  = */ graph_launch,
+    /* .graph_destroy = */ graph_destroy,
+};
+
 void * plugin_get_proc_address(const char * name) {
-    if (name != nullptr && std::strcmp(name, FLAGOS_ILUVATAR_BLAS_V1_NAME) == 0) {
+    if (name == nullptr) {
+        return nullptr;
+    }
+    if (std::strcmp(name, FLAGOS_ILUVATAR_BLAS_V1_NAME) == 0) {
         return const_cast<iluvatar_blas_v1 *>(&k_blas_table);
+    }
+    if (std::strcmp(name, FLAGOS_ILUVATAR_PROFILE_V1_NAME) == 0) {
+        return const_cast<iluvatar_profile_v1 *>(&k_profile_table);
+    }
+    if (std::strcmp(name, FLAGOS_ILUVATAR_GRAPH_V1_NAME) == 0) {
+        return const_cast<iluvatar_graph_v1 *>(&k_graph_table);
     }
     return nullptr;
 }

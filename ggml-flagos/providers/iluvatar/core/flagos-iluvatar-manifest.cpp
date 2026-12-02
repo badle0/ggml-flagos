@@ -569,6 +569,8 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "fa_n_head_log2",      iluvatar_arg_role::fa_n_head_log2      },
         { "fa_m0_exp",           iluvatar_arg_role::fa_m0_exp           },
         { "fa_m1_exp",           iluvatar_arg_role::fa_m1_exp           },
+        { "fa_n_splits",         iluvatar_arg_role::fa_n_splits         },
+        { "ws_ptr",              iluvatar_arg_role::ws_ptr              },
         { "gdn_rq3",             iluvatar_arg_role::gdn_rq3             },
         { "gdn_rk3",             iluvatar_arg_role::gdn_rk3             },
         { "gdn_kda",             iluvatar_arg_role::gdn_kda             },

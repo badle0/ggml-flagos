@@ -602,9 +602,9 @@ bool match_soft_max(const iluvatar_bound_kernel & bk, const ggml_tensor * op) {
 bool match_flash_attn_ext(const iluvatar_bound_kernel & bk, const ggml_tensor * op) {
     const iluvatar_manifest_kernel &   k = bk.spec;
     const iluvatar_manifest_contract & c = k.contract;
-    if (k.op != GGML_OP_FLASH_ATTN_EXT || c.dtype_dst != GGML_TYPE_F32 || c.dtype_src.size() < 3 ||
-        c.dtype_src[0] != GGML_TYPE_F32 || c.dtype_src[1] != GGML_TYPE_F16 || c.dtype_src[2] != GGML_TYPE_F16 ||
-        c.head_dim <= 0) {
+    if (k.op != GGML_OP_FLASH_ATTN_EXT || !c.variant.empty() || c.dtype_dst != GGML_TYPE_F32 ||
+        c.dtype_src.size() < 3 || c.dtype_src[0] != GGML_TYPE_F32 || c.dtype_src[1] != GGML_TYPE_F16 ||
+        c.dtype_src[2] != GGML_TYPE_F16 || c.head_dim <= 0) {
         return false;
     }
     if (op->src[5] != nullptr || op->src[6] != nullptr || op->src[7] != nullptr) {
@@ -1589,6 +1589,8 @@ bool build_kernel_step_internal(const iluvatar_bound_kernel * bk, const ggml_ten
             case iluvatar_arg_role::fa_n_head_log2:   ok = pack_int_arg(ma, fa_n_head_log2_v, &arg); break;
             case iluvatar_arg_role::fa_m0_exp:        ok = ma.kind == ILUVATAR_ARG_F32; arg.v.f32 = fa_m0_exp_v; break;
             case iluvatar_arg_role::fa_m1_exp:        ok = ma.kind == ILUVATAR_ARG_F32; arg.v.f32 = fa_m1_exp_v; break;
+            case iluvatar_arg_role::fa_n_splits:      ok = false; break;  // custom multi-step route only
+            case iluvatar_arg_role::ws_ptr:           ok = false; break;  // custom multi-step route only
 
             case iluvatar_arg_role::gdn_rq3:     ok = pack_int_arg(ma, gdn_rq3_v, &arg); break;
             case iluvatar_arg_role::gdn_rk3:     ok = pack_int_arg(ma, gdn_rk3_v, &arg); break;
@@ -1725,6 +1727,13 @@ iluvatar_launch_arg make_i64_arg(int64_t v) {
     return a;
 }
 
+iluvatar_launch_arg make_f32_arg(float v) {
+    iluvatar_launch_arg a = {};
+    a.kind                = ILUVATAR_ARG_F32;
+    a.v.f32               = v;
+    return a;
+}
+
 bool append_mul_mat_steps(const std::vector<iluvatar_bound_kernel> & kernels, const iluvatar_blas_v1 * blas,
                           const ggml_tensor * node, size_t buffer_alignment,
                           std::vector<iluvatar_plan_step> & out_steps, std::vector<iluvatar_launch_arg> & out_args,
@@ -1751,20 +1760,41 @@ bool append_mul_mat_steps(const std::vector<iluvatar_bound_kernel> & kernels, co
 
     size_t node_ws = 0;
 
-    // 1. Fused GEMV routes (N == 1, 2D)
+    // 1. Fused GEMV routes (N == 1, 2D) — prefer Wave64 multi-row (ROWS_PER_CTA=4) for M >= 32
     if (route == mul_mat_route::gemv_f16 || route == mul_mat_route::gemv_bf16 || route == mul_mat_route::gemv_q8_0 ||
         route == mul_mat_route::gemv_q4_0 || route == mul_mat_route::gemv_q4_k || route == mul_mat_route::gemv_q5_k ||
         route == mul_mat_route::gemv_q6_k) {
-        const char * kid = route == mul_mat_route::gemv_f16  ? "gemv_f16_f32_row" :
-                           route == mul_mat_route::gemv_bf16 ? "gemv_bf16_f32_row" :
-                           route == mul_mat_route::gemv_q8_0 ? "gemv_q8_0_f32_row" :
-                           route == mul_mat_route::gemv_q4_0 ? "gemv_q4_0_f32_row" :
-                           route == mul_mat_route::gemv_q4_k ? "gemv_q4_k_f32_row" :
-                           route == mul_mat_route::gemv_q5_k ? "gemv_q5_k_f32_row" :
-                                                               "gemv_q6_k_f32_row";
-        const iluvatar_bound_kernel * bk = find_kernel_by_id(kernels, kid);
-        const int64_t                 st = ggml_is_quantized(s0->type) ? static_cast<int64_t>(s0->nb[1])
-                                                                       : elem_stride(s0, 1);
+        const char * kid_mr4 = route == mul_mat_route::gemv_f16  ? "gemv_f16_f32_mr4" :
+                               route == mul_mat_route::gemv_bf16 ? "gemv_bf16_f32_mr4" :
+                               route == mul_mat_route::gemv_q8_0 ? "gemv_q8_0_f32_mr4" :
+                               route == mul_mat_route::gemv_q4_0 ? "gemv_q4_0_f32_mr4" :
+                               route == mul_mat_route::gemv_q4_k ? "gemv_q4_k_f32_mr4" :
+                               route == mul_mat_route::gemv_q5_k ? "gemv_q5_k_f32_mr4" :
+                                                                   "gemv_q6_k_f32_mr4";
+        const char * kid_row = route == mul_mat_route::gemv_f16  ? "gemv_f16_f32_row" :
+                               route == mul_mat_route::gemv_bf16 ? "gemv_bf16_f32_row" :
+                               route == mul_mat_route::gemv_q8_0 ? "gemv_q8_0_f32_row" :
+                               route == mul_mat_route::gemv_q4_0 ? "gemv_q4_0_f32_row" :
+                               route == mul_mat_route::gemv_q4_k ? "gemv_q4_k_f32_row" :
+                               route == mul_mat_route::gemv_q5_k ? "gemv_q5_k_f32_row" :
+                                                                   "gemv_q6_k_f32_row";
+        const int64_t                 st     = ggml_is_quantized(s0->type) ? static_cast<int64_t>(s0->nb[1])
+                                                                           : elem_stride(s0, 1);
+        const iluvatar_bound_kernel * bk_mr4 = M >= 32 ? find_kernel_by_id(kernels, kid_mr4) : nullptr;
+        if (bk_mr4 != nullptr) {
+            const uint32_t gx = static_cast<uint32_t>((M + 3) / 4);
+            const std::vector<iluvatar_launch_arg> fixed = {
+                make_ptr_arg(a_base), make_ptr_arg(b_base), make_ptr_arg(c_base),
+                make_i32_arg(K), make_i32_arg(M), make_i64_arg(st),
+            };
+            if (!append_custom_kernel_step(bk_mr4, node, gx, 1, 1, fixed, -1, 0, buffer_alignment,
+                                           out_steps, out_args, out_meta, &node_ws)) {
+                return false;
+            }
+            *out_node_ws = node_ws;
+            return true;
+        }
+        const iluvatar_bound_kernel * bk = find_kernel_by_id(kernels, kid_row);
         const std::vector<iluvatar_launch_arg> fixed = {
             make_ptr_arg(a_base), make_ptr_arg(b_base), make_ptr_arg(c_base), make_i32_arg(K), make_i64_arg(st),
         };
@@ -1999,6 +2029,141 @@ bool append_mul_mat_steps(const std::vector<iluvatar_bound_kernel> & kernels, co
     return true;
 }
 
+bool try_append_flash_attn_splitkv(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * node,
+                                   size_t buffer_alignment, std::vector<iluvatar_plan_step> & out_steps,
+                                   std::vector<iluvatar_launch_arg> & out_args,
+                                   std::vector<iluvatar_plan_step_meta> & out_meta, size_t * out_node_ws) {
+    const ggml_tensor * q     = node->src[0];
+    const ggml_tensor * kt    = node->src[1];
+    const ggml_tensor * vt    = node->src[2];
+    const ggml_tensor * mask  = node->src[3];
+    const ggml_tensor * sinks = node->src[4];
+    if (q == nullptr || kt == nullptr || vt == nullptr) {
+        return false;
+    }
+    const int64_t head_dim = q->ne[0];
+    const int64_t n_q      = q->ne[1];
+    const int64_t n_head   = q->ne[2];
+    const int64_t n_stream = q->ne[3];
+    const int64_t n_kv     = kt->ne[1];
+    if (n_q > 4 || n_kv < 512 || (head_dim != 64 && head_dim != 128 && head_dim != 256)) {
+        return false;
+    }
+
+    const char * split_id = head_dim == 64 ? "flash_attn_splitkv_d64" :
+                            head_dim == 128 ? "flash_attn_splitkv_d128" : "flash_attn_splitkv_d256";
+    const char * comb_id  = head_dim == 64 ? "flash_attn_combine_d64" :
+                            head_dim == 128 ? "flash_attn_combine_d128" : "flash_attn_combine_d256";
+    const iluvatar_bound_kernel * split_k = find_kernel_by_id(kernels, split_id);
+    const iluvatar_bound_kernel * comb_k  = find_kernel_by_id(kernels, comb_id);
+    if (split_k == nullptr || comb_k == nullptr) {
+        return false;
+    }
+
+    const int32_t target_splits = n_kv >= 2048 ? 16 : 8;
+    const int32_t max_splits    = static_cast<int32_t>(std::min<int64_t>(16, n_kv / 64));
+    const int32_t n_splits      = std::min(target_splits, max_splits);
+    if (n_splits < 2) {
+        return false;
+    }
+
+    constexpr size_t k_splitkv_ws_budget = 16u * 1024u * 1024u;
+    const uint64_t   total_rows          = static_cast<uint64_t>(n_stream) * static_cast<uint64_t>(n_head) *
+                                           static_cast<uint64_t>(n_q);
+    const uint64_t   ws_floats           = total_rows * static_cast<uint64_t>(n_splits) *
+                                           static_cast<uint64_t>(head_dim + 2);
+    const size_t     ws_bytes            = static_cast<size_t>(ws_floats * sizeof(float));
+    if (ws_bytes == 0 || ws_bytes > k_splitkv_ws_budget) {
+        return false;
+    }
+
+    const uint64_t q_ptr     = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(q->data));
+    const uint64_t k_ptr     = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(kt->data));
+    const uint64_t v_ptr     = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vt->data));
+    const uint64_t m_ptr     = mask != nullptr ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mask->data)) : q_ptr;
+    const uint64_t s_ptr     = sinks != nullptr ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sinks->data)) : q_ptr;
+    const uint64_t d_ptr     = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node->data));
+    const float    scale     = ggml_get_op_params_f32(node, 0);
+    const float    max_bias  = ggml_get_op_params_f32(node, 1);
+    const float    softcap   = ggml_get_op_params_f32(node, 2);
+    const float    eff_scale = softcap != 0.0f ? (scale / softcap) : scale;
+    const uint32_t hl2       = 1u << static_cast<uint32_t>(std::floor(std::log2(static_cast<double>(n_head))));
+    const float    m0_exp    = -(max_bias) / static_cast<float>(hl2);
+    const float    m1_exp    = -(max_bias * 0.5f) / static_cast<float>(hl2);
+
+    size_t node_ws = align_up(ws_bytes, buffer_alignment, buffer_alignment);
+
+    const std::vector<iluvatar_launch_arg> split_args = {
+        make_ptr_arg(q_ptr),
+        make_ptr_arg(k_ptr),
+        make_ptr_arg(v_ptr),
+        make_ptr_arg(m_ptr),
+        make_ptr_arg(0),  // ws_ptr patched to ws + 0
+        make_i32_arg(static_cast<int32_t>(n_q)),
+        make_i32_arg(static_cast<int32_t>(n_head)),
+        make_i32_arg(static_cast<int32_t>(n_stream)),
+        make_i32_arg(static_cast<int32_t>(n_kv)),
+        make_i32_arg(n_splits),
+        make_i32_arg(static_cast<int32_t>(n_head / kt->ne[2])),
+        make_i32_arg(static_cast<int32_t>(n_stream / kt->ne[3])),
+        make_i32_arg(static_cast<int32_t>(n_head / vt->ne[2])),
+        make_i32_arg(static_cast<int32_t>(n_stream / vt->ne[3])),
+        make_i32_arg(mask != nullptr ? static_cast<int32_t>(mask->ne[2]) : 1),
+        make_i32_arg(mask != nullptr ? static_cast<int32_t>(mask->ne[3]) : 1),
+        make_i64_arg(elem_stride(q, 1)),
+        make_i64_arg(elem_stride(q, 2)),
+        make_i64_arg(elem_stride(q, 3)),
+        make_i64_arg(elem_stride(kt, 1)),
+        make_i64_arg(elem_stride(kt, 2)),
+        make_i64_arg(elem_stride(kt, 3)),
+        make_i64_arg(elem_stride(vt, 1)),
+        make_i64_arg(elem_stride(vt, 2)),
+        make_i64_arg(elem_stride(vt, 3)),
+        make_i64_arg(mask != nullptr ? elem_stride(mask, 1) : 0),
+        make_i64_arg(mask != nullptr ? elem_stride(mask, 2) : 0),
+        make_i64_arg(mask != nullptr ? elem_stride(mask, 3) : 0),
+        make_i32_arg(mask != nullptr ? 1 : 0),
+        make_f32_arg(eff_scale),
+        make_f32_arg(max_bias),
+        make_f32_arg(softcap),
+        make_i32_arg(static_cast<int32_t>(hl2)),
+        make_f32_arg(m0_exp),
+        make_f32_arg(m1_exp),
+    };
+    const std::vector<iluvatar_launch_arg> comb_args = {
+        make_ptr_arg(0),  // ws_ptr patched to ws + 0
+        make_ptr_arg(s_ptr),
+        make_ptr_arg(d_ptr),
+        make_i32_arg(static_cast<int32_t>(n_q)),
+        make_i32_arg(static_cast<int32_t>(n_head)),
+        make_i32_arg(static_cast<int32_t>(n_stream)),
+        make_i32_arg(n_splits),
+        make_i64_arg(elem_stride(node, 1)),
+        make_i64_arg(elem_stride(node, 2)),
+        make_i64_arg(elem_stride(node, 3)),
+        make_i32_arg(sinks != nullptr ? 1 : 0),
+    };
+
+    const size_t saved_steps = out_steps.size();
+    const size_t saved_args  = out_args.size();
+    const size_t saved_meta  = out_meta.size();
+
+    if (!append_custom_kernel_step(split_k, node, static_cast<uint32_t>(n_splits), static_cast<uint32_t>(n_head),
+                                   static_cast<uint32_t>(n_stream), split_args, /*ws_arg_idx=*/4, /*ws_arg_off=*/0,
+                                   buffer_alignment, out_steps, out_args, out_meta, &node_ws) ||
+        !append_custom_kernel_step(comb_k, node, static_cast<uint32_t>(n_q), static_cast<uint32_t>(n_head),
+                                   static_cast<uint32_t>(n_stream), comb_args, /*ws_arg_idx=*/0, /*ws_arg_off=*/0,
+                                   buffer_alignment, out_steps, out_args, out_meta, &node_ws)) {
+        out_steps.resize(saved_steps);
+        out_args.resize(saved_args);
+        out_meta.resize(saved_meta);
+        return false;
+    }
+
+    *out_node_ws = node_ws;
+    return true;
+}
+
 }  // namespace
 
 bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels, const iluvatar_blas_v1 * blas,
@@ -2044,6 +2209,10 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
     const iluvatar_bound_kernel * bk = find_bound_kernel_only(kernels, own_buft, node);
     if (bk == nullptr) {
         return false;
+    }
+    if (node->op == GGML_OP_FLASH_ATTN_EXT &&
+        try_append_flash_attn_splitkv(kernels, node, buffer_alignment, out_steps, out_args, out_meta, out_node_ws)) {
+        return true;
     }
     iluvatar_plan_step      step = {};
     step.kind                    = iluvatar_step_kind::kernel;
