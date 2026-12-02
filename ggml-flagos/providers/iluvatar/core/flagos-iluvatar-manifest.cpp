@@ -428,9 +428,10 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
     static constexpr role_entry k_roles[] = {
         { "src0",            iluvatar_arg_role::src0            },
         { "src1",            iluvatar_arg_role::src1            },
-        { "src2",            iluvatar_arg_role::src2            },
-        { "src3",            iluvatar_arg_role::src3            },
-        { "dst",             iluvatar_arg_role::dst             },
+        { "src2",                iluvatar_arg_role::src2                },
+        { "src3",                iluvatar_arg_role::src3                },
+        { "src4",                iluvatar_arg_role::src4                },
+        { "dst",                 iluvatar_arg_role::dst                 },
         { "nelements",       iluvatar_arg_role::nelements       },
         { "nrows",           iluvatar_arg_role::nrows           },
         { "ne0",             iluvatar_arg_role::ne0             },
@@ -486,6 +487,7 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "has_src1",            iluvatar_arg_role::has_src1            },
         { "has_src2",            iluvatar_arg_role::has_src2            },
         { "has_src3",            iluvatar_arg_role::has_src3            },
+        { "has_src4",            iluvatar_arg_role::has_src4            },
         { "rope_n_dims",         iluvatar_arg_role::rope_n_dims         },
         { "rope_mode",           iluvatar_arg_role::rope_mode           },
         { "rope_freq_scale",     iluvatar_arg_role::rope_freq_scale     },
@@ -497,6 +499,19 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "softmax_n_head_log2", iluvatar_arg_role::softmax_n_head_log2 },
         { "softmax_m0_exp",      iluvatar_arg_role::softmax_m0_exp      },
         { "softmax_m1_exp",      iluvatar_arg_role::softmax_m1_exp      },
+        { "fa_n_kv",             iluvatar_arg_role::fa_n_kv             },
+        { "fa_rk2",              iluvatar_arg_role::fa_rk2              },
+        { "fa_rk3",              iluvatar_arg_role::fa_rk3              },
+        { "fa_rv2",              iluvatar_arg_role::fa_rv2              },
+        { "fa_rv3",              iluvatar_arg_role::fa_rv3              },
+        { "fa_mask_ne2",         iluvatar_arg_role::fa_mask_ne2         },
+        { "fa_mask_ne3",         iluvatar_arg_role::fa_mask_ne3         },
+        { "fa_eff_scale",        iluvatar_arg_role::fa_eff_scale        },
+        { "fa_max_bias",         iluvatar_arg_role::fa_max_bias         },
+        { "fa_logit_softcap",    iluvatar_arg_role::fa_logit_softcap    },
+        { "fa_n_head_log2",      iluvatar_arg_role::fa_n_head_log2      },
+        { "fa_m0_exp",           iluvatar_arg_role::fa_m0_exp           },
+        { "fa_m1_exp",           iluvatar_arg_role::fa_m1_exp           },
         { "global_scratch",      iluvatar_arg_role::global_scratch      },
         { "profile_scratch",     iluvatar_arg_role::profile_scratch     },
     };
@@ -792,6 +807,12 @@ bool iluvatar_manifest_load(const std::string & manifest_path, const char * expe
             if (go->kind != json_value::kind_t::string_v || !parse_glu_op(go->sval, &k.contract.glu_op)) {
                 return set_error(detail, "kernel '" + k.id + "' has invalid contract.glu_op");
             }
+        }
+        if (const json_value * hd = cobj->get("head_dim"); hd != nullptr) {
+            if (hd->kind != json_value::kind_t::int_v || hd->ival <= 0 || hd->ival > INT32_MAX) {
+                return set_error(detail, "kernel '" + k.id + "' has invalid contract.head_dim");
+            }
+            k.contract.head_dim = static_cast<int32_t>(hd->ival);
         }
         if (const json_value * vr = cobj->get("variant"); vr != nullptr) {
             if (vr->kind != json_value::kind_t::string_v) {

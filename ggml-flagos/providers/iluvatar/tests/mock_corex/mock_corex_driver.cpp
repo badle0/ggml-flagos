@@ -220,6 +220,8 @@ bool is_known_mock_symbol(const char * name) {
         "flagos_gemv_bf16_f32_kernel",
         "flagos_gemv_q8_0_f32_kernel",
         "flagos_gemv_q4_0_f32_kernel",
+        "flagos_flash_attn_ext_d64_kernel",
+        "flagos_flash_attn_ext_d128_kernel",
     };
     for (const char * s : k_syms) {
         if (std::strcmp(name, s) == 0) {
@@ -1053,6 +1055,156 @@ CUresult run_gemv_locked(mock_src_fmt fmt, unsigned int gridDimX, void ** p) {
     return CUDA_SUCCESS;
 }
 
+CUresult run_flash_attn_ext_locked(int32_t head_dim, unsigned int gridDimY, unsigned int gridDimZ, void ** p) {
+    if (!check_params_nonnull(p, 39) || !check_scratch_pair_locked(p, 37)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    const CUdeviceptr d_q        = *static_cast<const CUdeviceptr *>(p[0]);
+    const CUdeviceptr d_k        = *static_cast<const CUdeviceptr *>(p[1]);
+    const CUdeviceptr d_v        = *static_cast<const CUdeviceptr *>(p[2]);
+    const CUdeviceptr d_mask     = *static_cast<const CUdeviceptr *>(p[3]);
+    const CUdeviceptr d_sinks    = *static_cast<const CUdeviceptr *>(p[4]);
+    const CUdeviceptr d_dst      = *static_cast<const CUdeviceptr *>(p[5]);
+    const int32_t     n_q        = *static_cast<const int32_t *>(p[6]);
+    const int32_t     n_kv       = *static_cast<const int32_t *>(p[7]);
+    const int32_t     rk2        = *static_cast<const int32_t *>(p[8]);
+    const int32_t     rk3        = *static_cast<const int32_t *>(p[9]);
+    const int32_t     rv2        = *static_cast<const int32_t *>(p[10]);
+    const int32_t     rv3        = *static_cast<const int32_t *>(p[11]);
+    const int32_t     mask_ne2   = *static_cast<const int32_t *>(p[12]);
+    const int32_t     mask_ne3   = *static_cast<const int32_t *>(p[13]);
+    const int64_t     q_s1       = *static_cast<const int64_t *>(p[14]);
+    const int64_t     q_s2       = *static_cast<const int64_t *>(p[15]);
+    const int64_t     q_s3       = *static_cast<const int64_t *>(p[16]);
+    const int64_t     k_s1       = *static_cast<const int64_t *>(p[17]);
+    const int64_t     k_s2       = *static_cast<const int64_t *>(p[18]);
+    const int64_t     k_s3       = *static_cast<const int64_t *>(p[19]);
+    const int64_t     v_s1       = *static_cast<const int64_t *>(p[20]);
+    const int64_t     v_s2       = *static_cast<const int64_t *>(p[21]);
+    const int64_t     v_s3       = *static_cast<const int64_t *>(p[22]);
+    const int64_t     m_s1       = *static_cast<const int64_t *>(p[23]);
+    const int64_t     m_s2       = *static_cast<const int64_t *>(p[24]);
+    const int64_t     m_s3       = *static_cast<const int64_t *>(p[25]);
+    const int64_t     d_s1       = *static_cast<const int64_t *>(p[26]);
+    const int64_t     d_s2       = *static_cast<const int64_t *>(p[27]);
+    const int64_t     d_s3       = *static_cast<const int64_t *>(p[28]);
+    const int32_t     has_mask   = *static_cast<const int32_t *>(p[29]);
+    const int32_t     has_sinks  = *static_cast<const int32_t *>(p[30]);
+    const float       eff_scale  = *static_cast<const float *>(p[31]);
+    const float       max_bias   = *static_cast<const float *>(p[32]);
+    const float       softcap    = *static_cast<const float *>(p[33]);
+    const int32_t     nh_log2    = *static_cast<const int32_t *>(p[34]);
+    const float       m0_exp     = *static_cast<const float *>(p[35]);
+    const float       m1_exp     = *static_cast<const float *>(p[36]);
+    if (n_q <= 0 || n_kv <= 0 || rk2 <= 0 || rk3 <= 0 || rv2 <= 0 || rv3 <= 0 || mask_ne2 <= 0 || mask_ne3 <= 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    std::vector<float> q_row(static_cast<size_t>(head_dim));
+    std::vector<float> acc(static_cast<size_t>(head_dim));
+    std::vector<float> scores(static_cast<size_t>(n_kv));
+
+    for (uint32_t iq3 = 0; iq3 < gridDimZ; ++iq3) {
+        const int64_t ik3 = static_cast<int64_t>(iq3) / rk3;
+        const int64_t iv3 = static_cast<int64_t>(iq3) / rv3;
+        const int64_t im3 = static_cast<int64_t>(iq3) % mask_ne3;
+        for (uint32_t iq2 = 0; iq2 < gridDimY; ++iq2) {
+            const int64_t ik2 = static_cast<int64_t>(iq2) / rk2;
+            const int64_t iv2 = static_cast<int64_t>(iq2) / rv2;
+            const int64_t im2 = static_cast<int64_t>(iq2) % mask_ne2;
+
+            const float alibi_exp = static_cast<int32_t>(iq2) < nh_log2
+                                        ? m0_exp * static_cast<float>(iq2 + 1)
+                                        : m1_exp * static_cast<float>(2 * (static_cast<int32_t>(iq2) - nh_log2) + 1);
+            const float slope = max_bias > 0.0f ? std::exp2(alibi_exp) : 1.0f;
+
+            float sink_val = -INFINITY;
+            if (has_sinks != 0) {
+                uint8_t * ps = resolve_elem_locked(d_sinks, static_cast<int64_t>(iq2), sizeof(float));
+                if (ps == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                std::memcpy(&sink_val, ps, sizeof(float));
+            }
+
+            for (int32_t iq1 = 0; iq1 < n_q; ++iq1) {
+                const int64_t q_off = iq3 * q_s3 + iq2 * q_s2 + iq1 * q_s1;
+                for (int32_t d = 0; d < head_dim; ++d) {
+                    uint8_t * pq = resolve_elem_locked(d_q, q_off + d, sizeof(float));
+                    if (pq == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                    std::memcpy(&q_row[static_cast<size_t>(d)], pq, sizeof(float));
+                }
+
+                float row_max = -INFINITY;
+                for (int32_t kv = 0; kv < n_kv; ++kv) {
+                    float mv = 0.0f;
+                    if (has_mask != 0) {
+                        uint8_t * pm = resolve_elem_locked(d_mask, im3 * m_s3 + im2 * m_s2 + iq1 * m_s1 + kv,
+                                                           sizeof(uint16_t));
+                        if (pm == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                        uint16_t mh = 0;
+                        std::memcpy(&mh, pm, sizeof(uint16_t));
+                        mv = fp16_to_fp32(mh) * slope;
+                    }
+                    if (std::isinf(mv) && mv < 0.0f) {
+                        scores[static_cast<size_t>(kv)] = -INFINITY;
+                        continue;
+                    }
+                    const int64_t k_off = ik3 * k_s3 + ik2 * k_s2 + kv * k_s1;
+                    double        dot   = 0.0;
+                    for (int32_t d = 0; d < head_dim; ++d) {
+                        uint8_t * pk = resolve_elem_locked(d_k, k_off + d, sizeof(uint16_t));
+                        if (pk == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                        uint16_t kh = 0;
+                        std::memcpy(&kh, pk, sizeof(uint16_t));
+                        dot += static_cast<double>(q_row[static_cast<size_t>(d)]) *
+                               static_cast<double>(fp16_to_fp32(kh));
+                    }
+                    float s = static_cast<float>(dot) * eff_scale;
+                    if (softcap != 0.0f) {
+                        s = softcap * std::tanh(s);
+                    }
+                    s += mv;
+                    scores[static_cast<size_t>(kv)] = s;
+                    if (s > row_max) row_max = s;
+                }
+                if (has_sinks != 0 && sink_val > row_max) {
+                    row_max = sink_val;
+                }
+
+                std::fill(acc.begin(), acc.end(), 0.0f);
+                double sum = 0.0;
+                for (int32_t kv = 0; kv < n_kv; ++kv) {
+                    const float s = scores[static_cast<size_t>(kv)];
+                    if (std::isinf(s) && s < 0.0f) {
+                        continue;
+                    }
+                    const float w = std::exp(s - row_max);
+                    sum += static_cast<double>(w);
+                    const int64_t v_off = iv3 * v_s3 + iv2 * v_s2 + kv * v_s1;
+                    for (int32_t d = 0; d < head_dim; ++d) {
+                        uint8_t * pv = resolve_elem_locked(d_v, v_off + d, sizeof(uint16_t));
+                        if (pv == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                        uint16_t vh = 0;
+                        std::memcpy(&vh, pv, sizeof(uint16_t));
+                        acc[static_cast<size_t>(d)] += w * fp16_to_fp32(vh);
+                    }
+                }
+                if (has_sinks != 0 && !(std::isinf(sink_val) && sink_val < 0.0f)) {
+                    sum += static_cast<double>(std::exp(sink_val - row_max));
+                }
+                const float   inv_s = sum > 0.0 ? static_cast<float>(1.0 / sum) : 0.0f;
+                const int64_t d_off = iq3 * d_s3 + iq1 * d_s2 + iq2 * d_s1;
+                for (int32_t d = 0; d < head_dim; ++d) {
+                    uint8_t * pd = resolve_elem_locked(d_dst, d_off + d, sizeof(float));
+                    if (pd == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                    const float out = acc[static_cast<size_t>(d)] * inv_s;
+                    std::memcpy(pd, &out, sizeof(float));
+                }
+            }
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
 cublasStatus_t run_mock_gemm_single_locked(
     cublasOperation_t transa, cublasOperation_t transb,
     int m, int n, int k, float alpha, float beta,
@@ -1416,6 +1568,8 @@ CUresult cuLaunchKernel(CUfunction f,
     if (sym == "flagos_gemv_bf16_f32_kernel")         return run_gemv_locked(mock_src_fmt::bf16, gridDimX, kernelParams);
     if (sym == "flagos_gemv_q8_0_f32_kernel")         return run_gemv_locked(mock_src_fmt::q8_0, gridDimX, kernelParams);
     if (sym == "flagos_gemv_q4_0_f32_kernel")         return run_gemv_locked(mock_src_fmt::q4_0, gridDimX, kernelParams);
+    if (sym == "flagos_flash_attn_ext_d64_kernel")    return run_flash_attn_ext_locked(64, gridDimY, gridDimZ, kernelParams);
+    if (sym == "flagos_flash_attn_ext_d128_kernel")   return run_flash_attn_ext_locked(128, gridDimY, gridDimZ, kernelParams);
     return CUDA_ERROR_NOT_FOUND;
 }
 

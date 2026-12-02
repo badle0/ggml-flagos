@@ -155,8 +155,14 @@ bool compute_grid(const iluvatar_manifest_launch & launch, const ggml_tensor * n
             gz = 1;
             break;
         case iluvatar_grid_mode::flash_attn_3d:
-            // Placeholder for Stage 2d
-            return false;
+            if (node->src[0] == nullptr || node->src[0]->ne[1] <= 0 || node->src[0]->ne[2] <= 0 ||
+                node->src[0]->ne[3] <= 0) {
+                return false;
+            }
+            gx = (static_cast<uint64_t>(node->src[0]->ne[1]) + launch.block_elems - 1) / launch.block_elems;
+            gy = static_cast<uint64_t>(node->src[0]->ne[2]);
+            gz = static_cast<uint64_t>(node->src[0]->ne[3]);
+            break;
     }
 
     if (gx == 0 || gy == 0 || gz == 0 || gx > k_max_grid_x || gy > k_max_grid_y || gz > k_max_grid_z) {
@@ -569,6 +575,62 @@ bool match_soft_max(const iluvatar_bound_kernel & bk, const ggml_tensor * op) {
     return compute_grid(k.launch, op, &gx, &gy, &gz);
 }
 
+bool match_flash_attn_ext(const iluvatar_bound_kernel & bk, const ggml_tensor * op) {
+    const iluvatar_manifest_kernel &   k = bk.spec;
+    const iluvatar_manifest_contract & c = k.contract;
+    if (k.op != GGML_OP_FLASH_ATTN_EXT || c.dtype_dst != GGML_TYPE_F32 || c.dtype_src.size() < 3 ||
+        c.dtype_src[0] != GGML_TYPE_F32 || c.dtype_src[1] != GGML_TYPE_F16 || c.dtype_src[2] != GGML_TYPE_F16 ||
+        c.head_dim <= 0) {
+        return false;
+    }
+    if (op->src[5] != nullptr || op->src[6] != nullptr || op->src[7] != nullptr) {
+        return false;
+    }
+    const ggml_tensor * q     = op->src[0];
+    const ggml_tensor * kt    = op->src[1];
+    const ggml_tensor * vt    = op->src[2];
+    const ggml_tensor * mask  = op->src[3];
+    const ggml_tensor * sinks = op->src[4];
+    if (q == nullptr || kt == nullptr || vt == nullptr || op->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 ||
+        kt->type != GGML_TYPE_F16 || vt->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (q->ne[0] != c.head_dim || kt->ne[0] != c.head_dim || vt->ne[0] != c.head_dim || op->ne[0] != c.head_dim) {
+        return false;
+    }
+    if (kt->ne[1] != vt->ne[1] || kt->ne[1] <= 0 || op->ne[1] != q->ne[2] || op->ne[2] != q->ne[1] ||
+        op->ne[3] != q->ne[3] || kt->ne[2] <= 0 || kt->ne[3] <= 0 || vt->ne[2] <= 0 || vt->ne[3] <= 0 ||
+        (q->ne[2] % kt->ne[2]) != 0 || (q->ne[3] % kt->ne[3]) != 0 || (q->ne[2] % vt->ne[2]) != 0 ||
+        (q->ne[3] % vt->ne[3]) != 0) {
+        return false;
+    }
+    if (!ggml_is_contiguous(op) || !elem_strides_aligned(q, true) || !elem_strides_aligned(kt, true) ||
+        !elem_strides_aligned(vt, true)) {
+        return false;
+    }
+    if (mask != nullptr) {
+        if (mask->type != GGML_TYPE_F16 || !elem_strides_aligned(mask, true) || mask->ne[0] < kt->ne[1] ||
+            mask->ne[1] < q->ne[1] || mask->ne[2] <= 0 || mask->ne[3] <= 0 || (q->ne[2] % mask->ne[2]) != 0 ||
+            (q->ne[3] % mask->ne[3]) != 0) {
+            return false;
+        }
+    }
+    if (sinks != nullptr) {
+        if (sinks->type != GGML_TYPE_F32 || !ggml_is_contiguous(sinks) || sinks->ne[0] != q->ne[2]) {
+            return false;
+        }
+    }
+    if (has_any_overlap(op, q) || has_any_overlap(op, kt) || has_any_overlap(op, vt) || has_any_overlap(op, mask) ||
+        has_any_overlap(op, sinks)) {
+        return false;
+    }
+    if (!dims_fit_i32(op) || !dims_fit_i32(q) || !dims_fit_i32(kt) || !dims_fit_i32(vt) || !dims_fit_i32(mask)) {
+        return false;
+    }
+    uint32_t gx = 0, gy = 0, gz = 0;
+    return compute_grid(k.launch, op, &gx, &gy, &gz);
+}
+
 bool pack_int_arg(const iluvatar_manifest_arg & ma, int64_t val, iluvatar_launch_arg * out) {
     if (ma.kind == ILUVATAR_ARG_I64) {
         out->v.i64 = val;
@@ -840,6 +902,13 @@ const iluvatar_bound_kernel * find_bound_kernel_only(const std::vector<iluvatar_
                 }
             }
             return nullptr;
+        case GGML_OP_FLASH_ATTN_EXT:
+            for (const iluvatar_bound_kernel & bk : kernels) {
+                if (match_flash_attn_ext(bk, op)) {
+                    return &bk;
+                }
+            }
+            return nullptr;
         default:
             return nullptr;
     }
@@ -884,6 +953,7 @@ bool build_kernel_step_internal(const iluvatar_bound_kernel * bk, const ggml_ten
     const ggml_tensor * s1         = node->src[1];
     const ggml_tensor * s2         = node->src[2];
     const ggml_tensor * s3         = node->src[3];
+    const ggml_tensor * s4         = node->src[4];
 
     // Effective dst strides: for contiguous reshaped CPY/CONT/DUP, pack rows sequentially matching src0's shape.
     const bool    use_synth_dst_strides = is_copy_op && ggml_is_contiguous(node);
@@ -935,6 +1005,39 @@ bool build_kernel_step_internal(const iluvatar_bound_kernel * bk, const ggml_ten
         softmax_m1_exp_v        = -(max_bias * 0.5f) / static_cast<float>(n_hl2);
     }
 
+    // Host-derived FLASH_ATTN_EXT scalars (matching ggml_compute_forward_flash_attn_ext_f16_one_chunk).
+    int32_t fa_n_kv_v         = 1;
+    int32_t fa_rk2_v          = 1;
+    int32_t fa_rk3_v          = 1;
+    int32_t fa_rv2_v          = 1;
+    int32_t fa_rv3_v          = 1;
+    int32_t fa_mask_ne2_v     = 1;
+    int32_t fa_mask_ne3_v     = 1;
+    float   fa_eff_scale_v    = 1.0f;
+    float   fa_max_bias_v     = 0.0f;
+    float   fa_logit_softcap_v = 0.0f;
+    int32_t fa_n_head_log2_v  = 1;
+    float   fa_m0_exp_v       = 0.0f;
+    float   fa_m1_exp_v       = 0.0f;
+    if (node->op == GGML_OP_FLASH_ATTN_EXT && s0 != nullptr && s1 != nullptr && s2 != nullptr) {
+        fa_n_kv_v          = static_cast<int32_t>(s1->ne[1]);
+        fa_rk2_v           = static_cast<int32_t>(s0->ne[2] / s1->ne[2]);
+        fa_rk3_v           = static_cast<int32_t>(s0->ne[3] / s1->ne[3]);
+        fa_rv2_v           = static_cast<int32_t>(s0->ne[2] / s2->ne[2]);
+        fa_rv3_v           = static_cast<int32_t>(s0->ne[3] / s2->ne[3]);
+        fa_mask_ne2_v      = s3 != nullptr ? static_cast<int32_t>(s3->ne[2]) : 1;
+        fa_mask_ne3_v      = s3 != nullptr ? static_cast<int32_t>(s3->ne[3]) : 1;
+        const float scale  = ggml_get_op_params_f32(node, 0);
+        fa_max_bias_v      = ggml_get_op_params_f32(node, 1);
+        fa_logit_softcap_v = ggml_get_op_params_f32(node, 2);
+        fa_eff_scale_v     = fa_logit_softcap_v != 0.0f ? (scale / fa_logit_softcap_v) : scale;
+        const uint32_t nh  = static_cast<uint32_t>(s0->ne[2]);
+        const uint32_t hl2 = 1u << static_cast<uint32_t>(std::floor(std::log2(static_cast<double>(nh))));
+        fa_n_head_log2_v   = static_cast<int32_t>(hl2);
+        fa_m0_exp_v        = -(fa_max_bias_v) / static_cast<float>(hl2);
+        fa_m1_exp_v        = -(fa_max_bias_v * 0.5f) / static_cast<float>(hl2);
+    }
+
     const uint64_t fallback_ptr = s0 != nullptr ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s0->data)) : 0;
 
     for (size_t ai = 0; ai < k.args.size(); ++ai) {
@@ -960,6 +1063,7 @@ bool build_kernel_step_internal(const iluvatar_bound_kernel * bk, const ggml_ten
             case iluvatar_arg_role::src1: ok = need_ptr(s1, true); break;
             case iluvatar_arg_role::src2: ok = need_ptr(s2, true); break;
             case iluvatar_arg_role::src3: ok = need_ptr(s3, true); break;
+            case iluvatar_arg_role::src4: ok = need_ptr(s4, true); break;
             case iluvatar_arg_role::dst:  ok = need_ptr(node, false); break;
 
             case iluvatar_arg_role::nelements: ok = pack_int_arg(ma, ggml_nelements(shape_t), &arg); break;
@@ -1068,6 +1172,7 @@ bool build_kernel_step_internal(const iluvatar_bound_kernel * bk, const ggml_ten
             case iluvatar_arg_role::has_src1: ok = pack_int_arg(ma, s1 != nullptr ? 1 : 0, &arg); break;
             case iluvatar_arg_role::has_src2: ok = pack_int_arg(ma, s2 != nullptr ? 1 : 0, &arg); break;
             case iluvatar_arg_role::has_src3: ok = pack_int_arg(ma, s3 != nullptr ? 1 : 0, &arg); break;
+            case iluvatar_arg_role::has_src4: ok = pack_int_arg(ma, s4 != nullptr ? 1 : 0, &arg); break;
 
             case iluvatar_arg_role::rope_n_dims:        ok = pack_int_arg(ma, rope_n_dims_v, &arg); break;
             case iluvatar_arg_role::rope_mode:          ok = pack_int_arg(ma, rope_mode_v, &arg); break;
@@ -1081,6 +1186,20 @@ bool build_kernel_step_internal(const iluvatar_bound_kernel * bk, const ggml_ten
             case iluvatar_arg_role::softmax_n_head_log2: ok = pack_int_arg(ma, softmax_n_head_log2_v, &arg); break;
             case iluvatar_arg_role::softmax_m0_exp:      ok = ma.kind == ILUVATAR_ARG_F32; arg.v.f32 = softmax_m0_exp_v; break;
             case iluvatar_arg_role::softmax_m1_exp:      ok = ma.kind == ILUVATAR_ARG_F32; arg.v.f32 = softmax_m1_exp_v; break;
+
+            case iluvatar_arg_role::fa_n_kv:          ok = pack_int_arg(ma, fa_n_kv_v, &arg); break;
+            case iluvatar_arg_role::fa_rk2:           ok = pack_int_arg(ma, fa_rk2_v, &arg); break;
+            case iluvatar_arg_role::fa_rk3:           ok = pack_int_arg(ma, fa_rk3_v, &arg); break;
+            case iluvatar_arg_role::fa_rv2:           ok = pack_int_arg(ma, fa_rv2_v, &arg); break;
+            case iluvatar_arg_role::fa_rv3:           ok = pack_int_arg(ma, fa_rv3_v, &arg); break;
+            case iluvatar_arg_role::fa_mask_ne2:      ok = pack_int_arg(ma, fa_mask_ne2_v, &arg); break;
+            case iluvatar_arg_role::fa_mask_ne3:      ok = pack_int_arg(ma, fa_mask_ne3_v, &arg); break;
+            case iluvatar_arg_role::fa_eff_scale:     ok = ma.kind == ILUVATAR_ARG_F32; arg.v.f32 = fa_eff_scale_v; break;
+            case iluvatar_arg_role::fa_max_bias:      ok = ma.kind == ILUVATAR_ARG_F32; arg.v.f32 = fa_max_bias_v; break;
+            case iluvatar_arg_role::fa_logit_softcap: ok = ma.kind == ILUVATAR_ARG_F32; arg.v.f32 = fa_logit_softcap_v; break;
+            case iluvatar_arg_role::fa_n_head_log2:   ok = pack_int_arg(ma, fa_n_head_log2_v, &arg); break;
+            case iluvatar_arg_role::fa_m0_exp:        ok = ma.kind == ILUVATAR_ARG_F32; arg.v.f32 = fa_m0_exp_v; break;
+            case iluvatar_arg_role::fa_m1_exp:        ok = ma.kind == ILUVATAR_ARG_F32; arg.v.f32 = fa_m1_exp_v; break;
 
             case iluvatar_arg_role::global_scratch:
                 arg.v.ptr_addr          = 0;

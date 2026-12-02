@@ -20,6 +20,7 @@ enum class iluvatar_arg_role {
     src1,
     src2,
     src3,
+    src4,
     dst,
     nelements,
     nrows,
@@ -76,6 +77,7 @@ enum class iluvatar_arg_role {
     has_src1,
     has_src2,
     has_src3,
+    has_src4,
     rope_n_dims,
     rope_mode,
     rope_freq_scale,
@@ -87,6 +89,19 @@ enum class iluvatar_arg_role {
     softmax_n_head_log2,
     softmax_m0_exp,
     softmax_m1_exp,
+    fa_n_kv,
+    fa_rk2,
+    fa_rk3,
+    fa_rv2,
+    fa_rv3,
+    fa_mask_ne2,
+    fa_mask_ne3,
+    fa_eff_scale,
+    fa_max_bias,
+    fa_logit_softcap,
+    fa_n_head_log2,
+    fa_m0_exp,
+    fa_m1_exp,
     global_scratch,
     profile_scratch,
 };
@@ -105,6 +120,7 @@ struct iluvatar_manifest_contract {
     int64_t                     max_ne            = 2147483647LL;
     int32_t                     glu_op            = -1;  // -1 = unspecified, else enum ggml_glu_op
     bool                        require_zero_bias = false;
+    int32_t                     head_dim          = 0;   // 0 = unspecified, else 64 / 128 for FLASH_ATTN_EXT
     std::string                 variant;                 // optional disambiguator ("contig", "bcast", "split", "single", ...)
 };
 

@@ -897,6 +897,120 @@ def flagos_gemv_q4_0_f32_kernel(
 
 
 # ---------------------------------------------------------------------------
+# Stage 2d Triton kernel: FLASH_ATTN_EXT (F32 Q x F16 K/V, GQA, ALiBi, softcap, sinks)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def flagos_flash_attn_ext_kernel(
+    q_ptr, k_ptr, v_ptr, mask_ptr, sinks_ptr, dst_ptr,
+    n_q, n_kv, rk2, rk3, rv2, rv3, mask_ne2, mask_ne3,
+    q_s1, q_s2, q_s3,
+    k_s1, k_s2, k_s3,
+    v_s1, v_s2, v_s3,
+    m_s1, m_s2, m_s3,
+    d_s1, d_s2, d_s3,
+    has_mask, has_sinks,
+    eff_scale, max_bias, logit_softcap,
+    n_head_log2, m0_exp, m1_exp,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_m = tl.program_id(axis=0)
+    iq2 = tl.program_id(axis=1)
+    iq3 = tl.program_id(axis=2)
+
+    ik2 = iq2 // rk2
+    ik3 = iq3 // rk3
+    iv2 = iq2 // rv2
+    iv3 = iq3 // rv3
+    im2 = iq2 % mask_ne2
+    im3 = iq3 % mask_ne3
+
+    alibi_exp = tl.where(
+        iq2 < n_head_log2,
+        m0_exp * (iq2 + 1).to(tl.float32),
+        m1_exp * (2 * (iq2 - n_head_log2) + 1).to(tl.float32),
+    )
+    slope = tl.where(max_bias > 0.0, tl.exp2(alibi_exp), 1.0)
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    q_mask = offs_m < n_q
+
+    q_base = q_ptr + iq3 * q_s3 + iq2 * q_s2
+    k_base = k_ptr + ik3 * k_s3 + ik2 * k_s2
+    v_base = v_ptr + iv3 * v_s3 + iv2 * v_s2
+    m_base = mask_ptr + im3 * m_s3 + im2 * m_s2
+    d_base = dst_ptr + iq3 * d_s3 + iq2 * d_s1
+
+    q = tl.load(
+        q_base + offs_m[:, None].to(tl.int64) * q_s1 + offs_d[None, :].to(tl.int64),
+        mask=q_mask[:, None],
+        other=0.0,
+    ).to(tl.float16)
+
+    m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+
+    for start_n in range(0, n_kv, BLOCK_N):
+        offs_n = start_n + tl.arange(0, BLOCK_N)
+        kv_mask = offs_n < n_kv
+
+        k = tl.load(
+            k_base + offs_n[:, None].to(tl.int64) * k_s1 + offs_d[None, :].to(tl.int64),
+            mask=kv_mask[:, None],
+            other=0.0,
+        )
+        qk = tl.dot(q, tl.trans(k), out_dtype=tl.float32) * eff_scale
+
+        ax = tl.abs(qk)
+        e2 = tl.exp(-2.0 * ax)
+        t = (1.0 - e2) / (1.0 + e2)
+        qk_cap = logit_softcap * tl.where(qk >= 0.0, t, -t)
+        qk = tl.where(logit_softcap != 0.0, qk_cap, qk)
+
+        mv = tl.load(
+            m_base + offs_m[:, None].to(tl.int64) * m_s1 + offs_n[None, :].to(tl.int64),
+            mask=(q_mask[:, None] & kv_mask[None, :] & (has_mask != 0)),
+            other=0.0,
+        ).to(tl.float32)
+        qk = qk + mv * slope
+        qk = tl.where(kv_mask[None, :], qk, -float("inf"))
+
+        m_ij = tl.max(qk, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.where(m_i > -float("inf"), tl.exp(m_i - m_new), 0.0)
+        p = tl.where(qk > -float("inf"), tl.exp(qk - m_new[:, None]), 0.0)
+
+        v = tl.load(
+            v_base + offs_n[:, None].to(tl.int64) * v_s1 + offs_d[None, :].to(tl.int64),
+            mask=kv_mask[:, None],
+            other=0.0,
+        )
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v, out_dtype=tl.float32)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        m_i = m_new
+
+    sink_v = tl.load(sinks_ptr + iq2, mask=(has_sinks != 0), other=-float("inf")).to(tl.float32)
+    m_new_s = tl.maximum(m_i, sink_v)
+    alpha_s = tl.where(m_i > -float("inf"), tl.exp(m_i - m_new_s), 0.0)
+    p_sink = tl.where((has_sinks != 0) & (sink_v > -float("inf")), tl.exp(sink_v - m_new_s), 0.0)
+    acc = tl.where(has_sinks != 0, acc * alpha_s[:, None], acc)
+    l_i = tl.where(has_sinks != 0, l_i * alpha_s + p_sink, l_i)
+
+    inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+    out = acc * inv_l[:, None]
+    tl.store(
+        d_base + offs_m[:, None].to(tl.int64) * d_s2 + offs_d[None, :].to(tl.int64),
+        out,
+        mask=q_mask[:, None],
+    )
+
+
+# ---------------------------------------------------------------------------
 # LLIR signature extraction & generic AOT compiler helper
 # ---------------------------------------------------------------------------
 
@@ -1850,6 +1964,93 @@ def compile_stage2c_kernels(bundle_dir: str, target):
     return kernels
 
 
+def compile_stage2d_kernels(bundle_dir: str, target):
+    f32_a = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_b = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_c = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f16_a = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+    f16_b = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+    f16_c = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+
+    fa_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("src2", ("ptr",)),
+        ("src3", ("ptr",)),
+        ("src4", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("src0_ne1", ("i32", "i64")),
+        ("fa_n_kv", ("i32", "i64")),
+        ("fa_rk2", ("i32", "i64")),
+        ("fa_rk3", ("i32", "i64")),
+        ("fa_rv2", ("i32", "i64")),
+        ("fa_rv3", ("i32", "i64")),
+        ("fa_mask_ne2", ("i32", "i64")),
+        ("fa_mask_ne3", ("i32", "i64")),
+        ("src0_s1", ("i64",)),
+        ("src0_s2", ("i64",)),
+        ("src0_s3", ("i64",)),
+        ("src1_s1", ("i64",)),
+        ("src1_s2", ("i64",)),
+        ("src1_s3", ("i64",)),
+        ("src2_s1", ("i64",)),
+        ("src2_s2", ("i64",)),
+        ("src2_s3", ("i64",)),
+        ("src3_s1", ("i64",)),
+        ("src3_s2", ("i64",)),
+        ("src3_s3", ("i64",)),
+        ("dst_s1", ("i64",)),
+        ("dst_s2", ("i64",)),
+        ("dst_s3", ("i64",)),
+        ("has_src3", ("i32", "i64")),
+        ("has_src4", ("i32", "i64")),
+        ("fa_eff_scale", ("f32",)),
+        ("fa_max_bias", ("f32",)),
+        ("fa_logit_softcap", ("f32",)),
+        ("fa_n_head_log2", ("i32", "i64")),
+        ("fa_m0_exp", ("f32",)),
+        ("fa_m1_exp", ("f32",)),
+    ]
+
+    kernels = []
+    for head_dim in (64, 128):
+        kernels.append(
+            compile_aot_kernel(
+                bundle_dir=bundle_dir,
+                target=target,
+                kernel_id=f"flash_attn_f32_f16_d{head_dim}",
+                op="FLASH_ATTN_EXT",
+                fn=flagos_flash_attn_ext_kernel,
+                warmup_args=(
+                    f32_a, f16_a, f16_b, f16_c, f32_b, f32_c,
+                    I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I32_SAMPLE, I32_SAMPLE,
+                    F32_SAMPLE, F32_SAMPLE, F32_SAMPLE,
+                    I32_SAMPLE, F32_SAMPLE, F32_SAMPLE,
+                ),
+                warmup_kwargs={"HEAD_DIM": head_dim, "BLOCK_M": 32, "BLOCK_N": 32},
+                grid=(2, 4, 1),
+                expected_roles=fa_roles,
+                contract={
+                    "dtype_dst": "f32",
+                    "dtype_src": ["f32", "f16", "f16"],
+                    "contiguous": False,
+                    "same_shape": False,
+                    "max_ne": 2147483647,
+                    "head_dim": head_dim,
+                },
+                grid_mode="flash_attn_3d",
+                block_elems=32,
+            )
+        )
+    return kernels
+
+
 def verify_stage2a_kernels():
     """Run live GPU numeric smoke checks against PyTorch for every Stage 2a kernel."""
     torch.manual_seed(42)
@@ -2037,6 +2238,42 @@ def verify_stage2c_kernels():
     print("Stage 2c --verify: dequant & GEMV kernels matched PyTorch reference on GPU.")
 
 
+def verify_stage2d_kernels():
+    """Run live GPU numeric smoke checks against PyTorch for Stage 2d FLASH_ATTN_EXT kernels."""
+    import math
+
+    torch.manual_seed(777)
+    for head_dim in (64, 128):
+        n_q, n_kv, n_head, n_head_kv = 17, 73, 8, 4
+        scale = 1.0 / math.sqrt(head_dim)
+        q = torch.randn(1, n_head, n_q, head_dim, dtype=torch.float32, device="cuda")
+        k = torch.randn(1, n_head_kv, n_kv, head_dim, dtype=torch.float16, device="cuda")
+        v = torch.randn(1, n_head_kv, n_kv, head_dim, dtype=torch.float16, device="cuda")
+        mask = torch.zeros(1, 1, n_q, n_kv, dtype=torch.float16, device="cuda")
+        mask[..., 40:] = float("-inf")
+        out = torch.empty(1, n_q, n_head, head_dim, dtype=torch.float32, device="cuda")
+
+        flagos_flash_attn_ext_kernel[((n_q + 31) // 32, n_head, 1)](
+            q, k, v, mask, q, out,
+            n_q, n_kv, n_head // n_head_kv, 1, n_head // n_head_kv, 1, 1, 1,
+            head_dim, n_q * head_dim, n_head * n_q * head_dim,
+            head_dim, n_kv * head_dim, n_head_kv * n_kv * head_dim,
+            head_dim, n_kv * head_dim, n_head_kv * n_kv * head_dim,
+            n_kv, n_q * n_kv, n_q * n_kv,
+            head_dim, n_head * head_dim, n_q * n_head * head_dim,
+            1, 0,
+            scale, 0.0, 0.0,
+            n_head, 0.0, 0.0,
+            HEAD_DIM=head_dim, BLOCK_M=32, BLOCK_N=32,
+        )
+        k_rep = k.float().repeat_interleave(n_head // n_head_kv, dim=1)
+        v_rep = v.float().repeat_interleave(n_head // n_head_kv, dim=1)
+        scores = torch.matmul(q, k_rep.transpose(-2, -1)) * scale + mask.float()
+        ref = torch.matmul(torch.softmax(scores, dim=-1), v_rep).permute(0, 2, 1, 3).contiguous()
+        torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+    print("Stage 2d --verify: FLASH_ATTN_EXT (d=64, d=128) matched PyTorch reference on GPU.")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Compile FlagTree AOT kernels for FlagOS Iluvatar BI-V150.")
     ap.add_argument("--out-dir", required=True, help="Root output directory (writes <out-dir>/iluvatar/<arch>/)")
@@ -2066,6 +2303,7 @@ def main():
         compile_stage2a_kernels(bundle_dir, target)
         + compile_stage2b_kernels(bundle_dir, target)
         + compile_stage2c_kernels(bundle_dir, target)
+        + compile_stage2d_kernels(bundle_dir, target)
     )
 
     manifest = {
@@ -2102,6 +2340,7 @@ def main():
         verify_stage2a_kernels()
         verify_stage2b_kernels()
         verify_stage2c_kernels()
+        verify_stage2d_kernels()
 
 
 if __name__ == "__main__":
