@@ -501,8 +501,23 @@ bool match_rope(const iluvatar_bound_kernel & bk, const ggml_tensor * op) {
     const int32_t n_dims = ggml_get_op_params_i32(op, 1);
     const int32_t mode   = ggml_get_op_params_i32(op, 2);
     const int32_t n_offs = ggml_get_op_params_i32(op, 15);
-    if (n_offs != 0 || (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX)) {
+    const bool    is_mrope = mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE;
+    if (n_offs != 0 || (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX && !is_mrope)) {
         return false;
+    }
+    if (is_mrope) {
+        if (s1->ne[0] < 4 * s0->ne[2]) {
+            return false;
+        }
+        const int32_t sec0 = ggml_get_op_params_i32(op, 11);
+        const int32_t sec1 = ggml_get_op_params_i32(op, 12);
+        const int32_t sec2 = ggml_get_op_params_i32(op, 13);
+        const int32_t sec3 = ggml_get_op_params_i32(op, 14);
+        const int64_t sect_dims = static_cast<int64_t>(sec0) + sec1 + sec2 + sec3;
+        if (sec0 < 0 || sec1 < 0 || sec2 < 0 || sec3 < 0 || (sec0 == 0 && sec1 == 0 && sec2 == 0) ||
+            sect_dims <= 0 || sect_dims > s0->ne[0]) {
+            return false;
+        }
     }
     if (n_dims <= 0 || (n_dims % 2) != 0 || n_dims > s0->ne[0] || (s0->ne[0] % 2) != 0) {
         return false;
@@ -625,6 +640,85 @@ bool match_flash_attn_ext(const iluvatar_bound_kernel & bk, const ggml_tensor * 
         return false;
     }
     if (!dims_fit_i32(op) || !dims_fit_i32(q) || !dims_fit_i32(kt) || !dims_fit_i32(vt) || !dims_fit_i32(mask)) {
+        return false;
+    }
+    uint32_t gx = 0, gy = 0, gz = 0;
+    return compute_grid(k.launch, op, &gx, &gy, &gz);
+}
+
+bool match_unary_f32(const iluvatar_bound_kernel & bk, const ggml_tensor * op) {
+    const iluvatar_manifest_kernel &   k = bk.spec;
+    const iluvatar_manifest_contract & c = k.contract;
+    if (k.op != GGML_OP_UNARY || c.dtype_dst != GGML_TYPE_F32 || c.dtype_src.size() != 1 ||
+        c.dtype_src[0] != GGML_TYPE_F32) {
+        return false;
+    }
+    const enum ggml_unary_op uop = ggml_get_unary_op(op);
+    if (c.unary_op < 0 || static_cast<int32_t>(uop) != c.unary_op) {
+        return false;
+    }
+    if (uop != GGML_UNARY_OP_SILU && uop != GGML_UNARY_OP_SIGMOID && uop != GGML_UNARY_OP_SOFTPLUS) {
+        return false;
+    }
+    const ggml_tensor * s0 = op->src[0];
+    if (s0 == nullptr || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_are_same_shape(s0, op) || !elem_strides_aligned(op, true) || !elem_strides_aligned(s0, false)) {
+        return false;
+    }
+    if (has_any_overlap(op, s0)) {
+        const bool safe_inplace = op->data == s0->data && same_byte_strides(s0, op);
+        if (!safe_inplace) {
+            return false;
+        }
+    }
+    const int64_t ne = ggml_nelements(op);
+    if (ne <= 0 || ne > c.max_ne || !dims_fit_i32(op)) {
+        return false;
+    }
+    uint32_t gx = 0, gy = 0, gz = 0;
+    return compute_grid(k.launch, op, &gx, &gy, &gz);
+}
+
+bool match_concat(const iluvatar_bound_kernel & bk, const ggml_tensor * op) {
+    const iluvatar_manifest_kernel &   k = bk.spec;
+    const iluvatar_manifest_contract & c = k.contract;
+    if (k.op != GGML_OP_CONCAT || c.dtype_src.size() != 2) {
+        return false;
+    }
+    const ggml_tensor * s0 = op->src[0];
+    const ggml_tensor * s1 = op->src[1];
+    if (s0 == nullptr || s1 == nullptr || op->type != c.dtype_dst || s0->type != c.dtype_src[0] ||
+        s1->type != c.dtype_src[1] || op->type != s0->type || op->type != s1->type) {
+        return false;
+    }
+    if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) {
+        return false;
+    }
+    const int32_t dim = ggml_get_op_params_i32(op, 0);
+    if (dim < 0 || dim > 3) {
+        return false;
+    }
+    for (int d = 0; d < 4; ++d) {
+        if (d == dim) {
+            if (op->ne[d] != s0->ne[d] + s1->ne[d]) {
+                return false;
+            }
+        } else {
+            if (op->ne[d] != s0->ne[d] || op->ne[d] != s1->ne[d]) {
+                return false;
+            }
+        }
+    }
+    if (!elem_strides_aligned(op, true) || !elem_strides_aligned(s0, false) || !elem_strides_aligned(s1, false)) {
+        return false;
+    }
+    if (has_any_overlap(op, s0) || has_any_overlap(op, s1)) {
+        return false;
+    }
+    const int64_t ne = ggml_nelements(op);
+    if (ne <= 0 || ne > c.max_ne || !dims_fit_i32(op) || !dims_fit_i32(s0) || !dims_fit_i32(s1)) {
         return false;
     }
     uint32_t gx = 0, gy = 0, gz = 0;
@@ -955,6 +1049,20 @@ const iluvatar_bound_kernel * find_bound_kernel_only(const std::vector<iluvatar_
                 }
             }
             return nullptr;
+        case GGML_OP_UNARY:
+            for (const iluvatar_bound_kernel & bk : kernels) {
+                if (match_unary_f32(bk, op)) {
+                    return &bk;
+                }
+            }
+            return nullptr;
+        case GGML_OP_CONCAT:
+            for (const iluvatar_bound_kernel & bk : kernels) {
+                if (match_concat(bk, op)) {
+                    return &bk;
+                }
+            }
+            return nullptr;
         default:
             return nullptr;
     }
@@ -1011,6 +1119,10 @@ bool build_kernel_step_internal(const iluvatar_bound_kernel * bk, const ggml_ten
     // Host-derived RoPE / YaRN scalars (matching ggml_compute_forward_rope_flt).
     int32_t rope_n_dims_v        = 0;
     int32_t rope_mode_v          = 0;
+    int32_t rope_sec0_v          = 0;
+    int32_t rope_sec1_v          = 0;
+    int32_t rope_sec2_v          = 0;
+    int32_t rope_sec3_v          = 0;
     float   rope_freq_scale_v    = 1.0f;
     float   rope_ext_factor_v    = 0.0f;
     float   rope_mscale_v        = 1.0f;
@@ -1020,6 +1132,12 @@ bool build_kernel_step_internal(const iluvatar_bound_kernel * bk, const ggml_ten
     if (node->op == GGML_OP_ROPE) {
         rope_n_dims_v          = ggml_get_op_params_i32(node, 1);
         rope_mode_v            = ggml_get_op_params_i32(node, 2);
+        if (rope_mode_v == GGML_ROPE_TYPE_MROPE || rope_mode_v == GGML_ROPE_TYPE_IMROPE) {
+            rope_sec0_v = ggml_get_op_params_i32(node, 11);
+            rope_sec1_v = ggml_get_op_params_i32(node, 12);
+            rope_sec2_v = ggml_get_op_params_i32(node, 13);
+            rope_sec3_v = ggml_get_op_params_i32(node, 14);
+        }
         const int   n_ctx_orig = ggml_get_op_params_i32(node, 4);
         const bool  truncate   = ggml_rope_get_truncate(node);
         const float freq_base  = ggml_get_op_params_f32(node, 5);
@@ -1222,6 +1340,10 @@ bool build_kernel_step_internal(const iluvatar_bound_kernel * bk, const ggml_ten
 
             case iluvatar_arg_role::rope_n_dims:        ok = pack_int_arg(ma, rope_n_dims_v, &arg); break;
             case iluvatar_arg_role::rope_mode:          ok = pack_int_arg(ma, rope_mode_v, &arg); break;
+            case iluvatar_arg_role::rope_sec0:          ok = pack_int_arg(ma, rope_sec0_v, &arg); break;
+            case iluvatar_arg_role::rope_sec1:          ok = pack_int_arg(ma, rope_sec1_v, &arg); break;
+            case iluvatar_arg_role::rope_sec2:          ok = pack_int_arg(ma, rope_sec2_v, &arg); break;
+            case iluvatar_arg_role::rope_sec3:          ok = pack_int_arg(ma, rope_sec3_v, &arg); break;
             case iluvatar_arg_role::rope_freq_scale:    ok = ma.kind == ILUVATAR_ARG_F32; arg.v.f32 = rope_freq_scale_v; break;
             case iluvatar_arg_role::rope_ext_factor:    ok = ma.kind == ILUVATAR_ARG_F32; arg.v.f32 = rope_ext_factor_v; break;
             case iluvatar_arg_role::rope_mscale:        ok = ma.kind == ILUVATAR_ARG_F32; arg.v.f32 = rope_mscale_v; break;

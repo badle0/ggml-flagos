@@ -630,6 +630,7 @@ def flagos_rope_kernel(
     has_src2,
     n_dims,
     rope_mode,
+    sec0, sec1, sec2, sec3,
     freq_scale,
     ext_factor,
     mscale,
@@ -652,7 +653,9 @@ def flagos_rope_kernel(
     mask = k < half_n
     is_rot = k < half_rot
 
-    use_neox = (rope_mode == 2) & is_rot
+    mrope_used = (rope_mode == 8) | (rope_mode == 40)
+    is_imrope = rope_mode == 40
+    use_neox = ((rope_mode == 2) | mrope_used) & is_rot
     idx0 = tl.where(use_neox, k, 2 * k).to(tl.int64)
     idx1 = tl.where(use_neox, k + half_rot, 2 * k + 1).to(tl.int64)
 
@@ -662,7 +665,35 @@ def flagos_rope_kernel(
     x0 = tl.load(src0_ptr + s_row + idx0, mask=mask, other=0.0).to(tl.float32)
     x1 = tl.load(src0_ptr + s_row + idx1, mask=mask, other=0.0).to(tl.float32)
 
-    pos_val = tl.load(src1_ptr + i2).to(tl.float32)
+    pos_t = tl.load(src1_ptr + i2).to(tl.float32)
+    pos_h = tl.load(src1_ptr + tl.where(mrope_used, i2 + ne2, i2)).to(tl.float32)
+    pos_w = tl.load(src1_ptr + tl.where(mrope_used, i2 + 2 * ne2, i2)).to(tl.float32)
+    pos_e = tl.load(src1_ptr + tl.where(mrope_used, i2 + 3 * ne2, i2)).to(tl.float32)
+
+    sect_sum = sec0 + sec1 + sec2 + sec3
+    sect_dims = tl.where(sect_sum > 0, sect_sum, 1)
+    sector = k % sect_dims
+    sec_w = sec0 + sec1
+    sec_e = sec_w + sec2
+
+    # Interleaved M-RoPE (Qwen3-VL / Qwen3.5)
+    im_pos = tl.where(
+        ((sector % 3) == 1) & (sector < 3 * sec1),
+        pos_h,
+        tl.where(
+            ((sector % 3) == 2) & (sector < 3 * sec2),
+            pos_w,
+            tl.where(((sector % 3) == 0) & (sector < 3 * sec0), pos_t, pos_e),
+        ),
+    )
+    # Contiguous M-RoPE
+    mr_pos = tl.where(
+        sector < sec0,
+        pos_t,
+        tl.where(sector < sec_w, pos_h, tl.where(sector < sec_e, pos_w, pos_e)),
+    )
+    pos_val = tl.where(mrope_used, tl.where(is_imrope, im_pos, mr_pos), pos_t)
+
     ff = tl.load(src2_ptr + k, mask=mask & is_rot & (has_src2 != 0), other=1.0).to(tl.float32)
     inv_freq = tl.exp((-2.0 * k.to(tl.float32) / n_dims.to(tl.float32)) * log_freq_base)
     theta_extrap = (pos_val * inv_freq) / ff
@@ -1340,6 +1371,127 @@ def flagos_flash_attn_ext_kernel(
         out,
         mask=q_mask[:, None],
     )
+
+
+# ---------------------------------------------------------------------------
+# Stage 3b Triton kernels: UNARY (SILU, SIGMOID, SOFTPLUS) & strided CONCAT
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def flagos_unary_silu_f32_kernel(
+    src0_ptr, dst_ptr,
+    ne0, ne1, ne2,
+    src0_s0, src0_s1, src0_s2, src0_s3,
+    dst_s1, dst_s2, dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+    x = tl.load(src0_ptr + i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1 + c64 * src0_s0, mask=mask, other=0.0)
+    y = x * tl.sigmoid(x)
+    tl.store(dst_ptr + i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1 + c64, y, mask=mask)
+
+
+@triton.jit
+def flagos_unary_sigmoid_f32_kernel(
+    src0_ptr, dst_ptr,
+    ne0, ne1, ne2,
+    src0_s0, src0_s1, src0_s2, src0_s3,
+    dst_s1, dst_s2, dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+    x = tl.load(src0_ptr + i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1 + c64 * src0_s0, mask=mask, other=0.0)
+    y = tl.sigmoid(x)
+    tl.store(dst_ptr + i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1 + c64, y, mask=mask)
+
+
+@triton.jit
+def flagos_unary_softplus_f32_kernel(
+    src0_ptr, dst_ptr,
+    ne0, ne1, ne2,
+    src0_s0, src0_s1, src0_s2, src0_s3,
+    dst_s1, dst_s2, dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    c64 = cols.to(tl.int64)
+    x = tl.load(src0_ptr + i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1 + c64 * src0_s0, mask=mask, other=0.0)
+    safe_x = tl.where(x > 20.0, 0.0, x)
+    e = tl.exp(safe_x)
+    # Kahan log1p(e): preserves full FP32 precision for negative x where 1 + exp(x) rounds to 1.
+    u = 1.0 + e
+    log1p_e = tl.where(u == 1.0, e, tl.log(u) * (e / tl.where(u == 1.0, 1.0, u - 1.0)))
+    y = tl.where(x > 20.0, x, log1p_e)
+    tl.store(dst_ptr + i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1 + c64, y, mask=mask)
+
+
+@triton.jit
+def flagos_concat_kernel(
+    src0_ptr, src1_ptr, dst_ptr,
+    ne0, ne1, ne2,
+    src0_ne0, src0_ne1, src0_ne2, src0_ne3,
+    src0_s0, src0_s1, src0_s2, src0_s3,
+    src1_s0, src1_s1, src1_s2, src1_s3,
+    dst_s1, dst_s2, dst_s3,
+    dim,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    i1 = pid_row % ne1
+    t = pid_row // ne1
+    i2 = t % ne2
+    i3 = t // ne2
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+
+    in_s0 = tl.where(
+        dim == 0,
+        cols < src0_ne0,
+        tl.where(
+            dim == 1,
+            i1 < src0_ne1,
+            tl.where(dim == 2, i2 < src0_ne2, i3 < src0_ne3),
+        ),
+    )
+
+    c0 = cols.to(tl.int64)
+    off0 = i3 * src0_s3 + i2 * src0_s2 + i1 * src0_s1 + c0 * src0_s0
+
+    j0 = tl.where(dim == 0, cols - src0_ne0, cols).to(tl.int64)
+    j1 = tl.where(dim == 1, i1 - src0_ne1, i1).to(tl.int64)
+    j2 = tl.where(dim == 2, i2 - src0_ne2, i2).to(tl.int64)
+    j3 = tl.where(dim == 3, i3 - src0_ne3, i3).to(tl.int64)
+    off1 = j3 * src1_s3 + j2 * src1_s2 + j1 * src1_s1 + j0 * src1_s0
+
+    v0 = tl.load(src0_ptr + off0, mask=mask & in_s0, other=0.0)
+    v1 = tl.load(src1_ptr + off1, mask=mask & (~in_s0), other=0.0)
+    val = tl.where(in_s0, v0, v1)
+    tl.store(dst_ptr + i3 * dst_s3 + i2 * dst_s2 + i1 * dst_s1 + c0, val, mask=mask)
 
 
 # ---------------------------------------------------------------------------
@@ -2074,7 +2226,7 @@ def compile_stage2b_kernels(bundle_dir: str, target):
                     )
                 )
 
-    # 3. ROPE (F32 and F16, NORMAL + NEOX, optional freq_factors, full YaRN)
+    # 3. ROPE (F32 and F16, NORMAL + NEOX + MROPE + IMROPE, optional freq_factors, full YaRN)
     rope_roles = [
         ("src0", ("ptr",)),
         ("src1", ("ptr",)),
@@ -2092,6 +2244,10 @@ def compile_stage2b_kernels(bundle_dir: str, target):
         ("has_src2", ("i32", "i64")),
         ("rope_n_dims", ("i32", "i64")),
         ("rope_mode", ("i32", "i64")),
+        ("rope_sec0", ("i32", "i64")),
+        ("rope_sec1", ("i32", "i64")),
+        ("rope_sec2", ("i32", "i64")),
+        ("rope_sec3", ("i32", "i64")),
         ("rope_freq_scale", ("f32",)),
         ("rope_ext_factor", ("f32",)),
         ("rope_mscale", ("f32",)),
@@ -2113,6 +2269,7 @@ def compile_stage2b_kernels(bundle_dir: str, target):
                     I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
                     I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
                     I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                    I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
                     F32_SAMPLE, F32_SAMPLE, F32_SAMPLE, F32_SAMPLE, F32_SAMPLE, F32_SAMPLE,
                 ),
                 warmup_kwargs={"IS_F16": is_f16, "BLOCK_SIZE": 256},
@@ -2357,7 +2514,7 @@ def compile_stage2d_kernels(bundle_dir: str, target):
     ]
 
     kernels = []
-    for head_dim in (64, 128):
+    for head_dim, block_m in ((64, 32), (128, 32), (256, 16)):
         kernels.append(
             compile_aot_kernel(
                 bundle_dir=bundle_dir,
@@ -2377,7 +2534,7 @@ def compile_stage2d_kernels(bundle_dir: str, target):
                     F32_SAMPLE, F32_SAMPLE, F32_SAMPLE,
                     I32_SAMPLE, F32_SAMPLE, F32_SAMPLE,
                 ),
-                warmup_kwargs={"HEAD_DIM": head_dim, "BLOCK_M": 32, "BLOCK_N": 32},
+                warmup_kwargs={"HEAD_DIM": head_dim, "BLOCK_M": block_m, "BLOCK_N": 32},
                 grid=(2, 4, 1),
                 expected_roles=fa_roles,
                 contract={
@@ -2389,7 +2546,123 @@ def compile_stage2d_kernels(bundle_dir: str, target):
                     "head_dim": head_dim,
                 },
                 grid_mode="flash_attn_3d",
-                block_elems=32,
+                block_elems=block_m,
+            )
+        )
+    return kernels
+
+
+def compile_stage3b_kernels(bundle_dir: str, target):
+    f32_a = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_b = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f32_c = torch.empty(1025, dtype=torch.float32, device="cuda")[1:]
+    f16_a = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+    f16_b = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+    f16_c = torch.empty(1025, dtype=torch.float16, device="cuda")[1:]
+
+    unary_roles = [
+        ("src0", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("ne1", ("i32", "i64")),
+        ("ne2", ("i32", "i64")),
+        ("src0_s0", ("i64",)),
+        ("src0_s1", ("i64",)),
+        ("src0_s2", ("i64",)),
+        ("src0_s3", ("i64",)),
+        ("dst_s1", ("i64",)),
+        ("dst_s2", ("i64",)),
+        ("dst_s3", ("i64",)),
+    ]
+    concat_roles = [
+        ("src0", ("ptr",)),
+        ("src1", ("ptr",)),
+        ("dst", ("ptr",)),
+        ("ne0", ("i32", "i64")),
+        ("ne1", ("i32", "i64")),
+        ("ne2", ("i32", "i64")),
+        ("src0_ne0", ("i32", "i64")),
+        ("src0_ne1", ("i32", "i64")),
+        ("src0_ne2", ("i32", "i64")),
+        ("src0_ne3", ("i32", "i64")),
+        ("src0_s0", ("i64",)),
+        ("src0_s1", ("i64",)),
+        ("src0_s2", ("i64",)),
+        ("src0_s3", ("i64",)),
+        ("src1_s0", ("i64",)),
+        ("src1_s1", ("i64",)),
+        ("src1_s2", ("i64",)),
+        ("src1_s3", ("i64",)),
+        ("dst_s1", ("i64",)),
+        ("dst_s2", ("i64",)),
+        ("dst_s3", ("i64",)),
+        ("op_param_i32_0", ("i32", "i64")),
+    ]
+
+    kernels = []
+    for kid, uop, fn in [
+        ("unary_silu_f32_bs256", "SILU", flagos_unary_silu_f32_kernel),
+        ("unary_sigmoid_f32_bs256", "SIGMOID", flagos_unary_sigmoid_f32_kernel),
+        ("unary_softplus_f32_bs256", "SOFTPLUS", flagos_unary_softplus_f32_kernel),
+    ]:
+        kernels.append(
+            compile_aot_kernel(
+                bundle_dir=bundle_dir,
+                target=target,
+                kernel_id=kid,
+                op="UNARY",
+                fn=fn,
+                warmup_args=(
+                    f32_a, f32_c,
+                    I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                ),
+                warmup_kwargs={"BLOCK_SIZE": 256},
+                grid=(4, 2),
+                expected_roles=unary_roles,
+                contract={
+                    "dtype_dst": "f32",
+                    "dtype_src": ["f32"],
+                    "contiguous": False,
+                    "same_shape": True,
+                    "max_ne": 2147483647,
+                    "unary_op": uop,
+                },
+                grid_mode="rows_2d",
+                block_elems=256,
+            )
+        )
+
+    for dt, s0, s1, d0 in [("f32", f32_a, f32_b, f32_c), ("f16", f16_a, f16_b, f16_c)]:
+        kernels.append(
+            compile_aot_kernel(
+                bundle_dir=bundle_dir,
+                target=target,
+                kernel_id=f"concat_{dt}_bs256",
+                op="CONCAT",
+                fn=flagos_concat_kernel,
+                warmup_args=(
+                    s0, s1, d0,
+                    I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                    I32_SAMPLE, I32_SAMPLE, I32_SAMPLE, I32_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I64_SAMPLE, I64_SAMPLE, I64_SAMPLE,
+                    I32_SAMPLE,
+                ),
+                warmup_kwargs={"BLOCK_SIZE": 256},
+                grid=(4, 2),
+                expected_roles=concat_roles,
+                contract={
+                    "dtype_dst": dt,
+                    "dtype_src": [dt, dt],
+                    "contiguous": False,
+                    "same_shape": False,
+                    "max_ne": 2147483647,
+                },
+                grid_mode="rows_2d",
+                block_elems=256,
             )
         )
     return kernels
@@ -2531,7 +2804,7 @@ def verify_stage2b_kernels():
         128, 4, 3,
         128, 4 * 128, 12 * 128,
         128, 4 * 128, 12 * 128,
-        0, 128, 2, 1.0, 0.0, 1.0, 0.0, 1.0, math.log(1000000.0),
+        0, 128, 2, 0, 0, 0, 0, 1.0, 0.0, 1.0, 0.0, 1.0, math.log(1000000.0),
         IS_F16=False, BLOCK_SIZE=256,
     )
     inv_f = torch.exp(-2.0 * torch.arange(64, device="cuda", dtype=torch.float32) / 128.0 * math.log(1000000.0))
@@ -2587,7 +2860,7 @@ def verify_stage2d_kernels():
     import math
 
     torch.manual_seed(777)
-    for head_dim in (64, 128):
+    for head_dim, block_m in ((64, 32), (128, 32), (256, 16)):
         n_q, n_kv, n_head, n_head_kv = 17, 73, 8, 4
         scale = 1.0 / math.sqrt(head_dim)
         q = torch.randn(1, n_head, n_q, head_dim, dtype=torch.float32, device="cuda")
@@ -2597,7 +2870,7 @@ def verify_stage2d_kernels():
         mask[..., 40:] = float("-inf")
         out = torch.empty(1, n_q, n_head, head_dim, dtype=torch.float32, device="cuda")
 
-        flagos_flash_attn_ext_kernel[((n_q + 31) // 32, n_head, 1)](
+        flagos_flash_attn_ext_kernel[((n_q + block_m - 1) // block_m, n_head, 1)](
             q, k, v, mask, q, out,
             n_q, n_kv, n_head // n_head_kv, 1, n_head // n_head_kv, 1, 1, 1,
             head_dim, n_q * head_dim, n_head * n_q * head_dim,
@@ -2608,14 +2881,14 @@ def verify_stage2d_kernels():
             1, 0,
             scale, 0.0, 0.0,
             n_head, 0.0, 0.0,
-            HEAD_DIM=head_dim, BLOCK_M=32, BLOCK_N=32,
+            HEAD_DIM=head_dim, BLOCK_M=block_m, BLOCK_N=32,
         )
         k_rep = k.float().repeat_interleave(n_head // n_head_kv, dim=1)
         v_rep = v.float().repeat_interleave(n_head // n_head_kv, dim=1)
         scores = torch.matmul(q, k_rep.transpose(-2, -1)) * scale + mask.float()
         ref = torch.matmul(torch.softmax(scores, dim=-1), v_rep).permute(0, 2, 1, 3).contiguous()
         torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
-    print("Stage 2d --verify: FLASH_ATTN_EXT (d=64, d=128) matched PyTorch reference on GPU.")
+    print("Stage 2d --verify: FLASH_ATTN_EXT (d=64, d=128, d=256) matched PyTorch reference on GPU.")
 
 
 def verify_stage3a_kernels():
@@ -2702,6 +2975,82 @@ def verify_stage3a_kernels():
     print("Stage 3a --verify: Q4_K, Q5_K, Q6_K (GET_ROWS, dequant, GEMV) matched reference on GPU.")
 
 
+def verify_stage3b_kernels():
+    """Run live GPU numeric smoke checks against PyTorch for Stage 3b UNARY, CONCAT, IMROPE."""
+    import math
+
+    torch.manual_seed(3002)
+
+    # UNARY: SILU, SIGMOID, SOFTPLUS (including large x > 20 overflow check and transposed input)
+    x = torch.randn(5, 300, dtype=torch.float32, device="cuda") * 4.0
+    x[0, 0] = 50.0
+    x[0, 1] = -50.0
+    x[0, 2] = -18.0
+    y = torch.empty_like(x)
+    flagos_unary_silu_f32_kernel[(5, 2)](x, y, 300, 5, 1, 1, 300, 1500, 1500, 300, 1500, 1500, BLOCK_SIZE=256)
+    torch.testing.assert_close(y, torch.nn.functional.silu(x), rtol=1e-4, atol=1e-5)
+    flagos_unary_sigmoid_f32_kernel[(5, 2)](x, y, 300, 5, 1, 1, 300, 1500, 1500, 300, 1500, 1500, BLOCK_SIZE=256)
+    torch.testing.assert_close(y, torch.sigmoid(x), rtol=1e-4, atol=1e-5)
+    flagos_unary_softplus_f32_kernel[(5, 2)](x, y, 300, 5, 1, 1, 300, 1500, 1500, 300, 1500, 1500, BLOCK_SIZE=256)
+    torch.testing.assert_close(y, torch.where(x > 20.0, x, torch.log1p(torch.exp(torch.clamp(x, max=20.0)))), rtol=1e-5, atol=1e-7)
+
+    # CONCAT dim=0 with transposed src1 (exact Qwen3.5 delta-net-base pattern) in F32 & F16
+    for dt in (torch.float32, torch.float16):
+        a = torch.randn(2, 16, 3, dtype=dt, device="cuda")
+        b_raw = torch.randn(2, 5, 16, dtype=dt, device="cuda")  # transposed view has shape (2, 16, 5)
+        out = torch.empty(2, 16, 8, dtype=dt, device="cuda")
+        # ggml layout: ne0=8 (concat dim=0), ne1=16, ne2=2; a has strides (1, 3, 48), b_t has strides (16, 1, 80)
+        flagos_concat_kernel[(32, 1)](
+            a, b_raw, out,
+            8, 16, 2,
+            3, 16, 2, 1,
+            1, 3, 48, 96,
+            16, 1, 80, 160,
+            8, 128, 256,
+            0,
+            BLOCK_SIZE=256,
+        )
+        ref = torch.cat([a, b_raw.transpose(1, 2)], dim=-1)
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+    # IMROPE (mode=40) with partial RoPE (n_dims=64, ne0=256, sections=[11,11,10,0])
+    ne0, n_dims, ne1, ne2 = 256, 64, 4, 3
+    rx = torch.randn(ne2, ne1, ne0, dtype=torch.float32, device="cuda")
+    pos = torch.tensor([0, 3, 7, 1, 4, 8, 2, 5, 9, 0, 0, 0], dtype=torch.int32, device="cuda")
+    ry = torch.empty_like(rx)
+    flagos_rope_kernel[(ne1 * ne2, 1)](
+        rx, pos, rx, ry,
+        ne0, ne1, ne2,
+        ne0, ne1 * ne0, ne2 * ne1 * ne0,
+        ne0, ne1 * ne0, ne2 * ne1 * ne0,
+        0, n_dims, 40, 11, 11, 10, 0,
+        1.0, 0.0, 1.0, 0.0, 1.0, math.log(10000000.0),
+        IS_F16=False, BLOCK_SIZE=256,
+    )
+    # Reference IMROPE
+    ref_r = rx.clone()
+    half_rot = n_dims // 2
+    for i2 in range(ne2):
+        pt, ph, pw, pe = [float(pos[i2 + m * ne2].item()) for m in range(4)]
+        for k in range(half_rot):
+            sec = k % 32
+            if sec % 3 == 1 and sec < 33:
+                pv = ph
+            elif sec % 3 == 2 and sec < 30:
+                pv = pw
+            elif sec % 3 == 0 and sec < 33:
+                pv = pt
+            else:
+                pv = pe
+            th = pv * math.exp((-2.0 * k / n_dims) * math.log(10000000.0))
+            c, s = math.cos(th), math.sin(th)
+            x0, x1 = rx[i2, :, k], rx[i2, :, k + half_rot]
+            ref_r[i2, :, k] = x0 * c - x1 * s
+            ref_r[i2, :, k + half_rot] = x0 * s + x1 * c
+    torch.testing.assert_close(ry, ref_r, rtol=1e-4, atol=1e-5)
+    print("Stage 3b --verify: UNARY (SILU/SIGMOID/SOFTPLUS), strided CONCAT, IMROPE matched PyTorch reference on GPU.")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Compile FlagTree AOT kernels for FlagOS Iluvatar BI-V150.")
     ap.add_argument("--out-dir", required=True, help="Root output directory (writes <out-dir>/iluvatar/<arch>/)")
@@ -2732,6 +3081,7 @@ def main():
         + compile_stage2b_kernels(bundle_dir, target)
         + compile_stage2c_kernels(bundle_dir, target)
         + compile_stage2d_kernels(bundle_dir, target)
+        + compile_stage3b_kernels(bundle_dir, target)
     )
 
     manifest = {
@@ -2770,6 +3120,7 @@ def main():
         verify_stage2c_kernels()
         verify_stage2d_kernels()
         verify_stage3a_kernels()
+        verify_stage3b_kernels()
 
 
 if __name__ == "__main__":

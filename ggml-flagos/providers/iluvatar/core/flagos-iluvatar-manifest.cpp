@@ -413,6 +413,8 @@ bool parse_op(const std::string & s, enum ggml_op * out) {
     if (s == "SOFT_MAX")       { *out = GGML_OP_SOFT_MAX;       return true; }
     if (s == "MUL_MAT")        { *out = GGML_OP_MUL_MAT;        return true; }
     if (s == "FLASH_ATTN_EXT") { *out = GGML_OP_FLASH_ATTN_EXT; return true; }
+    if (s == "UNARY")          { *out = GGML_OP_UNARY;          return true; }
+    if (s == "CONCAT")         { *out = GGML_OP_CONCAT;         return true; }
     return false;
 }
 
@@ -427,6 +429,22 @@ bool parse_grid_mode(const std::string & s, iluvatar_grid_mode * out) {
 bool parse_glu_op(const std::string & s, int32_t * out) {
     if (s == "SWIGLU") {
         *out = static_cast<int32_t>(GGML_GLU_OP_SWIGLU);
+        return true;
+    }
+    return false;
+}
+
+bool parse_unary_op(const std::string & s, int32_t * out) {
+    if (s == "SILU") {
+        *out = static_cast<int32_t>(GGML_UNARY_OP_SILU);
+        return true;
+    }
+    if (s == "SIGMOID") {
+        *out = static_cast<int32_t>(GGML_UNARY_OP_SIGMOID);
+        return true;
+    }
+    if (s == "SOFTPLUS") {
+        *out = static_cast<int32_t>(GGML_UNARY_OP_SOFTPLUS);
         return true;
     }
     return false;
@@ -502,6 +520,10 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "has_src4",            iluvatar_arg_role::has_src4            },
         { "rope_n_dims",         iluvatar_arg_role::rope_n_dims         },
         { "rope_mode",           iluvatar_arg_role::rope_mode           },
+        { "rope_sec0",           iluvatar_arg_role::rope_sec0           },
+        { "rope_sec1",           iluvatar_arg_role::rope_sec1           },
+        { "rope_sec2",           iluvatar_arg_role::rope_sec2           },
+        { "rope_sec3",           iluvatar_arg_role::rope_sec3           },
         { "rope_freq_scale",     iluvatar_arg_role::rope_freq_scale     },
         { "rope_ext_factor",     iluvatar_arg_role::rope_ext_factor     },
         { "rope_mscale",         iluvatar_arg_role::rope_mscale         },
@@ -818,6 +840,11 @@ bool iluvatar_manifest_load(const std::string & manifest_path, const char * expe
         if (const json_value * go = cobj->get("glu_op"); go != nullptr) {
             if (go->kind != json_value::kind_t::string_v || !parse_glu_op(go->sval, &k.contract.glu_op)) {
                 return set_error(detail, "kernel '" + k.id + "' has invalid contract.glu_op");
+            }
+        }
+        if (const json_value * uo = cobj->get("unary_op"); uo != nullptr) {
+            if (uo->kind != json_value::kind_t::string_v || !parse_unary_op(uo->sval, &k.contract.unary_op)) {
+                return set_error(detail, "kernel '" + k.id + "' has invalid contract.unary_op");
             }
         }
         if (const json_value * hd = cobj->get("head_dim"); hd != nullptr) {

@@ -80,6 +80,10 @@ enum class iluvatar_arg_role {
     has_src4,
     rope_n_dims,
     rope_mode,
+    rope_sec0,
+    rope_sec1,
+    rope_sec2,
+    rope_sec3,
     rope_freq_scale,
     rope_ext_factor,
     rope_mscale,
@@ -119,8 +123,9 @@ struct iluvatar_manifest_contract {
     bool                        same_shape        = true;
     int64_t                     max_ne            = 2147483647LL;
     int32_t                     glu_op            = -1;  // -1 = unspecified, else enum ggml_glu_op
+    int32_t                     unary_op          = -1;  // -1 = unspecified, else enum ggml_unary_op
     bool                        require_zero_bias = false;
-    int32_t                     head_dim          = 0;   // 0 = unspecified, else 64 / 128 for FLASH_ATTN_EXT
+    int32_t                     head_dim          = 0;   // 0 = unspecified, else 64 / 128 / 256 for FLASH_ATTN_EXT
     std::string                 variant;                 // optional disambiguator ("contig", "bcast", "split", "single", ...)
 };
 
