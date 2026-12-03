@@ -676,7 +676,7 @@ ggml_backend_buffer_type_t core_device_buffer_type(ggml_backend_dev_t dev) {
 
 bool core_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     auto * dctx = core_device_from_dev(dev);
-    if (ggml_op_is_empty(op->op)) {
+    if (ggml_op_is_empty(op->op) || ggml_is_empty(op)) {
         return true;
     }
     if (flagos_core_op_disabled(op->op, prefix_of(dctx))) {

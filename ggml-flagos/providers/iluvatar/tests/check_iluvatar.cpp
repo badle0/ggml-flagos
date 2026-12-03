@@ -801,6 +801,19 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         check_finite_nonzero(fa_gated);
         check_finite_nonzero(y_q4k);
 
+        // Verify 0-row CPY into a pre-allocated device view (llama.cpp build_rs() pattern)
+        // is claimed by supports_op and skipped cleanly as a no-op during graph compute.
+        ggml_tensor * empty_src = ggml_view_2d(ctx, conv_st, conv_st->ne[0], 0, conv_st->nb[1], 0);
+        ggml_tensor * empty_dst = ggml_view_2d(ctx, conv_st, conv_st->ne[0], 0, conv_st->nb[1], 0);
+        ggml_tensor * empty_cpy = ggml_cpy(ctx, empty_src, empty_dst);
+        CHECK(ggml_backend_dev_supports_op(dev_iluv, empty_cpy));
+        ggml_cgraph * gf_empty = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf_empty, empty_cpy);
+        ggml_backend_sched_reset(sched);
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf_empty));
+        CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
+        CHECK(ggml_backend_sched_graph_compute(sched, gf_empty) == GGML_STATUS_SUCCESS);
+
         // Verify GGML_FLAGOS_DISABLE_OPS=GATED_DELTA_NET cleanly disables recurrent op and restores
         setenv("GGML_FLAGOS_DISABLE_OPS", "GATED_DELTA_NET", 1);
         flagos_core_diagnostics_reset();

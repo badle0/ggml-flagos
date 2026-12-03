@@ -2191,6 +2191,9 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels, co
     if (op == nullptr) {
         return false;
     }
+    if (ggml_op_is_empty(op->op) || ggml_is_empty(op)) {
+        return true;
+    }
     if (!flagos_core_buffer_usable(op, own_buft, /*accepts_host_buffers=*/false)) {
         return false;
     }
