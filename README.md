@@ -289,6 +289,8 @@ cmake --install build-spacemit --prefix /path/to/prefix
 - **Issues:** <https://github.com/flagos-ai/ggml-flagos/issues> — bug reports, new provider
   proposals, and build/test questions. Include the CMake configure command, target hardware,
   and full `GGML_FLAGOS_TRACE_LAUNCH=1` or test log when reporting a failure.
+- **Contributing:** [`CONTRIBUTING.md`](CONTRIBUTING.md) — build/test workflow, ABI and
+  link-hygiene invariants, bumping `llama.cpp`, and adding a new provider.
 - **FlagOS Ecosystem:** [FlagOS on GitHub](https://github.com/flagos-ai) ·
   [FlagTree](https://github.com/flagos-ai/FlagTree) ·
   [FlagMega](https://github.com/flagos-ai/FlagMega)
