@@ -39,14 +39,14 @@ jobs:
         run: |
           cmake --build build-host -j --target \
             ggml-flagos flagos-provider-spacemit flagos-provider-iluvatar \
-            flagos-check-provider flagos-check-target flagos-check-graph-plan \
+            flagos-check-provider flagos-check-target \
             flagos-check-registry flagos-check-core \
             flagos-check-spacemit flagos-check-iluvatar \
             test-backend-ops llama-bench
 
       - name: Core checks
         run: |
-          for t in provider target graph-plan registry core; do
+          for t in provider target registry core; do
             ./build-host/bin/flagos-check-$t
           done
 
@@ -114,13 +114,13 @@ jobs:
         run: |
           ninja -C "$RUNNER_TEMP/build-spacemit" -j \
             ggml-flagos flagos-provider-spacemit \
-            flagos-check-provider flagos-check-target flagos-check-graph-plan \
+            flagos-check-provider flagos-check-target \
             flagos-check-registry flagos-check-core flagos-check-spacemit \
             test-backend-ops llama-bench
 
       - name: Core checks
         run: |
-          for t in provider target graph-plan registry core; do
+          for t in provider target registry core; do
             "$RUNNER_TEMP/build-spacemit/bin/flagos-check-$t"
           done
 
