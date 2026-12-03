@@ -1775,18 +1775,11 @@ bool append_mul_mat_steps(const std::vector<iluvatar_bound_kernel> & kernels, co
 
     size_t node_ws = 0;
 
-    // 1. Fused GEMV routes (N == 1, 2D) — prefer Wave64 multi-row (ROWS_PER_CTA=4) for M >= 32
+    // 1. Fused GEMV routes (N == 1, 2D) — 1 row per CTA with BLOCK_SIZE=1024 (BI-V150 A/B showed
+    // ~2x higher decode throughput than 4-row mr4 tiles due to 4x higher CTA occupancy and 4x fewer K iterations).
     if (route == mul_mat_route::gemv_f16 || route == mul_mat_route::gemv_bf16 || route == mul_mat_route::gemv_q8_0 ||
         route == mul_mat_route::gemv_q4_0 || route == mul_mat_route::gemv_q4_1 || route == mul_mat_route::gemv_q4_k ||
         route == mul_mat_route::gemv_q5_k || route == mul_mat_route::gemv_q6_k) {
-        const char * kid_mr4 = route == mul_mat_route::gemv_f16  ? "gemv_f16_f32_mr4" :
-                               route == mul_mat_route::gemv_bf16 ? "gemv_bf16_f32_mr4" :
-                               route == mul_mat_route::gemv_q8_0 ? "gemv_q8_0_f32_mr4" :
-                               route == mul_mat_route::gemv_q4_0 ? "gemv_q4_0_f32_mr4" :
-                               route == mul_mat_route::gemv_q4_1 ? "gemv_q4_1_f32_mr4" :
-                               route == mul_mat_route::gemv_q4_k ? "gemv_q4_k_f32_mr4" :
-                               route == mul_mat_route::gemv_q5_k ? "gemv_q5_k_f32_mr4" :
-                                                                   "gemv_q6_k_f32_mr4";
         const char * kid_row = route == mul_mat_route::gemv_f16  ? "gemv_f16_f32_row" :
                                route == mul_mat_route::gemv_bf16 ? "gemv_bf16_f32_row" :
                                route == mul_mat_route::gemv_q8_0 ? "gemv_q8_0_f32_row" :
@@ -1795,22 +1788,8 @@ bool append_mul_mat_steps(const std::vector<iluvatar_bound_kernel> & kernels, co
                                route == mul_mat_route::gemv_q4_k ? "gemv_q4_k_f32_row" :
                                route == mul_mat_route::gemv_q5_k ? "gemv_q5_k_f32_row" :
                                                                    "gemv_q6_k_f32_row";
-        const int64_t                 st     = ggml_is_quantized(s0->type) ? static_cast<int64_t>(s0->nb[1])
-                                                                           : elem_stride(s0, 1);
-        const iluvatar_bound_kernel * bk_mr4 = M >= 32 ? find_kernel_by_id(kernels, kid_mr4) : nullptr;
-        if (bk_mr4 != nullptr) {
-            const uint32_t gx = static_cast<uint32_t>((M + 3) / 4);
-            const std::vector<iluvatar_launch_arg> fixed = {
-                make_ptr_arg(a_base), make_ptr_arg(b_base), make_ptr_arg(c_base),
-                make_i32_arg(K), make_i32_arg(M), make_i64_arg(st),
-            };
-            if (!append_custom_kernel_step(bk_mr4, node, gx, 1, 1, fixed, -1, 0, buffer_alignment,
-                                           out_steps, out_args, out_meta, &node_ws)) {
-                return false;
-            }
-            *out_node_ws = node_ws;
-            return true;
-        }
+        const int64_t                 st = ggml_is_quantized(s0->type) ? static_cast<int64_t>(s0->nb[1])
+                                                                       : elem_stride(s0, 1);
         const iluvatar_bound_kernel * bk = find_kernel_by_id(kernels, kid_row);
         const std::vector<iluvatar_launch_arg> fixed = {
             make_ptr_arg(a_base), make_ptr_arg(b_base), make_ptr_arg(c_base), make_i32_arg(K), make_i64_arg(st),
