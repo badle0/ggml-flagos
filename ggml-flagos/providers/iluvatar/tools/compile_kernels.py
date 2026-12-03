@@ -594,6 +594,40 @@ def flagos_get_rows_q4_0_kernel(
 
 
 @triton.jit
+def flagos_get_rows_q4_1_kernel(
+    src0_ptr, src1_ptr, dst_ptr,
+    ne0, src1_ne0, src1_ne1,
+    src0_nb1, src0_nb2, src0_nb3,
+    src1_s0, src1_s1, src1_s2,
+    dst_s1, dst_s2, dst_s3,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    i10 = pid_row % src1_ne0
+    t = pid_row // src1_ne0
+    i11 = t % src1_ne1
+    i12 = t // src1_ne1
+    i01 = tl.load(src1_ptr + i10 * src1_s0 + i11 * src1_s1 + i12 * src1_s2).to(tl.int64)
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    row_bytes = i01 * src0_nb1 + i11 * src0_nb2 + i12 * src0_nb3
+    blk = row_bytes + (cols // 32).to(tl.int64) * 20
+    lane = cols % 32
+    byte_idx = (lane % 16).to(tl.int64)
+    is_hi = lane >= 16
+    d_lo = tl.load(src0_ptr + blk, mask=mask, other=0).to(tl.uint16)
+    d_hi = tl.load(src0_ptr + blk + 1, mask=mask, other=0).to(tl.uint16)
+    d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+    m_lo = tl.load(src0_ptr + blk + 2, mask=mask, other=0).to(tl.uint16)
+    m_hi = tl.load(src0_ptr + blk + 3, mask=mask, other=0).to(tl.uint16)
+    m = (m_lo | (m_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+    qb = tl.load(src0_ptr + blk + 4 + byte_idx, mask=mask, other=0)
+    nib = tl.where(is_hi, (qb >> 4) & 0x0F, qb & 0x0F).to(tl.int32)
+    tl.store(dst_ptr + i10 * dst_s1 + i11 * dst_s2 + i12 * dst_s3 + cols.to(tl.int64), nib.to(tl.float32) * d + m, mask=mask)
+
+
+@triton.jit
 def flagos_set_rows_kernel(
     src0_ptr, src1_ptr, dst_ptr,
     ne0, ne1, ne2,
@@ -850,6 +884,31 @@ def flagos_dequant_q4_0_kernel(
 
 
 @triton.jit
+def flagos_dequant_q4_1_kernel(
+    src0_ptr, dst_ptr, ne0, src0_nb1, dst_s1, DST_IS_F16: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    pid_col = tl.program_id(axis=1)
+    cols = pid_col * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = cols < ne0
+    blk = pid_row * src0_nb1 + (cols // 32).to(tl.int64) * 20
+    lane = cols % 32
+    byte_idx = (lane % 16).to(tl.int64)
+    is_hi = lane >= 16
+    d_lo = tl.load(src0_ptr + blk, mask=mask, other=0).to(tl.uint16)
+    d_hi = tl.load(src0_ptr + blk + 1, mask=mask, other=0).to(tl.uint16)
+    d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+    m_lo = tl.load(src0_ptr + blk + 2, mask=mask, other=0).to(tl.uint16)
+    m_hi = tl.load(src0_ptr + blk + 3, mask=mask, other=0).to(tl.uint16)
+    m = (m_lo | (m_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+    qb = tl.load(src0_ptr + blk + 4 + byte_idx, mask=mask, other=0)
+    nib = tl.where(is_hi, (qb >> 4) & 0x0F, qb & 0x0F).to(tl.int32)
+    f = nib.to(tl.float32) * d + m
+    val = f.to(tl.float16) if DST_IS_F16 else f
+    tl.store(dst_ptr + pid_row * dst_s1 + cols.to(tl.int64), val, mask=mask)
+
+
+@triton.jit
 def flagos_gemv_f16_f32_kernel(
     src0_ptr, src1_ptr, dst_ptr, ne0, src0_s1, BLOCK_SIZE: tl.constexpr,
 ):
@@ -924,6 +983,33 @@ def flagos_gemv_q4_0_f32_kernel(
         nib = tl.where(is_hi, (qb >> 4) & 0x0F, qb & 0x0F).to(tl.int32) - 8
         x = tl.load(src1_ptr + cols, mask=mask, other=0.0)
         acc += (nib.to(tl.float32) * d) * x
+    tl.store(dst_ptr + pid_row, tl.sum(acc, axis=0))
+
+
+@triton.jit
+def flagos_gemv_q4_1_f32_kernel(
+    src0_ptr, src1_ptr, dst_ptr, ne0, src0_nb1, BLOCK_SIZE: tl.constexpr,
+):
+    pid_row = tl.program_id(axis=0)
+    row_bytes = pid_row * src0_nb1
+    acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        mask = cols < ne0
+        blk = row_bytes + (cols // 32).to(tl.int64) * 20
+        lane = cols % 32
+        byte_idx = (lane % 16).to(tl.int64)
+        is_hi = lane >= 16
+        d_lo = tl.load(src0_ptr + blk, mask=mask, other=0).to(tl.uint16)
+        d_hi = tl.load(src0_ptr + blk + 1, mask=mask, other=0).to(tl.uint16)
+        d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+        m_lo = tl.load(src0_ptr + blk + 2, mask=mask, other=0).to(tl.uint16)
+        m_hi = tl.load(src0_ptr + blk + 3, mask=mask, other=0).to(tl.uint16)
+        m = (m_lo | (m_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+        qb = tl.load(src0_ptr + blk + 4 + byte_idx, mask=mask, other=0)
+        nib = tl.where(is_hi, (qb >> 4) & 0x0F, qb & 0x0F).to(tl.int32)
+        x = tl.load(src1_ptr + cols, mask=mask, other=0.0)
+        acc += (nib.to(tl.float32) * d + m) * x
     tl.store(dst_ptr + pid_row, tl.sum(acc, axis=0))
 
 
@@ -1759,6 +1845,36 @@ def flagos_gemv_q4_0_f32_mr4_kernel(
         nib = tl.where(is_hi, (qb >> 4) & 0x0F, qb & 0x0F).to(tl.int32) - 8
         x = tl.load(src1_ptr + cols.to(tl.int64), mask=col_mask, other=0.0)
         acc += (nib.to(tl.float32) * d) * x[None, :]
+    tl.store(dst_ptr + rows.to(tl.int64), tl.sum(acc, axis=1), mask=row_mask)
+
+
+@triton.jit
+def flagos_gemv_q4_1_f32_mr4_kernel(
+    src0_ptr, src1_ptr, dst_ptr, ne0, ne1, src0_nb1,
+    ROWS_PER_CTA: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+):
+    rows = tl.program_id(axis=0) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+    row_mask = rows < ne1
+    row_bytes = rows[:, None].to(tl.int64) * src0_nb1
+    acc = tl.zeros([ROWS_PER_CTA, BLOCK_SIZE], dtype=tl.float32)
+    for off in range(0, ne0, BLOCK_SIZE):
+        cols = off + tl.arange(0, BLOCK_SIZE)
+        col_mask = cols < ne0
+        mask2d = row_mask[:, None] & col_mask[None, :]
+        blk = row_bytes + (cols[None, :] // 32).to(tl.int64) * 20
+        lane = cols[None, :] % 32
+        byte_idx = (lane % 16).to(tl.int64)
+        is_hi = lane >= 16
+        d_lo = tl.load(src0_ptr + blk, mask=mask2d, other=0).to(tl.uint16)
+        d_hi = tl.load(src0_ptr + blk + 1, mask=mask2d, other=0).to(tl.uint16)
+        d = (d_lo | (d_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+        m_lo = tl.load(src0_ptr + blk + 2, mask=mask2d, other=0).to(tl.uint16)
+        m_hi = tl.load(src0_ptr + blk + 3, mask=mask2d, other=0).to(tl.uint16)
+        m = (m_lo | (m_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
+        qb = tl.load(src0_ptr + blk + 4 + byte_idx, mask=mask2d, other=0)
+        nib = tl.where(is_hi, (qb >> 4) & 0x0F, qb & 0x0F).to(tl.int32)
+        x = tl.load(src1_ptr + cols.to(tl.int64), mask=col_mask, other=0.0)
+        acc += (nib.to(tl.float32) * d + m) * x[None, :]
     tl.store(dst_ptr + rows.to(tl.int64), tl.sum(acc, axis=1), mask=row_mask)
 
 
@@ -2688,6 +2804,7 @@ def compile_stage2b_kernels(bundle_dir: str, target):
         ("get_rows_bf16_bs256", flagos_get_rows_bf16_kernel, u16_a, "bf16", get_rows_elem_roles),
         ("get_rows_q8_0_bs256", flagos_get_rows_q8_0_kernel, u8_a, "q8_0", get_rows_q_roles),
         ("get_rows_q4_0_bs256", flagos_get_rows_q4_0_kernel, u8_a, "q4_0", get_rows_q_roles),
+        ("get_rows_q4_1_bs256", flagos_get_rows_q4_1_kernel, u8_a, "q4_1", get_rows_q_roles),
         ("get_rows_q4_k_bs256", flagos_get_rows_q4_k_kernel, u8_a, "q4_k", get_rows_q_roles),
         ("get_rows_q5_k_bs256", flagos_get_rows_q5_k_kernel, u8_a, "q5_k", get_rows_q_roles),
         ("get_rows_q6_k_bs256", flagos_get_rows_q6_k_kernel, u8_a, "q6_k", get_rows_q_roles),
@@ -2932,6 +3049,8 @@ def compile_stage2c_kernels(bundle_dir: str, target):
         ("dequant_q8_0_to_f32_bs256", flagos_dequant_q8_0_kernel, u8_a, f32_c, "q8_0", "f32", deq_q_roles, {"DST_IS_F16": False}),
         ("dequant_q4_0_to_f16_bs256", flagos_dequant_q4_0_kernel, u8_a, f16_c, "q4_0", "f16", deq_q_roles, {"DST_IS_F16": True}),
         ("dequant_q4_0_to_f32_bs256", flagos_dequant_q4_0_kernel, u8_a, f32_c, "q4_0", "f32", deq_q_roles, {"DST_IS_F16": False}),
+        ("dequant_q4_1_to_f16_bs256", flagos_dequant_q4_1_kernel, u8_a, f16_c, "q4_1", "f16", deq_q_roles, {"DST_IS_F16": True}),
+        ("dequant_q4_1_to_f32_bs256", flagos_dequant_q4_1_kernel, u8_a, f32_c, "q4_1", "f32", deq_q_roles, {"DST_IS_F16": False}),
         ("dequant_q4_k_to_f16_bs256", flagos_dequant_q4_k_kernel, u8_a, f16_c, "q4_k", "f16", deq_q_roles, {"DST_IS_F16": True}),
         ("dequant_q4_k_to_f32_bs256", flagos_dequant_q4_k_kernel, u8_a, f32_c, "q4_k", "f32", deq_q_roles, {"DST_IS_F16": False}),
         ("dequant_q5_k_to_f16_bs256", flagos_dequant_q5_k_kernel, u8_a, f16_c, "q5_k", "f16", deq_q_roles, {"DST_IS_F16": True}),
@@ -2983,6 +3102,7 @@ def compile_stage2c_kernels(bundle_dir: str, target):
         ("gemv_bf16_f32_row", flagos_gemv_bf16_f32_kernel, u16_a, "bf16", gemv_elem_roles),
         ("gemv_q8_0_f32_row", flagos_gemv_q8_0_f32_kernel, u8_a, "q8_0", gemv_q_roles),
         ("gemv_q4_0_f32_row", flagos_gemv_q4_0_f32_kernel, u8_a, "q4_0", gemv_q_roles),
+        ("gemv_q4_1_f32_row", flagos_gemv_q4_1_f32_kernel, u8_a, "q4_1", gemv_q_roles),
         ("gemv_q4_k_f32_row", flagos_gemv_q4_k_f32_kernel, u8_a, "q4_k", gemv_q_roles),
         ("gemv_q5_k_f32_row", flagos_gemv_q5_k_f32_kernel, u8_a, "q5_k", gemv_q_roles),
         ("gemv_q6_k_f32_row", flagos_gemv_q6_k_f32_kernel, u8_a, "q6_k", gemv_q_roles),
@@ -3437,6 +3557,7 @@ def compile_stage3d_kernels(bundle_dir: str, target):
         ("gemv_bf16_f32_mr4", flagos_gemv_bf16_f32_mr4_kernel, u16_0, "bf16", gemv_mr4_elem_roles),
         ("gemv_q8_0_f32_mr4", flagos_gemv_q8_0_f32_mr4_kernel, u8_0, "q8_0", gemv_mr4_q_roles),
         ("gemv_q4_0_f32_mr4", flagos_gemv_q4_0_f32_mr4_kernel, u8_0, "q4_0", gemv_mr4_q_roles),
+        ("gemv_q4_1_f32_mr4", flagos_gemv_q4_1_f32_mr4_kernel, u8_0, "q4_1", gemv_mr4_q_roles),
         ("gemv_q4_k_f32_mr4", flagos_gemv_q4_k_f32_mr4_kernel, u8_0, "q4_k", gemv_mr4_q_roles),
         ("gemv_q5_k_f32_mr4", flagos_gemv_q5_k_f32_mr4_kernel, u8_0, "q5_k", gemv_mr4_q_roles),
         ("gemv_q6_k_f32_mr4", flagos_gemv_q6_k_f32_mr4_kernel, u8_0, "q6_k", gemv_mr4_q_roles),
@@ -3888,7 +4009,43 @@ def verify_stage3a_kernels():
         out_gr = torch.empty((3, K), dtype=torch.float32, device="cuda")
         gr_fn[(3, (K + 255) // 256)](raw_gpu, idx, out_gr, K, 3, 1, nb1, M * nb1, M * nb1, 1, 3, 3, K, 3 * K, 3 * K, BLOCK_SIZE=256)
         torch.testing.assert_close(out_gr, ref_gpu[idx.long()], rtol=1e-4, atol=1e-5)
-    print("Stage 3a --verify: Q4_K, Q5_K, Q6_K (GET_ROWS, dequant, GEMV) matched reference on GPU.")
+
+    # Also verify Q4_1 (20 bytes per 32 elements: fp16 d, fp16 m, 16 nibble bytes)
+    raw41 = torch.randint(0, 256, (M, (K // 32) * 20), dtype=torch.uint8)
+    ref41 = torch.zeros((M, K), dtype=torch.float32)
+    for r in range(M):
+        for sb in range(K // 32):
+            off = sb * 20
+            dh = f16_bits(0.125 + 0.02 * r + 0.005 * sb)
+            mh = f16_bits(-0.5 + 0.03 * r - 0.01 * sb)
+            raw41[r, off + 0] = dh & 0xFF
+            raw41[r, off + 1] = dh >> 8
+            raw41[r, off + 2] = mh & 0xFF
+            raw41[r, off + 3] = mh >> 8
+            d = struct.unpack("<e", struct.pack("<H", dh))[0]
+            m = struct.unpack("<e", struct.pack("<H", mh))[0]
+            b = raw41[r, off : off + 20].tolist()
+            for lane in range(32):
+                qb = b[4 + (lane % 16)]
+                nib = ((qb >> 4) & 0xF) if lane >= 16 else (qb & 0xF)
+                ref41[r, sb * 32 + lane] = nib * d + m
+    raw41_gpu = raw41.cuda().contiguous()
+    ref41_gpu = ref41.cuda()
+    nb1_41 = (K // 32) * 20
+    out_deq41 = torch.empty((M, K), dtype=torch.float32, device="cuda")
+    flagos_dequant_q4_1_kernel[(M, (K + 255) // 256)](raw41_gpu, out_deq41, K, nb1_41, K, DST_IS_F16=False, BLOCK_SIZE=256)
+    torch.testing.assert_close(out_deq41, ref41_gpu, rtol=1e-4, atol=1e-5)
+    out_gemv41 = torch.empty(M, dtype=torch.float32, device="cuda")
+    flagos_gemv_q4_1_f32_kernel[(M,)](raw41_gpu, x_f32, out_gemv41, K, nb1_41, BLOCK_SIZE=1024)
+    torch.testing.assert_close(out_gemv41, ref41_gpu @ x_f32, rtol=1e-3, atol=1e-3)
+    out_mr41 = torch.empty(M, dtype=torch.float32, device="cuda")
+    flagos_gemv_q4_1_f32_mr4_kernel[((M + 3) // 4,)](raw41_gpu, x_f32, out_mr41, K, M, nb1_41, ROWS_PER_CTA=4, BLOCK_SIZE=256)
+    torch.testing.assert_close(out_mr41, ref41_gpu @ x_f32, rtol=1e-3, atol=1e-3)
+    idx = torch.tensor([3, 1, 0], dtype=torch.int32, device="cuda")
+    out_gr41 = torch.empty((3, K), dtype=torch.float32, device="cuda")
+    flagos_get_rows_q4_1_kernel[(3, (K + 255) // 256)](raw41_gpu, idx, out_gr41, K, 3, 1, nb1_41, M * nb1_41, M * nb1_41, 1, 3, 3, K, 3 * K, 3 * K, BLOCK_SIZE=256)
+    torch.testing.assert_close(out_gr41, ref41_gpu[idx.long()], rtol=1e-4, atol=1e-5)
+    print("Stage 3a --verify: Q4_1, Q4_K, Q5_K, Q6_K (GET_ROWS, dequant, GEMV) matched reference on GPU.")
 
 
 def verify_stage3b_kernels():
