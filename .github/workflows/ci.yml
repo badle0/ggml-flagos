@@ -83,9 +83,12 @@ jobs:
           # GITHUB_SHA is the exact commit (merge commit for PRs) this workflow run tests
           git -c http.version=HTTP/1.1 fetch --depth 1 origin "$GITHUB_SHA"
           git checkout -f "$GITHUB_SHA"
-          if [ -d "$HOME/ci-mirror/llama.cpp/.git" ]; then
-            git submodule update --init --reference "$HOME/ci-mirror/llama.cpp" \
-              || git submodule update --init
+          # llama.cpp submodule: use a local tarball cache when the pin matches, so the
+          # ~40min flaky network clone is skipped; fall back to the network otherwise
+          SHA=$(git ls-tree HEAD llama.cpp | awk '{print $3}')
+          if [ -f "$HOME/ci-cache/llamacpp-$SHA.tar.gz" ]; then
+            mkdir -p llama.cpp
+            tar xzf "$HOME/ci-cache/llamacpp-$SHA.tar.gz" -C llama.cpp
           else
             for i in 1 2 3 4 5; do
               git -c http.version=HTTP/1.1 submodule update --init && break
