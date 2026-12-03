@@ -8,8 +8,6 @@ if (NOT DEFINED GGML_INCLUDE_DIR)
 endif()
 
 set(FLAGOS_SOURCES
-    flagos-graph-plan.cpp
-    flagos-graph-plan.h
     flagos-provider.cpp
     flagos-provider.h
     flagos-registry.h
@@ -53,12 +51,6 @@ if (NOT GGML_BACKEND_DL)
     target_include_directories(ggml PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
-add_executable(flagos-check-graph-plan EXCLUDE_FROM_ALL
-    flagos-graph-plan.cpp
-    tests/check_graph_plan.cpp)
-target_include_directories(flagos-check-graph-plan PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${GGML_SRC_DIR}")
-target_link_libraries(flagos-check-graph-plan PRIVATE ggml-base)
-
 add_executable(flagos-check-provider EXCLUDE_FROM_ALL
     flagos-provider.cpp
     flagos-target.cpp
@@ -79,7 +71,7 @@ add_executable(flagos-check-registry EXCLUDE_FROM_ALL
     flagos-registry.cpp
     tests/check_registry.cpp)
 target_include_directories(flagos-check-registry PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${GGML_SRC_DIR}")
-target_compile_definitions(flagos-check-registry PRIVATE GGML_FLAGOS_HAVE_DENGLIN GGML_FLAGOS_HAVE_AMD)
+target_compile_definitions(flagos-check-registry PRIVATE GGML_FLAGOS_HAVE_SPACEMIT GGML_FLAGOS_HAVE_ILUVATAR)
 target_link_libraries(flagos-check-registry PRIVATE ggml)
 
 add_executable(flagos-check-core EXCLUDE_FROM_ALL

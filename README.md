@@ -65,7 +65,7 @@ cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release \
   -DGGML_FLAGOS_ILUVATAR=ON  -DFLAGOS_ILUVATAR_HOST_TEST_DEVICE=ON
 cmake --build build-host -j --target \
   ggml-flagos flagos-provider-spacemit flagos-provider-iluvatar \
-  flagos-check-provider flagos-check-target flagos-check-graph-plan \
+  flagos-check-provider flagos-check-target \
   flagos-check-registry flagos-check-core \
   flagos-check-spacemit flagos-check-iluvatar \
   test-backend-ops llama-bench
@@ -78,7 +78,7 @@ cmake --build build-host -j --target \
 Run the core and provider checks:
 
 ```bash
-for t in provider target graph-plan registry core; do
+for t in provider target registry core; do
   ./build-host/bin/flagos-check-$t
 done
 ./build-host/bin/flagos-check-spacemit --expect-device
@@ -116,7 +116,7 @@ cmake -S . -B build-spacemit -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DFLAGOS_SPACEMIT_SPERT_DIR="$HOME/spine-runtime"
 cmake --build build-spacemit --target \
   ggml-flagos flagos-provider-spacemit \
-  flagos-check-provider flagos-check-target flagos-check-graph-plan \
+  flagos-check-provider flagos-check-target \
   flagos-check-registry flagos-check-core flagos-check-spacemit \
   test-backend-ops llama-bench llama-completion llama-perplexity llama-server
 ```
@@ -160,7 +160,7 @@ cmake -S . -B build-iluvatar -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DGGML_FLAGOS_SPACEMIT=OFF -DGGML_FLAGOS_ILUVATAR=ON
 cmake --build build-iluvatar --target \
   ggml-flagos flagos-provider-iluvatar \
-  flagos-check-provider flagos-check-target flagos-check-graph-plan \
+  flagos-check-provider flagos-check-target \
   flagos-check-registry flagos-check-core flagos-check-iluvatar \
   test-backend-ops llama-bench llama-completion llama-perplexity llama-server
 ```
@@ -281,11 +281,11 @@ cmake --install build-spacemit --prefix /path/to/prefix
 | Directory | Contents |
 | --- | --- |
 | [`CMakeLists.txt`](CMakeLists.txt) | Out-of-tree superbuild integrating the `llama.cpp/` submodule and `ggml-flagos/` |
-| [`ggml-flagos/`](ggml-flagos/) | Public FlagOS registry, provider/target descriptors, graph-plan library, and shared unit tests |
+| [`ggml-flagos/`](ggml-flagos/) | Public FlagOS registry, provider/target descriptors, and shared unit tests |
 | [`ggml-flagos/core/`](ggml-flagos/core/) | Provider-neutral L0 runtime layer (backend vtables, plan cache, diagnostics, `dlopen` loader) — see [`core/README.md`](ggml-flagos/core/README.md) |
 | [`ggml-flagos/providers/spacemit/`](ggml-flagos/providers/spacemit/) | SpacemiT K3 thin adapter, `spine-runtime` + RVV/IME2 plugin, unit checks, and K3 acceptance/TTFT tools |
 | [`ggml-flagos/providers/iluvatar/`](ggml-flagos/providers/iluvatar/) | Iluvatar BI-V150 thin adapter, CoreX Driver/cuBLAS plugin, FlagTree AOT kernel compiler, `PROT_NONE` mock driver, and acceptance harness |
-| [`ggml-flagos/tests/`](ggml-flagos/tests/) | Provider-neutral tests (`flagos-check-{provider,target,graph-plan,registry,core}`) |
+| [`ggml-flagos/tests/`](ggml-flagos/tests/) | Provider-neutral tests (`flagos-check-{provider,target,registry,core}`) |
 | `llama.cpp/` | Unmodified upstream `llama.cpp` git submodule pinned to release tag `b12828` |
 
 ---

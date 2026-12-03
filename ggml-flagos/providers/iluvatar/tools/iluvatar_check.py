@@ -9,7 +9,7 @@ Checks:
      - libggml-flagos.so links zero vendor SDKs (no libcuda/libcublas/libcudart)
      - libflagos-provider-iluvatar.so links libcuda + libcublas (zero libcudart)
      - plugin exports only flagos_iluvatar_plugin_v1
-  4. Unit checks: flagos-check-{provider,target,graph-plan,registry,core,iluvatar} + FLAGOS_ILUVATAR_DISABLE=1.
+  4. Unit checks: flagos-check-{provider,target,registry,core,iluvatar} + FLAGOS_ILUVATAR_DISABLE=1.
   5. test-backend-ops -b FlagOS:Iluvatar:0 across all Stage 2 ops and chained graphs (100% pass).
   6. (--model GGUF) Dense model checks (Qwen3-0.6B / Qwen3-4B):
      - llama-completion with -fa on, -fa auto, -fa off: weights/KV on FlagOS:Iluvatar:0, 1 graph split/token
@@ -138,7 +138,7 @@ def build_project(bdir, logs, llama_cpp_dir, corex_dir):
 
     targets = [
         "ggml-flagos", "flagos-provider-iluvatar",
-        "flagos-check-provider", "flagos-check-target", "flagos-check-graph-plan",
+        "flagos-check-provider", "flagos-check-target",
         "flagos-check-registry", "flagos-check-core", "flagos-check-iluvatar",
         "test-backend-ops", "llama-completion", "llama-bench", "llama-perplexity", "llama-server",
     ]
@@ -186,7 +186,7 @@ def check_link_hygiene(bdir, logs):
 
 def check_unit_tests(bdir, logs, kernel_env):
     for bin_name in (
-        "flagos-check-provider", "flagos-check-target", "flagos-check-graph-plan",
+        "flagos-check-provider", "flagos-check-target",
         "flagos-check-registry", "flagos-check-core",
     ):
         p = bdir / "bin" / bin_name

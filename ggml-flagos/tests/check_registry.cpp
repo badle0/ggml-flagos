@@ -17,37 +17,38 @@ static void check(bool condition, const char * expression, int line) {
 
 #define CHECK(expression) check((expression), #expression, __LINE__)
 
-const flagos_provider_v1 * flagos_denglin_provider();
-const flagos_provider_v1 * flagos_amd_provider();
+// The two GPU mocks fill the registry's compiled provider slots
+const flagos_provider_v1 * flagos_spacemit_provider();
+const flagos_provider_v1 * flagos_iluvatar_provider();
 
-static constexpr uint64_t DENGLIN_ID = 1;
-static constexpr uint64_t AMD_ID = 2;
+static constexpr uint64_t GPU_A_ID = 1;
+static constexpr uint64_t GPU_B_ID = 2;
 static constexpr uint64_t ARM_ACCEL_ID = 3;
 
-static ggml_backend_device denglin_devices[2] {};
-static ggml_backend_device amd_devices[1] {};
+static ggml_backend_device gpu_a_devices[2] {};
+static ggml_backend_device gpu_b_devices[1] {};
 static ggml_backend_device arm_accel_devices[1] {};
-static int denglin_current_device = 0;
-static int amd_current_device = 0;
+static int gpu_a_current_device = 0;
+static int gpu_b_current_device = 0;
 static int arm_accel_current_device = 0;
 
 static bool mock_probe(ggml_backend_reg_t) {
     return true;
 }
 
-static size_t denglin_device_count() {
+static size_t gpu_a_device_count() {
     return 2;
 }
 
-static ggml_backend_dev_t denglin_device_get(size_t index) {
-    return index < 2 ? &denglin_devices[index] : nullptr;
+static ggml_backend_dev_t gpu_a_device_get(size_t index) {
+    return index < 2 ? &gpu_a_devices[index] : nullptr;
 }
 
-static bool denglin_device_identity(size_t index, flagos_device_identity * identity) {
+static bool gpu_a_device_identity(size_t index, flagos_device_identity * identity) {
     if (index >= 2 || identity == nullptr) {
         return false;
     }
-    *identity = { DENGLIN_ID, DENGLIN_ID, index + 1, index + 10, static_cast<uint32_t>(index) };
+    *identity = { GPU_A_ID, GPU_A_ID, index + 1, index + 10, static_cast<uint32_t>(index) };
     return true;
 }
 
@@ -68,44 +69,44 @@ static bool mock_is_backend(ggml_backend_t) {
     return false;
 }
 
-static bool denglin_set_device(size_t index) {
+static bool gpu_a_set_device(size_t index) {
     if (index >= 2) {
         return false;
     }
-    denglin_current_device = static_cast<int>(index);
+    gpu_a_current_device = static_cast<int>(index);
     return true;
 }
 
-static int denglin_get_device() {
-    return denglin_current_device;
+static int gpu_a_get_device() {
+    return gpu_a_current_device;
 }
 
-static size_t amd_device_count() {
+static size_t gpu_b_device_count() {
     return 1;
 }
 
-static ggml_backend_dev_t amd_device_get(size_t index) {
-    return index == 0 ? &amd_devices[0] : nullptr;
+static ggml_backend_dev_t gpu_b_device_get(size_t index) {
+    return index == 0 ? &gpu_b_devices[0] : nullptr;
 }
 
-static bool amd_device_identity(size_t index, flagos_device_identity * identity) {
+static bool gpu_b_device_identity(size_t index, flagos_device_identity * identity) {
     if (index != 0 || identity == nullptr) {
         return false;
     }
-    *identity = { AMD_ID, AMD_ID, 1, 20, 0 };
+    *identity = { GPU_B_ID, GPU_B_ID, 1, 20, 0 };
     return true;
 }
 
-static bool amd_set_device(size_t index) {
+static bool gpu_b_set_device(size_t index) {
     if (index != 0) {
         return false;
     }
-    amd_current_device = 0;
+    gpu_b_current_device = 0;
     return true;
 }
 
-static int amd_get_device() {
-    return amd_current_device;
+static int gpu_b_get_device() {
+    return gpu_b_current_device;
 }
 
 static size_t arm_accel_device_count() {
@@ -153,7 +154,7 @@ static int mock_score() {
     return 0;
 }
 
-static bool denglin_device_profile(size_t index, flagos_device_profile * profile) {
+static bool gpu_a_device_profile(size_t index, flagos_device_profile * profile) {
     if (index >= 2 || profile == nullptr) {
         return false;
     }
@@ -162,13 +163,13 @@ static bool denglin_device_profile(size_t index, flagos_device_profile * profile
     profile->version = 1;
     profile->engine = flagos_engine_kind::gpu;
     profile->features = FLAGOS_FEATURE_SIMD;
-    profile->vendor = "Denglin";
+    profile->vendor = "mock-gpu-a";
     profile->architecture = "gpu";
-    profile->target = "ks20";
+    profile->target = "gpu-a";
     return true;
 }
 
-static bool amd_device_profile(size_t index, flagos_device_profile * profile) {
+static bool gpu_b_device_profile(size_t index, flagos_device_profile * profile) {
     if (index != 0 || profile == nullptr) {
         return false;
     }
@@ -179,9 +180,9 @@ static bool amd_device_profile(size_t index, flagos_device_profile * profile) {
     profile->features = FLAGOS_FEATURE_SIMD | FLAGOS_FEATURE_WAVE32 |
         FLAGOS_FEATURE_UNIFIED_MEMORY;
     profile->lane_count = 32;
-    profile->vendor = "AMD";
-    profile->architecture = "GCN-compatible GPU";
-    profile->target = "gfx1150";
+    profile->vendor = "mock-gpu-b";
+    profile->architecture = "gpu";
+    profile->target = "gpu-b-wave32";
     return true;
 }
 
@@ -204,40 +205,40 @@ static bool arm_accel_device_profile(size_t index, flagos_device_profile * profi
     return true;
 }
 
-const flagos_provider_v1 * flagos_denglin_provider() {
+const flagos_provider_v1 * flagos_spacemit_provider() {
     static const flagos_provider_v1 provider = {
         FLAGOS_PROVIDER_API_VERSION,
         sizeof(flagos_provider_v1),
-        { DENGLIN_ID, "mock-denglin", 1 },
+        { GPU_A_ID, "mock-gpu-a", 1 },
         mock_probe,
-        denglin_device_count,
-        denglin_device_get,
-        denglin_device_identity,
+        gpu_a_device_count,
+        gpu_a_device_get,
+        gpu_a_device_identity,
         mock_device_caps,
         mock_is_backend,
-        denglin_set_device,
-        denglin_get_device,
+        gpu_a_set_device,
+        gpu_a_get_device,
         mock_score,
-        denglin_device_profile,
+        gpu_a_device_profile,
     };
     return &provider;
 }
 
-const flagos_provider_v1 * flagos_amd_provider() {
+const flagos_provider_v1 * flagos_iluvatar_provider() {
     static const flagos_provider_v1 provider = {
         FLAGOS_PROVIDER_API_VERSION,
         sizeof(flagos_provider_v1),
-        { AMD_ID, "mock-amd", 1 },
+        { GPU_B_ID, "mock-gpu-b", 1 },
         mock_probe,
-        amd_device_count,
-        amd_device_get,
-        amd_device_identity,
+        gpu_b_device_count,
+        gpu_b_device_get,
+        gpu_b_device_identity,
         mock_device_caps,
         mock_is_backend,
-        amd_set_device,
-        amd_get_device,
+        gpu_b_set_device,
+        gpu_b_get_device,
         mock_score,
-        amd_device_profile,
+        gpu_b_device_profile,
     };
     return &provider;
 }
@@ -271,26 +272,26 @@ int main() {
     CHECK(ggml_backend_reg_get_proc_address(reg, "flagos_select_provider_v1") != nullptr);
     CHECK(ggml_backend_reg_get_proc_address(reg, "flagos_status_name") != nullptr);
     CHECK(ggml_backend_reg_dev_count(reg) == 4);
-    CHECK(ggml_backend_reg_dev_get(reg, 0) == &denglin_devices[0]);
-    CHECK(ggml_backend_reg_dev_get(reg, 1) == &denglin_devices[1]);
-    CHECK(ggml_backend_reg_dev_get(reg, 2) == &amd_devices[0]);
+    CHECK(ggml_backend_reg_dev_get(reg, 0) == &gpu_a_devices[0]);
+    CHECK(ggml_backend_reg_dev_get(reg, 1) == &gpu_a_devices[1]);
+    CHECK(ggml_backend_reg_dev_get(reg, 2) == &gpu_b_devices[0]);
     CHECK(ggml_backend_reg_dev_get(reg, 3) == &arm_accel_devices[0]);
-    CHECK(ggml_backend_dev_backend_reg(&denglin_devices[0]) == reg);
-    CHECK(ggml_backend_dev_backend_reg(&amd_devices[0]) == reg);
+    CHECK(ggml_backend_dev_backend_reg(&gpu_a_devices[0]) == reg);
+    CHECK(ggml_backend_dev_backend_reg(&gpu_b_devices[0]) == reg);
     CHECK(ggml_backend_dev_backend_reg(&arm_accel_devices[0]) == reg);
 
     CHECK(ggml_backend_flagos_get_device() == 0);
     ggml_backend_flagos_set_device(1);
-    CHECK(denglin_current_device == 1);
+    CHECK(gpu_a_current_device == 1);
     CHECK(ggml_backend_flagos_get_device() == 1);
 
-    CHECK(denglin_set_device(0));
+    CHECK(gpu_a_set_device(0));
     CHECK(ggml_backend_flagos_get_device() == -1);
 
     ggml_backend_flagos_set_device(2);
     CHECK(ggml_backend_flagos_get_device() == 2);
-    CHECK(denglin_current_device == 0);
-    CHECK(amd_current_device == 0);
+    CHECK(gpu_a_current_device == 0);
+    CHECK(gpu_b_current_device == 0);
 
     flagos_device_profile profile {};
     CHECK(flagos_registry_get_device_profile(2, &profile));
@@ -321,24 +322,24 @@ int main() {
     flagos_provider_selector_v1 selector {};
     selector.struct_size = sizeof(selector);
     selector.version = 1;
-    selector.provider_id = AMD_ID;
+    selector.provider_id = GPU_B_ID;
     selector.local_device_index = 0;
     CHECK(flagos_select_provider_v1(&selector, &selection) == FLAGOS_STATUS_SUCCESS);
     CHECK(selection.global_device_index == 2);
     CHECK(selection.local_device_index == 0);
-    CHECK(selection.provider_id == AMD_ID);
-    CHECK(std::strcmp(selection.provider_name, "mock-amd") == 0);
+    CHECK(selection.provider_id == GPU_B_ID);
+    CHECK(std::strcmp(selection.provider_name, "mock-gpu-b") == 0);
     CHECK(selection.profile.target != nullptr);
-    CHECK(std::strcmp(selection.profile.target, "gfx1150") == 0);
+    CHECK(std::strcmp(selection.profile.target, "gpu-b-wave32") == 0);
 
     selector = {};
     selector.struct_size = sizeof(selector);
     selector.version = 1;
-    selector.device_uuid_hi = AMD_ID;
+    selector.device_uuid_hi = GPU_B_ID;
     selector.device_uuid_lo = 1;
     CHECK(flagos_select_provider_v1(&selector, &selection) == FLAGOS_STATUS_SUCCESS);
     CHECK(selection.global_device_index == 2);
-    CHECK(selection.device.uuid_hi == AMD_ID);
+    CHECK(selection.device.uuid_hi == GPU_B_ID);
     CHECK(selection.device.uuid_lo == 1);
 
     selector = {};
@@ -353,7 +354,7 @@ int main() {
     selector = {};
     selector.struct_size = sizeof(selector);
     selector.version = 1;
-    selector.provider_id = DENGLIN_ID;
+    selector.provider_id = GPU_A_ID;
     CHECK(flagos_select_provider_v1(&selector, &selection) == FLAGOS_STATUS_AMBIGUOUS);
 
     selector.local_device_index = 0;
@@ -392,7 +393,7 @@ int main() {
     CHECK(flagos_select_provider_v1(&selector, &selection) == FLAGOS_STATUS_INVALID_ARGUMENT);
 
     selector.policy = 99;
-    selector.provider_id = AMD_ID;
+    selector.provider_id = GPU_B_ID;
     CHECK(flagos_select_provider_v1(&selector, &selection) == FLAGOS_STATUS_UNSUPPORTED_POLICY);
 
     CHECK(std::strcmp(flagos_status_name(FLAGOS_STATUS_SUCCESS), "success") == 0);
@@ -403,7 +404,7 @@ int main() {
     selector = {};
     selector.struct_size = sizeof(selector) - 1;
     selector.version = 1;
-    selector.provider_id = AMD_ID;
+    selector.provider_id = GPU_B_ID;
     CHECK(flagos_select_provider_v1(&selector, &selection) == FLAGOS_STATUS_INVALID_ARGUMENT);
     selector.struct_size = sizeof(selector);
     selector.version = 2;

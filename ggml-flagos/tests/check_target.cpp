@@ -98,11 +98,11 @@ int main() {
     const auto x2_elite = make_profile(flagos_engine_kind::cpu,
         FLAGOS_FEATURE_NEON | FLAGOS_FEATURE_DOTPROD,
         128, 4, "qualcomm-x2-elite-mock");
-    const auto gfx1150 = make_profile(flagos_engine_kind::gpu,
+    const auto gpu_wave32 = make_profile(flagos_engine_kind::gpu,
         FLAGOS_FEATURE_SIMD | FLAGOS_FEATURE_WAVE32 |
-        FLAGOS_FEATURE_UNIFIED_MEMORY, 0, 32, "gfx1150");
-    const auto ks20 = make_profile(flagos_engine_kind::gpu,
-        FLAGOS_FEATURE_SIMD, 0, 0, "ks20");
+        FLAGOS_FEATURE_UNIFIED_MEMORY, 0, 32, "gpu-wave32-mock");
+    const auto gpu_simd = make_profile(flagos_engine_kind::gpu,
+        FLAGOS_FEATURE_SIMD, 0, 0, "gpu-simd-mock");
     const auto mobile_npu = make_profile(flagos_engine_kind::npu,
         FLAGOS_FEATURE_INT4 | FLAGOS_FEATURE_INT8 | FLAGOS_FEATURE_MATRIX,
         0, 0, "mobile-npu-mock");
@@ -111,8 +111,8 @@ int main() {
     CHECK(std::strcmp(select(apple_m5_pro, variants, 5)->name, "cpu-sme2-matrix") == 0);
     CHECK(std::strcmp(select(cix_p1, variants, 5)->name, "cpu-i8mm") == 0);
     CHECK(std::strcmp(select(x2_elite, variants, 5)->name, "cpu-neon-dotprod") == 0);
-    CHECK(std::strcmp(select(gfx1150, variants, 5)->name, "gpu-wave32") == 0);
-    CHECK(select(ks20, variants, 5) == nullptr);
+    CHECK(std::strcmp(select(gpu_wave32, variants, 5)->name, "gpu-wave32") == 0);
+    CHECK(select(gpu_simd, variants, 5) == nullptr);
     CHECK(std::strcmp(select(mobile_npu, variants, 5)->name, "npu-int4") == 0);
     const auto tie_profile = make_profile(flagos_engine_kind::cpu, FLAGOS_FEATURE_NEON, 128, 4, "tie");
     CHECK(std::strcmp(select(tie_profile, quality_tie, 2)->name, "validated-tie") == 0);

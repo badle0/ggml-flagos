@@ -130,7 +130,7 @@ def build(bdir, logs, spert_dir):
     report("configure", rc == 0 and bool(enabled), enabled.replace("-- ", "") if enabled else f"rc={rc}: {last_line(err)}")
     if rc != 0:
         return False
-    targets = ["ggml-flagos", "flagos-check-provider", "flagos-check-target", "flagos-check-graph-plan",
+    targets = ["ggml-flagos", "flagos-check-provider", "flagos-check-target",
                "flagos-check-registry", "flagos-check-spacemit", "test-backend-ops", "llama-completion", "llama-bench",
                "llama-perplexity", "llama-server"]
     rc, out, err = run(["cmake", "--build", str(bdir), "--target", *targets], logs / "build", timeout=3600)
@@ -160,7 +160,7 @@ def check_spacemit(bdir, logs, name, log, args, env_extra=None, timeout=300):
 
 
 def check_tools(bdir, logs):
-    for tool in ["provider", "target", "graph-plan", "registry"]:
+    for tool in ["provider", "target", "registry"]:
         rc, out, err = run([str(bdir / "bin" / f"flagos-check-{tool}")], logs / f"check-{tool}")
         report(f"flagos-check-{tool}", rc == 0, last_line(out) if rc == 0 else f"{last_line(err or out)} (rc={rc})")
     check_spacemit(bdir, logs, "flagos-check-spacemit (device present, Qwen3-4B shapes)", "check-spacemit", ["--full"],
