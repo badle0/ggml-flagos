@@ -17,9 +17,11 @@ struct flagos_core_table_member {
     bool         present;
 };
 
-// GGML_FLAGOS_PROVIDER_PATH when set and non-empty (no fallback), else a sibling shared library
-// named lib<library_stem>.{dylib,so} beside the core binary located via dladdr.
-std::string flagos_core_default_plugin_path(const char * library_stem);
+// Resolution order (no fallback once an env var is set and non-empty):
+//   1. provider_env (e.g. GGML_FLAGOS_SPACEMIT_PROVIDER_PATH / GGML_FLAGOS_ILUVATAR_PROVIDER_PATH)
+//   2. GGML_FLAGOS_PROVIDER_PATH (global single-provider override)
+//   3. Sibling shared library named lib<library_stem>.{dylib,so} beside the core binary via dladdr.
+std::string flagos_core_default_plugin_path(const char * library_stem, const char * provider_env = nullptr);
 
 // Opens library_path with RTLD_NOW | RTLD_LOCAL and resolves entry_symbol.
 // On failure closes the handle and writes an explanation to detail (if non-null).

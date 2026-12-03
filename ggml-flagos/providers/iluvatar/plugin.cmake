@@ -1,6 +1,6 @@
 # The Iluvatar BI-V150 plugin (libflagos-provider-iluvatar.{so,dylib}), a standalone shared library
 # loaded via dlopen by providers/iluvatar/core/flagos-iluvatar-loader.cpp.
-# On CoreX hosts it links ONLY libcuda.so from FLAGOS_ILUVATAR_COREX_DIR.
+# On CoreX hosts it links libcuda.so and libcublas.so from FLAGOS_ILUVATAR_COREX_DIR (no libcudart.so).
 # On non-CoreX hosts it builds the unmodified flagos-iluvatar-plugin.cpp against the test-only
 # mock CoreX Driver API under tests/mock_corex/ (0 devices unless FLAGOS_ILUVATAR_HOST_TEST_DEVICE=ON).
 

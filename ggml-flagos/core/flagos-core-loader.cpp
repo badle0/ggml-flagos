@@ -43,7 +43,13 @@ const char * flagos_core_status_name(enum flagos_core_status status) {
     return "unknown";
 }
 
-std::string flagos_core_default_plugin_path(const char * library_stem) {
+std::string flagos_core_default_plugin_path(const char * library_stem, const char * provider_env) {
+    if (provider_env != nullptr && *provider_env != '\0') {
+        const char * specific = std::getenv(provider_env);
+        if (specific != nullptr && *specific != '\0') {
+            return specific;
+        }
+    }
     const char * from_env = std::getenv("GGML_FLAGOS_PROVIDER_PATH");
     if (from_env != nullptr && *from_env != '\0') {
         return from_env;

@@ -1,7 +1,7 @@
-# The loader's negative matrix (plan.md "S1 step 1 spec" §7): six fake plugins, each a complete table with one fault,
+# Loader negative matrix: six fake plugins, each a complete table with one fault,
 # built as small shared modules that flagos-check-spacemit dlopens through the loader. Their C11 build with
 # -Wall -Wextra -Werror is also the C check of core/flagos-spacemit-plugin.h.
-# Included from ggml/src/ggml-flagos/CMakeLists.txt inside the flagos-check-spacemit block.
+# Included from ggml-flagos/CMakeLists.txt inside the flagos-check-spacemit block.
 
 set(FLAGOS_SPACEMIT_TEST_PLUGIN_DIR "${CMAKE_CURRENT_BINARY_DIR}/spacemit-test-plugins")
 
@@ -27,3 +27,9 @@ endforeach()
 target_compile_definitions(flagos-check-spacemit PRIVATE
     FLAGOS_SPACEMIT_TEST_PLUGIN_DIR="${FLAGOS_SPACEMIT_TEST_PLUGIN_DIR}"
     FLAGOS_SPACEMIT_TEST_PLUGIN_SUFFIX="${FLAGOS_SPACEMIT_TEST_PLUGIN_SUFFIX}")
+
+# check_spacemit.cpp intentionally exercises deprecated ggml_gated_delta_net(..., K) for K > 1 snapshot slots.
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/tests/check_spacemit.cpp" PROPERTIES
+        COMPILE_OPTIONS "-Wno-deprecated-declarations")
+endif()

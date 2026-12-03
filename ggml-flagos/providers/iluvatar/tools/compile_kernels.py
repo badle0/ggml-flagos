@@ -8,9 +8,8 @@ and writes the deck-layout bundle:
     <out-dir>/iluvatar/<arch>/manifest.json
     <out-dir>/iluvatar/<arch>/<kernel_id>.cubin
 
-Run on the BI-V150 board inside the FlagOS CoreX 4.5.0 runtime environment:
-    source /opt/flagos-venv/bin/activate
-    PYTHONPATH=/opt/flagtree python compile_kernels.py --out-dir "$HOME/flagos-iluvatar-kernels" --verify
+Run on the BI-V150 host inside your FlagTree/CoreX Python environment:
+    python3 compile_kernels.py --out-dir "$HOME/flagos-iluvatar-kernels" --verify
 """
 
 import argparse

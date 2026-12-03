@@ -52,6 +52,8 @@ if (GGML_FLAGOS AND (NOT BUILD_SHARED_LIBS OR NOT GGML_BACKEND_DL))
     message(FATAL_ERROR "ggml-flagos out-of-tree build requires BUILD_SHARED_LIBS=ON and GGML_BACKEND_DL=ON")
 endif()
 
+enable_testing()
+
 add_subdirectory("${FLAGOS_LLAMA_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/llama.cpp")
 
 if (GGML_FLAGOS)
@@ -85,10 +87,9 @@ if (GGML_FLAGOS)
 
     set(C_FLAGS   "")
     set(CXX_FLAGS "")
-    if (GGML_FATAL_WARNINGS)
+    if (GGML_FATAL_WARNINGS OR LLAMA_FATAL_WARNINGS)
         if (CMAKE_CXX_COMPILER_ID MATCHES "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            list(APPEND C_FLAGS   -Werror)
-            list(APPEND CXX_FLAGS -Werror)
+            add_compile_options(-Werror)
         elseif (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
             add_compile_options(/WX)
         endif()

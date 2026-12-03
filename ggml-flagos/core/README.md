@@ -21,7 +21,8 @@ per-vendor provider adapters under `ggml-flagos/providers/<vendor>/`.
    - `flagos-core-diagnostics.{h,cpp}`: `GGML_FLAGOS_*` switches, launch
      step tracing, and per-graph / per-op JSON counter writers.
    - `flagos-core-loader.{h,cpp}`: `dlopen` / `dlsym` / `dlclose` helper,
-     `GGML_FLAGOS_PROVIDER_PATH` + sibling `dladdr` discovery, and
+     per-provider (`GGML_FLAGOS_<VENDOR>_PROVIDER_PATH`) and global
+     (`GGML_FLAGOS_PROVIDER_PATH`) overrides + sibling `dladdr` discovery, and
      `-Wpedantic`-clean required-member validation.
    - `flagos-core-status.h`, `flagos-core-stats.h`: C11-clean status enum and
      run-statistics descriptor.
@@ -93,16 +94,29 @@ overflow-safe bounds, and non-overlapping same-buffer ranges, returning
   per-tile step clocks are attached).
 - `GGML_FLAGOS_PLAN=uid-trust|none`: control 1-slot plan caching (falls back
   to `FLAGOS_SPACEMIT_PLAN` when unset).
-- `GGML_FLAGOS_PROVIDER_PATH=<path>`: override plugin library path directly
+- `GGML_FLAGOS_<VENDOR>_PROVIDER_PATH=<path>`: per-provider plugin path
+  override (`GGML_FLAGOS_SPACEMIT_PROVIDER_PATH`,
+  `GGML_FLAGOS_ILUVATAR_PROVIDER_PATH`; takes precedence over
+  `GGML_FLAGOS_PROVIDER_PATH`, no fallback).
+- `GGML_FLAGOS_PROVIDER_PATH=<path>`: global plugin library path override
   (no fallback).
+
+Provider-specific switches (handled in `providers/<vendor>/`):
+- `FLAGOS_SPACEMIT_DISABLE=1` / `FLAGOS_ILUVATAR_DISABLE=1`: disable a
+  provider at probe time.
+- `GGML_FLAGOS_KERNEL_DIR=<dir>`: Iluvatar AOT `manifest.json` root directory.
+- `GGML_FLAGOS_GRAPH_CAPTURE=auto|on|off`: Iluvatar CoreX stream graph capture
+  mode (default `auto`, hit-gated).
 
 ## Deferred Scope (Future Stages)
 
-The following items are intentionally excluded from `core/` today and will be
-added only when backed by concrete hardware measurements:
-- Cross-vendor GPU typed-launch C plugin ABI and AOT kernel manifest schema.
-- Asynchronous GPU compute graduation (`allow_async`, `async_pending`, copy
-  vs compute stream ordering, events, pinned host buffers).
-- Unified L1 fusion planning and multi-slot plan cache resizing.
+The following items remain provider-local or deferred until shared across
+multiple GPU providers with concrete hardware measurements:
+- Promoting Iluvatar's provider-local C11 typed-launch plugin ABI, AOT kernel
+  manifest schema, cuEvent profiling, and stream graph capture extensions into
+  a cross-vendor GPU layer inside `core/`.
+- Asynchronous cross-stream GPU execution (`allow_async`, `async_pending`,
+  copy vs compute stream overlap, pinned host buffers).
+- Multi-slot plan cache resizing.
 - Multi-GPU enumeration and arbitrary third-party dynamic plugin discovery.
 

@@ -1,10 +1,9 @@
-# The SpacemiT K3 plugin (plan.md "S2 spec", step 1), its own shared library that nothing links: the core dlopens it
+# The SpacemiT K3 plugin, built as a standalone shared library that nothing links directly: the core dlopens it
 # from beside itself (core/flagos-spacemit-loader.h). On riscv64 it needs spine-runtime (libspert) to run ops on the
 # A100 AI cores and a compiler with the SpacemiT IME2 instructions (GCC >= 15); elsewhere it builds without them, finds
 # no device (unless FLAGOS_SPACEMIT_HOST_TEST_DEVICE is ON), and its executor falls back to a serial stand-in and the
 # kernels to the references, used by tests.
-# Included from ggml/src/ggml-flagos/CMakeLists.txt right after the ggml-flagos target, in that directory, whose source
-# file properties these are.
+# Included from ggml-flagos/CMakeLists.txt right after the ggml-flagos target.
 
 add_library(flagos-provider-spacemit SHARED
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-plugin.cpp"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage 2 acceptance runner for the FlagOS Iluvatar BI-V150 provider (standard library only).
+"""Acceptance runner for the FlagOS Iluvatar BI-V150 provider (standard library only).
 
 Checks:
   1. (--build) Configure & build build-iluvatar/ with -DGGML_FATAL_WARNINGS=ON -DGGML_NATIVE=OFF
@@ -10,7 +10,7 @@ Checks:
      - libflagos-provider-iluvatar.so links libcuda + libcublas (zero libcudart)
      - plugin exports only flagos_iluvatar_plugin_v1
   4. Unit checks: flagos-check-{provider,target,registry,core,iluvatar} + FLAGOS_ILUVATAR_DISABLE=1.
-  5. test-backend-ops -b FlagOS:Iluvatar:0 across all Stage 2 ops and chained graphs (100% pass).
+  5. test-backend-ops -b FlagOS:Iluvatar:0 across all supported ops and chained graphs (100% pass).
   6. (--model GGUF) Dense model checks (Qwen3-0.6B / Qwen3-4B):
      - llama-completion with -fa on, -fa auto, -fa off: weights/KV on FlagOS:Iluvatar:0, 1 graph split/token
      - (--ppl-text FILE) perplexity within 1% of CPU (-fa on, -fa auto), GGML_FLAGOS_DISABLE_OPS=FLASH_ATTN_EXT
@@ -20,7 +20,7 @@ Checks:
 
 Usage:
   python3 ggml-flagos/providers/iluvatar/tools/iluvatar_check.py \
-      --build --compile-kernels --llama-cpp-dir /root/llama.cpp-b12828 \
+      --build --compile-kernels --llama-cpp-dir /path/to/llama.cpp \
       --model /path/to/Qwen3-0.6B.gguf --ppl-text /path/to/wikitext-2.raw
 """
 
@@ -215,7 +215,7 @@ def check_backend_ops(bdir, logs, kernel_env):
     m = re.search(r"(\d+)/(\d+)\s+tests passed", out + err)
     passed = int(m.group(1)) if m else 0
     total = int(m.group(2)) if m else 0
-    report("test-backend-ops (Stage 2+3 ops + graphs)", rc == 0 and total > 0 and passed == total,
+    report("test-backend-ops (ops + graphs)", rc == 0 and total > 0 and passed == total,
            f"{passed}/{total} passed" if m else f"rc={rc}: {last_line(err or out)}")
 
 
@@ -451,15 +451,16 @@ def check_server(bdir, logs, model, kernel_env, expected_greedy):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Acceptance harness for FlagOS Iluvatar BI-V150 (Stage 2).")
+    ap = argparse.ArgumentParser(description="Acceptance harness for FlagOS Iluvatar BI-V150.")
     ap.add_argument("--build", action="store_true", help="Configure and build build-iluvatar/ first")
     ap.add_argument("--build-dir", default=str(REPO / "build-iluvatar"), help="Build directory")
     ap.add_argument("--llama-cpp-dir", default="", help="Optional out-of-tree llama.cpp directory")
     ap.add_argument("--corex-dir", default="", help="Optional CoreX SDK directory (default /usr/local/corex)")
     ap.add_argument("--compile-kernels", action="store_true", help="Compile AOT kernels via compile_kernels.py --verify")
     ap.add_argument("--kernel-dir", default=os.path.expanduser("~/flagos-iluvatar-kernels"), help="AOT kernel bundle root")
-    ap.add_argument("--venv-python", default="/opt/flagos-venv/bin/python", help="Python in FlagTree/CoreX venv")
-    ap.add_argument("--flagtree-path", default="/opt/flagtree", help="PYTHONPATH for FlagTree")
+    ap.add_argument("--venv-python", default=sys.executable,
+                    help="Python executable in the FlagTree/CoreX environment (default: current interpreter)")
+    ap.add_argument("--flagtree-path", default="", help="Optional PYTHONPATH directory for FlagTree")
     ap.add_argument("--model", default="", help="GGUF model path (e.g. Qwen3-0.6B or Qwen3-4B)")
     ap.add_argument("--ppl-text", default="", help="Perplexity corpus path (e.g. wikitext-2.raw)")
     ap.add_argument("--chunks", type=int, default=8, help="Perplexity/KLD chunk count (default 8)")

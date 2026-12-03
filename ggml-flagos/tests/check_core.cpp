@@ -1150,15 +1150,27 @@ void test_host_only_stats_and_loader_helpers() {
     std::remove(path.c_str());
 
     // Loader default path: single-file GGML_FLAGOS_PROVIDER_PATH override applies to every provider
-    // (non-matching providers get no_entry cleanly), while unset resolves distinct sibling libraries.
+    // (non-matching providers get no_entry cleanly), while a per-provider override takes precedence
+    // for that provider alone and unset resolves distinct sibling libraries.
     setenv("GGML_FLAGOS_PROVIDER_PATH", "/custom/plugin/libflagos-provider-iluvatar.so", 1);
     CHECK(flagos_core_default_plugin_path("flagos-provider-iluvatar") ==
           "/custom/plugin/libflagos-provider-iluvatar.so");
     CHECK(flagos_core_default_plugin_path("flagos-provider-spacemit") ==
           "/custom/plugin/libflagos-provider-iluvatar.so");
+    setenv("GGML_FLAGOS_SPACEMIT_PROVIDER_PATH", "/custom/plugin/libflagos-provider-spacemit.so", 1);
+    CHECK(flagos_core_default_plugin_path("flagos-provider-spacemit", "GGML_FLAGOS_SPACEMIT_PROVIDER_PATH") ==
+          "/custom/plugin/libflagos-provider-spacemit.so");
+    CHECK(flagos_core_default_plugin_path("flagos-provider-iluvatar", "GGML_FLAGOS_ILUVATAR_PROVIDER_PATH") ==
+          "/custom/plugin/libflagos-provider-iluvatar.so");
     unsetenv("GGML_FLAGOS_PROVIDER_PATH");
+    CHECK(flagos_core_default_plugin_path("flagos-provider-spacemit", "GGML_FLAGOS_SPACEMIT_PROVIDER_PATH") ==
+          "/custom/plugin/libflagos-provider-spacemit.so");
+    const std::string sib_b_only =
+        flagos_core_default_plugin_path("flagos-provider-iluvatar", "GGML_FLAGOS_ILUVATAR_PROVIDER_PATH");
+    unsetenv("GGML_FLAGOS_SPACEMIT_PROVIDER_PATH");
     const std::string sib_a = flagos_core_default_plugin_path("flagos-provider-spacemit");
     const std::string sib_b = flagos_core_default_plugin_path("flagos-provider-iluvatar");
+    CHECK(sib_b_only == sib_b);
 #if defined(__APPLE__)
     const std::string want_suffix_a = "libflagos-provider-spacemit.dylib";
     const std::string want_suffix_b = "libflagos-provider-iluvatar.dylib";

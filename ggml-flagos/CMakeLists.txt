@@ -86,6 +86,20 @@ add_executable(flagos-check-core EXCLUDE_FROM_ALL
 target_include_directories(flagos-check-core PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${GGML_SRC_DIR}")
 target_link_libraries(flagos-check-core PRIVATE ggml ${CMAKE_DL_LIBS} Threads::Threads)
 
+set(FLAGOS_CHECK_TARGETS
+    flagos-check-provider
+    flagos-check-target
+    flagos-check-registry
+    flagos-check-core)
+
+add_test(NAME flagos-check-provider COMMAND flagos-check-provider)
+add_test(NAME flagos-check-target   COMMAND flagos-check-target)
+add_test(NAME flagos-check-registry COMMAND flagos-check-registry)
+add_test(NAME flagos-check-core     COMMAND flagos-check-core)
+set_tests_properties(
+    flagos-check-provider flagos-check-target flagos-check-registry flagos-check-core
+    PROPERTIES LABELS "flagos")
+
 if (GGML_FLAGOS_SPACEMIT)
     if (GGML_BACKEND_DL)
         # ggml-flagos and ggml-cpu are modules here: the core is compiled in, as Common's checks do, and the program
@@ -102,6 +116,13 @@ if (GGML_FLAGOS_SPACEMIT)
     endif()
     target_include_directories(flagos-check-spacemit PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${GGML_SRC_DIR}")
     include(providers/spacemit/tests.cmake)
+    list(APPEND FLAGOS_CHECK_TARGETS flagos-check-spacemit)
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64" OR FLAGOS_SPACEMIT_HOST_TEST_DEVICE)
+        add_test(NAME flagos-check-spacemit COMMAND flagos-check-spacemit --expect-device)
+    else()
+        add_test(NAME flagos-check-spacemit COMMAND flagos-check-spacemit)
+    endif()
+    set_tests_properties(flagos-check-spacemit PROPERTIES LABELS "flagos")
 endif()
 
 if (GGML_FLAGOS_ILUVATAR)
@@ -118,7 +139,16 @@ if (GGML_FLAGOS_ILUVATAR)
     endif()
     target_include_directories(flagos-check-iluvatar PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${GGML_SRC_DIR}")
     include(providers/iluvatar/tests.cmake)
+    list(APPEND FLAGOS_CHECK_TARGETS flagos-check-iluvatar)
+    if (FLAGOS_ILUVATAR_USE_COREX OR FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
+        add_test(NAME flagos-check-iluvatar COMMAND flagos-check-iluvatar --expect-device)
+    else()
+        add_test(NAME flagos-check-iluvatar COMMAND flagos-check-iluvatar)
+    endif()
+    set_tests_properties(flagos-check-iluvatar PROPERTIES LABELS "flagos")
 endif()
+
+add_custom_target(flagos-checks DEPENDS ${FLAGOS_CHECK_TARGETS})
 
 install(FILES
     ggml-flagos.h

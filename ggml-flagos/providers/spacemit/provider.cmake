@@ -4,10 +4,10 @@
 
 set(FLAGOS_SPACEMIT_DIR "${CMAKE_CURRENT_LIST_DIR}")
 
-# the core reaches the plugin with dlopen only, there is no linked-in form (plan.md "S1 design" A5)
+# The core loads the plugin via dlopen only; there is no statically linked form.
 if (NOT BUILD_SHARED_LIBS)
-    message(FATAL_ERROR "FlagOS SpacemiT: needs BUILD_SHARED_LIBS=ON: the core loads the K3 plugin with dlopen and "
-                        "its linked-in form is not built (plan.md \"S1 design\" A5)")
+    message(FATAL_ERROR "FlagOS SpacemiT: requires BUILD_SHARED_LIBS=ON "
+                        "(the core loads libflagos-provider-spacemit via dlopen)")
 endif()
 
 # the CPU backend's SpacemiT path would be a second TCM user in the same process

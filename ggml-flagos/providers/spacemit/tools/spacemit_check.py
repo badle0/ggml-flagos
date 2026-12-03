@@ -119,7 +119,7 @@ def read_log(log):
 def build(bdir, logs, spert_dir):
     gen = ["-G", "Ninja"] if shutil.which("ninja") else []
     cfg = ["cmake", "-S", str(REPO), "-B", str(bdir), *gen, "-DCMAKE_BUILD_TYPE=Release", "-DGGML_FLAGOS=ON",
-           "-DGGML_FLAGOS_SPACEMIT=ON", "-DLLAMA_BUILD_UI=OFF"]
+           "-DGGML_FLAGOS_SPACEMIT=ON", "-DGGML_FLAGOS_ILUVATAR=OFF", "-DLLAMA_BUILD_UI=OFF"]
     if spert_dir:
         cfg.append(f"-DFLAGOS_SPACEMIT_SPERT_DIR={spert_dir}")
     # the server's page is the base's prebuilt one. HF_UI_VERSION names it at configure time; without it this fork's
@@ -140,6 +140,8 @@ def build(bdir, logs, spert_dir):
 
 
 def tcm_tool(tcm_dir, name):
+    if not tcm_dir:
+        return None
     path = Path(tcm_dir) / name
     return str(path) if path.is_file() and os.access(path, os.X_OK) else None
 
@@ -225,6 +227,9 @@ def bench(bdir, logs):
 
 
 def tcm_hygiene(tcm_dir, logs):
+    if not tcm_dir:
+        info("TCM blocks", "skipped: --tcm-dir not specified")
+        return
     tool = tcm_tool(tcm_dir, "tcmtest")
     if tool is None:
         info("TCM blocks", f"skipped: no tcmtest in {tcm_dir}")
@@ -852,9 +857,12 @@ def main():
                     help="a stock llama.cpp build with GGML_BACKEND_DL=ON: its programs run, loading --build-dir's "
                          "libggml-flagos through GGML_BACKEND_PATH; the check programs still come from --build-dir")
     ap.add_argument("--spert-dir", default="", help="spine-runtime release directory (default: ~/spine-runtime)")
-    ap.add_argument("--tcm-dir", default=os.path.expanduser("~/tcmtest"), help="directory with tcmtest and tcmrelease")
-    ap.add_argument("--model", default=os.path.expanduser("~/models/Qwen3-0.6B-Q4_0.gguf"), help="model for the output check")
-    ap.add_argument("--ppl-text", default=os.path.expanduser("~/ppl.txt"), help="perplexity text (default: %(default)s)")
+    ap.add_argument("--tcm-dir", default="",
+                    help="optional directory with tcmtest and tcmrelease (TCM checks skipped if omitted)")
+    ap.add_argument("--model", default="",
+                    help="optional GGUF model path for model, server, perplexity, and bench checks (skipped if omitted)")
+    ap.add_argument("--ppl-text", default="",
+                    help="optional perplexity corpus file (perplexity/KLD checks skipped if omitted)")
     ap.add_argument("--ime-build", default=str(REPO / "build-ime"), help="upstream IME build for llama-bench (skipped if absent)")
     ap.add_argument("--skip-support", action="store_true", help="skip the test-backend-ops support listing")
     ap.add_argument("--depth", action="store_true",
@@ -866,7 +874,8 @@ def main():
                          "(for CI without a model file)")
     ap.add_argument("--server-baseline", default="", metavar="JSON",
                     help="a saved logs/server.json: also check that llama-server's replies equal it")
-    ap.add_argument("--segv", default="", help="crash reporter (scripts/segv.c built as .so) to preload into the model runs and the check program's passes")
+    ap.add_argument("--segv", default="",
+                    help="optional crash-reporter shared library to LD_PRELOAD into model runs and check passes")
     args = ap.parse_args()
     if args.segv:
         if not Path(args.segv).is_file():
@@ -882,7 +891,8 @@ def main():
     if not args.build and not module.is_file():
         sys.exit(f"not found: {module}; build --build-dir first or pass --build")
     # a log directory per model, so one model's run does not overwrite another's logs
-    logs = tdir / f"logs-{Path(args.model).stem}"
+    tag = Path(args.model).stem if args.model else "unit"
+    logs = tdir / f"logs-{tag}"
     logs.mkdir(parents=True, exist_ok=True)
     global summary
     summary = open(logs / "summary.txt", "w")
@@ -912,12 +922,18 @@ def main():
         say(f"\nQUICK: {len(results) - n_fail}/{len(results)} checks passed" + ("" if n_fail == 0 else f", see {logs}"))
         summary.close()
         sys.exit(1 if n_fail else 0)
-    model_run(tdir, logs, args.model)
-    cache_runs(tdir, logs, args.model)
-    if not args.skip_server:
-        server_checks(tdir, logs, args.model, args.server_baseline or None)
-    perplexity(tdir, logs, args.model, args.ppl_text)
-    llama_bench(tdir, logs, args.model, args.ime_build, args.tcm_dir, args.depth)
+    if args.model:
+        model_run(tdir, logs, args.model)
+        cache_runs(tdir, logs, args.model)
+        if not args.skip_server:
+            server_checks(tdir, logs, args.model, args.server_baseline or None)
+        if args.ppl_text:
+            perplexity(tdir, logs, args.model, args.ppl_text)
+        else:
+            info("perplexity", "skipped: --ppl-text not specified")
+        llama_bench(tdir, logs, args.model, args.ime_build, args.tcm_dir, args.depth)
+    else:
+        info("model checks", "skipped: --model not specified")
     tcm_hygiene(args.tcm_dir, logs)
 
     n_fail = results.count(False)

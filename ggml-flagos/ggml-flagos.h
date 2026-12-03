@@ -2,9 +2,9 @@
 
 #include "ggml-backend.h"
 #include "ggml.h"
-#include "flagos-registry.h"
 
 #ifdef __cplusplus
+#    include "flagos-registry.h"
 extern "C" {
 #endif
 

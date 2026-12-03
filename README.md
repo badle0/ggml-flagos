@@ -64,25 +64,17 @@ cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release \
   -DGGML_FLAGOS_SPACEMIT=ON  -DFLAGOS_SPACEMIT_HOST_TEST_DEVICE=ON \
   -DGGML_FLAGOS_ILUVATAR=ON  -DFLAGOS_ILUVATAR_HOST_TEST_DEVICE=ON
 cmake --build build-host -j --target \
-  ggml-flagos flagos-provider-spacemit flagos-provider-iluvatar \
-  flagos-check-provider flagos-check-target \
-  flagos-check-registry flagos-check-core \
-  flagos-check-spacemit flagos-check-iluvatar \
-  test-backend-ops llama-bench
+  ggml-flagos flagos-checks test-backend-ops llama-bench
 ```
 
 > On macOS, add `-DGGML_METAL=OFF -DGGML_BLAS=OFF` to test the simulated FlagOS devices in
 > isolation. To reuse an existing local `llama.cpp` checkout at `b12828` instead of the
 > submodule, pass `-DFLAGOS_LLAMA_CPP_DIR=/path/to/llama.cpp`.
 
-Run the core and provider checks:
+Run the core and provider checks via CTest:
 
 ```bash
-for t in provider target registry core; do
-  ./build-host/bin/flagos-check-$t
-done
-./build-host/bin/flagos-check-spacemit --expect-device
-./build-host/bin/flagos-check-iluvatar --expect-device
+ctest --test-dir build-host -L flagos --output-on-failure
 ```
 
 Load `libggml-flagos.so` into stock `llama.cpp` via `GGML_BACKEND_PATH` (the backend locates
@@ -213,7 +205,7 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | Variable | Values | Effect |
 | --- | --- | --- |
 | `GGML_BACKEND_PATH` | `/path/to/libggml-flagos.so` | Tells stock `llama.cpp` to dynamically load the FlagOS backend. |
-| `GGML_FLAGOS_PROVIDER_PATH` | `/path/to/libflagos-provider-*.{so,dylib}` | Override plugin discovery directly (no fallback; for single-provider builds). |
+| `GGML_FLAGOS_PROVIDER_PATH` | `/path/to/libflagos-provider-*.{so,dylib}` | Global plugin path override (no fallback; per-provider overrides below take precedence). |
 | `GGML_FLAGOS_DISABLE_OPS` | `OP1[,OP2,...]` | Refuse named ggml ops (e.g. `FLASH_ATTN_EXT`) so the scheduler leaves them on CPU. |
 | `GGML_FLAGOS_PLAN` | `uid-trust` (default) \| `none` | Control 1-slot compiled graph plan caching (falls back to `FLAGOS_SPACEMIT_PLAN`). |
 | `GGML_FLAGOS_STATS` | `<path>` \| `-` \| `1` | Emit per-graph JSON execution counters at process exit. |
@@ -226,7 +218,9 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | Variable | Provider | Effect |
 | --- | --- | --- |
 | `FLAGOS_SPACEMIT_DISABLE` | SpacemiT | Set to `1` to disable the SpacemiT provider at probe time. |
+| `GGML_FLAGOS_SPACEMIT_PROVIDER_PATH` | SpacemiT | Override the SpacemiT plugin `.so`/`.dylib` path directly (takes precedence over `GGML_FLAGOS_PROVIDER_PATH`). |
 | `FLAGOS_ILUVATAR_DISABLE` | Iluvatar | Set to `1` to disable the Iluvatar provider at probe time. |
+| `GGML_FLAGOS_ILUVATAR_PROVIDER_PATH` | Iluvatar | Override the Iluvatar plugin `.so`/`.dylib` path directly (takes precedence over `GGML_FLAGOS_PROVIDER_PATH`). |
 | `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | Directory containing `manifest.json` (directly or under `iluvatar/<arch>/`). |
 | `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX graph capture mode: `auto` (default, hit-gated), `on`, or `off`. |
 

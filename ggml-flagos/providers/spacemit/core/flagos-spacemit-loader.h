@@ -1,11 +1,11 @@
 #pragma once
 
-// The core's plugin loader (plan.md "S1 design" §6): it finds the K3 plugin next to the core's own library, or at
-// GGML_FLAGOS_PROVIDER_PATH (test-only), dlopens it, resolves the entry symbol and checks the table it returns as the
-// mentor's registry checks a provider (flagos-provider.cpp:5-8). Any failure registers no device.
+// The SpacemiT provider's plugin loader: locates libflagos-provider-spacemit beside the core library (or via
+// GGML_FLAGOS_SPACEMIT_PROVIDER_PATH / GGML_FLAGOS_PROVIDER_PATH), dlopens it, resolves the entry symbol, and validates
+// the returned vtable. Any failure registers no device.
 //
-// Internal to the provider; C++ because the core is C++. dlopen only (plan.md "S1 design" A5): the linked-in form is
-// not built, so a static build stops at configure (provider.cmake).
+// Internal to the provider; C++ because the core is C++. Loaded via dlopen only (provider.cmake enforces
+// BUILD_SHARED_LIBS=ON).
 
 #include "flagos-spacemit-plugin.h"
 
@@ -36,6 +36,6 @@ void                       spacemit_plugin_unload(spacemit_plugin * plugin);
 const spacemit_plugin_v1 * spacemit_plugin_table(const spacemit_plugin * plugin);
 const char *               spacemit_plugin_path(const spacemit_plugin * plugin);
 
-// GGML_FLAGOS_PROVIDER_PATH when set (that path only, no fallback), else the plugin library beside the core's own library,
-// whether or not that file exists: a missing plugin is the loader's not_found; empty when the path cannot be found
+// GGML_FLAGOS_SPACEMIT_PROVIDER_PATH, then GGML_FLAGOS_PROVIDER_PATH when set (that path only, no fallback), else the
+// sibling libflagos-provider-spacemit.{dylib,so} beside the core binary (empty when dladdr cannot locate the core).
 std::string spacemit_plugin_default_path();

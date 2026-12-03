@@ -23,7 +23,7 @@ const char * iluvatar_status_name(enum iluvatar_status status) {
 }
 
 std::string iluvatar_plugin_default_path() {
-    return flagos_core_default_plugin_path("flagos-provider-iluvatar");
+    return flagos_core_default_plugin_path("flagos-provider-iluvatar", "GGML_FLAGOS_ILUVATAR_PROVIDER_PATH");
 }
 
 iluvatar_load_result iluvatar_plugin_load(const char * path, iluvatar_plugin ** out, std::string * detail) {

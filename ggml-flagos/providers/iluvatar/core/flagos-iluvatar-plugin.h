@@ -123,7 +123,9 @@ typedef struct iluvatar_plugin_v1 {
     enum iluvatar_status (*launch_batch)(iluvatar_plugin_stream * stream,
                                          const struct iluvatar_launch_desc * steps, size_t count);
 
-    /* Extension hook (required member; returns NULL in Stage 1b). Reserved for Stage 2 cuBLAS/cuBLASLt. */
+    /* Extension hook (required member; returns NULL for unknown names).
+     * Resolves optional C11 tables such as flagos_iluvatar_blas_v1,
+     * flagos_iluvatar_profile_v1, and flagos_iluvatar_graph_v1. */
     void *               (*get_proc_address)(const char * name);
 } iluvatar_plugin_v1;
 

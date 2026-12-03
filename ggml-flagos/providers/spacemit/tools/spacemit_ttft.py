@@ -792,11 +792,13 @@ def case_restart(ctx):
                     tcm_rc, out, _ = sc.run([tcmtest, "info"], ctx.logs / f"restart-{k}-tcm-info", timeout=120)
                     marked = sum("is_acquired=1" in ln for ln in out.splitlines())
                 else:
-                    sc.info(names[k - 1], f"marked blocks not read: no tcmtest in {ctx.tcm_dir}")
+                    sc.info(names[k - 1], "marked blocks not read: " +
+                            (f"no tcmtest in {ctx.tcm_dir}" if ctx.tcm_dir else "--tcm-dir not specified"))
                 if release:
                     dry_rc = sc.run([release], ctx.logs / f"restart-{k}-tcmrelease-dry", timeout=120)[0]
                 else:
-                    sc.info(names[k - 1], f"tcmrelease's dry run skipped: no tcmrelease in {ctx.tcm_dir}")
+                    sc.info(names[k - 1], "tcmrelease's dry run skipped: " +
+                            (f"no tcmrelease in {ctx.tcm_dir}" if ctx.tcm_dir else "--tcm-dir not specified"))
                 s, url, secs, why = start_server(ctx, f"restart-{k}", MEASURE_FLAGS)
                 done = k
                 if secs is None:
@@ -1123,8 +1125,7 @@ def main():
     ap = argparse.ArgumentParser(description="TTFT baseline for the FlagOS SpacemiT provider (run on the K3)")
     ap.add_argument("--build-dir", default=str(sc.REPO / "build-flagos"),
                     help="FlagOS build directory (default: %(default)s)")
-    ap.add_argument("--model", default=os.path.expanduser("~/models/Qwen3-0.6B-Q4_0.gguf"),
-                    help="model (default: %(default)s)")
+    ap.add_argument("--model", required=True, help="GGUF model path")
     ap.add_argument("--cases", type=case_list, default=list(CASES),
                     help=f"comma list from {','.join(CASES)} (default: all; always run in that order)")
     ap.add_argument("--repeats", type=int, default=None, help="the grid's repeats (default: 5, 2 with --quick)")
@@ -1137,9 +1138,10 @@ def main():
                     help="max_tokens of each chat turn (default: 512, 128 with --quick)")
     ap.add_argument("--ime-build", default=str(sc.REPO / "build-ime"),
                     help="upstream IME build for the control and alongside (skipped if absent)")
-    ap.add_argument("--tcm-dir", default=os.path.expanduser("~/tcmtest"), help="directory with tcmtest and tcmrelease")
+    ap.add_argument("--tcm-dir", default="",
+                    help="optional directory with tcmtest and tcmrelease (TCM checks skipped if omitted)")
     ap.add_argument("--segv", default="",
-                    help="crash reporter (scripts/segv.c built as .so) to preload into the servers and llama-bench")
+                    help="optional crash-reporter shared library to LD_PRELOAD into servers and llama-bench")
     ap.add_argument("--allow-cpu", action="store_true",
                     help="report placement off the provider without stopping the run")
     ap.add_argument("--alongside-no-tcm", action="store_true",

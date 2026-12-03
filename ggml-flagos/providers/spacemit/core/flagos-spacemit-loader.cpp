@@ -23,7 +23,7 @@ const char * spacemit_status_name(enum spacemit_status status) {
 }
 
 std::string spacemit_plugin_default_path() {
-    return flagos_core_default_plugin_path("flagos-provider-spacemit");
+    return flagos_core_default_plugin_path("flagos-provider-spacemit", "GGML_FLAGOS_SPACEMIT_PROVIDER_PATH");
 }
 
 spacemit_load_result spacemit_plugin_load(const char * path, const spacemit_host_v1 & host,
