@@ -861,6 +861,9 @@ def main():
                     help="llama-bench: also tg32 at depths 0, 1024 and 4096 and pp512 at depth 4096 for each mode "
                          "(long)")
     ap.add_argument("--skip-server", action="store_true", help="skip the llama-server checks")
+    ap.add_argument("--quick", action="store_true",
+                    help="stop after the tool, support, operator and bench checks: no model, server or perplexity runs "
+                         "(for CI without a model file)")
     ap.add_argument("--server-baseline", default="", metavar="JSON",
                     help="a saved logs/server.json: also check that llama-server's replies equal it")
     ap.add_argument("--segv", default="", help="crash reporter (scripts/segv.c built as .so) to preload into the model runs and the check program's passes")
@@ -904,6 +907,11 @@ def main():
         support(tdir, logs)
     op_correctness(tdir, logs)
     bench(cdir, logs)
+    if args.quick:
+        n_fail = results.count(False)
+        say(f"\nQUICK: {len(results) - n_fail}/{len(results)} checks passed" + ("" if n_fail == 0 else f", see {logs}"))
+        summary.close()
+        sys.exit(1 if n_fail else 0)
     model_run(tdir, logs, args.model)
     cache_runs(tdir, logs, args.model)
     if not args.skip_server:
