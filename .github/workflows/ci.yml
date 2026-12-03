@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-test:
+    name: host-test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            extra-cmake-flags: ''
+          - os: macos-latest
+            extra-cmake-flags: '-DGGML_METAL=OFF -DGGML_BLAS=OFF'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_FLAGOS_SPACEMIT=ON  -DFLAGOS_SPACEMIT_HOST_TEST_DEVICE=ON \
+            -DGGML_FLAGOS_ILUVATAR=ON  -DFLAGOS_ILUVATAR_HOST_TEST_DEVICE=ON \
+            ${{ matrix.extra-cmake-flags }}
+
+      - name: Build
+        run: |
+          cmake --build build-host -j --target \
+            ggml-flagos flagos-provider-spacemit flagos-provider-iluvatar \
+            flagos-check-provider flagos-check-target flagos-check-graph-plan \
+            flagos-check-registry flagos-check-core \
+            flagos-check-spacemit flagos-check-iluvatar \
+            test-backend-ops llama-bench
+
+      - name: Core checks
+        run: |
+          for t in provider target graph-plan registry core; do
+            ./build-host/bin/flagos-check-$t
+          done
+
+      - name: Provider checks (simulated devices)
+        run: |
+          ./build-host/bin/flagos-check-spacemit --expect-device
+          ./build-host/bin/flagos-check-iluvatar --expect-device
+
+      - name: Backend loads into stock llama.cpp
+        run: |
+          GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
+            ./build-host/bin/llama-bench --list-devices
+          GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
+            ./build-host/bin/test-backend-ops test -b FlagOS:SpacemiT:0 -o ADD
+          GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
+            ./build-host/bin/test-backend-ops test -b FlagOS:Iluvatar:0 -o ADD
+
+  spacemit-k3:
+    name: SpacemiT K3 (hardware)
+    needs: host-test
+    runs-on: [self-hosted, k3-riscv64]
+    timeout-minutes: 120
+    steps:
+      - name: Checkout (with retries for flaky github.com connectivity)
+        run: |
+          set -e
+          cd "$RUNNER_TEMP"
+          rm -rf ggml-flagos-src
+          for i in 1 2 3 4 5; do
+            git -c http.version=HTTP/1.1 clone https://github.com/badle0/ggml-flagos.git ggml-flagos-src && break
+            sleep 10
+          done
+          cd ggml-flagos-src
+          # GITHUB_SHA is the exact commit (merge commit for PRs) this workflow run tests
+          git -c http.version=HTTP/1.1 fetch --depth 1 origin "$GITHUB_SHA"
+          git checkout -f "$GITHUB_SHA"
+          if [ -d "$HOME/ci-mirror/llama.cpp/.git" ]; then
+            git submodule update --init --reference "$HOME/ci-mirror/llama.cpp" \
+              || git submodule update --init
+          else
+            for i in 1 2 3 4 5; do
+              git -c http.version=HTTP/1.1 submodule update --init && break
+              sleep 10
+            done
+          fi
+          [ -f llama.cpp/CMakeLists.txt ]
+          echo "SRC_DIR=$PWD" >> "$GITHUB_ENV"
+
+      - name: Point cmake at the system spine-runtime
+        run: |
+          mkdir -p ~/spine-runtime/include ~/spine-runtime/lib
+          ln -sf /usr/include/spert.hpp ~/spine-runtime/include/spert.hpp
+          ln -sf "$(ldconfig -p | awk '/libspert\.so /{print $NF; exit}')" ~/spine-runtime/lib/libspert.so 2>/dev/null \
+            || ln -sf /lib/libspert.so.0.6.3 ~/spine-runtime/lib/libspert.so
+          ls -la ~/spine-runtime/include ~/spine-runtime/lib
+
+      - name: Configure
+        run: |
+          cmake -S "$SRC_DIR" -B "$RUNNER_TEMP/build-spacemit" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_FLAGOS_SPACEMIT=ON -DGGML_FLAGOS_ILUVATAR=OFF \
+            -DFLAGOS_SPACEMIT_SPERT_DIR="$HOME/spine-runtime"
+
+      - name: Build
+        run: |
+          ninja -C "$RUNNER_TEMP/build-spacemit" -j \
+            ggml-flagos flagos-provider-spacemit \
+            flagos-check-provider flagos-check-target flagos-check-graph-plan \
+            flagos-check-registry flagos-check-core flagos-check-spacemit \
+            test-backend-ops llama-bench
+
+      - name: Core checks
+        run: |
+          for t in provider target graph-plan registry core; do
+            "$RUNNER_TEMP/build-spacemit/bin/flagos-check-$t"
+          done
+
+      - name: SpacemiT provider check (real device)
+        run: |
+          "$RUNNER_TEMP/build-spacemit/bin/flagos-check-spacemit" --expect-device
+
+      - name: Backend loads and dispatches on FlagOS:SpacemiT:0
+        run: |
+          export GGML_BACKEND_PATH="$RUNNER_TEMP/build-spacemit/bin/libggml-flagos.so"
+          "$RUNNER_TEMP/build-spacemit/bin/llama-bench" --list-devices
+          "$RUNNER_TEMP/build-spacemit/bin/test-backend-ops" test -b FlagOS:SpacemiT:0 \
+            -o ADD,MUL,RMS_NORM,SOFT_MAX,ROPE,MUL_MAT
+
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/build-spacemit" "$RUNNER_TEMP/ggml-flagos-src"
