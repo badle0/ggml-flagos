@@ -63,7 +63,7 @@ jobs:
 
       - name: Build
         run: |
-          ninja -C "$RUNNER_TEMP/build-spacemit" -j \
+          ninja -C "$RUNNER_TEMP/build-spacemit" -j 8 \
             ggml-flagos flagos-provider-spacemit \
             flagos-check-provider flagos-check-target \
             flagos-check-registry flagos-check-core flagos-check-spacemit \
