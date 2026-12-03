@@ -59,10 +59,11 @@ OPS = ["ADD", "MUL", "RMS_NORM", "ROPE", "SET_ROWS", "GET_ROWS", "SWIGLU", "MUL_
        "GATED_DELTA_NET", "SILU", "SIGMOID", "SOFTPLUS", "L2_NORM", "SSM_CONV", "CONCAT", "CONT",
        "MUL_MAT_HADAMARD", "SOFT_MAX", "ARGSORT", "SUM_ROWS", "CLAMP", "DIV", "MUL_MAT_ID", "DUP", "FILL"]
 GRAPHS = ["RMS_NORM_MUL_ADD", "ADD_RMS_NORM", "RMS_NORM_MUL_ROPE", "ROPE_SET_ROWS", "TOPK_MOE"]
-# test-backend-ops cases named apart from the op the support listing asks about: MUL_MAT with precision hints, and
-# CONV_1D_DW, whose output is a RESHAPE (an empty op, which every device takes) of a MUL_MAT
+# test-backend-ops cases named apart from the op the support listing asks about: MUL_MAT with precision hints;
+# CONV_1D_DW, whose output is a RESHAPE (an empty op, which every device takes) of a MUL_MAT; and IM2COL_3D, whose
+# view cases with ne_input[3]=3, v=1, IC=3 yield an empty 0-element output tensor (claimed via ggml_is_empty)
 CASE_OPS = {"MUL_MAT_PREC_SRC1_BF16": "MUL_MAT", "MUL_MAT_PREC_SRC1_BF16_SRC0": "MUL_MAT",
-            "MUL_MAT_PREC_SRC1_F32": "MUL_MAT", "CONV_1D_DW": None}
+            "MUL_MAT_PREC_SRC1_F32": "MUL_MAT", "CONV_1D_DW": None, "IM2COL_3D": None}
 results = []
 preload = {}  # LD_PRELOAD for the model runs (--segv)
 summary = None  # <logs>/summary.txt: every line printed by report and info (the terminal's scrollback is short)
