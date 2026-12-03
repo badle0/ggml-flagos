@@ -43,18 +43,18 @@ enum class iluvatar_graph_capture_mode {
 
 iluvatar_graph_capture_mode get_graph_capture_mode() {
     const char * v = std::getenv("GGML_FLAGOS_GRAPH_CAPTURE");
-    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 ||
-        std::strcmp(v, "OFF") == 0 || std::strcmp(v, "false") == 0) {
-        return iluvatar_graph_capture_mode::off;
-    }
-    if (std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0) {
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0 || std::strcmp(v, "AUTO") == 0) {
         return iluvatar_graph_capture_mode::auto_mode;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0 ||
+        std::strcmp(v, "false") == 0) {
+        return iluvatar_graph_capture_mode::off;
     }
     if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "ON") == 0 ||
         std::strcmp(v, "true") == 0) {
         return iluvatar_graph_capture_mode::on;
     }
-    return iluvatar_graph_capture_mode::off;
+    return iluvatar_graph_capture_mode::auto_mode;
 }
 
 struct iluvatar_stream_wrap {
@@ -75,6 +75,7 @@ struct iluvatar_plan_payload {
     iluvatar_plugin_graph_exec *         captured_exec      = nullptr;
     uint64_t                             captured_stream_id = 0;
     uint64_t                             captured_ws_addr   = 0;
+    uint32_t                             replay_count       = 0;
     bool                                 capture_failed     = false;
 };
 
@@ -109,6 +110,7 @@ void invalidate_plan_graph(const iluvatar_graph_v1 * graph, iluvatar_plan_payloa
     pl->captured_exec      = nullptr;
     pl->captured_stream_id = 0;
     pl->captured_ws_addr   = 0;
+    pl->replay_count       = 0;
     pl->capture_failed     = false;
 }
 
@@ -509,7 +511,12 @@ enum flagos_core_status rt_replay(void * p, void * stream_opaque, void * plan_op
         return to_core_status(lst);
     }
 
-    if (allow_graph) {
+    // In auto mode, wait until a cached plan has been executed once before capturing so one-shot or
+    // multi-split fallback graphs never pay cuStreamBeginCapture/cuGraphInstantiate overhead.
+    const bool should_capture =
+        allow_graph && (gmode == iluvatar_graph_capture_mode::on || pl->replay_count >= 1);
+
+    if (should_capture) {
         if (d->graph->capture_begin(sw->stream) == ILUVATAR_STATUS_SUCCESS) {
             const enum flagos_core_status r_st =
                 replay_steps_direct(d, sw, pl, first, count, ws_addr, /*launch_flags=*/0, /*record_events=*/false);
@@ -535,6 +542,9 @@ enum flagos_core_status rt_replay(void * p, void * stream_opaque, void * plan_op
 
     const enum flagos_core_status st =
         replay_steps_direct(d, sw, pl, first, count, ws_addr, launch_flags, want_events);
+    if (st == FLAGOS_CORE_STATUS_SUCCESS && full_plan && pl->replay_count < UINT32_MAX) {
+        pl->replay_count += 1;
+    }
     sw->host_launch_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
     return st;
 }

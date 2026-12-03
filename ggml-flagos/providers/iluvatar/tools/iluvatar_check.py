@@ -354,22 +354,22 @@ def check_bench(bdir, logs, model, kernel_env, depth, compare_graph_capture=Fals
 
     if compare_graph_capture:
         rc_g, out_g, err_g = run(
-            [str(bench), *base_args], logs / "bench-gpu-graph-capture",
-            env_extra={**kernel_env, "GGML_FLAGOS_GRAPH_CAPTURE": "on"},
+            [str(bench), *base_args], logs / "bench-gpu-graph-capture-off",
+            env_extra={**kernel_env, "GGML_FLAGOS_GRAPH_CAPTURE": "off"},
             env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=1800,
         )
-        g_speeds = {}
+        off_speeds = {}
         for row in csv.DictReader(io.StringIO(out_g)):
             if row.get("n_prompt") == "128" and row.get("n_gen") == "0":
-                g_speeds["pp128"] = float(row["avg_ts"])
+                off_speeds["pp128"] = float(row["avg_ts"])
             elif row.get("n_prompt") == "0" and row.get("n_gen") == "128":
-                g_speeds["tg128"] = float(row["avg_ts"])
+                off_speeds["tg128"] = float(row["avg_ts"])
         delta = ""
-        if "tg128" in speeds and "tg128" in g_speeds and speeds["tg128"] > 0:
-            delta = f" (tg128 {g_speeds['tg128'] / speeds['tg128']:.2f}x vs off)"
-        report("llama-bench GGML_FLAGOS_GRAPH_CAPTURE=on", rc_g == 0 and "pp128" in g_speeds and "tg128" in g_speeds,
-               (", ".join(f"{k}={v:.2f} t/s" for k, v in g_speeds.items()) + delta)
-               if g_speeds else f"rc={rc_g}: {last_line(err_g or out_g)}")
+        if "tg128" in speeds and "tg128" in off_speeds and off_speeds["tg128"] > 0:
+            delta = f" (default auto {speeds['tg128'] / off_speeds['tg128']:.2f}x vs off)"
+        report("llama-bench GGML_FLAGOS_GRAPH_CAPTURE=off", rc_g == 0 and "pp128" in off_speeds and "tg128" in off_speeds,
+               (", ".join(f"{k}={v:.2f} t/s" for k, v in off_speeds.items()) + delta)
+               if off_speeds else f"rc={rc_g}: {last_line(err_g or out_g)}")
 
     if not depth:
         return
