@@ -304,4 +304,5 @@ cmake --install build-spacemit --prefix /path/to/prefix
 Apache License 2.0. See [`LICENSE`](LICENSE).
 
 Ported SpacemiT / ggml kernel routines under `ggml-flagos/providers/spacemit/plugin/` follow
-upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp)'s MIT License.
+upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp)'s MIT License (see
+[`licenses/LICENSE-llama.cpp`](licenses/LICENSE-llama.cpp)).
