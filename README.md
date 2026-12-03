@@ -1,69 +1,307 @@
-# ggml-flagos
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
+  <a href="https://github.com/ggml-org/llama.cpp/releases/tag/b12828"><img src="https://img.shields.io/badge/llama.cpp-b12828-4B5563" alt="llama.cpp b12828"></a>
+  <a href="#supported-today"><img src="https://img.shields.io/badge/providers-SpacemiT%20K3%20%7C%20Iluvatar%20BI--V150-0E7490" alt="Providers: SpacemiT K3 | Iluvatar BI-V150"></a>
+  <a href="https://github.com/flagos-ai"><img src="https://img.shields.io/badge/ecosystem-FlagOS-1F2937" alt="FlagOS Ecosystem"></a>
+</p>
 
-Out-of-tree FlagOS ggml backend (`libggml-flagos.so`) and SpacemiT K3 provider plugin (`libflagos-provider-spacemit.{so,dylib}`), built against unmodified `llama.cpp` (pinned to release tag `b12828`) and loaded at runtime through `GGML_BACKEND_PATH`.
+<h1 align="center">ggml-flagos</h1>
 
-## Clone
+<p align="center"><b>An out-of-tree <a href="https://github.com/flagos-ai">FlagOS</a> ggml backend for unmodified <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a> — shared L0 runtime core, isolated <code>dlopen</code> vendor plugins.</b></p>
+
+`ggml-flagos` builds a single dynamically loaded ggml backend (`libggml-flagos.so`) and
+per-vendor hardware provider plugins (`libflagos-provider-<vendor>.{so,dylib}`) against
+unmodified upstream `llama.cpp` (pinned to release tag `b12828`). Stock `llama.cpp` binaries
+(`llama-bench`, `llama-completion`, `llama-perplexity`, `llama-server`, `test-backend-ops`)
+load it at runtime through `GGML_BACKEND_PATH` with zero patches to `llama.cpp`.
+
+The architectural contract is the **plugin boundary**: `libggml-flagos.so` links zero vendor
+SDKs. Hardware runtimes, drivers, and AOT kernel bundles live strictly behind C11 `dlopen`
+plugin ABIs so new FlagOS hardware targets can be added without modifying `llama.cpp` or
+coupling the shared core to vendor toolchains.
+
+- [Why ggml-flagos](#why-ggml-flagos)
+- [See it work](#see-it-work) · [SpacemiT K3](#spacemit-k3-riscv64) · [Iluvatar BI-V150](#iluvatar-bi-v150-ivcore11)
+- [Supported today](#supported-today) · [Runtime configuration](#runtime-configuration)
+- [Validation harnesses](#validation-harnesses) · [Install](#install)
+- [Repository layout](#repository-layout) · [Community & License](#community)
+
+---
+
+## Why ggml-flagos
+
+| | |
+| --- | --- |
+| **Drop-in for stock `llama.cpp`** | Builds out-of-tree against unmodified `llama.cpp` (`b12828`) and loads into stock binaries via `GGML_BACKEND_PATH`. No forked runtime or custom model loader. |
+| **Zero vendor SDKs in the core** | `libggml-flagos.so` contains the FlagOS registry, shared L0 backend/plan/diagnostics/loader layer, and thin vendor adapters. Vendor libraries (`libspert`, CoreX `libcuda`/`libcublas`) link only into sibling `dlopen` plugins. |
+| **Native & FlagTree AOT execution** | **SpacemiT K3** executes RVV 1.0 + IME2 kernels on A100 AI cores via `spine-runtime`. **Iluvatar BI-V150** dispatches [FlagTree](https://github.com/flagos-ai/FlagTree) AOT `.cubin` bundles, CoreX cuBLAS GEMMs, and CoreX graph capture. |
+| **Host-testable without hardware** | Both providers ship host test devices — a serial K3 simulator and a below-plugin `PROT_NONE` mock CoreX driver that catches any accidental host dereference of device memory — so core, loader, and op-dispatch tests run on any Linux or macOS machine. |
+| **Reproducible acceptance harnesses** | Provider scripts (`spacemit_check.py`, `spacemit_ttft.py`, `iluvatar_check.py`) verify link/symbol hygiene, `test-backend-ops`, CPU perplexity/KLD parity, multi-slot `llama-server` runs, and throughput. |
+
+```mermaid
+flowchart LR
+  A["Stock llama.cpp binaries<br/>(GGML_BACKEND_PATH)"] --> B["libggml-flagos.so<br/>Registry + Shared L0 Core<br/>(zero vendor SDKs)"]
+  B -- "dlopen (C11 ABI)" --> C["libflagos-provider-spacemit.{so,dylib}<br/>spine-runtime + RVV 1.0 / IME2"]
+  B -- "dlopen (C11 ABI)" --> D["libflagos-provider-iluvatar.{so,dylib}<br/>CoreX Driver/cuBLAS + FlagTree AOT .cubin"]
+```
+
+For L0 core invariants (zero host dereferences on device memory, memory capability flags,
+tensor-view addressing, synchronization, and teardown ordering), see
+[`ggml-flagos/core/README.md`](ggml-flagos/core/README.md).
+
+---
+
+## See it work
+
+No accelerator hardware required. Build both providers in host test mode on Linux or macOS,
+run the unit suites, and inspect the devices through stock `llama.cpp` tools:
 
 ```bash
-git clone --recurse-submodules https://github.com/badle0/ggml-flagos.git
+git clone --recurse-submodules https://github.com/flagos-ai/ggml-flagos.git
 cd ggml-flagos
-```
 
-## Build on SpacemiT K3 (riscv64)
-
-Requirements: GCC >= 15 (with SpacemiT IME2 instructions) and `spine-runtime` (`libspert`, tested against 0.6.3).
-
-```bash
-cmake -S . -B build-flagos -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DFLAGOS_SPACEMIT_SPERT_DIR="$HOME/spine-runtime"
-cmake --build build-flagos --target \
-  ggml-flagos flagos-provider-spacemit \
-  flagos-check-provider flagos-check-target flagos-check-graph-plan flagos-check-registry \
-  flagos-check-spacemit test-backend-ops llama-bench llama-completion llama-perplexity llama-server
-```
-
-To build against an existing local `llama.cpp` checkout at `b12828` instead of the `llama.cpp/` submodule, pass `-DFLAGOS_LLAMA_CPP_DIR=/path/to/llama.cpp`.
-
-## Build on non-riscv64 hosts (simulated test device)
-
-```bash
 cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release \
-  -DFLAGOS_SPACEMIT_HOST_TEST_DEVICE=ON
+  -DGGML_FLAGOS_SPACEMIT=ON  -DFLAGOS_SPACEMIT_HOST_TEST_DEVICE=ON \
+  -DGGML_FLAGOS_ILUVATAR=ON  -DFLAGOS_ILUVATAR_HOST_TEST_DEVICE=ON
 cmake --build build-host -j --target \
-  ggml-flagos flagos-provider-spacemit \
-  flagos-check-provider flagos-check-target flagos-check-graph-plan flagos-check-registry \
-  flagos-check-spacemit test-backend-ops llama-bench llama-completion llama-perplexity llama-server
+  ggml-flagos flagos-provider-spacemit flagos-provider-iluvatar \
+  flagos-check-provider flagos-check-target flagos-check-graph-plan \
+  flagos-check-registry flagos-check-core \
+  flagos-check-spacemit flagos-check-iluvatar \
+  test-backend-ops llama-bench
 ```
 
-On macOS, pass `-DGGML_METAL=OFF -DGGML_BLAS=OFF` when testing the simulated device in isolation.
+> On macOS, add `-DGGML_METAL=OFF -DGGML_BLAS=OFF` to test the simulated FlagOS devices in
+> isolation. To reuse an existing local `llama.cpp` checkout at `b12828` instead of the
+> submodule, pass `-DFLAGOS_LLAMA_CPP_DIR=/path/to/llama.cpp`.
 
-## Run
-
-Load `libggml-flagos.so` into stock `llama.cpp` tools via `GGML_BACKEND_PATH` (`libggml-flagos.so` locates `libflagos-provider-spacemit.{so,dylib}` beside itself):
-
-```bash
-GGML_BACKEND_PATH="$PWD/build-flagos/bin/libggml-flagos.so" \
-  ./build-flagos/bin/llama-bench --list-devices
-
-GGML_BACKEND_PATH="$PWD/build-flagos/bin/libggml-flagos.so" \
-  ./build-flagos/bin/test-backend-ops test -b FlagOS:SpacemiT:0
-```
-
-Run the FlagOS and SpacemiT unit checks:
+Run the core and provider checks:
 
 ```bash
-for t in provider target graph-plan registry; do
-  ./build-flagos/bin/flagos-check-$t
+for t in provider target graph-plan registry core; do
+  ./build-host/bin/flagos-check-$t
 done
-./build-flagos/bin/flagos-check-spacemit --expect-device
+./build-host/bin/flagos-check-spacemit --expect-device
+./build-host/bin/flagos-check-iluvatar --expect-device
 ```
+
+Load `libggml-flagos.so` into stock `llama.cpp` via `GGML_BACKEND_PATH` (the backend locates
+sibling `libflagos-provider-*.{so,dylib}` plugins automatically beside itself):
+
+```bash
+GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
+  ./build-host/bin/llama-bench --list-devices
+
+GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
+  ./build-host/bin/test-backend-ops test -b FlagOS:SpacemiT:0 -o ADD
+```
+
+---
+
+## Build and run on hardware
+
+### SpacemiT K3 (`riscv64`)
+
+**Requirements:**
+- GCC >= 15 with SpacemiT IME2 instructions (`-march=rv64gcv_zfh_zvfh_zba_zicbop_xsmtvdotii`)
+- `spine-runtime` (`libspert`, tested against `0.6.3`)
+- Do not combine `GGML_FLAGOS_SPACEMIT=ON` with `GGML_CPU_RISCV64_SPACEMIT=ON` in the same
+  build (both claim K3 TCM resources)
+
+**Build:**
+
+```bash
+cmake -S . -B build-spacemit -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_FLAGOS_SPACEMIT=ON -DGGML_FLAGOS_ILUVATAR=OFF \
+  -DFLAGOS_SPACEMIT_SPERT_DIR="$HOME/spine-runtime"
+cmake --build build-spacemit --target \
+  ggml-flagos flagos-provider-spacemit \
+  flagos-check-provider flagos-check-target flagos-check-graph-plan \
+  flagos-check-registry flagos-check-core flagos-check-spacemit \
+  test-backend-ops llama-bench llama-completion llama-perplexity llama-server
+```
+
+**Run:**
+
+```bash
+GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
+  ./build-spacemit/bin/llama-bench --list-devices
+
+GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
+  ./build-spacemit/bin/test-backend-ops test -b FlagOS:SpacemiT:0
+
+GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
+  ./build-spacemit/bin/llama-completion -m /path/to/model.gguf -ngl 999 -p "Hello" -n 64
+```
+
+### Iluvatar BI-V150 (`ivcore11`)
+
+**Requirements:**
+- Iluvatar CoreX SDK (default `/usr/local/corex`, tested against `4.5.0`; override with
+  `-DFLAGOS_ILUVATAR_COREX_DIR=/path/to/corex`)
+- [FlagTree](https://github.com/flagos-ai/FlagTree) + PyTorch in a Python environment on the
+  CoreX host to compile the offline AOT `.cubin` kernel bundle
+
+**1. Compile the FlagTree AOT kernel bundle:**
+
+```bash
+python3 ggml-flagos/providers/iluvatar/tools/compile_kernels.py \
+  --out-dir "$HOME/flagos-iluvatar-kernels" --verify
+```
+
+This writes `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json` and the verified
+SHA-256 `.cubin` artifacts.
+
+**2. Build `ggml-flagos` with the Iluvatar provider:**
+
+```bash
+cmake -S . -B build-iluvatar -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_CUDA=OFF -DGGML_NATIVE=OFF \
+  -DGGML_FLAGOS_SPACEMIT=OFF -DGGML_FLAGOS_ILUVATAR=ON
+cmake --build build-iluvatar --target \
+  ggml-flagos flagos-provider-iluvatar \
+  flagos-check-provider flagos-check-target flagos-check-graph-plan \
+  flagos-check-registry flagos-check-core flagos-check-iluvatar \
+  test-backend-ops llama-bench llama-completion llama-perplexity llama-server
+```
+
+**3. Run:**
+
+Point `GGML_FLAGOS_KERNEL_DIR` to the compiled bundle root (or place the bundle at
+`<prefix>/share/ggml/flagos/iluvatar/ivcore11/` for automatic discovery relative to the
+installed plugin):
+
+```bash
+export GGML_BACKEND_PATH="$PWD/build-iluvatar/bin/libggml-flagos.so"
+export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
+
+./build-iluvatar/bin/llama-bench --list-devices
+./build-iluvatar/bin/test-backend-ops test -b FlagOS:Iluvatar:0
+./build-iluvatar/bin/llama-completion -m /path/to/model.gguf -ngl 999 -p "Hello" -n 64
+```
+
+---
+
+## Supported today
+
+### Hardware providers
+
+| Provider | Device name | Execution stack | `MUL_MAT` weight types | Validated model classes |
+| --- | --- | --- | --- | --- |
+| **SpacemiT K3** (A100 AI cores) | `FlagOS:SpacemiT:0` | `spine-runtime` (`libspert`) + RVV 1.0 / IME2 (INT8/INT4 + FP16 dense Q4_0) | `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q6_K`, `F32` (plus 3-D expert `MUL_MAT_ID` for MoE) | Dense (Llama / Qwen3), Hybrid GDN (Qwen3.5), MoE (Qwen3.6-35B-A3B) |
+| **Iluvatar BI-V150** (`ivcore11`) | `FlagOS:Iluvatar:0` | CoreX Driver API + cuBLAS + FlagTree AOT `.cubin` + CoreX graph capture | `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` (fused decode GEMV + tiled dequant/cuBLAS prefill) | Dense (Llama / Qwen3), Hybrid GDN (Qwen3.5) |
+
+### Operator coverage
+
+| Category | SpacemiT K3 (`FlagOS:SpacemiT:0`) | Iluvatar BI-V150 (`FlagOS:Iluvatar:0`) |
+| --- | --- | --- |
+| **Elementwise & activations** | `ADD`, `MUL`, `SCALE`, `FILL`, `CLAMP`, `DIV`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS` | `ADD`, `MUL`, `SCALE`, `FILL`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS` |
+| **Normalization & softmax** | `RMS_NORM`, `L2_NORM`, `SOFT_MAX`, `SUM_ROWS` | `RMS_NORM`, `L2_NORM`, `SOFT_MAX` |
+| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256) | `ROPE` (incl. M-RoPE / IMRoPE), `FLASH_ATTN_EXT` (`F16` K/V, `d=64, 128, 256`, Split-KV FlashDecoding) |
+| **Recurrent / state-space** | `SSM_CONV`, `GATED_DELTA_NET` | `SSM_CONV`, `GATED_DELTA_NET` |
+| **Projections & MoE** | `MUL_MAT`, `MUL_MAT_ID`, `ARGSORT` | `MUL_MAT` (cuBLAS GEMM + fused decode GEMV) |
+| **Tensor & indexing** | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` |
+
+Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
+
+---
+
+## Runtime configuration
+
+### Core switches (`libggml-flagos.so`)
+
+| Variable | Values | Effect |
+| --- | --- | --- |
+| `GGML_BACKEND_PATH` | `/path/to/libggml-flagos.so` | Tells stock `llama.cpp` to dynamically load the FlagOS backend. |
+| `GGML_FLAGOS_PROVIDER_PATH` | `/path/to/libflagos-provider-*.{so,dylib}` | Override plugin discovery directly (no fallback; for single-provider builds). |
+| `GGML_FLAGOS_DISABLE_OPS` | `OP1[,OP2,...]` | Refuse named ggml ops (e.g. `FLASH_ATTN_EXT`) so the scheduler leaves them on CPU. |
+| `GGML_FLAGOS_PLAN` | `uid-trust` (default) \| `none` | Control 1-slot compiled graph plan caching (falls back to `FLAGOS_SPACEMIT_PLAN`). |
+| `GGML_FLAGOS_STATS` | `<path>` \| `-` \| `1` | Emit per-graph JSON execution counters at process exit. |
+| `GGML_FLAGOS_OP_STATS` | `<path>` \| `-` \| `1` | Emit per-op JSON execution counters at exit (when step timers are attached). |
+| `GGML_FLAGOS_TRACE_LAUNCH` | `1` | Log each dispatched step and launch status. |
+| `GGML_FLAGOS_SYNC_LAUNCH` | `1` | Execute and synchronize one step per launch (for isolation/debugging). |
+
+### Provider switches
+
+| Variable | Provider | Effect |
+| --- | --- | --- |
+| `FLAGOS_SPACEMIT_DISABLE` | SpacemiT | Set to `1` to disable the SpacemiT provider at probe time. |
+| `FLAGOS_ILUVATAR_DISABLE` | Iluvatar | Set to `1` to disable the Iluvatar provider at probe time. |
+| `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | Directory containing `manifest.json` (directly or under `iluvatar/<arch>/`). |
+| `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX graph capture mode: `auto` (default, hit-gated), `on`, or `off`. |
+
+---
+
+## Validation harnesses
+
+Both providers ship zero-dependency (Python stdlib) acceptance scripts for on-hardware
+verification, checking link/symbol hygiene, unit tests, `test-backend-ops`, CPU
+perplexity/KLD parity, `llama-server` multi-slot parity, and `llama-bench` throughput:
+
+```bash
+# SpacemiT K3 acceptance & TTFT suites
+python3 ggml-flagos/providers/spacemit/tools/spacemit_check.py \
+  --build-dir build-spacemit --model /path/to/model.gguf --ppl-text /path/to/ppl.txt
+
+python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
+  --build-dir build-spacemit --model /path/to/model.gguf --quick
+
+# Iluvatar BI-V150 acceptance suite
+python3 ggml-flagos/providers/iluvatar/tools/iluvatar_check.py \
+  --build-dir build-iluvatar --kernel-dir "$HOME/flagos-iluvatar-kernels" \
+  --model /path/to/model.gguf --ppl-text /path/to/wikitext-2.raw
+```
+
+---
 
 ## Install
 
-To install only the FlagOS backend, SpacemiT plugin (installed side by side), and headers:
+To install only `libggml-flagos.so`, enabled `libflagos-provider-*.{so,dylib}` plugins
+(placed side by side), and the FlagOS public headers:
 
 ```bash
-cmake --install build-flagos/ggml-flagos --prefix /path/to/prefix
+cmake --install build-spacemit/ggml-flagos --prefix /path/to/prefix
 ```
 
-To install `llama.cpp` and `ggml-flagos` together, build all targets first (or configure with `-DLLAMA_TESTS_INSTALL=OFF`) and run `cmake --install build-flagos --prefix /path/to/prefix`.
+For Iluvatar, placing the compiled AOT kernel bundle under
+`/path/to/prefix/share/ggml/flagos/iluvatar/<arch>/` lets the installed plugin locate
+`manifest.json` automatically without setting `GGML_FLAGOS_KERNEL_DIR`.
+
+To install `llama.cpp` and `ggml-flagos` together, build all targets first (or configure with
+`-DLLAMA_TESTS_INSTALL=OFF`) and run:
+
+```bash
+cmake --install build-spacemit --prefix /path/to/prefix
+```
+
+---
+
+## Repository layout
+
+| Directory | Contents |
+| --- | --- |
+| [`CMakeLists.txt`](CMakeLists.txt) | Out-of-tree superbuild integrating the `llama.cpp/` submodule and `ggml-flagos/` |
+| [`ggml-flagos/`](ggml-flagos/) | Public FlagOS registry, provider/target descriptors, graph-plan library, and shared unit tests |
+| [`ggml-flagos/core/`](ggml-flagos/core/) | Provider-neutral L0 runtime layer (backend vtables, plan cache, diagnostics, `dlopen` loader) — see [`core/README.md`](ggml-flagos/core/README.md) |
+| [`ggml-flagos/providers/spacemit/`](ggml-flagos/providers/spacemit/) | SpacemiT K3 thin adapter, `spine-runtime` + RVV/IME2 plugin, unit checks, and K3 acceptance/TTFT tools |
+| [`ggml-flagos/providers/iluvatar/`](ggml-flagos/providers/iluvatar/) | Iluvatar BI-V150 thin adapter, CoreX Driver/cuBLAS plugin, FlagTree AOT kernel compiler, `PROT_NONE` mock driver, and acceptance harness |
+| [`ggml-flagos/tests/`](ggml-flagos/tests/) | Provider-neutral tests (`flagos-check-{provider,target,graph-plan,registry,core}`) |
+| `llama.cpp/` | Unmodified upstream `llama.cpp` git submodule pinned to release tag `b12828` |
+
+---
+
+## Community
+
+- **Issues:** <https://github.com/flagos-ai/ggml-flagos/issues> — bug reports, new provider
+  proposals, and build/test questions. Include the CMake configure command, target hardware,
+  and full `GGML_FLAGOS_TRACE_LAUNCH=1` or test log when reporting a failure.
+- **FlagOS Ecosystem:** [FlagOS on GitHub](https://github.com/flagos-ai) ·
+  [FlagTree](https://github.com/flagos-ai/FlagTree) ·
+  [FlagMega](https://github.com/flagos-ai/FlagMega)
+
+## License
+
+Apache License 2.0. See [`LICENSE`](LICENSE).
+
+Ported SpacemiT / ggml kernel routines under `ggml-flagos/providers/spacemit/plugin/` follow
+upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp)'s MIT License.
