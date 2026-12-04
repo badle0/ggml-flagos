@@ -1,63 +1,60 @@
-# Testing
+# 测试
 
-`ggml-flagos` is validated in four layers, from cheap per-push checks on simulated
-devices to a full on-hardware acceptance suite. This page inventories what each layer
-runs. For how to invoke a layer locally, see the
-[Validation harnesses](README.md#validation-harnesses) section of the README.
+`ggml-flagos` 分四层验证，从模拟设备上的每次推送快速检查，到真机上的完整深度验收。
+本文档逐层记录测试用例清单。各层如何在本地手动运行，见 README 的
+[Validation harnesses](README.md#validation-harnesses) 一节。
 
-| Layer | Trigger | Hardware | Typical runtime |
+| 层级 | 触发方式 | 硬件 | 典型耗时 |
 | --- | --- | --- | --- |
-| [Host CI](#1-host-ci-every-push) | every push | none — simulated devices | ~25 min |
-| [SpacemiT K3 quick CI](#2-spacemit-k3-quick-ci-every-push) | every push, after host CI | K3 self-hosted runner | ~25 min |
-| [SpacemiT K3 deep acceptance](#3-spacemit-k3-deep-acceptance-manual) | manual `workflow_dispatch` | K3 board | ~1 h (0.6B) / ~2 h (4B) |
-| [Iluvatar BI-V150 acceptance](#4-iluvatar-bi-v150-acceptance-manual) | manual script | BI-V150 or mock device | model-dependent |
+| [Host CI](#1-host-c每次-push) | 每次 push | 无——模拟设备 | ~25 分钟 |
+| [SpacemiT K3 快速 CI](#2-spacemit-k3-快速-c每次-push) | 每次 push（host CI 之后） | K3 自托管 runner | ~25 分钟 |
+| [SpacemiT K3 深度验收](#3-spacemit-k3-深度-验收手动) | 手动 `workflow_dispatch` | K3 板子 | 0.6B 约 1 小时 / 4B 约 2 小时 |
+| [Iluvatar BI-V150 验收](#4-iluvatar-bi-v150-验收手动) | 手动脚本 | BI-V150 或 mock 设备 | 取决于模型 |
 
 ---
 
-## 1. Host CI (every push)
+## 1. Host CI（每次 push）
 
-Runs on GitHub-hosted `ubuntu-latest` and `macos-latest` with both providers configured
-for host test devices (`FLAGOS_SPACEMIT_HOST_TEST_DEVICE`, `FLAGOS_ILUVATAR_HOST_TEST_DEVICE`)
-— the SpacemiT serial K3 simulator and the Iluvatar mock CoreX driver, so no hardware is
-needed.
+在 GitHub 托管的 `ubuntu-latest` 与 `macos-latest` 上运行，两个 provider 都配置为
+host 测试设备（`FLAGOS_SPACEMIT_HOST_TEST_DEVICE`、`FLAGOS_ILUVATAR_HOST_TEST_DEVICE`）
+——即 SpacemiT 串行 K3 模拟器与 Iluvatar mock CoreX 驱动，无需任何硬件。
 
-| Check | Contents |
+| 检查 | 内容 |
 | --- | --- |
-| `flagos-check-core` | registry, multi-provider routing, plan cache, diagnostics |
-| `flagos-check-provider` | provider ABI contract checks |
-| `flagos-check-registry` | device enumeration and selection |
-| `flagos-check-target` | target capability descriptors |
-| `flagos-check-spacemit` (Linux only) | bit-exact provider checks against the CPU |
-| `flagos-check-iluvatar` | Iluvatar provider checks (both OSes) |
-| `test-backend-ops -o ADD` | one smoke op per FlagOS backend (known gap: only `ADD` today; the simulated devices can compute the full op set, so extending this to the full matrix is tracked) |
-| stock `llama.cpp` load | `test-backend-ops -o ADD` through `GGML_BACKEND_PATH` into unpatched binaries |
+| `flagos-check-core` | 注册表、多 provider 路由、plan 缓存、诊断 |
+| `flagos-check-provider` | provider ABI 契约检查 |
+| `flagos-check-registry` | 设备枚举与选择 |
+| `flagos-check-target` | target 能力描述符 |
+| `flagos-check-spacemit`（仅 Linux） | 与 CPU 逐位一致的 provider 检查 |
+| `flagos-check-iluvatar` | Iluvatar provider 检查（两个系统） |
+| `test-backend-ops -o ADD` | 每个 FlagOS 后端各跑一个冒烟 op（已知缺口：目前只有 `ADD`；模拟设备实际能算全部 op，扩展为全 op 矩阵的事项已跟踪） |
+| stock `llama.cpp` 加载 | 通过 `GGML_BACKEND_PATH` 加载进未打补丁的原版二进制跑 `ADD` |
 
-## 2. SpacemiT K3 quick CI (every push)
+## 2. SpacemiT K3 快速 CI（每次 push）
 
-The `SpacemiT K3 (hardware)` job in `ci.yml`, gated on the host-test matrix passing:
-core checks, `list-devices`, then `spacemit_check.py --quick` — the tool/ABI checks, the
-operator support assertion, the operator listing, and a bench — but no model runs.
-Failures preserve their logs in `~/ci-quick-logs-$GITHUB_RUN_ID` on the runner.
+`ci.yml` 里的 `SpacemiT K3 (hardware)` job，以 host-test 矩阵通过为前提：core 检查、
+`list-devices`，然后 `spacemit_check.py --quick`——工具/ABI 检查、算子支持断言、算子
+清单和 bench，不含模型运行。失败时日志保留在 runner 的 `~/ci-quick-logs-$GITHUB_RUN_ID`。
 
-## 3. SpacemiT K3 deep acceptance (manual)
+## 3. SpacemiT K3 深度验收（手动）
 
-`workflow_dispatch` of **SpacemiT K3 acceptance** (`.github/workflows/spacemit-acceptance.yml`).
-Runs the full `spacemit_check.py` suite per model; the dispatch input `model` selects one
-leg (`Qwen3-0.6B-Q4_0` / `Qwen3-4B-Q4_0`) or both (`all`). Models are staged on the board
-once (`~/models/`); logs are preserved in `~/ci-acceptance-logs-$MODEL`. A full run is
-**63 checks** per model:
+手动 `workflow_dispatch` 触发 **SpacemiT K3 acceptance**
+（`.github/workflows/spacemit-acceptance.yml`）。对每个模型跑完整的
+`spacemit_check.py` 套件；dispatch 输入 `model` 可选择单跑一档
+（`Qwen3-0.6B-Q4_0` / `Qwen3-4B-Q4_0`）或全部（`all`）。模型需预先放置在板子上
+（`~/models/`）；日志保留在 `~/ci-acceptance-logs-$MODEL`。每个模型完整一轮为
+**63 项检查**：
 
-**Tool / ABI (6):** `flagos-check-core`, `-provider`, `-registry`, `-target`,
-`-spacemit` (device matmul/gemv/rows/cache/attention/layer/stream precision probes),
-`test-backend-ops support` — the device must claim exactly the 28-op contract: on the
-current build 4727 op cases claimed (and 20378 cases of unlisted ops correctly not
-claimed).
+**工具 / ABI（6 项）：** `flagos-check-core`、`-provider`、`-registry`、`-target`、
+`-spacemit`（设备级 matmul/gemv/rows/cache/attention/layer/stream 精度探针）、
+`test-backend-ops support`——设备声称的算子集合必须与 28 个 op 的契约精确一致：
+当前构建为 4727 个 op case 被声称（另有 20378 个未列入契约的 op case 正确地未被声称）。
 
-**Operator matrix (34 + 1):** every op and graph of `test-backend-ops`, each twice —
-the provider run and a `GGML_FLAGOS_KERNEL_VARIANTS=0` reference-kernel rerun. Real-device
-case counts (identical to the host simulator, so the claimed contract is device-neutral):
+**算子矩阵（34 + 1 项）：** `test-backend-ops` 的全部 op 与图，各跑两遍——provider
+一遍，`GGML_FLAGOS_KERNEL_VARIANTS=0` 参考内核再一遍。真机 case 数（与 host 模拟器
+完全一致，即声称的契约与设备无关）：
 
-| Op | Cases | Op | Cases | Op | Cases |
+| op | case 数 | op | case 数 | op | case 数 |
 | --- | --- | --- | --- | --- | --- |
 | MUL_MAT | 146 | ROPE | 524 | ADD / MUL | 58 / 48 |
 | MUL_MAT_ID | 286 | SOFT_MAX | 24 | RMS_NORM | 61 |
@@ -69,33 +66,31 @@ case counts (identical to the host simulator, so the claimed contract is device-
 | SUM_ROWS | 11 | ADD_RMS_NORM | 25 | RMS_NORM_MUL_ADD | 71 |
 | ROPE_SET_ROWS | 51 | | | | |
 
-**Model end-to-end (~22):** `llama-completion` with the provider and CPU-only:
-weight/KV placement on the provider (IGPU offload of every layer), `-fa auto` keeps flash
-attention on the provider, a token takes 1 graph split, greedy-generation speed; Q8_0 KV
-cache and context-shift runs; multi-slot `llama-server` (4 slots, unified KV cache, prompt
-cache reuse, `--cache-reuse` KV shifting, short-follow-up parity, greedy reply equals
-`llama-completion`'s); perplexity within 1% of the CPU (`-fa on`, `-fa auto`, ops disabled
-by name); KL divergence against the CPU in two batch configurations; `llama-bench`
-provider vs CPU throughput.
+**模型端到端（约 22 项）：** provider 与纯 CPU 各跑一遍 `llama-completion`：权重与
+KV cache 摆放到 provider（每一层 IGPU offload）、`-fa auto` 时 flash attention 留在
+provider 上、每个 token 占 1 个图分裂、贪心生成速度；Q8_0 KV cache 与 context shift
+运行；多 slot `llama-server`（4 slot 统一 KV cache、prompt cache 复用、
+`--cache-reuse` KV 平移、短追问一致性、贪心回复与 `llama-completion` 一致）；相对
+CPU 的困惑度偏差 ≤1%（`-fa on`、`-fa auto`、按名字禁用 op 三种）；两种 batch 配置下
+对 CPU 的 KL 散度；`llama-bench` provider 与 CPU 吞吐对比。
 
-**Model choice matters:** the acceptance models are `Qwen3-0.6B-Q4_0` and `Qwen3-4B-Q4_0`
-(pure `Q4_0` quantizations). Mixed `_K` quantizations (`Q4_K_M`, `Q5_K_M`, …) contain
-`q4_K`/`q5_K` weights, which have **no K3 IME layout** — those `MUL_MAT`s fall back to
-the CPU (repacked), every layer's graph splits ~8×, and the placement/split checks above
-fail even though numerics stay correct. Pure `q4_0` / `q5_0` / `q6_K` / `q8_0` model
-files all fully offload (`q4_1`, `q6_K`, `q5_0` and the F32 router are requantized to
-`Q8_0` IME layouts at load).
+**模型文件的选择很关键：** 验收模型为 `Qwen3-0.6B-Q4_0` 与 `Qwen3-4B-Q4_0`
+（纯 `Q4_0` 量化）。混合 `_K` 量化（`Q4_K_M`、`Q5_K_M` 等）包含 `q4_K`/`q5_K` 权重，
+而它们**在 K3 上没有 IME 布局**——这些 `MUL_MAT` 会回落到 CPU（repack 后），每层图
+分裂约 8 倍，上面的摆放/分裂检查就会失败（尽管数值仍然正确）。纯 `q4_0` / `q5_0` /
+`q6_K` / `q8_0` 模型文件均可全量 offload（`q4_1`、`q6_K`、`q5_0` 与 F32 router 会在
+加载时重量化为 `Q8_0` IME 布局）。
 
-## 4. Iluvatar BI-V150 acceptance (manual)
+## 4. Iluvatar BI-V150 验收（手动）
 
-`iluvatar_check.py` on the board, or on any host against the mock CoreX driver:
+在板子上运行 `iluvatar_check.py`，或在任意 host 上对着 mock CoreX 驱动运行：
 
-- **STAGE2 ops (15):** `ADD`, `MUL`, `RMS_NORM`, `SWIGLU`, `SCALE`, `FILL`, `CPY`, `CONT`,
-  `DUP`, `GET_ROWS`, `SET_ROWS`, `ROPE`, `SOFT_MAX`, `MUL_MAT`, `FLASH_ATTN_EXT`
-- **STAGE3 ops (9):** `SILU`, `SIGMOID`, `SOFTPLUS`, `CONCAT`, `L2_NORM`, `SSM_CONV`,
-  `SSM_CONV_BIAS_SILU`, `SSM_CONV_CONCAT_FUSION`, `GATED_DELTA_NET`
-- **STAGE2 graphs (4):** `RMS_NORM_MUL_ADD`, `ADD_RMS_NORM`, `RMS_NORM_MUL_ROPE`,
+- **STAGE2 op（15 个）：** `ADD`、`MUL`、`RMS_NORM`、`SWIGLU`、`SCALE`、`FILL`、`CPY`、
+  `CONT`、`DUP`、`GET_ROWS`、`SET_ROWS`、`ROPE`、`SOFT_MAX`、`MUL_MAT`、`FLASH_ATTN_EXT`
+- **STAGE3 op（9 个）：** `SILU`、`SIGMOID`、`SOFTPLUS`、`CONCAT`、`L2_NORM`、`SSM_CONV`、
+  `SSM_CONV_BIAS_SILU`、`SSM_CONV_CONCAT_FUSION`、`GATED_DELTA_NET`
+- **STAGE2 图（4 个）：** `RMS_NORM_MUL_ADD`、`ADD_RMS_NORM`、`RMS_NORM_MUL_ROPE`、
   `ROPE_SET_ROWS`
-- link hygiene (`readelf -d`): the core must link zero vendor SDKs; the plugin links
-  `libcuda`/`libcublas` directly
-- model run, perplexity, and KLD parity against the CPU, plus `llama-bench`
+- 链接卫生（`readelf -d`）：core 不得链接任何厂商 SDK；plugin 直接链接
+  `libcuda`/`libcublas`
+- 模型运行、困惑度与 KL 散度对 CPU 的一致性，以及 `llama-bench`
