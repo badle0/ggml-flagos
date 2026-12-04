@@ -126,6 +126,8 @@ static const spacemit_plugin_kernel * fake_kernels(uint32_t * count) {
         { "flash_attn.split.merge", fake_step, NULL, NULL },
         { "flash_attn.kvh.partial", fake_step, NULL, NULL },
         { "flash_attn.kvh.merge", fake_step, NULL, NULL },
+        { "flash_attn.ime2.prepack", fake_step, NULL, NULL },
+        { "flash_attn.ime2.tiled", fake_step, NULL, NULL },
         { "scale.f32", fake_step, NULL, NULL },
         { "cpy.f32", fake_step, NULL, NULL },
         { "fill.f32", fake_step, NULL, NULL },

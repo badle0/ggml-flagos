@@ -5,6 +5,7 @@
 
 #include "flagos-spacemit-attn.h"
 
+#include "flagos-spacemit-ime-attn.h"
 #include "flagos-spacemit-kernels.h"
 #include "flagos-spacemit-rvv-attn.h"
 
@@ -33,8 +34,14 @@ constexpr int64_t max_head_size = 256;
 constexpr int64_t tiled_rows = 9;
 #endif
 
-// test-only (spacemit_attn_paths_take): the calls of spacemit_kernel_flash_attn by the kernel its tile 0 ran
+// test-only (spacemit_attn_paths_take, spacemit_attn_ime2_paths_take): calls counted by tile 0
 std::atomic<uint64_t> g_attn_tiled{ 0 }, g_attn_one_chunk{ 0 }, g_attn_reference{ 0 };
+std::atomic<uint64_t> g_attn_ime2_tcm{ 0 }, g_attn_ime2_prepack{ 0 };
+
+// IME2 tiled flash attention (vfwmadot) from this many tokens per call: 32 matches the smallest zero-waste IME2 tile
+// height (measured on K3 2026-12-04: +15..19% at pp32@d4096 over 64 with no pp16/pp26 regression; 16 regresses pp16@d4096).
+// 9..31 tokens stay on the RVV tiled kernel; 2..8 go to the KV-head split; 1 goes to the KV split / one-chunk path.
+constexpr int64_t ime2_tiled_rows = 32;
 
 bool divides(int64_t d, int64_t n) {
     return d > 0 && n % d == 0;
@@ -587,11 +594,23 @@ bool spacemit_kernel_flash_attn(const spacemit_tile * tile_p, ggml_tensor * dst)
     if (ir0 >= ir1) {
         return true;
     }
+    const int64_t DK = dst->src[1]->ne[0];
+    const int64_t DV = dst->src[2]->ne[0];
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+    if (!spacemit_use_reference() && q->ne[1] >= ime2_tiled_rows && __riscv_vlenb() == 128 &&
+        spacemit_ime_attn::supported_shape(DK, DV) && tile.tcm != nullptr &&
+        tile.tcm_size >= spacemit_ime_attn::scratch_bytes(DK, DV)) {
+        if (tile.ith == 0) {
+            g_attn_tiled.fetch_add(1, std::memory_order_relaxed);
+            g_attn_ime2_tcm.fetch_add(1, std::memory_order_relaxed);
+        }
+        spacemit_ime_attn::forward_tiled(dst, ir0, ir1, tile.tcm, tile.tcm_size, nullptr, 0, false);
+        return true;
+    }
+#endif
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     // the copied kernels need VLEN 1024, read on the core that runs them (ime.cpp checks the same); the tiled kernel
     // keeps its scratch in TCM, the one-chunk kernels use TCM when there is some and otherwise go row by row
-    const int64_t DK = dst->src[1]->ne[0];
-    const int64_t DV = dst->src[2]->ne[0];
     if (!spacemit_use_reference() && __riscv_vlenb() == 128 && spacemit_rvv_attn::supported_shape(DK, DV)) {
         if (q->ne[1] >= tiled_rows && tile.tcm != nullptr &&
             tile.tcm_size >= spacemit_rvv_attn::tiled_scratch_bytes(DK, DV)) {
@@ -629,6 +648,51 @@ void spacemit_attn_paths_take(uint64_t * tiled, uint64_t * one_chunk, uint64_t *
     *tiled     = g_attn_tiled.exchange(0);
     *one_chunk = g_attn_one_chunk.exchange(0);
     *reference = g_attn_reference.exchange(0);
+}
+
+void spacemit_attn_ime2_paths_take(uint64_t * tcm, uint64_t * prepack) {
+    *tcm     = g_attn_ime2_tcm.exchange(0);
+    *prepack = g_attn_ime2_prepack.exchange(0);
+}
+
+bool spacemit_flash_attn_ime2_prepack_supported(const ggml_tensor * op) {
+    if (!spacemit_flash_attn_supported(op) || spacemit_flash_attn_split(op) != 0 || kvh_shape(op)) {
+        return false;
+    }
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+    return q->ne[0] == 256 && k->ne[0] == 256 && v->ne[0] == 256 && q->ne[1] >= ime2_tiled_rows && k->ne[1] > 0 &&
+           k->ne[1] == v->ne[1] && k->ne[2] > 0 && k->ne[2] == v->ne[2] && q->ne[2] % k->ne[2] == 0 &&
+           q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1;
+}
+
+size_t spacemit_flash_attn_ime2_prepack_workspace(const ggml_tensor * node) {
+    return spacemit_ime_attn::prepack_workspace_bytes(node);
+}
+
+bool spacemit_kernel_flash_attn_ime2_prepack(const spacemit_tile * tile_p, ggml_tensor * dst) {
+    const spacemit_tile & tile = *tile_p;
+    GGML_ASSERT(tile.workspace != nullptr && tile.workspace_size >= spacemit_flash_attn_ime2_prepack_workspace(dst));
+    spacemit_ime_attn::prepack_kv(dst, tile.ith, tile.nth, tile.workspace, tile.workspace_size,
+                                  spacemit_use_reference());
+    return true;
+}
+
+bool spacemit_kernel_flash_attn_ime2_tiled(const spacemit_tile * tile_p, ggml_tensor * dst) {
+    const spacemit_tile & tile = *tile_p;
+    const ggml_tensor *   q    = dst->src[0];
+    int64_t               ir0, ir1;
+    tile_range(q->ne[1] * q->ne[2] * q->ne[3], tile, ir0, ir1);
+    if (ir0 >= ir1) {
+        return true;
+    }
+    if (tile.ith == 0) {
+        g_attn_ime2_prepack.fetch_add(1, std::memory_order_relaxed);
+    }
+    spacemit_ime_attn::forward_tiled(dst, ir0, ir1, tile.tcm, tile.tcm_size, tile.workspace, tile.workspace_size,
+                                     spacemit_use_reference());
+    return true;
 }
 
 bool spacemit_flash_attn_one_step_supported(const ggml_tensor * op) {

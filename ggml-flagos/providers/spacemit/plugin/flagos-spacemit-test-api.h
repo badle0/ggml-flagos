@@ -12,6 +12,8 @@ typedef uint64_t (*spacemit_executors_take_fn)(void);
 typedef void (*spacemit_mm_paths_take_fn)(uint64_t * path_a, uint64_t * path_b, uint64_t * path_c);
 // test-only: the one-step attention calls since the last call by the kernel that ran (tiled, one-chunk, reference)
 typedef void (*spacemit_attn_paths_take_fn)(uint64_t * tiled, uint64_t * one_chunk, uint64_t * reference);
+// test-only: the IME2 tiled attention calls since the last call (1-step TCM, 2-step shared KV prepack)
+typedef void (*spacemit_attn_ime2_paths_take_fn)(uint64_t * tcm, uint64_t * prepack);
 // test-only: the quantized lookups (get_rows.quant) since the last call
 typedef void (*spacemit_embd_paths_take_fn)(uint64_t * calls);
 // test-only: the gdn.f32 tile calls that had rows since the last call by the form they ran (reference, RVV fused

@@ -108,7 +108,8 @@ static spacemit_executors_take_fn  g_executors_take  = nullptr;
 static spacemit_mm_paths_take_fn   g_mm_paths_take   = nullptr;
 static spacemit_mm_tail_take_fn    g_mm_tail_take    = nullptr;
 static spacemit_switches_reset_fn  g_switches_reset  = nullptr;
-static spacemit_attn_paths_take_fn g_attn_paths_take = nullptr;
+static spacemit_attn_paths_take_fn      g_attn_paths_take      = nullptr;
+static spacemit_attn_ime2_paths_take_fn g_attn_ime2_paths_take = nullptr;
 static spacemit_embd_paths_take_fn g_embd_paths_take = nullptr;
 static spacemit_gdn_paths_take_fn  g_gdn_paths_take  = nullptr;
 static spacemit_repack_take_fn     g_repack_take     = nullptr;
@@ -124,6 +125,8 @@ static int bind_plugin_names(ggml_backend_dev_t dev) {
     g_switches_reset = reinterpret_cast<spacemit_switches_reset_fn>(table->get_proc_address("spacemit_switches_reset"));
     g_attn_paths_take =
         reinterpret_cast<spacemit_attn_paths_take_fn>(table->get_proc_address("spacemit_attn_paths_take"));
+    g_attn_ime2_paths_take =
+        reinterpret_cast<spacemit_attn_ime2_paths_take_fn>(table->get_proc_address("spacemit_attn_ime2_paths_take"));
     g_embd_paths_take =
         reinterpret_cast<spacemit_embd_paths_take_fn>(table->get_proc_address("spacemit_embd_paths_take"));
     g_gdn_paths_take =
@@ -133,8 +136,8 @@ static int bind_plugin_names(ggml_backend_dev_t dev) {
         reinterpret_cast<spacemit_repack_x100_take_fn>(table->get_proc_address("spacemit_repack_x100_take"));
     REQUIRE(g_steps_take != nullptr && g_executors_take != nullptr && g_mm_paths_take != nullptr &&
             g_mm_tail_take != nullptr && g_switches_reset != nullptr && g_attn_paths_take != nullptr &&
-            g_embd_paths_take != nullptr && g_gdn_paths_take != nullptr && g_repack_take != nullptr &&
-            g_repack_x100_take != nullptr);
+            g_attn_ime2_paths_take != nullptr && g_embd_paths_take != nullptr && g_gdn_paths_take != nullptr &&
+            g_repack_take != nullptr && g_repack_x100_take != nullptr);
     return 0;
 }
 
@@ -334,7 +337,8 @@ static int check_loader(ggml_backend_dev_t dev, size_t global_index) {
     const char * names[] = { "spacemit_steps_take", "spacemit_executors_take", "spacemit_mm_paths_take",
                              "spacemit_mm_tail_take", "spacemit_run_stats_attach", "spacemit_switches_reset",
                              "spacemit_switches_generation",
-                             "spacemit_attn_paths_take", "spacemit_embd_paths_take", "spacemit_gdn_paths_take",
+                             "spacemit_attn_paths_take", "spacemit_attn_ime2_paths_take", "spacemit_embd_paths_take",
+                             "spacemit_gdn_paths_take",
                              "spacemit_repack_take", "spacemit_repack_x100_take" };
     size_t       n_names = 0;
     for (const char * name : names) {
@@ -500,7 +504,7 @@ static int check_contracts(ggml_backend_dev_t dev) {
     std::string  detail;
     REQUIRE(spacemit_ops_bind(table, &ops, &detail));
     CHECK(ops.table == table);
-    CHECK(ops.n_ops == 34);
+    CHECK(ops.n_ops == 35);
     for (uint32_t i = 0; i < ops.n_ops; i++) {
         REQUIRE(ops.ops[i].n_steps >= 1 && ops.ops[i].n_steps <= SPACEMIT_MAX_OP_STEPS);
         for (uint32_t s = 0; s < ops.ops[i].n_steps; s++) {
@@ -673,6 +677,64 @@ static int check_contracts(ggml_backend_dev_t dev) {
         }
         std::printf("contracts FLASH_ATTN_EXT under FLAGOS_SPACEMIT_ATTN_KVH (unset, empty, off, 2-8, 1-8; "
                     "1-64 tokens; Qwen3-4B, GQA 8 at n_kv 256 and 255, GQA 1, ALiBi): %d selections checked\n",
+                    n_checked);
+        ggml_free(ctx);
+    }
+
+    // IME2 tiled flash attention shared-KV prepack contract:
+    // taken for D=256 single-stream batches from 32 tokens; D=256 multi-stream and D=128 stay on one-step flash_attn
+    // (D=128 runs its IME2 path in TCM without prepack workspace).
+    {
+        ggml_init_params params = { ggml_tensor_overhead() * 256, nullptr, true };
+        ggml_context *   ctx    = ggml_init(params);
+        const int64_t    token_counts[] = { 1, 4, 8, 9, 16, 31, 32, 63, 64, 128 };
+        const int64_t    n_kv           = 512;
+        ggml_tensor *    k256           = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256 * 2, n_kv + 32);
+        ggml_tensor *    v256           = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256 * 2, n_kv + 32);
+        ggml_tensor *    k128           = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128 * 8, n_kv + 32);
+        ggml_tensor *    v128           = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128 * 8, n_kv + 32);
+        env_override     attn_switch("FLAGOS_SPACEMIT_ATTN", nullptr);
+        env_override     kvh_switch("FLAGOS_SPACEMIT_ATTN_KVH", nullptr);
+        int              n_checked = 0;
+        for (int64_t nt : token_counts) {
+            ggml_tensor *       m    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, nt, 1, 1);
+            ggml_tensor *       n256 = build_flash_attn(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 16, nt), k256,
+                                                        v256, m, 2, n_kv, 0.0f);
+            ggml_tensor *       n128 = build_flash_attn(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 32, nt), k128,
+                                                        v128, m, 8, n_kv, 0.0f);
+            const spacemit_op * g256 = spacemit_find_op(ops, n256, buft);
+            const spacemit_op * g128 = spacemit_find_op(ops, n128, buft);
+            REQUIRE(g256 != nullptr && g128 != nullptr);
+            const bool expect_prepack = nt >= 32;
+            if (nt >= 9) {
+                const char * want256 = expect_prepack ? "flash_attn.ime2.prepack" : "flash_attn";
+                CHECK(g256->steps[0] == entry_named(want256));
+                if (expect_prepack) {
+                    CHECK(g256->n_steps == 2 && g256->steps[1] == entry_named("flash_attn.ime2.tiled"));
+                    CHECK(spacemit_op_workspace(g256, n256) == (size_t) (512 * 2 * (256 + 256) * 2));
+                } else {
+                    CHECK(g256->n_steps == 1);
+                }
+                CHECK(g128->n_steps == 1 && g128->steps[0] == entry_named("flash_attn"));
+            } else if (nt == 1) {
+                CHECK(g256->steps[0] == entry_named("flash_attn.split.partial_paired"));
+            } else {
+                CHECK(g256->steps[0] == entry_named("flash_attn.kvh.partial"));
+            }
+            n_checked++;
+        }
+        // multi-stream (ne[3] == 2) stays on one-step flash_attn even at D=256 and >= 32 tokens
+        ggml_tensor *       q2s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 256, 64, 16, 2);
+        ggml_tensor *       k2s = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, n_kv, 2, 2);
+        ggml_tensor *       v2s = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, n_kv, 2, 2);
+        ggml_tensor *       m2s = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, 64, 1, 2);
+        ggml_tensor *       n2s = ggml_flash_attn_ext(ctx, q2s, k2s, v2s, m2s, 1.0f / 16.0f, 0.0f, 0.0f);
+        const spacemit_op * g2s = spacemit_find_op(ops, n2s, buft);
+        REQUIRE(g2s != nullptr);
+        CHECK(g2s->n_steps == 1 && g2s->steps[0] == entry_named("flash_attn"));
+        n_checked++;
+        std::printf("contracts FLASH_ATTN_EXT IME2 prepack (threshold 32; D=256 single/multi-stream and D=128 TCM; "
+                    "1-128 tokens): %d selections checked\n",
                     n_checked);
         ggml_free(ctx);
     }
@@ -2772,15 +2834,18 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
     const char * const     one_step = "flash_attn";
     const char * const     split_p  = "flash_attn.split.partial_paired";
     const char * const     kvh_p    = "flash_attn.kvh.partial";
+    const char * const     ime2_p   = "flash_attn.ime2.prepack";
     const attn_mask        causal   = attn_mask::causal;
     std::vector<wide_case> wide_cases;
     for (int64_t d : { 129, 192, 256 }) {
+        const char * const batch_first = d == 256 ? ime2_p : one_step;
+        const int          batch_kern  = d == 256 ? -1 : 0;
         wide_cases.push_back({ "1 token, 37 of 256 cells valid", { 16, 4, d, 256, 1, 36 }, one_step, 1 });
         wide_cases.push_back({ "1 token", { 16, 4, d, 1024, 1, 1023 }, split_p });
         wide_cases.push_back({ "4 tokens", { 16, 4, d, 1024, 4, 1020 }, kvh_p });
         wide_cases.push_back({ "7 tokens", { 16, 4, d, 256, 7, 249 }, kvh_p });
         wide_cases.push_back({ "batch of 26", { 16, 4, d, 256, 26, 100 }, one_step, 0 });
-        wide_cases.push_back({ "batch of 128", { 16, 4, d, 256, 128, 0 }, one_step, 0 });
+        wide_cases.push_back({ "batch of 128", { 16, 4, d, 256, 128, 0 }, batch_first, batch_kern });
         wide_cases.push_back({ "1 token, 4 rows a tile", { 32, 8, d, 256, 1, 36 }, one_step, 1 });
         wide_cases.push_back({ "1 token, GQA 2, one-chunk", { 16, 8, d, 1024, 1, 1023 }, one_step, 1, causal, 0.0f, 0.0f,
                                false, "one-chunk" });
@@ -2797,7 +2862,8 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
         wide_cases.push_back({ "batch of 26, softcap 2, sinks", { 16, 4, d, 256, 26, 100 }, one_step, 0, causal, 0.0f,
                                2.0f, true });
         wide_cases.push_back({ "batch of 26, no mask", { 16, 4, d, 256, 26, 100 }, one_step, 0, attn_mask::none });
-        wide_cases.push_back({ "99 after 37, partly masked KV tiles", { 16, 4, d, 256, 99, 37 }, one_step, 0 });
+        wide_cases.push_back({ "99 after 37, partly masked KV tiles", { 16, 4, d, 256, 99, 37 }, batch_first,
+                               batch_kern });
         wide_cases.push_back({ "1 token, n_kv 1000, no mask", { 16, 4, d, 1000, 1, 999 }, split_p, -1, attn_mask::none });
         wide_cases.push_back({ "2 tokens, GQA 2", { 16, 8, d, 1024, 2, 1022 }, kvh_p });
         wide_cases.push_back({ "3 tokens, GQA 2", { 16, 8, d, 1024, 3, 1021 }, kvh_p });
@@ -2902,6 +2968,71 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
         }
     }
 
+    // IME2 tiled flash attention (threshold 32: D=128/64 TCM path and D=256 shared-KV prepack path, including
+    // boundary 31 vs 32 tokens, softcap, sinks, ALiBi, partial KV tail, and long context).
+    struct ime2_case {
+        const char * what;
+        attn_shape   s;
+        bool         expect_prepack;
+        bool         expect_tcm;
+        attn_mask    mode     = attn_mask::causal;
+        float        max_bias = 0.0f;
+        float        softcap  = 0.0f;
+        bool         sinks    = false;
+    };
+    const ime2_case ime2_cases[] = {
+        { "D=256 below threshold (31 tokens)", { 16, 2, 256, 512, 31, 100 }, false, false },
+        { "D=256 at threshold (32 tokens)", { 16, 2, 256, 512, 32, 100 }, true, false },
+        { "Qwen3.6-35B 128 tokens at n_kv 512", { 16, 2, 256, 512, 128, 0 }, true, false },
+        { "Qwen3.6-35B 128 after 4096", { 16, 2, 256, 4224, 128, 4096 }, true, false },
+        { "D=256 partial KV tail (n_kv 300), softcap 2, sinks", { 16, 2, 256, 300, 77, 50 }, true, false,
+          causal, 0.0f, 2.0f, true },
+        { "D=256 ALiBi", { 16, 2, 256, 256, 64, 0 }, true, false, attn_mask::alibi, 8.0f },
+        { "D=128 below threshold (31 tokens)", { 16, 4, 128, 512, 31, 100 }, false, false },
+        { "D=128 at threshold (32 tokens)", { 16, 4, 128, 512, 32, 100 }, false, true },
+        { "Qwen3-4B D=128 128 tokens (TCM path)", { 32, 8, 128, 512, 128, 0 }, false, true },
+        { "Qwen3-0.6B D=128 99 after 37 (TCM path)", { 16, 8, 128, 256, 99, 37 }, false, true },
+        { "D=64 short-depth packer (64 tokens)", { 16, 4, 64, 256, 64, 0 }, false, true },
+    };
+    int    n_ime2_path_ok = 0, n_ime2_repeat = 0;
+    double e_ime2 = 0.0, e_ime2_row = 0.0;
+    for (const ime2_case & c : ime2_cases) {
+        attn_run run;
+        REQUIRE(run.init(dev, c.s, c.mode, 0.0f, c.max_bias, seed++, 4.0f, c.softcap, c.sinks));
+        REQUIRE(ggml_backend_graph_compute(cpu, run.g_cpu) == GGML_STATUS_SUCCESS);
+        const int64_t      n = ggml_nelements(run.out);
+        const float *      r = static_cast<const float *>(run.out_ref->data);
+        std::vector<float> o0, o1;
+        uint64_t           tcm_cnt = 0, prepack_cnt = 0;
+        g_attn_ime2_paths_take(&tcm_cnt, &prepack_cnt);
+        REQUIRE(run.dev_output(backend, o0));
+        g_attn_ime2_paths_take(&tcm_cnt, &prepack_cnt);
+        REQUIRE(run.dev_output(backend, o1));
+        const uint64_t want_prepack = c.expect_prepack ? 1u : 0u;
+        const uint64_t want_tcm     = (!expect_reference && c.expect_tcm) ? 1u : 0u;
+        const bool     path_ok      = prepack_cnt == want_prepack && tcm_cnt == want_tcm;
+        if (!path_ok) {
+            std::fprintf(stderr,
+                         "FAIL: IME2 attention %s: counted tcm %llu (want %llu), prepack %llu (want %llu)\n",
+                         c.what, (unsigned long long) tcm_cnt, (unsigned long long) want_tcm,
+                         (unsigned long long) prepack_cnt, (unsigned long long) want_prepack);
+            g_failures++;
+        }
+        n_ime2_path_ok += path_ok;
+        const bool repeat = std::memcmp(o0.data(), o1.data(), (size_t) n * sizeof(float)) == 0;
+        if (!repeat) {
+            std::fprintf(stderr, "FAIL: IME2 attention %s: two runs differ\n", c.what);
+            g_failures++;
+        }
+        n_ime2_repeat += repeat;
+        const attn_error e = attn_errors(o0.data(), r, n, run.out->ne[0]);
+        const double     row_bound =
+            c.s.n_tokens >= k_attn_tiled_tokens ? k_attn_max_row_nmse_tiled : k_attn_max_row_nmse;
+        attn_report(e, (std::string("IME2 ") + c.what).c_str(), c.s, row_bound);
+        e_ime2     = std::max(e_ime2, e.all);
+        e_ime2_row = std::max(e_ime2_row, e.row);
+    }
+
     ggml_backend_free(backend);
     ggml_backend_free(cpu);
     std::printf(
@@ -2952,6 +3083,13 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
                 n_wide_kernel, n_wide_one_step, e_wide, k_attn_max_nmse, e_wide_row, k_attn_max_row_nmse,
                 e_wide_row_tiled, k_attn_max_row_nmse_tiled, n_wide_same8, expect_reference ? (int) wide_cases.size() : 0,
                 n_wide_same1, n_wide_same1_cases);
+    std::printf("attn     IME2 tiled attention (threshold 32; D=256 shared-KV prepack and D=64/128 TCM; 31 vs 32 "
+                "boundary, long context 4096, partial KV tail, softcap, sinks, ALiBi) on %zu cases: path counters "
+                "%d/%zu, repeat %d/%zu, max NMSE %.2e (bound %.0e), worst row %.2e (bound %.0e)%s\n",
+                sizeof(ime2_cases) / sizeof(ime2_cases[0]), n_ime2_path_ok,
+                sizeof(ime2_cases) / sizeof(ime2_cases[0]), n_ime2_repeat,
+                sizeof(ime2_cases) / sizeof(ime2_cases[0]), e_ime2, k_attn_max_nmse, e_ime2_row,
+                k_attn_max_row_nmse, reference_label());
     return 0;
 }
 
