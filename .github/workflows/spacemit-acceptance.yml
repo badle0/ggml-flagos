@@ -5,8 +5,6 @@ name: SpacemiT K3 acceptance
 # the multi-slot llama-server parity check and llama-bench throughput, which
 # need a model file (~400 MB) that cannot be downloaded on the board
 on:
-  schedule:
-    - cron: "30 18 * * *"  # nightly 02:30 Beijing time
   workflow_dispatch:
 
 concurrency:
