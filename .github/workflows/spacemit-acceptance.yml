@@ -3,7 +3,8 @@ name: SpacemiT K3 acceptance
 # the deep layer on top of CI: the full acceptance suite from the repo
 # (spacemit_check.py), including the model end-to-end run, perplexity vs CPU,
 # the multi-slot llama-server parity check and llama-bench throughput, which
-# need a model file (~400 MB) that cannot be downloaded on the board
+# need model files placed on the board once (0.6B ~400 MB, 4B ~2.4 GB) that
+# cannot be downloaded reliably from inside a job
 on:
   workflow_dispatch:
 
@@ -13,7 +14,11 @@ concurrency:
 
 jobs:
   spacemit-k3-acceptance:
-    name: SpacemiT K3 deep acceptance (model E2E)
+    name: "SpacemiT K3 deep acceptance (${{ matrix.model }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [Qwen3-0.6B-Q4_0, Qwen3-4B-Q4_K_M]
     runs-on: [self-hosted, k3-riscv64]
     timeout-minutes: 360
     steps:
@@ -67,20 +72,24 @@ jobs:
             flagos-check-registry flagos-check-core flagos-check-spacemit \
             test-backend-ops llama-bench llama-completion llama-perplexity llama-server
 
-      # the model and the perplexity text live on the board (put there once):
-      #   ~/models/Qwen3-0.6B-Q4_0.gguf   ~/ppl.txt
+      # the model files and the perplexity text live on the board (put there once):
+      #   ~/models/Qwen3-0.6B-Q4_0.gguf  ~/models/Qwen3-4B-Q4_0.gguf  ~/ppl.txt
       - name: Full acceptance suite (model, server, perplexity, throughput)
+        env:
+          MODEL: ${{ matrix.model }}
         run: |
-          [ -f "$HOME/models/Qwen3-0.6B-Q4_0.gguf" ] || { echo "model missing on the board"; exit 1; }
+          [ -f "$HOME/models/$MODEL.gguf" ] || { echo "model $MODEL missing on the board"; exit 1; }
           [ -f "$HOME/ppl.txt" ] || { echo "perplexity text missing on the board"; exit 1; }
           python3 "$SRC_DIR/ggml-flagos/providers/spacemit/tools/spacemit_check.py" \
             --build-dir "$RUNNER_TEMP/build-spacemit" \
-            --model "$HOME/models/Qwen3-0.6B-Q4_0.gguf" \
+            --model "$HOME/models/$MODEL.gguf" \
             --ppl-text "$HOME/ppl.txt"
 
       - name: Cleanup (keep the acceptance logs)
         if: always()
+        env:
+          MODEL: ${{ matrix.model }}
         run: |
           rm -rf ~/ci-acceptance-logs
-          mv "$RUNNER_TEMP/build-spacemit"/logs-* ~/ci-acceptance-logs 2>/dev/null || true
+          mv "$RUNNER_TEMP/build-spacemit"/logs-* ~/ci-acceptance-logs-$MODEL 2>/dev/null || true
           rm -rf "$RUNNER_TEMP/build-spacemit" "$RUNNER_TEMP/ggml-flagos-src"
