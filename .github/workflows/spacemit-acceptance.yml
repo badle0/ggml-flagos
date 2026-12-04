@@ -20,11 +20,10 @@ concurrency:
 jobs:
   spacemit-k3-acceptance:
     name: "SpacemiT K3 deep acceptance (${{ matrix.model }})"
-    if: inputs.model == 'all' || matrix.model == inputs.model
     strategy:
       fail-fast: false
       matrix:
-        model: [Qwen3-0.6B-Q4_0, Qwen3-4B-Q4_0]
+        model: ${{ fromJSON(inputs.model == 'all' && '["Qwen3-0.6B-Q4_0","Qwen3-4B-Q4_0"]' || format('["{0}"]', inputs.model)) }}
     runs-on: [self-hosted, k3-riscv64]
     timeout-minutes: 360
     steps:
