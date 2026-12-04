@@ -33,12 +33,13 @@
 | **无硬件即可在主机侧完整测试** | 两个 provider 均内置主机测试设备 —— 串行 K3 模拟器与插件下层 `PROT_NONE` mock CoreX 驱动（可即时捕获对设备内存的非法主机解引用），任意 Linux 或 macOS 均可运行核心、加载器与算子调度测试。 |
 | **可复现的真机验收套件** | 各 provider 自带零外部依赖（Python 标准库）的验收脚本（`spacemit_check.py`、`spacemit_ttft.py`、`iluvatar_check.py`），覆盖链接/符号卫生、`test-backend-ops`、相对 CPU 的困惑度与 KLD 一致性、多 slot `llama-server` 并发及吞吐评测。 |
 
-```mermaid
-flowchart LR
-  A["原版 llama.cpp 二进制<br/>(GGML_BACKEND_PATH)"] --> B["libggml-flagos.so<br/>注册表 + 共享 L0 核心<br/>(零厂商 SDK 依赖)"]
-  B -- "dlopen (C11 ABI)" --> C["libflagos-provider-spacemit.{so,dylib}<br/>spine-runtime + RVV 1.0 / IME2"]
-  B -- "dlopen (C11 ABI)" --> D["libflagos-provider-iluvatar.{so,dylib}<br/>CoreX Driver/cuBLAS + FlagTree AOT .cubin"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-cn-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-cn-light.svg">
+    <img alt="ggml-flagos 系统架构：原版 llama.cpp、共享 L0 核心、纯 C11 dlopen 插件边界与隔离厂商插件" src="docs/assets/architecture-cn-light.svg" width="100%">
+  </picture>
+</p>
 
 关于 L0 核心的工程不变量（设备内存零主机解引用、内存能力标志、张量视图寻址、同步语义与析构顺序），请参阅 [`ggml-flagos/core/README.md`](ggml-flagos/core/README.md)。
 

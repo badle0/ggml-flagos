@@ -40,12 +40,13 @@ coupling the shared core to vendor toolchains.
 | **Host-testable without hardware** | Both providers ship host test devices — a serial K3 simulator and a below-plugin `PROT_NONE` mock CoreX driver that catches any accidental host dereference of device memory — so core, loader, and op-dispatch tests run on any Linux or macOS machine. |
 | **Reproducible acceptance harnesses** | Provider scripts (`spacemit_check.py`, `spacemit_ttft.py`, `iluvatar_check.py`) verify link/symbol hygiene, `test-backend-ops`, CPU perplexity/KLD parity, multi-slot `llama-server` runs, and throughput. |
 
-```mermaid
-flowchart LR
-  A["Stock llama.cpp binaries<br/>(GGML_BACKEND_PATH)"] --> B["libggml-flagos.so<br/>Registry + Shared L0 Core<br/>(zero vendor SDKs)"]
-  B -- "dlopen (C11 ABI)" --> C["libflagos-provider-spacemit.{so,dylib}<br/>spine-runtime + RVV 1.0 / IME2"]
-  B -- "dlopen (C11 ABI)" --> D["libflagos-provider-iluvatar.{so,dylib}<br/>CoreX Driver/cuBLAS + FlagTree AOT .cubin"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg">
+    <img alt="ggml-flagos Architecture: Stock llama.cpp, Shared L0 Core, C11 dlopen ABI Boundary, and Isolated Vendor Plugins" src="docs/assets/architecture-light.svg" width="100%">
+  </picture>
+</p>
 
 For L0 core invariants (zero host dereferences on device memory, memory capability flags,
 tensor-view addressing, synchronization, and teardown ordering), see
