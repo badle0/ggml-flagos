@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# TTFT baseline for the SpacemiT provider (plan.md, "TTFT harness spec"): the figures T1 and the later levers are held
-# against. Run on the K3; standard library only; it imports the acceptance runner's helpers (spacemit_check.py).
+# TTFT baseline and stability harness for the SpacemiT provider.
+# Run on the K3; standard library only; it imports the acceptance runner's helpers (spacemit_check.py).
 # Placement first, from a short -lv 4 start: every layer and the KV cache on the provider and 1 graph split, else the
 # run stops (--allow-cpu: reported only). The IME build's llama-bench before and after the cases as the control. The
 # cases, always in this order:

@@ -25,7 +25,7 @@ import triton.language as tl
 
 
 # ---------------------------------------------------------------------------
-# Stage 1b / 2a Triton kernels (compiled with FlagTree for CoreX ivcore11)
+# Core elementwise, norm, activation, and copy Triton kernels (compiled with FlagTree for CoreX ivcore11)
 # ---------------------------------------------------------------------------
 
 
@@ -459,7 +459,7 @@ def flagos_cpy_f16_to_f32_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Stage 2b Triton kernels: GET_ROWS, SET_ROWS, ROPE, SOFT_MAX
+# Triton kernels: GET_ROWS, SET_ROWS, ROPE, SOFT_MAX
 # ---------------------------------------------------------------------------
 
 
@@ -812,7 +812,7 @@ def flagos_soft_max_f32_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Stage 2c Triton kernels: MUL_MAT weight dequant/cast tiles & fused decode GEMV
+# Triton kernels: MUL_MAT weight dequant/cast tiles & fused decode GEMV
 # ---------------------------------------------------------------------------
 
 
@@ -1013,7 +1013,7 @@ def flagos_gemv_q4_1_f32_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Stage 3a Triton kernels: K-quants (Q4_K, Q5_K, Q6_K) GET_ROWS, dequant, GEMV
+# Triton kernels: K-quants (Q4_K, Q5_K, Q6_K) GET_ROWS, dequant, GEMV
 # ---------------------------------------------------------------------------
 
 
@@ -1345,7 +1345,7 @@ def flagos_gemv_q6_k_f32_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Stage 2d Triton kernel: FLASH_ATTN_EXT (F32 Q x F16 K/V, GQA, ALiBi, softcap, sinks)
+# Triton kernel: FLASH_ATTN_EXT (F32 Q x F16 K/V, GQA, ALiBi, softcap, sinks)
 # ---------------------------------------------------------------------------
 
 
@@ -1459,7 +1459,7 @@ def flagos_flash_attn_ext_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Stage 3b Triton kernels: UNARY (SILU, SIGMOID, SOFTPLUS) & strided CONCAT
+# Triton kernels: UNARY (SILU, SIGMOID, SOFTPLUS) & strided CONCAT
 # ---------------------------------------------------------------------------
 
 
@@ -1580,7 +1580,7 @@ def flagos_concat_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Stage 3c Triton kernels: SSM_CONV & GATED_DELTA_NET (incl. rs_replay)
+# Triton kernels: SSM_CONV & GATED_DELTA_NET (incl. rs_replay)
 # ---------------------------------------------------------------------------
 
 
@@ -1753,7 +1753,7 @@ def flagos_gated_delta_net_f32_kernel(
 
 
 # ---------------------------------------------------------------------------
-# Stage 3d Triton kernels: Wave64 multi-row GEMV (mr4) & Split-KV FlashDecoding
+# Triton kernels: Wave64 multi-row GEMV (mr4) & Split-KV FlashDecoding
 # ---------------------------------------------------------------------------
 
 

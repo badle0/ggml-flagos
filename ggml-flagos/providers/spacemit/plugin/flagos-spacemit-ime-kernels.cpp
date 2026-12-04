@@ -503,7 +503,7 @@ void quantize_a_nrow_i8_ref(size_t blk_len, const float * a_ptr, size_t count_k,
     int64_t a_blk_stride        = q8_blk_size(blk_len, true);
     int64_t a_nrow_block_stride = a_blk_stride * MB_ROWS;
     for (size_t k = 0; k < count_k; k += blk_len, quant_a_ptr += a_nrow_block_stride) {
-        float *   scale_a_ptr = reinterpret_cast<float *>(quant_a_ptr);
+        uint8_t * scale_a_ptr = quant_a_ptr;
         int16_t * a_sum_ptr   = reinterpret_cast<int16_t *>(quant_a_ptr + sizeof(float) * MB_ROWS);
         int8_t *  quant_a_blk =
             reinterpret_cast<int8_t *>(quant_a_ptr + sizeof(float) * MB_ROWS + sizeof(int16_t) * MB_ROWS);
@@ -516,7 +516,7 @@ void quantize_a_nrow_i8_ref(size_t blk_len, const float * a_ptr, size_t count_k,
 
             float rep_scale_a = max_abs_a ? ((1 << 7) - 1) / max_abs_a : 0.0f;  // flagos: zero guard from the RVV version
             const float scale_a = rep_scale_a ? 1 / rep_scale_a : 0.0f;        // flagos: zero guard; memcpy, as 1-row
-            std::memcpy(scale_a_ptr + row, &scale_a, sizeof(float));           // blocks (38 bytes) are unaligned
+            std::memcpy(scale_a_ptr + row * sizeof(float), &scale_a, sizeof(float));  // blocks (38 bytes) are unaligned
 
             int16_t a_sum = 0;
             for (size_t bk = 0; bk < blk_len; bk++) {
@@ -563,11 +563,12 @@ void gemm_kernel_i8i8_mrow_ref(size_t          blk_len,
         for (size_t ki = 0; ki < k_blks; ki++, a_data += a_nrow_block_stride, b_data += b_ncol_block_stride) {
             ggml_fp16_t * b_scale_fp16 = (ggml_fp16_t *) (b_data - NB_COLS * sizeof(ggml_fp16_t));
 
-            float * a_scale_row = (float *) (a_data - sizeof(float) * MB_ROWS - sizeof(int16_t) * MB_ROWS);
+            const uint8_t * a_scale_row =
+                reinterpret_cast<const uint8_t *>(a_data) - sizeof(float) * MB_ROWS - sizeof(int16_t) * MB_ROWS;
 
             for (size_t mi = 0; mi < MB_ROWS; mi++) {
                 float a_scale;  // flagos: memcpy, as 1-row blocks (38 bytes) are unaligned
-                std::memcpy(&a_scale, a_scale_row + mi, sizeof(float));
+                std::memcpy(&a_scale, a_scale_row + mi * sizeof(float), sizeof(float));
                 for (size_t ci = 0; ci < NB_COLS; ci++) {
                     float   b_scale = ggml_fp16_to_fp32(b_scale_fp16[ci]);
                     int32_t acc     = 0;

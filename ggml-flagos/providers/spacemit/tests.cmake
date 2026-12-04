@@ -21,6 +21,11 @@ foreach (name bad-version short-struct null-member missing-kernel no-device no-e
         LIBRARY_OUTPUT_DIRECTORY "${FLAGOS_SPACEMIT_TEST_PLUGIN_DIR}")
     target_include_directories(flagos-spacemit-test-plugin-${name} PRIVATE "${CMAKE_CURRENT_LIST_DIR}/core")
     target_compile_options(flagos-spacemit-test-plugin-${name} PRIVATE -std=c11 -Wall -Wextra -Werror)
+    # On macOS, AppleClang ASan's __mod_term_func does not unpoison global redzones when dyld unloads and
+    # remaps sequential dlopen/dlclose fake modules at the same VA. Keep ASan on the loader and real plugins.
+    if (APPLE AND GGML_SANITIZE_ADDRESS)
+        target_compile_options(flagos-spacemit-test-plugin-${name} PRIVATE -fno-sanitize=address)
+    endif()
     add_dependencies(flagos-check-spacemit flagos-spacemit-test-plugin-${name})
 endforeach()
 

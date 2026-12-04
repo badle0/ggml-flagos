@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Acceptance run for the SpacemiT provider (plan.md §5). Run on the K3; standard library only. It checks:
+# Acceptance run for the SpacemiT provider. Run on the K3; standard library only. It checks:
 #   (--build) configure and build build-flagos/; FlagOS Common's checks; flagos-check-spacemit with the device present
 #   (with --full: Qwen3-4B's shapes), with the reference kernels on the AI cores and with FLAGOS_SPACEMIT_DISABLE=1 (no
 #   device); the plugin loaded through the loader; llama.cpp lists the device; the provider claims exactly ADD, MUL,
@@ -15,17 +15,17 @@
 #   from the CPU, so the text is reported, not compared): the weights, every layer and the KV cache on the provider
 #   (IGPU, D3), -fa auto keeping flash attention there (FAIL with llama.cpp's warning if it turns it off, or if the
 #   graphs take as many splits as the model has layers, as when the CPU runs attention), and a token in 1 graph split;
-#   a Q8_0 KV cache and a context shift with the provider as with the CPU (structural-experiments.md E2-neg, F8);
+#   a Q8_0 KV cache and a context shift with the provider as with the CPU;
 #   llama-server (--skip-server leaves it out): every layer and the KV cache on the provider with 4 slots in one unified
 #   KV cache, a greedy reply equal to llama-completion's, a follow-up turn and two interleaved conversations (reloaded
 #   from the server's prompt cache) each against the same prompt from scratch, KV shifting (--cache-reuse), a follow-up
 #   ending in 2 to 8 tokens against the same prompt from scratch; every reply saved in logs/server.json, and with
 #   --server-baseline equal to a saved one's;
-#   perplexity with -fa on and with -fa auto, each within 1% of the CPU (the CPU single-threaded, PROJECT.md §6);
+#   perplexity with -fa on and with -fa auto, each within 1% of the CPU (single-threaded CPU baseline);
 #   FLASH_ATTN_EXT disabled by name (GGML_FLAGOS_DISABLE_OPS) leaves the provider, every layer split around it, the
 #   perplexity over 2 chunks within 1% of the enabled run's; mean KLD against the CPU's logits with 512-token batches
 #   (the tiled kernel) and -ub 1 -b 512 (one token per ubatch: the 1-row matmuls, from n_kv 512 the split over the
-#   tiles), to compare by hand with build.md §7; llama-bench pp128 and tg128 for the provider, the CPU and (if built)
+#   tiles); llama-bench pp128 and tg128 for the provider, the CPU and (if built)
 #   the upstream IME build; no TCM block left marked (the IME path's mark).
 #   --depth: after the other llama-bench runs, tg32 at depths 0, 1024 and 4096 and pp512 at depth 4096 for the same
 #   modes; FAIL if the provider's runs miss one

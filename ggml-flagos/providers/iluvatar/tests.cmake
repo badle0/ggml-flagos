@@ -120,7 +120,7 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f16\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647"
         "${_args_cpy}")
 
-    # Stage 2b mock entries: GET_ROWS, SET_ROWS, ROPE, SOFT_MAX
+    # Mock entries: GET_ROWS, SET_ROWS, ROPE, SOFT_MAX
     set(_args_get_rows_elem
         "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
     set(_args_get_rows_q
@@ -185,7 +185,7 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f16\"], \"contiguous\": false, \"same_shape\": true, \"max_ne\": 2147483647"
         "${_args_soft_max}")
 
-    # Stage 2c mock entries: MUL_MAT weight dequant/cast tiles & fused decode GEMV
+    # Mock entries: MUL_MAT weight dequant/cast tiles & fused decode GEMV
     set(_args_deq_elem
         "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
     set(_args_deq_q
@@ -262,7 +262,7 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         "\"dtype_dst\": \"f32\", \"dtype_src\": [\"q6_k\", \"f32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647"
         "${_args_gemv_q}")
 
-    # Stage 2d mock entries: FLASH_ATTN_EXT (head_dim=64, 128)
+    # Mock entries: FLASH_ATTN_EXT (head_dim=64, 128)
     set(_args_flash_attn
         "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src3\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src4\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0_ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_n_kv\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_rk2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_rk3\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_rv2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_rv3\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_mask_ne2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_mask_ne3\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"has_src3\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"has_src4\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_eff_scale\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"fa_max_bias\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"fa_logit_softcap\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"fa_n_head_log2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"fa_m0_exp\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"fa_m1_exp\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
 
@@ -276,7 +276,7 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f16\", \"f16\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": 256"
         "${_args_flash_attn}")
 
-    # Stage 3b mock entries: UNARY (SILU, SIGMOID, SOFTPLUS) & CONCAT (F32, F16)
+    # Mock entries: UNARY (SILU, SIGMOID, SOFTPLUS) & CONCAT (F32, F16)
     set(_args_unary
         "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"ne2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
     set(_args_concat
@@ -298,7 +298,7 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         "\"dtype_dst\": \"f16\", \"dtype_src\": [\"f16\", \"f16\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647"
         "${_args_concat}")
 
-    # Stage 3c mock entries: SSM_CONV & GATED_DELTA_NET (incl. rs_replay)
+    # Mock entries: SSM_CONV & GATED_DELTA_NET (incl. rs_replay)
     set(_args_ssm_conv
         "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
     set(_args_gdn
@@ -314,7 +314,7 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f32\", \"f32\", \"f32\", \"f32\", \"f32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647"
         "${_args_gdn}")
 
-    # Stage 3d mock entries: Wave64 multi-row GEMV (ROWS_PER_CTA=4) & 2-pass Split-KV FlashDecoding
+    # Mock entries: Wave64 multi-row GEMV (ROWS_PER_CTA=4) & 2-pass Split-KV FlashDecoding
     set(_args_gemv_mr4_elem
         "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"ne1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }")
     set(_args_gemv_mr4_q

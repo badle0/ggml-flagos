@@ -1,4 +1,4 @@
-// Fake plugin for the loader's negative matrix (plan.md "S1 step 1 spec" section 7): a complete table whose api_version
+// Fake plugin for the loader's negative matrix: a complete table whose api_version
 // is the one before FLAGOS_SPACEMIT_PLUGIN_API_VERSION, as an older plugin library has, so the loader must answer
 // bad_version. C11, built by tests.cmake.
 

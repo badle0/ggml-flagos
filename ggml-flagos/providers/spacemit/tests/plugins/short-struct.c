@@ -1,4 +1,4 @@
-// Fake plugin for the loader's negative matrix (plan.md "S1 step 1 spec" §7): a complete table whose struct_size is
+// Fake plugin for the loader's negative matrix: a complete table whose struct_size is
 // one pointer short of the required part, so the loader must answer short_struct. C11, built by tests.cmake.
 
 #include "flagos-spacemit-plugin.h"

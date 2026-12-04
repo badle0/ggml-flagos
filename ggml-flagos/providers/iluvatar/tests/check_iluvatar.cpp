@@ -516,7 +516,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_free(ctx_in);
     }
 
-    // Case 6: Chained Stage 2a pipeline (RMS_NORM -> MUL(bcast) -> SWIGLU_SPLIT -> SCALE -> CPY F32->F16->F32)
+    // Case 6: Chained elementwise/norm/copy pipeline (RMS_NORM -> MUL(bcast) -> SWIGLU_SPLIT -> SCALE -> CPY F32->F16->F32)
     {
         ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
         ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
@@ -583,7 +583,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_free(ctx_in);
     }
 
-    // Case 7: Stage 2 mini-transformer block (GET_ROWS -> RMS_NORM -> ROPE -> SET_ROWS -> FLASH_ATTN_EXT -> MUL_MAT)
+    // Case 7: Mini-transformer block (GET_ROWS -> RMS_NORM -> ROPE -> SET_ROWS -> FLASH_ATTN_EXT -> MUL_MAT)
     // Runs in 1 graph split on FlagOS:Iluvatar:0 and exercises BLAS + workspace + FlashAttention under ASan/UBSan.
     {
         ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
@@ -676,7 +676,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_free(ctx_in);
     }
 
-    // Case 8: Stage 3 mini-Qwen3.5 hybrid block (transposed CONCAT -> SSM_CONV -> SILU -> L2_NORM ->
+    // Case 8: Mini-Qwen3.5 hybrid block (transposed CONCAT -> SSM_CONV -> SILU -> L2_NORM ->
     // GATED_DELTA_NET + IMROPE partial RoPE -> FLASH_ATTN_EXT d=256 Split-KV -> SIGMOID + Q4_K mr4 GEMV)
     {
         ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
@@ -827,7 +827,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_free(ctx_in);
     }
 
-    // Case 9: Stage 3d CoreX graph capture lifecycle (eager vs capture parity, replay with new input,
+    // Case 9: CoreX graph capture lifecycle (eager vs capture parity, replay with new input,
     // and workspace-growth / plan-rebuild invalidation)
     {
         const char * prev_gc = std::getenv("GGML_FLAGOS_GRAPH_CAPTURE");

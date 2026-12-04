@@ -1,4 +1,4 @@
-// Fake plugin for the loader's negative matrix (plan.md "S1 step 1 spec" §7): a table whose replay member is NULL,
+// Fake plugin for the loader's negative matrix: a table whose replay member is NULL,
 // so the loader must answer null_member. C11, built by tests.cmake.
 
 #include "flagos-spacemit-plugin.h"

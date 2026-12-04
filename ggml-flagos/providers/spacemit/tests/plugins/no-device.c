@@ -1,4 +1,4 @@
-// Fake plugin for the loader's negative matrix (plan.md "S1 step 1 spec" §7): a complete table whose device_count is 0,
+// Fake plugin for the loader's negative matrix: a complete table whose device_count is 0,
 // so the loader must answer no_device. C11, built by tests.cmake.
 
 #include "flagos-spacemit-plugin.h"

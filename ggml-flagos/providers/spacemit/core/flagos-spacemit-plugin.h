@@ -1,7 +1,7 @@
 #pragma once
 
-// The core-plugin interface of the SpacemiT K3 provider (plan.md "S1 design"): a pure C function table with opaque
-// handles and a version, exported by the plugin through one entry symbol and loaded with dlopen.
+// The core-plugin interface of the SpacemiT K3 provider: a pure C11 function table with opaque handles and a version,
+// exported by the plugin through one entry symbol and loaded with dlopen.
 //
 // The core (compiled into libggml-flagos, built without libspert and without the IME2 toolchain) keeps the ggml
 // vtables, the contract check, the op-to-steps expansion, the workspace and the capture driver, the plan cache and the
@@ -9,8 +9,8 @@
 // the launch with the capture replay, the per-tile services and the kernels.
 //
 // C11: both sides include this file, and the test plugins of tests/plugins are C. ggml tensors cross as pointers,
-// which holds while the plugin is built with the core (plan.md "S1 design" §5); the day it is built elsewhere, the
-// fields the kernels read become a descriptor.
+// which holds while the plugin is built alongside the core; if built independently, the fields the kernels read become
+// a descriptor.
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -97,12 +97,12 @@ enum {
 
 struct spacemit_run_stats;  // test-only (E3c): the core's per-step clock reads, filled by the plugin's tiles
 
-// what is not contract (plan.md "S1 design" §2, A2): the test counters and the per-tile clock reads, by their current
-// names through get_proc_address, one typedef per name. NULL for every name in a release plugin. Here the two the
+// Test/diagnostic extensions (not part of the stable contract): test counters and per-tile clock reads, resolved by
+// name through get_proc_address, one typedef per name. NULL for every name in a release plugin. Here the two the
 // core resolves; the names only the check program resolves are in plugin/flagos-spacemit-test-api.h
 typedef void (*spacemit_run_stats_attach_fn)(spacemit_plugin_stream * stream, struct spacemit_run_stats * stats);
-// test-only: the kernel switches' generation, which every reset moves; the core's plan cache keys on it (its
-// configuration word, plan.md "S1 step 3 spec"), so a switch that changes the step list cannot reuse a cached plan
+// test-only: the kernel switches' generation, which every reset moves; the core's plan cache keys on it
+// (configuration word), so a switch that changes the step list cannot reuse a cached plan
 typedef uint32_t (*spacemit_switches_generation_fn)(void);
 
 typedef struct {
