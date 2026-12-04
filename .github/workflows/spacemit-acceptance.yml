@@ -7,6 +7,11 @@ name: SpacemiT K3 acceptance
 # cannot be downloaded reliably from inside a job
 on:
   workflow_dispatch:
+    inputs:
+      model:
+        description: "Model to run: all (both legs), or one leg (Qwen3-0.6B-Q4_0 / Qwen3-4B-Q4_0)"
+        required: false
+        default: "all"
 
 concurrency:
   group: spacemit-acceptance
@@ -15,6 +20,7 @@ concurrency:
 jobs:
   spacemit-k3-acceptance:
     name: "SpacemiT K3 deep acceptance (${{ matrix.model }})"
+    if: inputs.model == 'all' || matrix.model == inputs.model
     strategy:
       fail-fast: false
       matrix:
