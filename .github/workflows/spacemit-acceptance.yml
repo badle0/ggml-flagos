@@ -1,0 +1,100 @@
+name: SpacemiT K3 acceptance
+
+# the deep layer on top of CI: the full acceptance suite from the repo
+# (spacemit_check.py), including the model end-to-end run, perplexity vs CPU,
+# the multi-slot llama-server parity check and llama-bench throughput, which
+# need model files placed on the board once (0.6B ~400 MB, 4B ~2.4 GB) that
+# cannot be downloaded reliably from inside a job
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Model to run: all (both legs), or one leg (Qwen3-0.6B-Q4_0 / Qwen3-4B-Q4_0)"
+        required: false
+        default: "all"
+
+concurrency:
+  group: spacemit-acceptance
+  cancel-in-progress: false
+
+jobs:
+  spacemit-k3-acceptance:
+    name: "SpacemiT K3 deep acceptance (${{ matrix.model }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ${{ fromJSON(inputs.model == 'all' && '["Qwen3-0.6B-Q4_0","Qwen3-4B-Q4_0"]' || format('["{0}"]', inputs.model)) }}
+    runs-on: [self-hosted, k3-riscv64]
+    timeout-minutes: 360
+    steps:
+      - name: Checkout (with retries for flaky github.com connectivity)
+        run: |
+          set -e
+          cd "$RUNNER_TEMP"
+          rm -rf ggml-flagos-src
+          for i in 1 2 3 4 5; do
+            git -c http.version=HTTP/1.1 clone https://github.com/badle0/ggml-flagos.git ggml-flagos-src && break
+            sleep 10
+          done
+          cd ggml-flagos-src
+          git -c http.version=HTTP/1.1 fetch --depth 1 origin "$GITHUB_SHA"
+          git checkout -f "$GITHUB_SHA"
+          # llama.cpp submodule: use a local tarball cache when the pin matches, so the
+          # ~40min flaky network clone is skipped; fall back to the network otherwise
+          SHA=$(git ls-tree HEAD llama.cpp | awk '{print $3}')
+          if [ -f "$HOME/ci-cache/llamacpp-$SHA.tar.gz" ]; then
+            mkdir -p llama.cpp
+            tar xzf "$HOME/ci-cache/llamacpp-$SHA.tar.gz" -C llama.cpp
+          else
+            for i in 1 2 3 4 5; do
+              git -c http.version=HTTP/1.1 submodule update --init && break
+              sleep 10
+            done
+          fi
+          [ -f llama.cpp/CMakeLists.txt ]
+          echo "SRC_DIR=$PWD" >> "$GITHUB_ENV"
+
+      - name: Point cmake at the system spine-runtime
+        run: |
+          mkdir -p ~/spine-runtime/include ~/spine-runtime/lib
+          ln -sf /usr/include/spert.hpp ~/spine-runtime/include/spert.hpp
+          ln -sf "$(ldconfig -p | awk '/libspert\.so /{print $NF; exit}')" ~/spine-runtime/lib/libspert.so 2>/dev/null \
+            || ln -sf /lib/libspert.so.0.6.3 ~/spine-runtime/lib/libspert.so
+          ls -la ~/spine-runtime/include ~/spine-runtime/lib
+
+      - name: Configure
+        run: |
+          cmake -S "$SRC_DIR" -B "$RUNNER_TEMP/build-spacemit" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_FLAGOS_SPACEMIT=ON -DGGML_FLAGOS_ILUVATAR=OFF \
+            -DFLAGOS_SPACEMIT_SPERT_DIR="$HOME/spine-runtime"
+
+      - name: Build
+        run: |
+          ninja -C "$RUNNER_TEMP/build-spacemit" -j 8 \
+            ggml-flagos flagos-provider-spacemit \
+            flagos-check-provider flagos-check-target \
+            flagos-check-registry flagos-check-core flagos-check-spacemit \
+            test-backend-ops llama-bench llama-completion llama-perplexity llama-server
+
+      # the model files and the perplexity text live on the board (put there once):
+      #   ~/models/Qwen3-0.6B-Q4_0.gguf  ~/models/Qwen3-4B-Q4_0.gguf  ~/ppl.txt
+      - name: Full acceptance suite (model, server, perplexity, throughput)
+        env:
+          MODEL: ${{ matrix.model }}
+        run: |
+          [ -f "$HOME/models/$MODEL.gguf" ] || { echo "model $MODEL missing on the board"; exit 1; }
+          [ -f "$HOME/ppl.txt" ] || { echo "perplexity text missing on the board"; exit 1; }
+          python3 "$SRC_DIR/ggml-flagos/providers/spacemit/tools/spacemit_check.py" \
+            --build-dir "$RUNNER_TEMP/build-spacemit" \
+            --model "$HOME/models/$MODEL.gguf" \
+            --ppl-text "$HOME/ppl.txt"
+
+      - name: Cleanup (keep the acceptance logs)
+        if: always()
+        env:
+          MODEL: ${{ matrix.model }}
+        run: |
+          rm -rf ~/ci-acceptance-logs
+          mv "$RUNNER_TEMP/build-spacemit"/logs-* ~/ci-acceptance-logs-$MODEL 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/build-spacemit" "$RUNNER_TEMP/ggml-flagos-src"

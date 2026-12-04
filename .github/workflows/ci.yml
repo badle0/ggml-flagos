@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-test:
+    name: host-test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            extra-cmake-flags: ''
+          - os: macos-latest
+            extra-cmake-flags: '-DGGML_METAL=OFF -DGGML_BLAS=OFF'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DGGML_FLAGOS_SPACEMIT=ON  -DFLAGOS_SPACEMIT_HOST_TEST_DEVICE=ON \
+            -DGGML_FLAGOS_ILUVATAR=ON  -DFLAGOS_ILUVATAR_HOST_TEST_DEVICE=ON \
+            ${{ matrix.extra-cmake-flags }}
+
+      - name: Build
+        run: |
+          cmake --build build-host -j --target \
+            ggml-flagos flagos-provider-spacemit flagos-provider-iluvatar \
+            flagos-check-provider flagos-check-target \
+            flagos-check-registry flagos-check-core \
+            flagos-check-spacemit flagos-check-iluvatar \
+            test-backend-ops llama-bench llama-completion
+
+      - name: Core checks
+        run: |
+          for t in provider target registry core; do
+            ./build-host/bin/flagos-check-$t
+          done
+
+      # the SpacemiT check's SSM_CONV/DIV cases demand bit-identical bytes against ggml-cpu, which holds on
+      # x86 Linux and the K3 but not macOS: ARM NEON's division/FMA differ from the scalar reference by 1 ULP
+      - name: "Provider check: SpacemiT (simulated device)"
+        if: runner.os == 'Linux'
+        run: |
+          ./build-host/bin/flagos-check-spacemit --expect-device
+
+      - name: "Provider check: Iluvatar (simulated device)"
+        run: |
+          ./build-host/bin/flagos-check-iluvatar --expect-device
+
+      - name: Backend loads into stock llama.cpp
+        run: |
+          GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
+            ./build-host/bin/llama-bench --list-devices
+          GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
+            ./build-host/bin/test-backend-ops test -b FlagOS:SpacemiT:0 -o ADD
+          GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
+            ./build-host/bin/test-backend-ops test -b FlagOS:Iluvatar:0 -o ADD
+
+  spacemit-k3:
+    name: SpacemiT K3 (hardware)
+    needs: host-test
+    runs-on: [self-hosted, k3-riscv64]
+    timeout-minutes: 120
+    steps:
+      - name: Checkout (with retries for flaky github.com connectivity)
+        run: |
+          set -e
+          cd "$RUNNER_TEMP"
+          rm -rf ggml-flagos-src
+          for i in 1 2 3 4 5; do
+            git -c http.version=HTTP/1.1 clone https://github.com/badle0/ggml-flagos.git ggml-flagos-src && break
+            sleep 10
+          done
+          cd ggml-flagos-src
+          # GITHUB_SHA is the exact commit (merge commit for PRs) this workflow run tests
+          git -c http.version=HTTP/1.1 fetch --depth 1 origin "$GITHUB_SHA"
+          git checkout -f "$GITHUB_SHA"
+          # llama.cpp submodule: use a local tarball cache when the pin matches, so the
+          # ~40min flaky network clone is skipped; fall back to the network otherwise
+          SHA=$(git ls-tree HEAD llama.cpp | awk '{print $3}')
+          if [ -f "$HOME/ci-cache/llamacpp-$SHA.tar.gz" ]; then
+            mkdir -p llama.cpp
+            tar xzf "$HOME/ci-cache/llamacpp-$SHA.tar.gz" -C llama.cpp
+          else
+            for i in 1 2 3 4 5; do
+              git -c http.version=HTTP/1.1 submodule update --init && break
+              sleep 10
+            done
+          fi
+          [ -f llama.cpp/CMakeLists.txt ]
+          echo "SRC_DIR=$PWD" >> "$GITHUB_ENV"
+
+      - name: Point cmake at the system spine-runtime
+        run: |
+          mkdir -p ~/spine-runtime/include ~/spine-runtime/lib
+          ln -sf /usr/include/spert.hpp ~/spine-runtime/include/spert.hpp
+          ln -sf "$(ldconfig -p | awk '/libspert\.so /{print $NF; exit}')" ~/spine-runtime/lib/libspert.so 2>/dev/null \
+            || ln -sf /lib/libspert.so.0.6.3 ~/spine-runtime/lib/libspert.so
+          ls -la ~/spine-runtime/include ~/spine-runtime/lib
+
+      - name: Configure
+        run: |
+          cmake -S "$SRC_DIR" -B "$RUNNER_TEMP/build-spacemit" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_FLAGOS_SPACEMIT=ON -DGGML_FLAGOS_ILUVATAR=OFF \
+            -DFLAGOS_SPACEMIT_SPERT_DIR="$HOME/spine-runtime"
+
+      - name: Build
+        run: |
+          ninja -C "$RUNNER_TEMP/build-spacemit" -j 8 \
+            ggml-flagos flagos-provider-spacemit \
+            flagos-check-provider flagos-check-target \
+            flagos-check-registry flagos-check-core flagos-check-spacemit \
+            test-backend-ops llama-bench llama-completion
+
+      - name: Core checks
+        run: |
+          for t in provider target registry core; do
+            "$RUNNER_TEMP/build-spacemit/bin/flagos-check-$t"
+          done
+
+      - name: Backend loads on FlagOS:SpacemiT:0
+        run: |
+          export GGML_BACKEND_PATH="$RUNNER_TEMP/build-spacemit/bin/libggml-flagos.so"
+          "$RUNNER_TEMP/build-spacemit/bin/llama-bench" --list-devices
+
+      # the full hardware test suite: tool checks, the operator coverage listing, every claimed op
+      # (28 ops + 5 multi-op graphs) through test-backend-ops with the native and the reference kernels,
+      # and the device bench; a kernel error separates from a tiling error by the reference variant
+      - name: Operator suite (spacemit_check.py --quick)
+        run: |
+          python3 "$SRC_DIR/ggml-flagos/providers/spacemit/tools/spacemit_check.py" \
+            --quick --build-dir "$RUNNER_TEMP/build-spacemit"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/build-spacemit" "$RUNNER_TEMP/ggml-flagos-src"

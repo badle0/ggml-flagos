@@ -1,0 +1,275 @@
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
+  <a href="https://github.com/ggml-org/llama.cpp/releases/tag/b12828"><img src="https://img.shields.io/badge/llama.cpp-b12828-4B5563" alt="llama.cpp b12828"></a>
+  <a href="#当前支持范围"><img src="https://img.shields.io/badge/providers-SpacemiT%20K3%20%7C%20Iluvatar%20BI--V150-0E7490" alt="Providers: SpacemiT K3 | Iluvatar BI-V150"></a>
+  <a href="https://github.com/flagos-ai"><img src="https://img.shields.io/badge/ecosystem-FlagOS-1F2937" alt="FlagOS Ecosystem"></a>
+</p>
+
+<h1 align="center">ggml-flagos</h1>
+
+<p align="center"><a href="README.md">English</a> · <b>简体中文</b></p>
+
+<p align="center"><b>面向未修改原版 <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a> 的树外（out-of-tree）<a href="https://github.com/flagos-ai">FlagOS</a> ggml 后端 —— 共享 L0 运行时核心，<code>dlopen</code> 隔离各厂商插件。</b></p>
+
+`ggml-flagos` 基于未修改的上游 `llama.cpp`（固定在发布标签 `b12828`），构建单一动态加载的 ggml 后端（`libggml-flagos.so`）及按硬件厂商隔离的 provider 插件（`libflagos-provider-<vendor>.{so,dylib}`）。原版 `llama.cpp` 可执行程序（`llama-bench`、`llama-completion`、`llama-perplexity`、`llama-server`、`test-backend-ops`）只需通过 `GGML_BACKEND_PATH` 即可在运行时加载，无需对 `llama.cpp` 打任何补丁。
+
+核心架构契约是**插件边界**：`libggml-flagos.so` 不链接任何厂商 SDK。所有硬件运行时、驱动与 AOT 算子包均严格隔离在纯 C11 `dlopen` 插件 ABI 之后，新增 FlagOS 硬件支持时无需改动 `llama.cpp`，也不会将共享核心耦合到厂商工具链。
+
+- [为什么选择 ggml-flagos](#为什么选择-ggml-flagos)
+- [快速体验](#快速体验) · [SpacemiT K3](#spacemit-k3-riscv64) · [Iluvatar BI-V150](#iluvatar-bi-v150-ivcore11)
+- [当前支持范围](#当前支持范围) · [运行时配置](#运行时配置)
+- [验收脚本](#验收脚本) · [安装](#安装)
+- [仓库结构](#仓库结构) · [社区与许可证](#社区)
+
+---
+
+## 为什么选择 ggml-flagos
+
+| | |
+| --- | --- |
+| **原版 `llama.cpp` 即插即用** | 基于未修改的 `llama.cpp`（`b12828`）树外构建，通过 `GGML_BACKEND_PATH` 加载进原版二进制，无需维护 fork 运行时或自定义模型加载器。 |
+| **核心零厂商 SDK 依赖** | `libggml-flagos.so` 仅包含 FlagOS 注册表、共享 L0 后端/计划缓存/诊断/加载层及轻量级厂商适配层；厂商库（`libspert`、CoreX `libcuda`/`libcublas`）只链接进同级 `dlopen` 插件。 |
+| **原生指令与 FlagTree AOT 双路线** | **SpacemiT K3** 通过 `spine-runtime` 在 A100 AI 核上执行 RVV 1.0 + IME2 算子（含 `vfwmadot` 分块 FlashAttention）。**Iluvatar BI-V150** 调度 [FlagTree](https://github.com/flagos-ai/FlagTree) AOT `.cubin` 算子包、CoreX cuBLAS GEMM 与 CoreX Graph 捕获。 |
+| **无硬件即可在主机侧完整测试** | 两个 provider 均内置主机测试设备 —— 串行 K3 模拟器与插件下层 `PROT_NONE` mock CoreX 驱动（可即时捕获对设备内存的非法主机解引用），任意 Linux 或 macOS 均可运行核心、加载器与算子调度测试。 |
+| **可复现的真机验收套件** | 各 provider 自带零外部依赖（Python 标准库）的验收脚本（`spacemit_check.py`、`spacemit_ttft.py`、`iluvatar_check.py`），覆盖链接/符号卫生、`test-backend-ops`、相对 CPU 的困惑度与 KLD 一致性、多 slot `llama-server` 并发及吞吐评测。 |
+
+```mermaid
+flowchart LR
+  A["原版 llama.cpp 二进制<br/>(GGML_BACKEND_PATH)"] --> B["libggml-flagos.so<br/>注册表 + 共享 L0 核心<br/>(零厂商 SDK 依赖)"]
+  B -- "dlopen (C11 ABI)" --> C["libflagos-provider-spacemit.{so,dylib}<br/>spine-runtime + RVV 1.0 / IME2"]
+  B -- "dlopen (C11 ABI)" --> D["libflagos-provider-iluvatar.{so,dylib}<br/>CoreX Driver/cuBLAS + FlagTree AOT .cubin"]
+```
+
+关于 L0 核心的工程不变量（设备内存零主机解引用、内存能力标志、张量视图寻址、同步语义与析构顺序），请参阅 [`ggml-flagos/core/README.md`](ggml-flagos/core/README.md)。
+
+---
+
+## 快速体验
+
+无需加速卡硬件。可在任意 Linux 或 macOS 主机上以模拟测试设备模式编译两个 provider、运行单元测试，并通过原版 `llama.cpp` 工具验证加载：
+
+```bash
+git clone --recurse-submodules https://github.com/flagos-ai/ggml-flagos.git
+cd ggml-flagos
+
+cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_FLAGOS_SPACEMIT=ON  -DFLAGOS_SPACEMIT_HOST_TEST_DEVICE=ON \
+  -DGGML_FLAGOS_ILUVATAR=ON  -DFLAGOS_ILUVATAR_HOST_TEST_DEVICE=ON
+cmake --build build-host -j --target \
+  ggml-flagos flagos-checks test-backend-ops llama-bench
+```
+
+> 在 macOS 上，可追加 `-DGGML_METAL=OFF -DGGML_BLAS=OFF` 以单独隔离测试模拟的 FlagOS 设备。如需复用本地已有的 `b12828` 版本 `llama.cpp` 目录而非子模块，请传入 `-DFLAGOS_LLAMA_CPP_DIR=/path/to/llama.cpp`。
+
+通过 CTest 运行核心与 provider 单元测试：
+
+```bash
+ctest --test-dir build-host -L flagos --output-on-failure
+```
+
+通过 `GGML_BACKEND_PATH` 将 `libggml-flagos.so` 加载进原版 `llama.cpp`（后端会自动在同目录下查找 `libflagos-provider-*.{so,dylib}` 插件）：
+
+```bash
+GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
+  ./build-host/bin/llama-bench --list-devices
+
+GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
+  ./build-host/bin/test-backend-ops test -b FlagOS:SpacemiT:0 -o ADD
+```
+
+---
+
+## 真机编译与运行
+
+### SpacemiT K3 (`riscv64`)
+
+**环境要求：**
+- 支持 SpacemiT IME2 指令集的 GCC >= 15（`-march=rv64gcv_zfh_zvfh_zba_zicbop_xsmtvdotii`）
+- `spine-runtime`（`libspert`，已验证版本 `0.6.3`）
+- 请勿在同一次构建中同时开启 `GGML_FLAGOS_SPACEMIT=ON` 与 `GGML_CPU_RISCV64_SPACEMIT=ON`（两者均会占用 K3 的 TCM 资源）
+
+**编译：**
+
+```bash
+cmake -S . -B build-spacemit -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_FLAGOS_SPACEMIT=ON -DGGML_FLAGOS_ILUVATAR=OFF \
+  -DFLAGOS_SPACEMIT_SPERT_DIR="$HOME/spine-runtime"
+cmake --build build-spacemit --target \
+  ggml-flagos flagos-provider-spacemit \
+  flagos-check-provider flagos-check-target \
+  flagos-check-registry flagos-check-core flagos-check-spacemit \
+  test-backend-ops llama-bench llama-completion llama-perplexity llama-server
+```
+
+**运行：**
+
+```bash
+GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
+  ./build-spacemit/bin/llama-bench --list-devices
+
+GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
+  ./build-spacemit/bin/test-backend-ops test -b FlagOS:SpacemiT:0
+
+GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
+  ./build-spacemit/bin/llama-completion -m /path/to/model.gguf -ngl 999 -p "Hello" -n 64
+```
+
+### Iluvatar BI-V150 (`ivcore11`)
+
+**环境要求：**
+- 天数智芯 Iluvatar CoreX SDK（默认路径 `/usr/local/corex`，已验证版本 `4.5.0`；可通过 `-DFLAGOS_ILUVATAR_COREX_DIR=/path/to/corex` 指定）
+- CoreX 主机上的 Python 环境安装 [FlagTree](https://github.com/flagos-ai/FlagTree) 与 PyTorch（对应 [FlagOS `iluvatar-corex4.5.0` 运行时镜像](https://flagos-ai.github.io/release-info/runtime/iluvatar-corex4.5.0/)），用于离线编译 AOT `.cubin` 算子包
+
+**1. 编译 FlagTree AOT 算子包：**
+
+```bash
+python3 ggml-flagos/providers/iluvatar/tools/compile_kernels.py \
+  --out-dir "$HOME/flagos-iluvatar-kernels" --verify
+```
+
+该命令会生成 `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json` 及带 SHA-256 校验的 `.cubin` 产物，并在真机 GPU 上逐一比对 PyTorch 参考结果。
+
+**2. 编译启用 Iluvatar provider 的 `ggml-flagos`：**
+
+```bash
+cmake -S . -B build-iluvatar -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_CUDA=OFF -DGGML_NATIVE=OFF \
+  -DGGML_FLAGOS_SPACEMIT=OFF -DGGML_FLAGOS_ILUVATAR=ON
+cmake --build build-iluvatar --target \
+  ggml-flagos flagos-provider-iluvatar \
+  flagos-check-provider flagos-check-target \
+  flagos-check-registry flagos-check-core flagos-check-iluvatar \
+  test-backend-ops llama-bench llama-completion llama-perplexity llama-server
+```
+
+**3. 运行：**
+
+通过 `GGML_FLAGOS_KERNEL_DIR` 指定编译好的算子包根目录（或将算子包放置在 `<prefix>/share/ggml/flagos/iluvatar/ivcore11/` 下，安装后的插件会自动相对路径发现 `manifest.json`）：
+
+```bash
+export GGML_BACKEND_PATH="$PWD/build-iluvatar/bin/libggml-flagos.so"
+export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
+
+./build-iluvatar/bin/llama-bench --list-devices
+./build-iluvatar/bin/test-backend-ops test -b FlagOS:Iluvatar:0
+./build-iluvatar/bin/llama-completion -m /path/to/model.gguf -ngl 999 -p "Hello" -n 64
+```
+
+---
+
+## 当前支持范围
+
+### 硬件 Provider
+
+| Provider | 设备名 | 执行栈 | `MUL_MAT` 权重类型 | 已验证模型家族 |
+| --- | --- | --- | --- | --- |
+| **SpacemiT K3**（A100 AI 核） | `FlagOS:SpacemiT:0` | `spine-runtime`（`libspert`）+ RVV 1.0 / IME2（INT8/INT4 + FP16 稠密 Q4_0） | `Q4_0`、`Q4_1`、`Q5_0`、`Q8_0`、`Q6_K`、`F32`（含 MoE 3-D 专家 `MUL_MAT_ID`） | 稠密模型（Llama / Qwen3）、混合 GDN（Qwen3.5）、MoE（Qwen3.6-35B-A3B） |
+| **Iluvatar BI-V150**（`ivcore11`） | `FlagOS:Iluvatar:0` | CoreX Driver API + cuBLAS + FlagTree AOT `.cubin` + CoreX Graph 捕获 | `F32`、`F16`、`BF16`、`Q4_0`、`Q4_1`、`Q8_0`、`Q4_K`、`Q5_K`、`Q6_K`（融合 decode GEMV + 分块反量化/cuBLAS prefill） | 稠密模型（Llama / Qwen3）、混合 GDN（Qwen3.5） |
+
+### 算子覆盖
+
+| 类别 | SpacemiT K3 (`FlagOS:SpacemiT:0`) | Iluvatar BI-V150 (`FlagOS:Iluvatar:0`) |
+| --- | --- | --- |
+| **逐元素与激活** | `ADD`、`MUL`、`SCALE`、`FILL`、`CLAMP`、`DIV`、`SWIGLU`、`SILU`、`SIGMOID`、`SOFTPLUS` | `ADD`、`MUL`、`SCALE`、`FILL`、`SWIGLU`、`SILU`、`SIGMOID`、`SOFTPLUS` |
+| **归一化与 Softmax** | `RMS_NORM`、`L2_NORM`、`SOFT_MAX`、`SUM_ROWS` | `RMS_NORM`、`L2_NORM`、`SOFT_MAX` |
+| **位置编码与注意力** | `ROPE`、`FLASH_ATTN_EXT`（`F16` K/V，head dim 最高 256，IME2 `vfwmadot` 分块 prefill + `D=256` KV 预打包） | `ROPE`（含 M-RoPE / IMRoPE）、`FLASH_ATTN_EXT`（`F16` K/V，`d=64, 128, 256`，Split-KV FlashDecoding） |
+| **线性注意力 / 状态空间** | `SSM_CONV`、`GATED_DELTA_NET` | `SSM_CONV`、`GATED_DELTA_NET` |
+| **矩阵乘与 MoE** | `MUL_MAT`、`MUL_MAT_ID`、`ARGSORT` | `MUL_MAT`（cuBLAS GEMM + 融合 decode GEMV） |
+| **张量与索引** | `GET_ROWS`、`SET_ROWS`、`CPY`、`CONT`、`DUP`、`CONCAT` | `GET_ROWS`、`SET_ROWS`、`CPY`、`CONT`、`DUP`、`CONCAT` |
+
+未列入支持的算子会通过 `ggml_backend_sched` 自动回退至 `ggml-cpu` 执行。
+
+---
+
+## 运行时配置
+
+### 核心开关（`libggml-flagos.so`）
+
+| 环境变量 | 取值 | 作用 |
+| --- | --- | --- |
+| `GGML_BACKEND_PATH` | `/path/to/libggml-flagos.so` | 指示原版 `llama.cpp` 动态加载 FlagOS 后端。 |
+| `GGML_FLAGOS_PROVIDER_PATH` | `/path/to/libflagos-provider-*.{so,dylib}` | 全局插件路径覆盖（不做回退；下方按 provider 的覆盖变量优先级更高）。 |
+| `GGML_FLAGOS_DISABLE_OPS` | `OP1[,OP2,...]` | 按名称拒绝指定 ggml 算子（例如 `FLASH_ATTN_EXT`），由调度器回退至 CPU 执行。 |
+| `GGML_FLAGOS_PLAN` | `uid-trust`（默认）\| `none` | 控制单槽编译图计划缓存（兼容回退读取 `FLAGOS_SPACEMIT_PLAN`）。 |
+| `GGML_FLAGOS_STATS` | `<path>` \| `-` \| `1` | 进程退出时输出按图粒度的 JSON 执行计数器。 |
+| `GGML_FLAGOS_OP_STATS` | `<path>` \| `-` \| `1` | 进程退出时输出按算子粒度的 JSON 计时与执行统计（需挂载步级计时器）。 |
+| `GGML_FLAGOS_TRACE_LAUNCH` | `1` | 打印每一步的调度与下发状态日志。 |
+| `GGML_FLAGOS_SYNC_LAUNCH` | `1` | 每步单独提交并同步等待（用于问题隔离与调试）。 |
+
+### Provider 专属开关
+
+| 环境变量 | Provider | 作用 |
+| --- | --- | --- |
+| `FLAGOS_SPACEMIT_DISABLE` | SpacemiT | 设为 `1` 可在探测阶段禁用 SpacemiT provider。 |
+| `GGML_FLAGOS_SPACEMIT_PROVIDER_PATH` | SpacemiT | 直接覆盖 SpacemiT 插件 `.so`/`.dylib` 路径（优先级高于 `GGML_FLAGOS_PROVIDER_PATH`）。 |
+| `FLAGOS_ILUVATAR_DISABLE` | Iluvatar | 设为 `1` 可在探测阶段禁用 Iluvatar provider。 |
+| `GGML_FLAGOS_ILUVATAR_PROVIDER_PATH` | Iluvatar | 直接覆盖 Iluvatar 插件 `.so`/`.dylib` 路径（优先级高于 `GGML_FLAGOS_PROVIDER_PATH`）。 |
+| `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | 包含 `manifest.json` 的目录（可直接指向或位于 `iluvatar/<arch>/` 下）。 |
+| `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX Graph 捕获模式：`auto`（默认，命中后触发捕获）、`on` 或 `off`。 |
+
+---
+
+## 验收脚本
+
+两个 provider 均内置零外部依赖（Python 标准库）的真机验收脚本，用于检查链接/符号卫生、单元测试、`test-backend-ops`、相对 CPU 的困惑度与 KLD 一致性、多 slot `llama-server` 并发一致性及 `llama-bench` 吞吐。各层验证（Host CI、K3 快速 CI、真机深度验收）的完整测试用例清单请参阅 [`TESTING.md`](TESTING.md)：
+
+```bash
+# SpacemiT K3 验收与 TTFT 评测套件
+python3 ggml-flagos/providers/spacemit/tools/spacemit_check.py \
+  --build-dir build-spacemit --model /path/to/model.gguf --ppl-text /path/to/ppl.txt
+
+python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
+  --build-dir build-spacemit --model /path/to/model.gguf --quick
+
+# Iluvatar BI-V150 验收套件
+python3 ggml-flagos/providers/iluvatar/tools/iluvatar_check.py \
+  --build-dir build-iluvatar --kernel-dir "$HOME/flagos-iluvatar-kernels" \
+  --model /path/to/model.gguf --ppl-text /path/to/wikitext-2.raw
+```
+
+---
+
+## 安装
+
+仅安装 `libggml-flagos.so`、已启用的 `libflagos-provider-*.{so,dylib}` 插件（并列安装于同目录）及 FlagOS 公开头文件：
+
+```bash
+cmake --install build-spacemit/ggml-flagos --prefix /path/to/prefix
+```
+
+对于 Iluvatar，将编译好的 AOT 算子包放入 `/path/to/prefix/share/ggml/flagos/iluvatar/<arch>/` 后，已安装的插件无需设置 `GGML_FLAGOS_KERNEL_DIR` 即可自动定位 `manifest.json`。
+
+如需将 `llama.cpp` 与 `ggml-flagos` 一同安装，请先编译全部目标（或配置 `-DLLAMA_TESTS_INSTALL=OFF`），再执行：
+
+```bash
+cmake --install build-spacemit --prefix /path/to/prefix
+```
+
+---
+
+## 仓库结构
+
+| 目录 | 说明 |
+| --- | --- |
+| [`CMakeLists.txt`](CMakeLists.txt) | 树外总控构建文件，集成 `llama.cpp/` 子模块与 `ggml-flagos/` |
+| [`ggml-flagos/`](ggml-flagos/) | FlagOS 公开注册表、provider/target 描述符及共享单元测试 |
+| [`ggml-flagos/core/`](ggml-flagos/core/) | 硬件无关 L0 运行时核心（后端虚表、计划缓存、诊断、`dlopen` 加载器）—— 详见 [`core/README.md`](ggml-flagos/core/README.md) |
+| [`ggml-flagos/providers/spacemit/`](ggml-flagos/providers/spacemit/) | SpacemiT K3 轻量适配层、`spine-runtime` + RVV/IME2 插件、单元测试及 K3 验收/TTFT 工具 |
+| [`ggml-flagos/providers/iluvatar/`](ggml-flagos/providers/iluvatar/) | Iluvatar BI-V150 轻量适配层、CoreX Driver/cuBLAS 插件、FlagTree AOT 算子编译器、`PROT_NONE` mock 驱动及验收脚本 |
+| [`ggml-flagos/tests/`](ggml-flagos/tests/) | 硬件无关核心测试（`flagos-check-{provider,target,registry,core}`） |
+| `llama.cpp/` | 未修改的上游 `llama.cpp` git 子模块（固定于标签 `b12828`） |
+
+---
+
+## 社区
+
+- **问题反馈：** <https://github.com/flagos-ai/ggml-flagos/issues> —— Bug 报告、新硬件 provider 提案以及编译/测试问题。提交故障时请附带 CMake 配置命令、目标硬件以及完整的 `GGML_FLAGOS_TRACE_LAUNCH=1` 或测试日志。
+- **参与贡献：** [`CONTRIBUTING.md`](CONTRIBUTING.md) —— 编译测试流程、ABI 与链接卫生不变量、升级 `llama.cpp` 检查清单以及新增 provider 指南。
+- **测试清单：** [`TESTING.md`](TESTING.md) —— Host CI、SpacemiT K3 快速/深度验收与 Iluvatar BI-V150 验收的逐层用例说明。
+- **FlagOS 生态：** [FlagOS GitHub](https://github.com/flagos-ai) · [FlagTree](https://github.com/flagos-ai/FlagTree) · [FlagMega](https://github.com/flagos-ai/FlagMega)
+
+## 许可证
+
+Apache License 2.0，详见 [`LICENSE`](LICENSE)。
+
+`ggml-flagos/providers/spacemit/plugin/` 下移植自上游 `llama.cpp` / `spacemit-com/llama.cpp` 的 SpacemiT 与 ggml 算子代码遵循上游 [`llama.cpp`](https://github.com/ggml-org/llama.cpp) 的 MIT 许可证（详见 [`licenses/LICENSE-llama.cpp`](licenses/LICENSE-llama.cpp)）。
