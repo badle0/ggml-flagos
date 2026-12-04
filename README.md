@@ -230,7 +230,9 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 
 Both providers ship zero-dependency (Python stdlib) acceptance scripts for on-hardware
 verification, checking link/symbol hygiene, unit tests, `test-backend-ops`, CPU
-perplexity/KLD parity, `llama-server` multi-slot parity, and `llama-bench` throughput:
+perplexity/KLD parity, `llama-server` multi-slot parity, and `llama-bench` throughput.
+[TESTING.md](TESTING.md) inventories what each test layer — host CI, K3 quick CI, and
+the per-provider acceptance suites — actually runs:
 
 ```bash
 # SpacemiT K3 acceptance & TTFT suites
