@@ -32,6 +32,8 @@ add_library(flagos-provider-spacemit SHARED
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-ime-kernels.cpp"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-attn.h"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-attn.cpp"
+    "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-ime-attn.h"
+    "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-ime-attn.cpp"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-rvv-attn.h"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-rvv-attn.cpp"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-gdn.h"
@@ -111,7 +113,8 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
                                 "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-moe.cpp" PROPERTIES
         COMPILE_OPTIONS "-march=rv64gcv_zfh_zvfh_zba;-mabi=lp64d")
     set_source_files_properties("${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-ime-kernels.cpp"
-                                "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-f16-kernels.cpp" PROPERTIES
+                                "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-f16-kernels.cpp"
+                                "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-ime-attn.cpp" PROPERTIES
         COMPILE_OPTIONS "${FLAGOS_SPACEMIT_IME_MARCH};-mabi=lp64d")
     message(STATUS "FlagOS: enabling SpacemiT K3 provider with spine-runtime at ${FLAGOS_SPACEMIT_SPERT_DIR} and IME2 kernels")
 else()

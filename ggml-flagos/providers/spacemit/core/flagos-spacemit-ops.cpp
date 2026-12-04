@@ -558,6 +558,7 @@ static const spacemit_contract k_contracts[] = {
     { GGML_OP_FLASH_ATTN_EXT,  spacemit_always,
       { "flash_attn.split.partial_paired", "flash_attn.split.merge" },                                               2 },
     { GGML_OP_FLASH_ATTN_EXT,  spacemit_always, { "flash_attn.split.partial", "flash_attn.split.merge" },            2 },
+    { GGML_OP_FLASH_ATTN_EXT,  spacemit_always, { "flash_attn.ime2.prepack", "flash_attn.ime2.tiled" },              2 },
     { GGML_OP_FLASH_ATTN_EXT,  spacemit_always, { "flash_attn" },                                                    1 },
     { GGML_OP_GATED_DELTA_NET, spacemit_gdn_f32_supported,      { "gdn.f32" },                                       1 },
     // Qwen3.5's Gated DeltaNet layers, the ops beside the state update (plan.md "Step 2 spec", pieces D to G)

@@ -676,11 +676,13 @@ std::string spacemit_step_label(const std::vector<flagos_core_diag_step> & steps
             break;
         case GGML_OP_FLASH_ATTN_EXT:
             std::snprintf(buf, sizeof(buf), "FLASH_ATTN_EXT.%s q%lld kv%lld",
-                          std::strcmp(name, "flash_attn") == 0             ? "one-step" :
-                          std::strcmp(name, "flash_attn.split.merge") == 0 ? "merge" :
-                          std::strcmp(name, "flash_attn.kvh.partial") == 0 ? "kvh-partial" :
-                          std::strcmp(name, "flash_attn.kvh.merge") == 0   ? "kvh-merge" :
-                                                                             "partial",
+                          std::strcmp(name, "flash_attn") == 0              ? "one-step" :
+                          std::strcmp(name, "flash_attn.split.merge") == 0  ? "merge" :
+                          std::strcmp(name, "flash_attn.kvh.partial") == 0  ? "kvh-partial" :
+                          std::strcmp(name, "flash_attn.kvh.merge") == 0    ? "kvh-merge" :
+                          std::strcmp(name, "flash_attn.ime2.prepack") == 0 ? "ime2-prepack" :
+                          std::strcmp(name, "flash_attn.ime2.tiled") == 0   ? "ime2-tiled" :
+                                                                              "partial",
                           static_cast<long long>(n->src[0]->ne[1]), static_cast<long long>(n->src[1]->ne[1]));
             break;
         case GGML_OP_CONCAT:

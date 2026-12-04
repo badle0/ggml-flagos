@@ -404,6 +404,10 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
           spacemit_flash_attn_kvh_workspace                                                                                    },
         { "flash_attn.kvh.merge", spacemit_kernel_flash_attn_kvh_merge, spacemit_flash_attn_kvh_supported,
           spacemit_flash_attn_kvh_workspace                                                                                    },
+        { "flash_attn.ime2.prepack", spacemit_kernel_flash_attn_ime2_prepack, spacemit_flash_attn_ime2_prepack_supported,
+          spacemit_flash_attn_ime2_prepack_workspace                                                                           },
+        { "flash_attn.ime2.tiled", spacemit_kernel_flash_attn_ime2_tiled, spacemit_flash_attn_ime2_prepack_supported,
+          spacemit_flash_attn_ime2_prepack_workspace                                                                           },
         { "scale.f32",        spacemit_kernel_scale_f32,     nullptr,                     nullptr                              },
         { "cpy.f32",          spacemit_kernel_cpy_f32,       nullptr,                     nullptr                              },
         { "fill.f32",         spacemit_kernel_fill_f32,      nullptr,                     nullptr                              },
@@ -484,6 +488,9 @@ void * plugin_get_proc_address(const char * name) {
     }
     if (std::strcmp(name, "spacemit_attn_paths_take") == 0) {
         return reinterpret_cast<void *>(static_cast<spacemit_attn_paths_take_fn>(spacemit_attn_paths_take));
+    }
+    if (std::strcmp(name, "spacemit_attn_ime2_paths_take") == 0) {
+        return reinterpret_cast<void *>(static_cast<spacemit_attn_ime2_paths_take_fn>(spacemit_attn_ime2_paths_take));
     }
     if (std::strcmp(name, "spacemit_embd_paths_take") == 0) {
         return reinterpret_cast<void *>(static_cast<spacemit_embd_paths_take_fn>(spacemit_embd_paths_take));

@@ -1,0 +1,39 @@
+#pragma once
+
+// IME2 tiled flash attention (FLASH_ATTN_EXT) for VLEN 1024 A100 cores, using vfwmadot (16x32x8, F16xF16->F32) for
+// both QK and PV, with optional shared KV prepacking across tiles (for D = 256 GQA). Portable scalar references run on
+// hosts without GGML_FLAGOS_SPACEMIT_IME2 and under GGML_FLAGOS_KERNEL_VARIANTS=0. flagos-spacemit-attn.cpp decides
+// when these apply.
+
+#include "ggml.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace spacemit_ime_attn {
+
+constexpr int64_t q_tile_sz  = 64;
+constexpr int64_t kv_tile_sz = 64;
+
+// head dimensions the IME2 tiled kernels handle: DK a multiple of 8, DV a multiple of 32, both in 1..256
+bool supported_shape(int64_t dk, int64_t dv);
+
+// per-tile TCM scratch bytes required by the IME2 tiled kernel (112 KiB at D=128, 192 KiB at D=256)
+size_t scratch_bytes(int64_t dk, int64_t dv);
+
+// shared workspace bytes for prepacked K and V tiles across all KV heads
+size_t prepack_workspace_bytes(const ggml_tensor * node);
+
+// step 1 of the 2-step prepack contract: each tile packs its share of (kv_head x kv_tile) K and V tiles into
+// workspace (must be at least prepack_workspace_bytes(dst) bytes)
+void prepack_kv(const ggml_tensor * dst, int64_t ith, int64_t nth, void * workspace, size_t workspace_size,
+                bool use_reference);
+
+// tiled IME2 attention over rows [ir0, ir1) of dst. When packed_kv is non-null, K and V tiles are read from the
+// prepacked workspace produced by prepack_kv; otherwise each tile packs K and V on the fly into its scratch.
+// On K3 with VLEN 1024 and sufficient TCM scratch (and !use_reference), runs the IME2 vfwmadot kernels; otherwise
+// runs the portable scalar reference matching the same packed layouts and F16 probability rounding.
+void forward_tiled(const ggml_tensor * dst, int64_t ir0, int64_t ir1, void * tcm, size_t tcm_size,
+                   const void * packed_kv, size_t packed_kv_size, bool use_reference);
+
+}  // namespace spacemit_ime_attn

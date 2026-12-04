@@ -24,6 +24,16 @@ void   spacemit_flash_attn_read_switch();
 // test-only: the calls of spacemit_kernel_flash_attn since the last call by the kernel that ran (counted by tile 0):
 // the tiled kernel, the one-chunk kernels, the reference. flagos-check-spacemit checks the kernel choice by it
 void   spacemit_attn_paths_take(uint64_t * tiled, uint64_t * one_chunk, uint64_t * reference);
+// test-only: the IME2 tiled attention calls since the last call (counted by tile 0): 1-step TCM path and 2-step
+// shared KV prepack path
+void   spacemit_attn_ime2_paths_take(uint64_t * tcm, uint64_t * prepack);
+
+// IME2 tiled attention with shared KV prepacking (D = 256, >= 32 tokens, single stream): step 1 prepacks all K and V
+// tiles once across the tiles into the shared workspace; step 2 computes tiled IME2 attention reading them
+bool   spacemit_flash_attn_ime2_prepack_supported(const ggml_tensor * op);
+size_t spacemit_flash_attn_ime2_prepack_workspace(const ggml_tensor * node);
+bool   spacemit_kernel_flash_attn_ime2_prepack(const spacemit_tile * tile, ggml_tensor * dst);
+bool   spacemit_kernel_flash_attn_ime2_tiled(const spacemit_tile * tile, ggml_tensor * dst);
 size_t spacemit_flash_attn_split_workspace(const ggml_tensor * node);
 bool   spacemit_kernel_flash_attn_split_partial(const spacemit_tile * tile, ggml_tensor * dst);
 bool   spacemit_kernel_flash_attn_split_partial_paired(const spacemit_tile * tile, ggml_tensor * dst);
