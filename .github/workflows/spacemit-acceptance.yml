@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [Qwen3-0.6B-Q4_0, Qwen3-4B-Q4_K_M]
+        model: [Qwen3-0.6B-Q4_0, Qwen3-4B-Q4_0]
     runs-on: [self-hosted, k3-riscv64]
     timeout-minutes: 360
     steps:
