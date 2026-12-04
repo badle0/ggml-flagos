@@ -5,7 +5,12 @@ name: SpacemiT K3 acceptance
 # the multi-slot llama-server parity check and llama-bench throughput, which
 # need model files placed on the board once (0.6B ~400 MB, 4B ~2.4 GB) that
 # cannot be downloaded reliably from inside a job
+#
+# triggered automatically on every push to main (both models); manual dispatch
+# stays available for re-runs and single-model legs
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       model:
@@ -13,9 +18,11 @@ on:
         required: false
         default: "all"
 
+# pushes collapse to the newest commit; manually dispatched runs run in their
+# own group and are never cancelled by a push (the board serializes jobs anyway)
 concurrency:
-  group: spacemit-acceptance
-  cancel-in-progress: false
+  group: spacemit-acceptance-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   spacemit-k3-acceptance:
@@ -23,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: ${{ fromJSON(inputs.model == 'all' && '["Qwen3-0.6B-Q4_0","Qwen3-4B-Q4_0"]' || format('["{0}"]', inputs.model)) }}
+        model: ${{ fromJSON((inputs.model || 'all') == 'all' && '["Qwen3-0.6B-Q4_0","Qwen3-4B-Q4_0"]' || format('["{0}"]', inputs.model || 'all')) }}
     runs-on: [self-hosted, k3-riscv64]
     timeout-minutes: 360
     steps:
@@ -33,7 +40,7 @@ jobs:
           cd "$RUNNER_TEMP"
           rm -rf ggml-flagos-src
           for i in 1 2 3 4 5; do
-            git -c http.version=HTTP/1.1 clone https://github.com/badle0/ggml-flagos.git ggml-flagos-src && break
+            git -c http.version=HTTP/1.1 clone "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" ggml-flagos-src && break
             sleep 10
           done
           cd ggml-flagos-src

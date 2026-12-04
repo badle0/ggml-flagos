@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | [Host CI](#1-host-ci每次-push) | 每次 push | 无——模拟设备 | ~25 分钟 |
 | [SpacemiT K3 快速 CI](#2-spacemit-k3-快速-ci每次-push) | 每次 push（host CI 之后） | K3 自托管 runner | ~25 分钟 |
-| [SpacemiT K3 深度验收](#3-spacemit-k3-深度验收手动) | 手动 `workflow_dispatch` | K3 板子 | 0.6B 约 1 小时 / 4B 约 2 小时 |
+| [SpacemiT K3 深度验收](#3-spacemit-k3-深度验收) | 每次 push 到 main（自动）+ 手动 `workflow_dispatch` | K3 板子 | 0.6B 约 1 小时 / 4B 约 2 小时 |
 | [Iluvatar BI-V150 验收](#4-iluvatar-bi-v150-验收手动) | 手动脚本 | BI-V150 或 mock 设备 | 取决于模型 |
 
 ---
@@ -36,12 +36,13 @@ host 测试设备（`FLAGOS_SPACEMIT_HOST_TEST_DEVICE`、`FLAGOS_ILUVATAR_HOST_T
 `list-devices`，然后 `spacemit_check.py --quick`——工具/ABI 检查、算子支持断言、算子
 清单和 bench，不含模型运行。失败时日志保留在 runner 的 `~/ci-quick-logs-$GITHUB_RUN_ID`。
 
-## 3. SpacemiT K3 深度验收（手动）
+## 3. SpacemiT K3 深度验收
 
-手动 `workflow_dispatch` 触发 **SpacemiT K3 acceptance**
-（`.github/workflows/spacemit-acceptance.yml`）。对每个模型跑完整的
-`spacemit_check.py` 套件；dispatch 输入 `model` 可选择单跑一档
-（`Qwen3-0.6B-Q4_0` / `Qwen3-4B-Q4_0`）或全部（`all`）。模型需预先放置在板子上
+**SpacemiT K3 acceptance**（`.github/workflows/spacemit-acceptance.yml`）在每次
+push 到 main 时自动触发（双模型全跑；连续 push 时旧的排队运行被取消，只测最新
+commit，正在跑的手动运行不受影响）；也可手动 `workflow_dispatch`，输入 `model`
+可选择单跑一档（`Qwen3-0.6B-Q4_0` / `Qwen3-4B-Q4_0`）或全部（`all`）。
+对每个模型跑完整的 `spacemit_check.py` 套件；模型需预先放置在板子上
 （`~/models/`）；日志保留在 `~/ci-acceptance-logs-$MODEL`。每个模型完整一轮为
 **63 项检查**：
 

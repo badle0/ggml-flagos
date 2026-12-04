@@ -83,7 +83,7 @@ jobs:
           cd "$RUNNER_TEMP"
           rm -rf ggml-flagos-src
           for i in 1 2 3 4 5; do
-            git -c http.version=HTTP/1.1 clone https://github.com/badle0/ggml-flagos.git ggml-flagos-src && break
+            git -c http.version=HTTP/1.1 clone "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" ggml-flagos-src && break
             sleep 10
           done
           cd ggml-flagos-src
