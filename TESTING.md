@@ -2,13 +2,13 @@
 
 `ggml-flagos` 分四层验证，从模拟设备上的每次推送快速检查，到真机上的完整深度验收。
 本文档逐层记录测试用例清单。各层如何在本地手动运行，见 README 的
-[Validation harnesses](README.md#validation-harnesses) 一节。
+[Validation harnesses](README.md#validation-harnesses)（中文见 [验收脚本](README_cn.md#验收脚本)）一节。
 
 | 层级 | 触发方式 | 硬件 | 典型耗时 |
 | --- | --- | --- | --- |
-| [Host CI](#1-host-c每次-push) | 每次 push | 无——模拟设备 | ~25 分钟 |
-| [SpacemiT K3 快速 CI](#2-spacemit-k3-快速-c每次-push) | 每次 push（host CI 之后） | K3 自托管 runner | ~25 分钟 |
-| [SpacemiT K3 深度验收](#3-spacemit-k3-深度-验收手动) | 手动 `workflow_dispatch` | K3 板子 | 0.6B 约 1 小时 / 4B 约 2 小时 |
+| [Host CI](#1-host-ci每次-push) | 每次 push | 无——模拟设备 | ~25 分钟 |
+| [SpacemiT K3 快速 CI](#2-spacemit-k3-快速-ci每次-push) | 每次 push（host CI 之后） | K3 自托管 runner | ~25 分钟 |
+| [SpacemiT K3 深度验收](#3-spacemit-k3-深度验收手动) | 手动 `workflow_dispatch` | K3 板子 | 0.6B 约 1 小时 / 4B 约 2 小时 |
 | [Iluvatar BI-V150 验收](#4-iluvatar-bi-v150-验收手动) | 手动脚本 | BI-V150 或 mock 设备 | 取决于模型 |
 
 ---

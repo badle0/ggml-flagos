@@ -7,6 +7,8 @@
 
 <h1 align="center">ggml-flagos</h1>
 
+<p align="center"><b>English</b> · <a href="README_cn.md">简体中文</a></p>
+
 <p align="center"><b>An out-of-tree <a href="https://github.com/flagos-ai">FlagOS</a> ggml backend for unmodified <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a> — shared L0 runtime core, isolated <code>dlopen</code> vendor plugins.</b></p>
 
 `ggml-flagos` builds a single dynamically loaded ggml backend (`libggml-flagos.so`) and
@@ -189,7 +191,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | --- | --- | --- |
 | **Elementwise & activations** | `ADD`, `MUL`, `SCALE`, `FILL`, `CLAMP`, `DIV`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS` | `ADD`, `MUL`, `SCALE`, `FILL`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS` |
 | **Normalization & softmax** | `RMS_NORM`, `L2_NORM`, `SOFT_MAX`, `SUM_ROWS` | `RMS_NORM`, `L2_NORM`, `SOFT_MAX` |
-| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256) | `ROPE` (incl. M-RoPE / IMRoPE), `FLASH_ATTN_EXT` (`F16` K/V, `d=64, 128, 256`, Split-KV FlashDecoding) |
+| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256, IME2 `vfwmadot` tiled prefill + `D=256` KV prepack) | `ROPE` (incl. M-RoPE / IMRoPE), `FLASH_ATTN_EXT` (`F16` K/V, `d=64, 128, 256`, Split-KV FlashDecoding) |
 | **Recurrent / state-space** | `SSM_CONV`, `GATED_DELTA_NET` | `SSM_CONV`, `GATED_DELTA_NET` |
 | **Projections & MoE** | `MUL_MAT`, `MUL_MAT_ID`, `ARGSORT` | `MUL_MAT` (cuBLAS GEMM + fused decode GEMV) |
 | **Tensor & indexing** | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` |
