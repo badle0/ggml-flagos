@@ -99,7 +99,7 @@ GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
 
 **Requirements:**
 - GCC >= 15 with SpacemiT IME2 instructions (`-march=rv64gcv_zfh_zvfh_zba_zicbop_xsmtvdotii`)
-- `spine-runtime` (`libspert`, tested against `0.6.3`)
+- `spine-runtime` (`libspert`, tested against `0.6.3` / `0.7.2`)
 - Do not combine `GGML_FLAGOS_SPACEMIT=ON` with `GGML_CPU_RISCV64_SPACEMIT=ON` in the same
   build (both claim K3 TCM resources)
 

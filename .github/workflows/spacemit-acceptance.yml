@@ -63,11 +63,29 @@ jobs:
 
       - name: Point cmake at the system spine-runtime
         run: |
-          mkdir -p ~/spine-runtime/include ~/spine-runtime/lib
-          ln -sf /usr/include/spert.hpp ~/spine-runtime/include/spert.hpp
-          ln -sf "$(ldconfig -p | awk '/libspert\.so /{print $NF; exit}')" ~/spine-runtime/lib/libspert.so 2>/dev/null \
-            || ln -sf /lib/libspert.so.0.6.3 ~/spine-runtime/lib/libspert.so
-          ls -la ~/spine-runtime/include ~/spine-runtime/lib
+          set -e
+          mkdir -p "$HOME/spine-runtime/include" "$HOME/spine-runtime/lib"
+          for hdr in spert.hpp spert_engine.hpp spert_abi.h; do
+            for dir in /usr/local/include /usr/include; do
+              if [ -f "$dir/$hdr" ]; then
+                ln -sf "$dir/$hdr" "$HOME/spine-runtime/include/$hdr"
+                break
+              fi
+            done
+          done
+          [ -e "$HOME/spine-runtime/include/spert.hpp" ] || { echo "spert.hpp not found"; exit 1; }
+          SPERT_LIB=$(ldconfig -p | awk '/libspert\.so(\.1)? /{print $NF; exit}')
+          if [ -z "$SPERT_LIB" ] || [ ! -e "$SPERT_LIB" ]; then
+            for cand in /usr/local/lib/libspert.so /usr/local/lib/libspert.so.1 /lib/libspert.so.1 /usr/lib/riscv64-linux-gnu/libspert.so.1 /lib/libspert.so.*; do
+              if [ -e "$cand" ]; then
+                SPERT_LIB="$cand"
+                break
+              fi
+            done
+          fi
+          [ -n "$SPERT_LIB" ] && [ -e "$SPERT_LIB" ] || { echo "libspert.so not found"; exit 1; }
+          ln -sf "$SPERT_LIB" "$HOME/spine-runtime/lib/libspert.so"
+          ls -la "$HOME/spine-runtime/include" "$HOME/spine-runtime/lib"
 
       - name: Configure
         run: |
