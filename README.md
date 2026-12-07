@@ -35,8 +35,8 @@ coupling the shared core to vendor toolchains.
 | | |
 | --- | --- |
 | **Drop-in for stock `llama.cpp`** | Builds out-of-tree against unmodified `llama.cpp` (`b12828`) and loads into stock binaries via `GGML_BACKEND_PATH`. No forked runtime or custom model loader. |
-| **Zero vendor SDKs in the core** | `libggml-flagos.so` contains the FlagOS registry, shared L0 backend/plan/diagnostics/loader layer, and thin vendor adapters. Vendor libraries (`libspert`, CoreX `libcuda`/`libcublas`) link only into sibling `dlopen` plugins. |
-| **Native & FlagTree AOT execution** | **SpacemiT K3** executes RVV 1.0 + IME2 kernels on A100 AI cores via `spine-runtime`. **Iluvatar BI-V150** dispatches [FlagTree](https://github.com/flagos-ai/FlagTree) AOT `.cubin` bundles, CoreX cuBLAS GEMMs, and CoreX graph capture. |
+| **Zero vendor SDKs in the core** | `libggml-flagos.so` contains the FlagOS registry, shared L0 backend/plan/diagnostics/loader layer, and thin vendor adapters. Vendor libraries (`libspert`, CoreX `libcuda`) link only into sibling `dlopen` plugins. |
+| **Native & FlagGems AOT execution** | **SpacemiT K3** executes RVV 1.0 + IME2 kernels on A100 AI cores via `spine-runtime`. **Iluvatar BI-V150** dispatches unmodified [FlagGems](https://github.com/flagos-ai/FlagGems) (`_iluvatar`) kernels compiled via [FlagTree](https://github.com/flagos-ai/FlagTree) `triton.compile(ASTSource)` with autotuning and CoreX graph capture. |
 | **Host-testable without hardware** | Both providers ship host test devices — a serial K3 simulator and a below-plugin `PROT_NONE` mock CoreX driver that catches any accidental host dereference of device memory — so core, loader, and op-dispatch tests run on any Linux or macOS machine. |
 | **Reproducible acceptance harnesses** | Provider scripts (`spacemit_check.py`, `spacemit_ttft.py`, `iluvatar_check.py`) verify link/symbol hygiene, `test-backend-ops`, CPU perplexity/KLD parity, multi-slot `llama-server` runs, and throughput. |
 
@@ -133,19 +133,22 @@ GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
 
 **Requirements:**
 - Iluvatar CoreX SDK (default `/usr/local/corex`, tested against `4.5.0`; override with
-  `-DFLAGOS_ILUVATAR_COREX_DIR=/path/to/corex`)
-- [FlagTree](https://github.com/flagos-ai/FlagTree) + PyTorch in a Python environment on the
-  CoreX host to compile the offline AOT `.cubin` kernel bundle
+  `-DFLAGOS_ILUVATAR_COREX_DIR=/path/to/corex`) — the plugin links only `libcuda.so` (zero `libcublas`, zero `libcudart`)
+- [FlagTree](https://github.com/flagos-ai/FlagTree) + [FlagGems](https://github.com/flagos-ai/FlagGems) (`_iluvatar` backend) + PyTorch in a Python environment on the
+  CoreX host (matching the [FlagOS `iluvatar-corex4.5.0` runtime](https://flagos-ai.github.io/release-info/runtime/iluvatar-corex4.5.0/): `torch==2.10.0+corex.4.5.0`, `flag_gems==5.4.0`, `flagtree==0.7.1a1+iluvatar3.6` / `triton==3.6.0`, or upstream `FlagGems` `master`) to compile & autotune the offline AOT `.cubin` kernel bundle via `triton.compile`
 
-**1. Compile the FlagTree AOT kernel bundle:**
+**1. Compile & autotune the FlagGems (`_iluvatar`) AOT kernel bundle:**
 
 ```bash
-python3 ggml-flagos/providers/iluvatar/tools/compile_kernels.py \
+# On FlagOS CoreX 4.5.0 containers with the pinned runtime venv:
+unset PYTHONPATH && source /opt/flagos-venv/bin/activate && export PYTHONPATH=/opt/flagtree
+
+python ggml-flagos/providers/iluvatar/tools/compile_kernels.py \
+  --autotune-mode offline \
   --out-dir "$HOME/flagos-iluvatar-kernels" --verify
 ```
 
-This writes `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json` and the verified
-SHA-256 `.cubin` artifacts.
+Pass `--flaggems-src /path/to/FlagGems` if compiling from a local FlagGems source checkout rather than the installed package, or `--autotune-mode multi-config --autotune-top-k 3` to emit top-K `.cubin` candidates per shape bucket for runtime `cuEvent` tie-breaking (`GGML_FLAGOS_AUTOTUNE=on`). This writes `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json` (`schema_version: 2`) and the verified SHA-256 `.cubin` artifacts (236 kernels on `flag_gems==5.4.0`).
 
 **2. Build `ggml-flagos` with the Iluvatar provider:**
 
@@ -184,18 +187,18 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | Provider | Device name | Execution stack | `MUL_MAT` weight types | Validated model classes |
 | --- | --- | --- | --- | --- |
 | **SpacemiT K3** (A100 AI cores) | `FlagOS:SpacemiT:0` | `spine-runtime` (`libspert`) + RVV 1.0 / IME2 (INT8/INT4 + FP16 dense Q4_0) | `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q6_K`, `F32` (plus 3-D expert `MUL_MAT_ID` for MoE) | Dense (Llama / Qwen3), Hybrid GDN (Qwen3.5), MoE (Qwen3.6-35B-A3B) |
-| **Iluvatar BI-V150** (`ivcore11`) | `FlagOS:Iluvatar:0` | CoreX Driver API + cuBLAS + FlagTree AOT `.cubin` + CoreX graph capture | `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` (fused decode GEMV + tiled dequant/cuBLAS prefill) | Dense (Llama / Qwen3), Hybrid GDN (Qwen3.5) |
+| **Iluvatar BI-V150** (`ivcore11`) | `FlagOS:Iluvatar:0` | CoreX Driver API (`libcuda.so` only) + FlagGems (`_iluvatar`) AOT `.cubin` (`triton.compile` + autotune) + CoreX graph capture | `F32`, `F16`, `BF16` (`linear_kernel`, `mv_kernel`, `bmm_kernel`) | Dense FP16/BF16/F32 (`Qwen3-0.6B-F16.gguf`, `Qwen3-4B-f16.gguf`, Llama, GPT-2) |
 
 ### Operator coverage
 
-| Category | SpacemiT K3 (`FlagOS:SpacemiT:0`) | Iluvatar BI-V150 (`FlagOS:Iluvatar:0`) |
+| Category | SpacemiT K3 (`FlagOS:SpacemiT:0`) | Iluvatar BI-V150 (`FlagOS:Iluvatar:0`, FlagGems `_iluvatar`) |
 | --- | --- | --- |
-| **Elementwise & activations** | `ADD`, `MUL`, `SCALE`, `FILL`, `CLAMP`, `DIV`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS` | `ADD`, `MUL`, `SCALE`, `FILL`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS` |
-| **Normalization & softmax** | `RMS_NORM`, `L2_NORM`, `SOFT_MAX`, `SUM_ROWS` | `RMS_NORM`, `L2_NORM`, `SOFT_MAX` |
-| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256, IME2 `vfwmadot` tiled prefill + `D=256` KV prepack) | `ROPE` (incl. M-RoPE / IMRoPE), `FLASH_ATTN_EXT` (`F16` K/V, `d=64, 128, 256`, Split-KV FlashDecoding) |
-| **Recurrent / state-space** | `SSM_CONV`, `GATED_DELTA_NET` | `SSM_CONV`, `GATED_DELTA_NET` |
-| **Projections & MoE** | `MUL_MAT`, `MUL_MAT_ID`, `ARGSORT` | `MUL_MAT` (cuBLAS GEMM + fused decode GEMV) |
-| **Tensor & indexing** | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` |
+| **Elementwise & activations** | `ADD`, `MUL`, `SCALE`, `FILL`, `CLAMP`, `DIV`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS` | `ADD`, `MUL`, `SCALE`, `FILL`, `SWIGLU`, `SILU`, `SIGMOID`, `GELU`, `GELU_ERF`, `RELU` |
+| **Normalization & softmax** | `RMS_NORM`, `L2_NORM`, `SOFT_MAX`, `SUM_ROWS` | `RMS_NORM`, `NORM` (LayerNorm), `SOFT_MAX` |
+| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256, IME2 `vfwmadot` tiled prefill + `D=256` KV prepack) | `ROPE` (`NORMAL` & `NEOX`), `FLASH_ATTN_EXT` (`F16`/`F32` K/V `d=64, 128, 256`; `BF16` K/V `d=64, 128`; prefill on `5.4.0` + unmasked Split-K decode on `master`) |
+| **Recurrent / state-space** | `SSM_CONV`, `GATED_DELTA_NET` | CPU fallback (not in FlagGems) |
+| **Projections & MoE** | `MUL_MAT`, `MUL_MAT_ID`, `ARGSORT` | `MUL_MAT` (100% FlagGems Triton: `linear_kernel`, `mv_kernel`, `bmm_kernel`) |
+| **Tensor & indexing** | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP` (+ `CONCAT` on FlagGems `master`) |
 
 Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 
@@ -224,7 +227,9 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | `GGML_FLAGOS_SPACEMIT_PROVIDER_PATH` | SpacemiT | Override the SpacemiT plugin `.so`/`.dylib` path directly (takes precedence over `GGML_FLAGOS_PROVIDER_PATH`). |
 | `FLAGOS_ILUVATAR_DISABLE` | Iluvatar | Set to `1` to disable the Iluvatar provider at probe time. |
 | `GGML_FLAGOS_ILUVATAR_PROVIDER_PATH` | Iluvatar | Override the Iluvatar plugin `.so`/`.dylib` path directly (takes precedence over `GGML_FLAGOS_PROVIDER_PATH`). |
-| `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | Directory containing `manifest.json` (directly or under `iluvatar/<arch>/`). |
+| `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | Directory containing `manifest.json` (`schema_version: 2`, directly or under `iluvatar/<arch>/`). |
+| `GGML_FLAGOS_AUTOTUNE` | Iluvatar | Runtime `cuEvent` multi-config autotuner: `auto` (default), `on`, or `off`. |
+| `GGML_FLAGOS_AUTOTUNE_CACHE` | Iluvatar | Optional file path to load/save runtime autotuner winners across runs. |
 | `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX graph capture mode: `auto` (default, hit-gated), `on`, or `off`. |
 
 ---
@@ -283,7 +288,7 @@ cmake --install build-spacemit --prefix /path/to/prefix
 | [`ggml-flagos/`](ggml-flagos/) | Public FlagOS registry, provider/target descriptors, and shared unit tests |
 | [`ggml-flagos/core/`](ggml-flagos/core/) | Provider-neutral L0 runtime layer (backend vtables, plan cache, diagnostics, `dlopen` loader) — see [`core/README.md`](ggml-flagos/core/README.md) |
 | [`ggml-flagos/providers/spacemit/`](ggml-flagos/providers/spacemit/) | SpacemiT K3 thin adapter, `spine-runtime` + RVV/IME2 plugin, unit checks, and K3 acceptance/TTFT tools |
-| [`ggml-flagos/providers/iluvatar/`](ggml-flagos/providers/iluvatar/) | Iluvatar BI-V150 thin adapter, CoreX Driver/cuBLAS plugin, FlagTree AOT kernel compiler, `PROT_NONE` mock driver, and acceptance harness |
+| [`ggml-flagos/providers/iluvatar/`](ggml-flagos/providers/iluvatar/) | Iluvatar BI-V150 thin adapter, CoreX Driver (`libcuda`) plugin, FlagGems AOT kernel compiler (`triton.compile` + autotune), `PROT_NONE` mock driver, and acceptance harness |
 | [`ggml-flagos/tests/`](ggml-flagos/tests/) | Provider-neutral tests (`flagos-check-{provider,target,registry,core}`) |
 | `llama.cpp/` | Unmodified upstream `llama.cpp` git submodule pinned to release tag `b12828` |
 

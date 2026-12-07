@@ -4,24 +4,25 @@
 Checks:
   1. (--build) Configure & build build-iluvatar/ with -DGGML_FATAL_WARNINGS=ON -DGGML_NATIVE=OFF
      -DGGML_CUDA=OFF -DGGML_FLAGOS_SPACEMIT=OFF -DGGML_FLAGOS_ILUVATAR=ON.
-  2. (--compile-kernels) Run compile_kernels.py --verify inside the FlagTree/CoreX venv.
+  2. (--compile-kernels) Run compile_kernels.py (FlagGems _iluvatar + triton.compile + autotune) --verify.
   3. Link & symbol hygiene:
      - libggml-flagos.so links zero vendor SDKs (no libcuda/libcublas/libcudart)
-     - libflagos-provider-iluvatar.so links libcuda + libcublas (zero libcudart)
+     - libflagos-provider-iluvatar.so links only libcuda (zero libcublas, zero libcudart)
      - plugin exports only flagos_iluvatar_plugin_v1
   4. Unit checks: flagos-check-{provider,target,registry,core,iluvatar} + FLAGOS_ILUVATAR_DISABLE=1.
-  5. test-backend-ops -b FlagOS:Iluvatar:0 across all supported ops and chained graphs (100% pass).
-  6. (--model GGUF) Dense model checks (Qwen3-0.6B / Qwen3-4B):
-     - llama-completion with -fa on, -fa auto, -fa off: weights/KV on FlagOS:Iluvatar:0, 1 graph split/token
+  5. test-backend-ops -b FlagOS:Iluvatar:0 across all FlagGems-covered ops and chained graphs (100% pass).
+  6. (--model GGUF) FlagGems-covered dense FP16/BF16/F32 model checks (e.g. Qwen3-0.6B-F16.gguf):
+     - llama-completion with -fa on, -fa auto, -fa off: weights/KV on FlagOS:Iluvatar:0, 1 GPU split/token
      - (--ppl-text FILE) perplexity within 1% of CPU (-fa on, -fa auto), GGML_FLAGOS_DISABLE_OPS=FLASH_ATTN_EXT
        fallback check, and mean KLD < 0.01 vs CPU (both 512-token batches and -ub 1 -b 512)
-     - llama-bench pp128 / tg128 (and --depth: tg32 at d=0,1024,4096 + pp512 at d=4096)
+     - llama-bench pp128 / tg128 (optional --compare-graph-capture, --depth)
      - (unless --skip-server) llama-server 4-slot smoke check: greedy parity + follow-up + --cache-reuse
 
 Usage:
-  python3 ggml-flagos/providers/iluvatar/tools/iluvatar_check.py \
-      --build --compile-kernels --llama-cpp-dir /path/to/llama.cpp \
-      --model /path/to/Qwen3-0.6B.gguf --ppl-text /path/to/wikitext-2.raw
+  python3 ggml-flagos/providers/iluvatar/tools/iluvatar_check.py \\
+      --build --compile-kernels --flaggems-src /path/to/FlagGems \\
+      --autotune-mode offline --llama-cpp-dir /path/to/llama.cpp \\
+      --model /path/to/Qwen3-0.6B-F16.gguf --ppl-text /path/to/wikitext-2.raw
 """
 
 import argparse
@@ -42,15 +43,12 @@ REPO = Path(__file__).resolve().parents[4]
 DEVICE = "FlagOS:Iluvatar:0"
 UI_VERSION = "b12828"
 
-STAGE2_OPS = [
-    "ADD", "MUL", "RMS_NORM", "SWIGLU", "SCALE", "FILL", "CPY", "CONT", "DUP",
+FLAGGEMS_OPS = [
+    "ADD", "MUL", "RMS_NORM", "NORM", "SWIGLU", "SCALE", "FILL", "CPY", "CONT", "DUP",
     "GET_ROWS", "SET_ROWS", "ROPE", "SOFT_MAX", "MUL_MAT", "FLASH_ATTN_EXT",
+    "SILU", "SIGMOID", "GELU", "RELU", "CONCAT",
 ]
-STAGE3_OPS = [
-    "SILU", "SIGMOID", "SOFTPLUS", "CONCAT", "L2_NORM",
-    "SSM_CONV", "SSM_CONV_BIAS_SILU", "SSM_CONV_CONCAT_FUSION", "GATED_DELTA_NET",
-]
-STAGE2_GRAPHS = [
+FLAGGEMS_GRAPHS = [
     "RMS_NORM_MUL_ADD", "ADD_RMS_NORM", "RMS_NORM_MUL_ROPE", "ROPE_SET_ROWS",
 ]
 
@@ -148,12 +146,21 @@ def build_project(bdir, logs, llama_cpp_dir, corex_dir):
     return rc == 0
 
 
-def compile_kernels(kernel_dir, logs, venv_python, flagtree_path):
+def compile_kernels(kernel_dir, logs, venv_python, flagtree_path, flaggems_src, autotune_mode, autotune_top_k):
     script = REPO / "ggml-flagos" / "providers" / "iluvatar" / "tools" / "compile_kernels.py"
-    cmd = [venv_python, str(script), "--out-dir", str(kernel_dir), "--verify"]
+    cmd = [
+        venv_python, str(script),
+        "--out-dir", str(kernel_dir),
+        "--autotune-mode", autotune_mode,
+        "--autotune-top-k", str(autotune_top_k),
+        "--verify",
+    ]
+    if flaggems_src:
+        cmd.extend(["--flaggems-src", flaggems_src])
     env_extra = {"PYTHONPATH": flagtree_path} if flagtree_path else {}
-    rc, out, err = run(cmd, logs / "compile-kernels", env_extra=env_extra, timeout=1800)
-    report("compile_kernels --verify", rc == 0, last_line(out) if rc == 0 else f"rc={rc}: {last_line(err or out)}")
+    rc, out, err = run(cmd, logs / "compile-kernels", env_extra=env_extra, timeout=3600)
+    report(f"compile_kernels ({autotune_mode}) --verify", rc == 0,
+           last_line(out) if rc == 0 else f"rc={rc}: {last_line(err or out)}")
     return rc == 0
 
 
@@ -167,21 +174,18 @@ def check_link_hygiene(bdir, logs):
     report("core zero-SDK link hygiene", rc1 == 0 and not bad_core,
            "clean (zero vendor SDKs)" if not bad_core else f"unexpected links: {bad_core}")
 
-    # Check direct DT_NEEDED on Linux via readelf -d (libcublas.so.10 transitively pulls libcudart.so.10.2,
-    # which ldd prints even though our plugin only links libcuda + libcublas directly).
     if sys.platform == "darwin":
         rc2, out2, _ = run(["otool", "-L", str(plug_so)], logs / "ldd-plugin", timeout=60)
         direct_lines = out2.lower()
     else:
         rc2, out2, _ = run(["readelf", "-d", str(plug_so)], logs / "ldd-plugin", timeout=60)
         direct_lines = "\n".join(ln.lower() for ln in out2.splitlines() if "(needed)" in ln.lower())
-    bad_plug = [s for s in ("libcudart",) if s in direct_lines]
+    bad_plug = [s for s in ("libcublas", "libcudart") if s in direct_lines]
     has_cuda = ("libcuda" in direct_lines) if sys.platform != "darwin" else True
-    has_cublas = ("libcublas" in direct_lines) if sys.platform != "darwin" else True
-    report("plugin CoreX link hygiene", rc2 == 0 and not bad_plug and has_cuda and has_cublas,
-           "direct DT_NEEDED: libcuda + libcublas only (no direct libcudart)"
-           if (has_cuda and has_cublas and not bad_plug)
-           else f"rc={rc2}, cuda={has_cuda}, cublas={has_cublas}, bad={bad_plug}")
+    report("plugin CoreX link hygiene", rc2 == 0 and not bad_plug and has_cuda,
+           "direct DT_NEEDED: libcuda only (zero libcublas, zero libcudart)"
+           if (has_cuda and not bad_plug)
+           else f"rc={rc2}, cuda={has_cuda}, bad={bad_plug}")
 
 
 def check_unit_tests(bdir, logs, kernel_env):
@@ -209,7 +213,7 @@ def check_unit_tests(bdir, logs, kernel_env):
 
 def check_backend_ops(bdir, logs, kernel_env):
     tbo = bdir / "bin" / "test-backend-ops"
-    pattern = ",".join(STAGE2_OPS + STAGE3_OPS + STAGE2_GRAPHS)
+    pattern = ",".join(FLAGGEMS_OPS + FLAGGEMS_GRAPHS)
     rc, out, err = run([str(tbo), "test", "-b", DEVICE, "-o", pattern], logs / "test-backend-ops",
                        env_extra=kernel_env, env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=3600)
     m = re.search(r"(\d+)/(\d+)\s+tests passed", out + err)
@@ -349,7 +353,7 @@ def check_bench(bdir, logs, model, kernel_env, depth, compare_graph_capture=Fals
             speeds["pp128"] = float(row["avg_ts"])
         elif row.get("n_prompt") == "0" and row.get("n_gen") == "128":
             speeds["tg128"] = float(row["avg_ts"])
-    report("llama-bench pp128/tg128", rc == 0 and "pp128" in speeds and "tg128" in speeds,
+    report("llama-bench pp128/tg128 (FlagGems Triton)", rc == 0 and "pp128" in speeds and "tg128" in speeds,
            ", ".join(f"{k}={v:.2f} t/s" for k, v in speeds.items()) or f"rc={rc}: {last_line(err or out)}")
 
     if compare_graph_capture:
@@ -456,16 +460,21 @@ def main():
     ap.add_argument("--build-dir", default=str(REPO / "build-iluvatar"), help="Build directory")
     ap.add_argument("--llama-cpp-dir", default="", help="Optional out-of-tree llama.cpp directory")
     ap.add_argument("--corex-dir", default="", help="Optional CoreX SDK directory (default /usr/local/corex)")
-    ap.add_argument("--compile-kernels", action="store_true", help="Compile AOT kernels via compile_kernels.py --verify")
+    ap.add_argument("--compile-kernels", action="store_true", help="Compile FlagGems _iluvatar AOT kernels via compile_kernels.py --verify")
+    ap.add_argument("--flaggems-src", default="", help="Path to FlagGems repo or FlagGems/src (optional if installed in venv)")
+    ap.add_argument("--autotune-mode", choices=("offline", "multi-config", "off"), default="offline",
+                    help="Autotune mode for compile_kernels.py (default: offline)")
+    ap.add_argument("--autotune-top-k", type=int, default=3,
+                    help="Top-K configs per tune.group when --autotune-mode=multi-config (default: 3)")
     ap.add_argument("--kernel-dir", default=os.path.expanduser("~/flagos-iluvatar-kernels"), help="AOT kernel bundle root")
     ap.add_argument("--venv-python", default=sys.executable,
                     help="Python executable in the FlagTree/CoreX environment (default: current interpreter)")
     ap.add_argument("--flagtree-path", default="", help="Optional PYTHONPATH directory for FlagTree")
-    ap.add_argument("--model", default="", help="GGUF model path (e.g. Qwen3-0.6B or Qwen3-4B)")
+    ap.add_argument("--model", default="", help="FlagGems-covered dense GGUF model path (e.g. Qwen3-0.6B-F16.gguf)")
     ap.add_argument("--ppl-text", default="", help="Perplexity corpus path (e.g. wikitext-2.raw)")
     ap.add_argument("--chunks", type=int, default=8, help="Perplexity/KLD chunk count (default 8)")
     ap.add_argument("--depth", action="store_true", help="Run depth-sweep llama-bench (d=0,1024,4096)")
-    ap.add_argument("--compare-graph-capture", action="store_true", help="Run A/B llama-bench with GGML_FLAGOS_GRAPH_CAPTURE=on")
+    ap.add_argument("--compare-graph-capture", action="store_true", help="Run A/B llama-bench with GGML_FLAGOS_GRAPH_CAPTURE=off")
     ap.add_argument("--skip-ops", action="store_true", help="Skip test-backend-ops")
     ap.add_argument("--skip-server", action="store_true", help="Skip llama-server smoke check")
     args = ap.parse_args()
@@ -483,7 +492,8 @@ def main():
             sys.exit(1)
 
     if args.compile_kernels:
-        if not compile_kernels(args.kernel_dir, logs, args.venv_python, args.flagtree_path):
+        if not compile_kernels(args.kernel_dir, logs, args.venv_python, args.flagtree_path,
+                               args.flaggems_src, args.autotune_mode, args.autotune_top_k):
             sys.exit(1)
 
     module = bdir / "bin" / "libggml-flagos.so"

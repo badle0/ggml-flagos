@@ -84,14 +84,14 @@ CPU 的困惑度偏差 ≤1%（`-fa on`、`-fa auto`、按名字禁用 op 三种
 
 ## 4. Iluvatar BI-V150 验收（手动）
 
-在板子上运行 `iluvatar_check.py`，或在任意 host 上对着 mock CoreX 驱动运行：
+在板子上运行 `iluvatar_check.py`，或在任意 host 上对着 mock CoreX 驱动运行（`flag_gems==5.4.0` + `flagtree==0.7.1a1+iluvatar3.6` 离线编译并自动调优 236 个 FlagGems AOT `.cubin` 算子）：
 
-- **STAGE2 op（15 个）：** `ADD`、`MUL`、`RMS_NORM`、`SWIGLU`、`SCALE`、`FILL`、`CPY`、
-  `CONT`、`DUP`、`GET_ROWS`、`SET_ROWS`、`ROPE`、`SOFT_MAX`、`MUL_MAT`、`FLASH_ATTN_EXT`
-- **STAGE3 op（9 个）：** `SILU`、`SIGMOID`、`SOFTPLUS`、`CONCAT`、`L2_NORM`、`SSM_CONV`、
-  `SSM_CONV_BIAS_SILU`、`SSM_CONV_CONCAT_FUSION`、`GATED_DELTA_NET`
-- **STAGE2 图（4 个）：** `RMS_NORM_MUL_ADD`、`ADD_RMS_NORM`、`RMS_NORM_MUL_ROPE`、
-  `ROPE_SET_ROWS`
-- 链接卫生（`readelf -d`）：core 不得链接任何厂商 SDK；plugin 直接链接
-  `libcuda`/`libcublas`
-- 模型运行、困惑度与 KL 散度对 CPU 的一致性，以及 `llama-bench`
+- **FlagGems 覆盖算子（20 个，FlagGems `master` 另含 `CONCAT`）：** `ADD`、`MUL`、`RMS_NORM`、`NORM`、`SWIGLU`、`SCALE`、`FILL`、`CPY`、`CONT`、`DUP`、`GET_ROWS`、`SET_ROWS`、`ROPE`、`SOFT_MAX`、`MUL_MAT`（`linear_kernel` / `mv_kernel` / `bmm_kernel`）、`FLASH_ATTN_EXT`、`SILU`、`SIGMOID`、`GELU`、`RELU`
+- **串联 Transformer 图（4 个）：** `RMS_NORM_MUL_ADD`、`ADD_RMS_NORM`、`RMS_NORM_MUL_ROPE`、`ROPE_SET_ROWS`（BI-V150 真机 `test-backend-ops` 共 **2,700/2,700** 通过）
+- **链接卫生（`readelf -d` / `ldd`）：** core 不得链接任何厂商 SDK；plugin 仅直接链接 `libcuda`（零 `libcublas`、零 `libcudart`，包括传递依赖）
+- **端到端模型验收（BI-V150 真机，`iluvatar_check.py`，100% FlagGems Triton AOT，零 cuBLAS）：** `-fa on/auto/off` 贪心输出与 CPU 逐字一致（`splits=[2]`）、`GGML_FLAGOS_DISABLE_OPS=FLASH_ATTN_EXT` 干净回退、4-slot `llama-server --cache-reuse` 多轮一致性均全部通过：
+
+| 模型 | 检查数 | 困惑度偏差 vs CPU（`-fa on` / `-fa auto`） | KL 散度均值（512-tok / `-ub 1`） | `llama-bench` (`pp128` / `tg128`) | Graph 捕获增益（`tg128`） |
+| --- | --- | --- | --- | --- | --- |
+| `Qwen3-0.6B-F16.gguf` | 19/19 通过 | `-0.01%`（21.7293 vs 21.7321） / `-0.06%` | `0.000908` / `0.000000` | `2579.31 t/s` / `104.71 t/s` | `1.12x`（vs `93.78 t/s`） |
+| `Qwen3-4B-f16.gguf` | 19/19 通过 | `-0.14%`（14.6373 vs 14.6579） / `-0.07%` | `0.000075` / `0.000001` | `473.11 t/s` / `32.64 t/s` | `1.05x`（vs `31.16 t/s`） |

@@ -56,7 +56,7 @@ Every pull request is checked against these boundaries:
    Do not commit local patches inside `llama.cpp/`.
 2. **Zero vendor SDKs in `libggml-flagos.so`:** `libggml-flagos.so` contains only the FlagOS
    registry, shared L0 core (`ggml-flagos/core/`), and thin provider adapters. Vendor SDKs
-   and drivers (`libspert`, CoreX `libcuda`/`libcublas`, etc.) may link **only** into their
+   and drivers (`libspert`, CoreX `libcuda`, etc.) may link **only** into their
    sibling `dlopen` plugin (`libflagos-provider-<vendor>.{so,dylib}`).
 3. **C11-pure plugin ABIs & single exported symbol:** Each plugin ABI header must compile
    cleanly as C11 (`-std=c11 -Wall -Wextra -Wpedantic -Werror`), and the plugin shared library

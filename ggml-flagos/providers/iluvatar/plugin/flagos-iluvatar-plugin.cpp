@@ -3,11 +3,9 @@
 // Zero test #ifdefs and zero test-only exports: runs identically on BI-V150 (CoreX libcuda.so.1)
 // and on non-CoreX hosts when linked against tests/mock_corex/mock_corex_driver.cpp.
 
-#include "../core/flagos-iluvatar-blas.h"
 #include "../core/flagos-iluvatar-ext.h"
 #include "../core/flagos-iluvatar-plugin.h"
 
-#include <cublas_v2.h>
 #include <cuda.h>
 
 #include <climits>
@@ -30,9 +28,8 @@ struct iluvatar_plugin_buffer {
 };
 
 struct iluvatar_plugin_stream {
-    iluvatar_plugin_device * dev         = nullptr;
-    CUstream                 cu_stream   = nullptr;
-    cublasHandle_t           blas_handle = nullptr;
+    iluvatar_plugin_device * dev       = nullptr;
+    CUstream                 cu_stream = nullptr;
 };
 
 struct iluvatar_plugin_module {
@@ -378,14 +375,8 @@ void plugin_stream_destroy(iluvatar_plugin_stream * stream) {
     if (stream == nullptr) {
         return;
     }
-    if (bind_ctx(stream->dev)) {
-        if (stream->blas_handle != nullptr) {
-            cublasDestroy(stream->blas_handle);
-            stream->blas_handle = nullptr;
-        }
-        if (stream->cu_stream != nullptr) {
-            cuStreamDestroy(stream->cu_stream);
-        }
+    if (bind_ctx(stream->dev) && stream->cu_stream != nullptr) {
+        cuStreamDestroy(stream->cu_stream);
     }
     delete stream;
 }
@@ -548,172 +539,6 @@ enum iluvatar_status plugin_launch_batch(iluvatar_plugin_stream * stream, const 
     return ILUVATAR_STATUS_SUCCESS;
 }
 
-bool map_blas_dtype(enum iluvatar_blas_dtype dt, cudaDataType_t * out_type, size_t * out_bytes) {
-    switch (dt) {
-        case ILUVATAR_BLAS_F32:
-            *out_type  = CUDA_R_32F;
-            *out_bytes = sizeof(float);
-            return true;
-        case ILUVATAR_BLAS_F16:
-            *out_type  = CUDA_R_16F;
-            *out_bytes = sizeof(uint16_t);
-            return true;
-        case ILUVATAR_BLAS_BF16:
-            *out_type  = CUDA_R_16BF;
-            *out_bytes = sizeof(uint16_t);
-            return true;
-    }
-    return false;
-}
-
-enum iluvatar_status map_cublas_error(cublasStatus_t st) {
-    if (st == CUBLAS_STATUS_SUCCESS) {
-        return ILUVATAR_STATUS_SUCCESS;
-    }
-    if (st == CUBLAS_STATUS_ALLOC_FAILED) {
-        return ILUVATAR_STATUS_ALLOC_FAILED;
-    }
-    if (st == CUBLAS_STATUS_INVALID_VALUE) {
-        return ILUVATAR_STATUS_INVALID_ARGUMENT;
-    }
-    if (st == CUBLAS_STATUS_NOT_SUPPORTED) {
-        return ILUVATAR_STATUS_UNSUPPORTED;
-    }
-    return ILUVATAR_STATUS_FAILED;
-}
-
-enum iluvatar_status ensure_blas_handle(iluvatar_plugin_stream * stream) {
-    if (stream->blas_handle != nullptr) {
-        return ILUVATAR_STATUS_SUCCESS;
-    }
-    cublasHandle_t h = nullptr;
-    cublasStatus_t st = cublasCreate(&h);
-    if (st != CUBLAS_STATUS_SUCCESS || h == nullptr) {
-        return map_cublas_error(st != CUBLAS_STATUS_SUCCESS ? st : CUBLAS_STATUS_NOT_INITIALIZED);
-    }
-    st = cublasSetStream(h, reinterpret_cast<cudaStream_t>(stream->cu_stream));
-    if (st != CUBLAS_STATUS_SUCCESS) {
-        cublasDestroy(h);
-        return map_cublas_error(st);
-    }
-    stream->blas_handle = h;
-    return ILUVATAR_STATUS_SUCCESS;
-}
-
-enum iluvatar_status blas_gemm_strided_batched(iluvatar_plugin_stream * stream,
-                                               const struct iluvatar_gemm_desc * desc) {
-    if (stream == nullptr || stream->cu_stream == nullptr || desc == nullptr) {
-        return ILUVATAR_STATUS_INVALID_ARGUMENT;
-    }
-    if (desc->a_addr == 0 || desc->b_addr == 0 || desc->c_addr == 0 || desc->m <= 0 || desc->n <= 0 || desc->k <= 0 ||
-        desc->lda < desc->k || desc->ldb < desc->k || desc->ldc < desc->m || desc->batch_ne2 <= 0 ||
-        desc->batch_ne3 <= 0 || desc->r2 <= 0 || desc->r3 <= 0 || (desc->batch_ne2 % desc->r2) != 0 ||
-        (desc->batch_ne3 % desc->r3) != 0) {
-        return ILUVATAR_STATUS_INVALID_ARGUMENT;
-    }
-
-    cudaDataType_t a_dt = CUDA_R_32F, b_dt = CUDA_R_32F, c_dt = CUDA_R_32F;
-    size_t         a_es = 0, b_es = 0, c_es = 0;
-    if (!map_blas_dtype(desc->a_type, &a_dt, &a_es) || !map_blas_dtype(desc->b_type, &b_dt, &b_es) ||
-        !map_blas_dtype(desc->c_type, &c_dt, &c_es)) {
-        return ILUVATAR_STATUS_INVALID_ARGUMENT;
-    }
-
-    if (!bind_ctx(stream->dev)) {
-        return ILUVATAR_STATUS_FAILED;
-    }
-    const enum iluvatar_status hst = ensure_blas_handle(stream);
-    if (hst != ILUVATAR_STATUS_SUCCESS) {
-        return hst;
-    }
-
-    const cublasGemmAlgo_t algo = (a_dt == CUDA_R_32F && b_dt == CUDA_R_32F && c_dt == CUDA_R_32F)
-                                      ? CUBLAS_GEMM_DEFAULT
-                                      : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
-    const float alpha = desc->alpha;
-    const float beta  = desc->beta;
-
-    const void * a_ptr = reinterpret_cast<const void *>(static_cast<uintptr_t>(desc->a_addr));
-    const void * b_ptr = reinterpret_cast<const void *>(static_cast<uintptr_t>(desc->b_addr));
-    void *       c_ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(desc->c_addr));
-
-    const int32_t ne02   = desc->batch_ne2 / desc->r2;
-    const int32_t ne03   = desc->batch_ne3 / desc->r3;
-    const bool    bc_d2c = (desc->stride_b2 == static_cast<int64_t>(desc->ldb) * desc->n) &&
-                           (desc->stride_c2 == static_cast<int64_t>(desc->ldc) * desc->n);
-    const bool    bc_d3c = desc->batch_ne3 == 1 ||
-                           (desc->stride_b3 == desc->stride_b2 * desc->batch_ne2 &&
-                            desc->stride_c3 == desc->stride_c2 * desc->batch_ne2);
-
-    cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
-    if (desc->batch_ne2 == 1 && desc->batch_ne3 == 1) {
-        st = cublasGemmEx(stream->blas_handle, CUBLAS_OP_T, CUBLAS_OP_N, desc->m, desc->n, desc->k, &alpha, a_ptr, a_dt,
-                          desc->lda, b_ptr, b_dt, desc->ldb, &beta, c_ptr, c_dt, desc->ldc, CUDA_R_32F, algo);
-    } else if (ne02 == 1 && ne03 == 1 && bc_d2c && bc_d3c &&
-               static_cast<int64_t>(desc->n) * desc->batch_ne2 * desc->batch_ne3 <= INT32_MAX) {
-        const int32_t n_eff = desc->n * desc->batch_ne2 * desc->batch_ne3;
-        st = cublasGemmEx(stream->blas_handle, CUBLAS_OP_T, CUBLAS_OP_N, desc->m, n_eff, desc->k, &alpha, a_ptr, a_dt,
-                          desc->lda, b_ptr, b_dt, desc->ldb, &beta, c_ptr, c_dt, desc->ldc, CUDA_R_32F, algo);
-    } else if (desc->batch_ne3 == 1 && desc->r2 == 1) {
-        st = cublasGemmStridedBatchedEx(stream->blas_handle, CUBLAS_OP_T, CUBLAS_OP_N, desc->m, desc->n, desc->k,
-                                        &alpha, a_ptr, a_dt, desc->lda, static_cast<long long int>(desc->stride_a2),
-                                        b_ptr, b_dt, desc->ldb, static_cast<long long int>(desc->stride_b2), &beta,
-                                        c_ptr, c_dt, desc->ldc, static_cast<long long int>(desc->stride_c2),
-                                        desc->batch_ne2, CUDA_R_32F, algo);
-    } else if (desc->batch_ne3 == 1 && desc->r2 > 1 && bc_d2c &&
-               static_cast<int64_t>(desc->n) * desc->r2 <= INT32_MAX) {
-        const int32_t n_eff = desc->n * desc->r2;
-        st = cublasGemmStridedBatchedEx(stream->blas_handle, CUBLAS_OP_T, CUBLAS_OP_N, desc->m, n_eff, desc->k, &alpha,
-                                        a_ptr, a_dt, desc->lda, static_cast<long long int>(desc->stride_a2), b_ptr,
-                                        b_dt, desc->ldb, static_cast<long long int>(desc->stride_b2 * desc->r2), &beta,
-                                        c_ptr, c_dt, desc->ldc, static_cast<long long int>(desc->stride_c2 * desc->r2),
-                                        ne02, CUDA_R_32F, algo);
-    } else {
-        for (int32_t i13 = 0; i13 < desc->batch_ne3 && st == CUBLAS_STATUS_SUCCESS; ++i13) {
-            const int32_t i03 = i13 / desc->r3;
-            for (int32_t i02 = 0; i02 < ne02 && st == CUBLAS_STATUS_SUCCESS; ++i02) {
-                const uint64_t a_off =
-                    static_cast<uint64_t>(i03 * desc->stride_a3 + i02 * desc->stride_a2) * a_es;
-                const uint64_t b_off =
-                    static_cast<uint64_t>(i13 * desc->stride_b3 + (i02 * desc->r2) * desc->stride_b2) * b_es;
-                const uint64_t c_off =
-                    static_cast<uint64_t>(i13 * desc->stride_c3 + (i02 * desc->r2) * desc->stride_c2) * c_es;
-                const void * ap = reinterpret_cast<const void *>(static_cast<uintptr_t>(desc->a_addr + a_off));
-                const void * bp = reinterpret_cast<const void *>(static_cast<uintptr_t>(desc->b_addr + b_off));
-                void *       cp = reinterpret_cast<void *>(static_cast<uintptr_t>(desc->c_addr + c_off));
-                if (desc->r2 == 1) {
-                    st = cublasGemmEx(stream->blas_handle, CUBLAS_OP_T, CUBLAS_OP_N, desc->m, desc->n, desc->k, &alpha,
-                                      ap, a_dt, desc->lda, bp, b_dt, desc->ldb, &beta, cp, c_dt, desc->ldc, CUDA_R_32F,
-                                      algo);
-                } else {
-                    st = cublasGemmStridedBatchedEx(stream->blas_handle, CUBLAS_OP_T, CUBLAS_OP_N, desc->m, desc->n,
-                                                    desc->k, &alpha, ap, a_dt, desc->lda, 0, bp, b_dt, desc->ldb,
-                                                    static_cast<long long int>(desc->stride_b2), &beta, cp, c_dt,
-                                                    desc->ldc, static_cast<long long int>(desc->stride_c2), desc->r2,
-                                                    CUDA_R_32F, algo);
-                }
-            }
-        }
-    }
-
-    if (st != CUBLAS_STATUS_SUCCESS) {
-        return map_cublas_error(st);
-    }
-    if ((desc->flags & FLAGOS_ILUVATAR_LAUNCH_SYNC) != 0) {
-        const CUresult cst = cuStreamSynchronize(stream->cu_stream);
-        if (cst != CUDA_SUCCESS) {
-            return map_cu_error(cst);
-        }
-    }
-    return ILUVATAR_STATUS_SUCCESS;
-}
-
-const iluvatar_blas_v1 k_blas_table = {
-    /* .api_version          = */ FLAGOS_ILUVATAR_BLAS_API_VERSION,
-    /* .struct_size          = */ sizeof(iluvatar_blas_v1),
-    /* .gemm_strided_batched = */ blas_gemm_strided_batched,
-};
-
 enum iluvatar_status profile_event_create(iluvatar_plugin_device * dev, iluvatar_plugin_event ** out_event) {
     if (dev == nullptr || out_event == nullptr) {
         return ILUVATAR_STATUS_INVALID_ARGUMENT;
@@ -788,11 +613,6 @@ enum iluvatar_status graph_capture_begin(iluvatar_plugin_stream * stream) {
     if (!bind_ctx(stream->dev)) {
         return ILUVATAR_STATUS_FAILED;
     }
-    // Pre-initialize cuBLAS handle outside capture so cuBLAS GEMMs inside capture never allocate lazily.
-    const enum iluvatar_status hst = ensure_blas_handle(stream);
-    if (hst != ILUVATAR_STATUS_SUCCESS) {
-        return hst;
-    }
     return map_cu_error(cuStreamBeginCapture(stream->cu_stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
 }
 
@@ -858,9 +678,6 @@ const iluvatar_graph_v1 k_graph_table = {
 void * plugin_get_proc_address(const char * name) {
     if (name == nullptr) {
         return nullptr;
-    }
-    if (std::strcmp(name, FLAGOS_ILUVATAR_BLAS_V1_NAME) == 0) {
-        return const_cast<iluvatar_blas_v1 *>(&k_blas_table);
     }
     if (std::strcmp(name, FLAGOS_ILUVATAR_PROFILE_V1_NAME) == 0) {
         return const_cast<iluvatar_profile_v1 *>(&k_profile_table);

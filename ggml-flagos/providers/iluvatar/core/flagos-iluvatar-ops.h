@@ -1,6 +1,5 @@
 #pragma once
 
-#include "flagos-iluvatar-blas.h"
 #include "flagos-iluvatar-manifest.h"
 #include "flagos-iluvatar-plugin.h"
 #include "ggml-backend.h"
@@ -8,6 +7,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 struct iluvatar_bound_kernel {
@@ -17,16 +19,96 @@ struct iluvatar_bound_kernel {
     uint64_t                 id_num = 0;
 };
 
-enum class iluvatar_step_kind {
-    kernel,
-    blas_gemm,
+struct iluvatar_rope_table_key {
+    int32_t  n_dims        = 0;
+    uint32_t freq_base_b   = 0;
+    uint32_t freq_scale_b  = 0;
+    uint32_t ext_factor_b  = 0;
+    uint32_t attn_factor_b = 0;
+    uint32_t beta_fast_b   = 0;
+    uint32_t beta_slow_b   = 0;
+    int32_t  n_ctx_orig    = 0;
+    int32_t  truncate      = 1;
+
+    bool operator==(const iluvatar_rope_table_key & o) const {
+        return n_dims == o.n_dims && freq_base_b == o.freq_base_b && freq_scale_b == o.freq_scale_b &&
+               ext_factor_b == o.ext_factor_b && attn_factor_b == o.attn_factor_b &&
+               beta_fast_b == o.beta_fast_b && beta_slow_b == o.beta_slow_b &&
+               n_ctx_orig == o.n_ctx_orig && truncate == o.truncate;
+    }
 };
 
-struct iluvatar_plan_step {
-    iluvatar_step_kind   kind   = iluvatar_step_kind::kernel;
-    iluvatar_launch_desc launch = {};
-    iluvatar_gemm_desc   gemm   = {};
+struct iluvatar_rope_table_key_hash {
+    size_t operator()(const iluvatar_rope_table_key & k) const noexcept {
+        uint64_t h = 1469598103934665603ULL;
+        auto mix = [&](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ULL;
+        };
+        mix(static_cast<uint64_t>(k.n_dims));
+        mix(k.freq_base_b);
+        mix(k.freq_scale_b);
+        mix(k.ext_factor_b);
+        mix(k.attn_factor_b);
+        mix(k.beta_fast_b);
+        mix(k.beta_slow_b);
+        mix(static_cast<uint64_t>(k.n_ctx_orig));
+        mix(static_cast<uint64_t>(k.truncate));
+        return static_cast<size_t>(h);
+    }
 };
+
+struct iluvatar_rope_table_entry {
+    iluvatar_plugin_buffer * cos_buf  = nullptr;
+    iluvatar_plugin_buffer * sin_buf  = nullptr;
+    uint64_t                 cos_addr = 0;
+    uint64_t                 sin_addr = 0;
+    int32_t                  max_pos  = 0;
+    int32_t                  half_dim = 0;
+};
+
+// Device-owned helper buffers and runtime autotune winner cache.
+struct iluvatar_runtime_resources {
+    const iluvatar_plugin_v1 * table           = nullptr;
+    iluvatar_plugin_device *   dev             = nullptr;
+    iluvatar_plugin_buffer *   zero_buf        = nullptr;
+    uint64_t                   zero_addr       = 0;
+    int32_t                    default_max_pos = 40960;
+
+    std::mutex                                                                             mu;
+    std::unordered_map<iluvatar_rope_table_key, iluvatar_rope_table_entry, iluvatar_rope_table_key_hash> rope_tables;
+    // Key: "<tune_group>|<shape_key>" -> winning kernel id
+    std::unordered_map<std::string, std::string>                                           autotune_cache;
+    std::string                                                                            autotune_cache_path;
+};
+
+enum class iluvatar_autotune_mode {
+    off,
+    auto_mode,
+    on,
+};
+
+iluvatar_autotune_mode iluvatar_get_autotune_mode();
+
+// Ensures a cached device cos/sin table exists for the requested ggml ROPE parameters.
+bool iluvatar_get_or_create_rope_table(iluvatar_runtime_resources * res, const ggml_tensor * node,
+                                       uint64_t * out_cos_addr, uint64_t * out_sin_addr, int64_t * out_stride_s);
+
+void iluvatar_runtime_resources_load_cache(iluvatar_runtime_resources * res);
+void iluvatar_runtime_resources_save_winner(iluvatar_runtime_resources * res, const std::string & cache_key,
+                                            const std::string & kernel_id);
+void iluvatar_runtime_resources_destroy(iluvatar_runtime_resources * res);
+
+struct iluvatar_plan_step {
+    iluvatar_launch_desc launch = {};
+};
+
+struct iluvatar_ws_patch {
+    int32_t arg_idx = -1;
+    size_t  ws_off  = 0;
+};
+
+static constexpr size_t ILUVATAR_MAX_WS_PATCHES = 6;
 
 struct iluvatar_plan_step_meta {
     const ggml_tensor *           node                = nullptr;
@@ -35,25 +117,42 @@ struct iluvatar_plan_step_meta {
     uint64_t                      id_num              = 0;
     size_t                        arg_offset          = 0;
     uint32_t                      n_args              = 0;
-    int32_t                       ws_arg_idx          = -1;
-    size_t                        ws_arg_off          = 0;
+    uint32_t                      n_ws_patches        = 0;
+    iluvatar_ws_patch             ws_patches[ILUVATAR_MAX_WS_PATCHES];
     int32_t                       global_scratch_idx  = -1;
     int32_t                       profile_scratch_idx = -1;
     size_t                        global_scratch_off  = 0;
     size_t                        profile_scratch_off = 0;
-    bool                          gemm_a_uses_ws      = false;
-    size_t                        gemm_a_ws_off       = 0;
-    bool                          gemm_b_uses_ws      = false;
-    size_t                        gemm_b_ws_off       = 0;
 };
 
-// Returns true iff `op` is supported by the bound AOT kernels and optional BLAS extension (fail-closed).
-bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels, const iluvatar_blas_v1 * blas,
+// Candidate launch for C++ runtime cuEvent autotuning (multi-config tune.group).
+struct iluvatar_tune_candidate_plan {
+    const iluvatar_bound_kernel * bound               = nullptr;
+    iluvatar_launch_desc          launch              = {};
+    std::vector<iluvatar_launch_arg> args;
+    uint32_t                      n_ws_patches        = 0;
+    iluvatar_ws_patch             ws_patches[ILUVATAR_MAX_WS_PATCHES];
+    int32_t                       global_scratch_idx  = -1;
+    int32_t                       profile_scratch_idx = -1;
+    size_t                        global_scratch_off  = 0;
+    size_t                        profile_scratch_off = 0;
+};
+
+struct iluvatar_pending_tune {
+    size_t                                     step_idx = 0;
+    std::string                                cache_key;  // "<tune_group>|<shape_key>"
+    std::vector<iluvatar_tune_candidate_plan>  candidates;
+};
+
+// Returns true iff `op` is supported by the bound FlagGems AOT kernels.
+bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
                           ggml_backend_buffer_type_t own_buft, const ggml_tensor * op);
 
-// Appends one or more executable plan steps (AOT kernel launches and/or BLAS GEMM calls) for `node`.
-bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernels, const iluvatar_blas_v1 * blas,
-                               ggml_backend_buffer_type_t own_buft, const ggml_tensor * node, size_t buffer_alignment,
+// Appends one or more executable plan steps for `node` (and any runtime autotune candidates).
+bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernels,
+                               iluvatar_runtime_resources * res, ggml_backend_buffer_type_t own_buft,
+                               const ggml_tensor * node, size_t buffer_alignment,
                                std::vector<iluvatar_plan_step> & out_steps,
                                std::vector<iluvatar_launch_arg> & out_args,
-                               std::vector<iluvatar_plan_step_meta> & out_meta, size_t * out_node_ws);
+                               std::vector<iluvatar_plan_step_meta> & out_meta,
+                               std::vector<iluvatar_pending_tune> & out_pending_tunes, size_t * out_node_ws);

@@ -28,8 +28,8 @@
 | | |
 | --- | --- |
 | **原版 `llama.cpp` 即插即用** | 基于未修改的 `llama.cpp`（`b12828`）树外构建，通过 `GGML_BACKEND_PATH` 加载进原版二进制，无需维护 fork 运行时或自定义模型加载器。 |
-| **核心零厂商 SDK 依赖** | `libggml-flagos.so` 仅包含 FlagOS 注册表、共享 L0 后端/计划缓存/诊断/加载层及轻量级厂商适配层；厂商库（`libspert`、CoreX `libcuda`/`libcublas`）只链接进同级 `dlopen` 插件。 |
-| **原生指令与 FlagTree AOT 双路线** | **SpacemiT K3** 通过 `spine-runtime` 在 A100 AI 核上执行 RVV 1.0 + IME2 算子（含 `vfwmadot` 分块 FlashAttention）。**Iluvatar BI-V150** 调度 [FlagTree](https://github.com/flagos-ai/FlagTree) AOT `.cubin` 算子包、CoreX cuBLAS GEMM 与 CoreX Graph 捕获。 |
+| **核心零厂商 SDK 依赖** | `libggml-flagos.so` 仅包含 FlagOS 注册表、共享 L0 后端/计划缓存/诊断/加载层及轻量级厂商适配层；厂商库（`libspert`、CoreX `libcuda`）只链接进同级 `dlopen` 插件。 |
+| **原生指令与 FlagGems AOT 双路线** | **SpacemiT K3** 通过 `spine-runtime` 在 A100 AI 核上执行 RVV 1.0 + IME2 算子（含 `vfwmadot` 分块 FlashAttention）。**Iluvatar BI-V150** 调度未修改的 [FlagGems](https://github.com/flagos-ai/FlagGems)（`_iluvatar`）算子，经 [FlagTree](https://github.com/flagos-ai/FlagTree) `triton.compile(ASTSource)` 离线编译与自动调优生成 `.cubin` 算子包，并结合 CoreX Graph 捕获执行。 |
 | **无硬件即可在主机侧完整测试** | 两个 provider 均内置主机测试设备 —— 串行 K3 模拟器与插件下层 `PROT_NONE` mock CoreX 驱动（可即时捕获对设备内存的非法主机解引用），任意 Linux 或 macOS 均可运行核心、加载器与算子调度测试。 |
 | **可复现的真机验收套件** | 各 provider 自带零外部依赖（Python 标准库）的验收脚本（`spacemit_check.py`、`spacemit_ttft.py`、`iluvatar_check.py`），覆盖链接/符号卫生、`test-backend-ops`、相对 CPU 的困惑度与 KLD 一致性、多 slot `llama-server` 并发及吞吐评测。 |
 
@@ -118,17 +118,21 @@ GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
 ### Iluvatar BI-V150 (`ivcore11`)
 
 **环境要求：**
-- 天数智芯 Iluvatar CoreX SDK（默认路径 `/usr/local/corex`，已验证版本 `4.5.0`；可通过 `-DFLAGOS_ILUVATAR_COREX_DIR=/path/to/corex` 指定）
-- CoreX 主机上的 Python 环境安装 [FlagTree](https://github.com/flagos-ai/FlagTree) 与 PyTorch（对应 [FlagOS `iluvatar-corex4.5.0` 运行时镜像](https://flagos-ai.github.io/release-info/runtime/iluvatar-corex4.5.0/)），用于离线编译 AOT `.cubin` 算子包
+- 天数智芯 Iluvatar CoreX SDK（默认路径 `/usr/local/corex`，已验证版本 `4.5.0`；可通过 `-DFLAGOS_ILUVATAR_COREX_DIR=/path/to/corex` 指定）——插件仅直接链接 `libcuda.so`（零 `libcublas`、零 `libcudart`）
+- CoreX 主机上的 Python 环境安装 [FlagTree](https://github.com/flagos-ai/FlagTree)、[FlagGems](https://github.com/flagos-ai/FlagGems)（`_iluvatar` 后端）与 PyTorch（对应 [FlagOS `iluvatar-corex4.5.0` 运行时](https://flagos-ai.github.io/release-info/runtime/iluvatar-corex4.5.0/)：`torch==2.10.0+corex.4.5.0`、`flag_gems==5.4.0`、`flagtree==0.7.1a1+iluvatar3.6` / `triton==3.6.0`，或上游 `FlagGems` `master`），用于通过 `triton.compile` 离线编译并自动调优 AOT `.cubin` 算子包
 
-**1. 编译 FlagTree AOT 算子包：**
+**1. 编译并自动调优 FlagGems (`_iluvatar`) AOT 算子包：**
 
 ```bash
-python3 ggml-flagos/providers/iluvatar/tools/compile_kernels.py \
+# 在预装 FlagOS CoreX 4.5.0 固定版本运行时的容器中激活环境：
+unset PYTHONPATH && source /opt/flagos-venv/bin/activate && export PYTHONPATH=/opt/flagtree
+
+python ggml-flagos/providers/iluvatar/tools/compile_kernels.py \
+  --autotune-mode offline \
   --out-dir "$HOME/flagos-iluvatar-kernels" --verify
 ```
 
-该命令会生成 `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json` 及带 SHA-256 校验的 `.cubin` 产物，并在真机 GPU 上逐一比对 PyTorch 参考结果。
+如需从本地 FlagGems 源码树编译而非已安装包，可追加 `--flaggems-src /path/to/FlagGems`；若需运行时 `cuEvent` 多配置调优（`GGML_FLAGOS_AUTOTUNE=on`），可传入 `--autotune-mode multi-config --autotune-top-k 3`。该命令会生成 `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json`（`schema_version: 2`）及带 SHA-256 校验的 `.cubin` 产物（`flag_gems==5.4.0` 下共 236 个算子），并在真机 GPU 上比对 PyTorch 参考结果。
 
 **2. 编译启用 Iluvatar provider 的 `ggml-flagos`：**
 
@@ -165,18 +169,18 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | Provider | 设备名 | 执行栈 | `MUL_MAT` 权重类型 | 已验证模型家族 |
 | --- | --- | --- | --- | --- |
 | **SpacemiT K3**（A100 AI 核） | `FlagOS:SpacemiT:0` | `spine-runtime`（`libspert`）+ RVV 1.0 / IME2（INT8/INT4 + FP16 稠密 Q4_0） | `Q4_0`、`Q4_1`、`Q5_0`、`Q8_0`、`Q6_K`、`F32`（含 MoE 3-D 专家 `MUL_MAT_ID`） | 稠密模型（Llama / Qwen3）、混合 GDN（Qwen3.5）、MoE（Qwen3.6-35B-A3B） |
-| **Iluvatar BI-V150**（`ivcore11`） | `FlagOS:Iluvatar:0` | CoreX Driver API + cuBLAS + FlagTree AOT `.cubin` + CoreX Graph 捕获 | `F32`、`F16`、`BF16`、`Q4_0`、`Q4_1`、`Q8_0`、`Q4_K`、`Q5_K`、`Q6_K`（融合 decode GEMV + 分块反量化/cuBLAS prefill） | 稠密模型（Llama / Qwen3）、混合 GDN（Qwen3.5） |
+| **Iluvatar BI-V150**（`ivcore11`） | `FlagOS:Iluvatar:0` | CoreX Driver API（仅 `libcuda.so`）+ FlagGems（`_iluvatar`）AOT `.cubin`（`triton.compile` + Autotune）+ CoreX Graph 捕获 | `F32`、`F16`、`BF16`（`linear_kernel`、`mv_kernel`、`bmm_kernel`） | FlagGems 覆盖的稠密 FP16/BF16/F32 模型（`Qwen3-0.6B-F16.gguf`、`Qwen3-4B-f16.gguf`、Llama、GPT-2） |
 
 ### 算子覆盖
 
-| 类别 | SpacemiT K3 (`FlagOS:SpacemiT:0`) | Iluvatar BI-V150 (`FlagOS:Iluvatar:0`) |
+| 类别 | SpacemiT K3 (`FlagOS:SpacemiT:0`) | Iluvatar BI-V150 (`FlagOS:Iluvatar:0`, FlagGems `_iluvatar`) |
 | --- | --- | --- |
-| **逐元素与激活** | `ADD`、`MUL`、`SCALE`、`FILL`、`CLAMP`、`DIV`、`SWIGLU`、`SILU`、`SIGMOID`、`SOFTPLUS` | `ADD`、`MUL`、`SCALE`、`FILL`、`SWIGLU`、`SILU`、`SIGMOID`、`SOFTPLUS` |
-| **归一化与 Softmax** | `RMS_NORM`、`L2_NORM`、`SOFT_MAX`、`SUM_ROWS` | `RMS_NORM`、`L2_NORM`、`SOFT_MAX` |
-| **位置编码与注意力** | `ROPE`、`FLASH_ATTN_EXT`（`F16` K/V，head dim 最高 256，IME2 `vfwmadot` 分块 prefill + `D=256` KV 预打包） | `ROPE`（含 M-RoPE / IMRoPE）、`FLASH_ATTN_EXT`（`F16` K/V，`d=64, 128, 256`，Split-KV FlashDecoding） |
-| **线性注意力 / 状态空间** | `SSM_CONV`、`GATED_DELTA_NET` | `SSM_CONV`、`GATED_DELTA_NET` |
-| **矩阵乘与 MoE** | `MUL_MAT`、`MUL_MAT_ID`、`ARGSORT` | `MUL_MAT`（cuBLAS GEMM + 融合 decode GEMV） |
-| **张量与索引** | `GET_ROWS`、`SET_ROWS`、`CPY`、`CONT`、`DUP`、`CONCAT` | `GET_ROWS`、`SET_ROWS`、`CPY`、`CONT`、`DUP`、`CONCAT` |
+| **逐元素与激活** | `ADD`、`MUL`、`SCALE`、`FILL`、`CLAMP`、`DIV`、`SWIGLU`、`SILU`、`SIGMOID`、`SOFTPLUS` | `ADD`、`MUL`、`SCALE`、`FILL`、`SWIGLU`、`SILU`、`SIGMOID`、`GELU`、`GELU_ERF`、`RELU` |
+| **归一化与 Softmax** | `RMS_NORM`、`L2_NORM`、`SOFT_MAX`、`SUM_ROWS` | `RMS_NORM`、`NORM`（LayerNorm）、`SOFT_MAX` |
+| **位置编码与注意力** | `ROPE`、`FLASH_ATTN_EXT`（`F16` K/V，head dim 最高 256，IME2 `vfwmadot` 分块 prefill + `D=256` KV 预打包） | `ROPE`（`NORMAL` 与 `NEOX`）、`FLASH_ATTN_EXT`（`F16`/`F32` K/V `d=64, 128, 256`，`BF16` K/V `d=64, 128`；`5.4.0` 为 prefill，`master` 另含无掩码 Split-K decode） |
+| **线性注意力 / 状态空间** | `SSM_CONV`、`GATED_DELTA_NET` | 回退至 CPU（FlagGems 未覆盖） |
+| **矩阵乘与 MoE** | `MUL_MAT`、`MUL_MAT_ID`、`ARGSORT` | `MUL_MAT`（100% FlagGems Triton：`linear_kernel`、`mv_kernel`、`bmm_kernel`） |
+| **张量与索引** | `GET_ROWS`、`SET_ROWS`、`CPY`、`CONT`、`DUP`、`CONCAT` | `GET_ROWS`、`SET_ROWS`、`CPY`、`CONT`、`DUP`（FlagGems `master` 另含 `CONCAT`） |
 
 未列入支持的算子会通过 `ggml_backend_sched` 自动回退至 `ggml-cpu` 执行。
 
@@ -205,7 +209,9 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | `GGML_FLAGOS_SPACEMIT_PROVIDER_PATH` | SpacemiT | 直接覆盖 SpacemiT 插件 `.so`/`.dylib` 路径（优先级高于 `GGML_FLAGOS_PROVIDER_PATH`）。 |
 | `FLAGOS_ILUVATAR_DISABLE` | Iluvatar | 设为 `1` 可在探测阶段禁用 Iluvatar provider。 |
 | `GGML_FLAGOS_ILUVATAR_PROVIDER_PATH` | Iluvatar | 直接覆盖 Iluvatar 插件 `.so`/`.dylib` 路径（优先级高于 `GGML_FLAGOS_PROVIDER_PATH`）。 |
-| `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | 包含 `manifest.json` 的目录（可直接指向或位于 `iluvatar/<arch>/` 下）。 |
+| `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | 包含 `manifest.json`（`schema_version: 2`）的目录（可直接指向或位于 `iluvatar/<arch>/` 下）。 |
+| `GGML_FLAGOS_AUTOTUNE` | Iluvatar | 运行时 `cuEvent` 多配置自动调优开关：`auto`（默认）、`on` 或 `off`。 |
+| `GGML_FLAGOS_AUTOTUNE_CACHE` | Iluvatar | 可选文件路径，用于在多次运行间持久化运行时调优胜出配置。 |
 | `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX Graph 捕获模式：`auto`（默认，命中后触发捕获）、`on` 或 `off`。 |
 
 ---
@@ -256,7 +262,7 @@ cmake --install build-spacemit --prefix /path/to/prefix
 | [`ggml-flagos/`](ggml-flagos/) | FlagOS 公开注册表、provider/target 描述符及共享单元测试 |
 | [`ggml-flagos/core/`](ggml-flagos/core/) | 硬件无关 L0 运行时核心（后端虚表、计划缓存、诊断、`dlopen` 加载器）—— 详见 [`core/README.md`](ggml-flagos/core/README.md) |
 | [`ggml-flagos/providers/spacemit/`](ggml-flagos/providers/spacemit/) | SpacemiT K3 轻量适配层、`spine-runtime` + RVV/IME2 插件、单元测试及 K3 验收/TTFT 工具 |
-| [`ggml-flagos/providers/iluvatar/`](ggml-flagos/providers/iluvatar/) | Iluvatar BI-V150 轻量适配层、CoreX Driver/cuBLAS 插件、FlagTree AOT 算子编译器、`PROT_NONE` mock 驱动及验收脚本 |
+| [`ggml-flagos/providers/iluvatar/`](ggml-flagos/providers/iluvatar/) | Iluvatar BI-V150 轻量适配层、CoreX Driver（仅 `libcuda`）插件、FlagGems AOT 算子编译器（`triton.compile` + Autotune）、`PROT_NONE` mock 驱动及验收脚本 |
 | [`ggml-flagos/tests/`](ggml-flagos/tests/) | 硬件无关核心测试（`flagos-check-{provider,target,registry,core}`） |
 | `llama.cpp/` | 未修改的上游 `llama.cpp` git 子模块（固定于标签 `b12828`） |
 

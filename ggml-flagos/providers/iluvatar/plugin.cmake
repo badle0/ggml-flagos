@@ -1,6 +1,6 @@
 # The Iluvatar BI-V150 plugin (libflagos-provider-iluvatar.{so,dylib}), a standalone shared library
 # loaded via dlopen by providers/iluvatar/core/flagos-iluvatar-loader.cpp.
-# On CoreX hosts it links libcuda.so and libcublas.so from FLAGOS_ILUVATAR_COREX_DIR (no libcudart.so).
+# On CoreX hosts it links only libcuda.so from FLAGOS_ILUVATAR_COREX_DIR (no libcublas.so, no libcudart.so).
 # On non-CoreX hosts it builds the unmodified flagos-iluvatar-plugin.cpp against the test-only
 # mock CoreX Driver API under tests/mock_corex/ (0 devices unless FLAGOS_ILUVATAR_HOST_TEST_DEVICE=ON).
 
@@ -8,14 +8,11 @@ set(FLAGOS_ILUVATAR_COREX_DIR "/usr/local/corex" CACHE PATH "Iluvatar CoreX SDK 
 option(FLAGOS_ILUVATAR_HOST_TEST_DEVICE "FlagOS Iluvatar: expose a PROT_NONE mock BI-V150 driver on non-CoreX hosts (tests only)" OFF)
 
 find_library(FLAGOS_ILUVATAR_CUDA_LIB NAMES cuda PATHS "${FLAGOS_ILUVATAR_COREX_DIR}/lib64" "${FLAGOS_ILUVATAR_COREX_DIR}/lib" NO_DEFAULT_PATH)
-find_library(FLAGOS_ILUVATAR_CUBLAS_LIB NAMES cublas PATHS "${FLAGOS_ILUVATAR_COREX_DIR}/lib64" "${FLAGOS_ILUVATAR_COREX_DIR}/lib" NO_DEFAULT_PATH)
 
 set(FLAGOS_ILUVATAR_PLUGIN_SOURCES
     "${FLAGOS_ILUVATAR_DIR}/plugin/flagos-iluvatar-plugin.cpp")
 
-if (FLAGOS_ILUVATAR_CUDA_LIB AND FLAGOS_ILUVATAR_CUBLAS_LIB AND
-    EXISTS "${FLAGOS_ILUVATAR_COREX_DIR}/include/cuda.h" AND
-    EXISTS "${FLAGOS_ILUVATAR_COREX_DIR}/include/cublas_v2.h")
+if (FLAGOS_ILUVATAR_CUDA_LIB AND EXISTS "${FLAGOS_ILUVATAR_COREX_DIR}/include/cuda.h")
     set(FLAGOS_ILUVATAR_USE_COREX ON)
 else()
     set(FLAGOS_ILUVATAR_USE_COREX OFF)
@@ -27,8 +24,8 @@ add_library(flagos-provider-iluvatar SHARED ${FLAGOS_ILUVATAR_PLUGIN_SOURCES})
 
 if (FLAGOS_ILUVATAR_USE_COREX)
     target_include_directories(flagos-provider-iluvatar PRIVATE "${FLAGOS_ILUVATAR_COREX_DIR}/include")
-    target_link_libraries(flagos-provider-iluvatar PRIVATE "${FLAGOS_ILUVATAR_CUDA_LIB}" "${FLAGOS_ILUVATAR_CUBLAS_LIB}")
-    message(STATUS "FlagOS: enabling Iluvatar BI-V150 provider plugin linked against CoreX (${FLAGOS_ILUVATAR_CUDA_LIB}, ${FLAGOS_ILUVATAR_CUBLAS_LIB})")
+    target_link_libraries(flagos-provider-iluvatar PRIVATE "${FLAGOS_ILUVATAR_CUDA_LIB}")
+    message(STATUS "FlagOS: enabling Iluvatar BI-V150 provider plugin linked against CoreX (${FLAGOS_ILUVATAR_CUDA_LIB})")
 else()
     target_include_directories(flagos-provider-iluvatar PRIVATE "${FLAGOS_ILUVATAR_DIR}/tests/mock_corex")
     if (FLAGOS_ILUVATAR_HOST_TEST_DEVICE)

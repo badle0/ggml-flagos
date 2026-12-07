@@ -11,7 +11,7 @@ endif()
 list(APPEND FLAGOS_SOURCES
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-api.h"
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-plugin.h"
-    "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-blas.h"
+    "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-ext.h"
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-loader.h"
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-loader.cpp"
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-manifest.h"

@@ -162,7 +162,7 @@ struct json_parser {
             ++pos;
         }
         if (pos < text.size() && (text[pos] == '.' || text[pos] == 'e' || text[pos] == 'E')) {
-            return fail("floating-point numbers are not supported in manifest v1");
+            return fail("floating-point numbers are not supported in manifest v2");
         }
         const std::string tok = text.substr(start, pos - start);
         char *            end = nullptr;
@@ -340,6 +340,37 @@ bool read_opt_size(const json_value & obj, const char * key, size_t default_val,
     return true;
 }
 
+bool read_opt_i64(const json_value & obj, const char * key, int64_t default_val, int64_t * out,
+                  std::string * detail) {
+    const json_value * v = obj.get(key);
+    if (v == nullptr) {
+        *out = default_val;
+        return true;
+    }
+    if (v->kind != json_value::kind_t::int_v) {
+        return set_error(detail, std::string("invalid int64 field '") + key + "'");
+    }
+    *out = v->ival;
+    return true;
+}
+
+bool read_opt_tristate(const json_value & obj, const char * key, int32_t * out, std::string * detail) {
+    const json_value * v = obj.get(key);
+    if (v == nullptr) {
+        *out = -1;
+        return true;
+    }
+    if (v->kind == json_value::kind_t::bool_v) {
+        *out = v->bval ? 1 : 0;
+        return true;
+    }
+    if (v->kind == json_value::kind_t::int_v && (v->ival == -1 || v->ival == 0 || v->ival == 1)) {
+        *out = static_cast<int32_t>(v->ival);
+        return true;
+    }
+    return set_error(detail, std::string("invalid boolean/tristate field '") + key + "'");
+}
+
 bool read_opt_bool(const json_value & obj, const char * key, bool default_val, bool * out, std::string * detail) {
     const json_value * v = obj.get(key);
     if (v == nullptr) {
@@ -374,30 +405,6 @@ bool parse_dtype(const std::string & s, enum ggml_type * out) {
         *out = GGML_TYPE_I64;
         return true;
     }
-    if (s == "q8_0") {
-        *out = GGML_TYPE_Q8_0;
-        return true;
-    }
-    if (s == "q4_0") {
-        *out = GGML_TYPE_Q4_0;
-        return true;
-    }
-    if (s == "q4_1") {
-        *out = GGML_TYPE_Q4_1;
-        return true;
-    }
-    if (s == "q4_k") {
-        *out = GGML_TYPE_Q4_K;
-        return true;
-    }
-    if (s == "q5_k") {
-        *out = GGML_TYPE_Q5_K;
-        return true;
-    }
-    if (s == "q6_k") {
-        *out = GGML_TYPE_Q6_K;
-        return true;
-    }
     return false;
 }
 
@@ -405,7 +412,7 @@ bool parse_op(const std::string & s, enum ggml_op * out) {
     if (s == "ADD")            { *out = GGML_OP_ADD;            return true; }
     if (s == "MUL")            { *out = GGML_OP_MUL;            return true; }
     if (s == "RMS_NORM")       { *out = GGML_OP_RMS_NORM;       return true; }
-    if (s == "L2_NORM")        { *out = GGML_OP_L2_NORM;        return true; }
+    if (s == "NORM")           { *out = GGML_OP_NORM;           return true; }
     if (s == "GLU")            { *out = GGML_OP_GLU;            return true; }
     if (s == "SCALE")          { *out = GGML_OP_SCALE;          return true; }
     if (s == "FILL")           { *out = GGML_OP_FILL;           return true; }
@@ -420,17 +427,26 @@ bool parse_op(const std::string & s, enum ggml_op * out) {
     if (s == "FLASH_ATTN_EXT") { *out = GGML_OP_FLASH_ATTN_EXT; return true; }
     if (s == "UNARY")          { *out = GGML_OP_UNARY;          return true; }
     if (s == "CONCAT")         { *out = GGML_OP_CONCAT;         return true; }
-    if (s == "SSM_CONV")        { *out = GGML_OP_SSM_CONV;        return true; }
-    if (s == "GATED_DELTA_NET") { *out = GGML_OP_GATED_DELTA_NET; return true; }
     return false;
 }
 
 bool parse_grid_mode(const std::string & s, iluvatar_grid_mode * out) {
-    if (s == "flat_1d")       { *out = iluvatar_grid_mode::flat_1d;       return true; }
-    if (s == "rows_1d")       { *out = iluvatar_grid_mode::rows_1d;       return true; }
-    if (s == "rows_2d")       { *out = iluvatar_grid_mode::rows_2d;       return true; }
-    if (s == "flash_attn_3d") { *out = iluvatar_grid_mode::flash_attn_3d; return true; }
-    if (s == "gdn_3d")        { *out = iluvatar_grid_mode::gdn_3d;        return true; }
+    if (s == "flat_1d")         { *out = iluvatar_grid_mode::flat_1d;         return true; }
+    if (s == "tiles_1d")        { *out = iluvatar_grid_mode::tiles_1d;        return true; }
+    if (s == "rows_1d")         { *out = iluvatar_grid_mode::rows_1d;         return true; }
+    if (s == "swiglu_2d")       { *out = iluvatar_grid_mode::swiglu_2d;       return true; }
+    if (s == "linear_2d")       { *out = iluvatar_grid_mode::linear_2d;       return true; }
+    if (s == "mv_1d")           { *out = iluvatar_grid_mode::mv_1d;           return true; }
+    if (s == "bmm_3d")          { *out = iluvatar_grid_mode::bmm_3d;          return true; }
+    if (s == "attn_prefill_2d") { *out = iluvatar_grid_mode::attn_prefill_2d; return true; }
+    if (s == "attn_fwd_2d")     { *out = iluvatar_grid_mode::attn_fwd_2d;     return true; }
+    if (s == "attn_decode_2d")  { *out = iluvatar_grid_mode::attn_decode_2d;  return true; }
+    if (s == "attn_reduce_1d")  { *out = iluvatar_grid_mode::attn_reduce_1d;  return true; }
+    if (s == "index_2d")        { *out = iluvatar_grid_mode::index_2d;        return true; }
+    if (s == "index_copy_3d")   { *out = iluvatar_grid_mode::index_copy_3d;   return true; }
+    if (s == "cat_copy_1d")     { *out = iluvatar_grid_mode::cat_copy_1d;     return true; }
+    if (s == "cat_general_1d")  { *out = iluvatar_grid_mode::cat_general_1d;  return true; }
+    if (s == "rope_1d")         { *out = iluvatar_grid_mode::rope_1d;         return true; }
     return false;
 }
 
@@ -455,6 +471,18 @@ bool parse_unary_op(const std::string & s, int32_t * out) {
         *out = static_cast<int32_t>(GGML_UNARY_OP_SOFTPLUS);
         return true;
     }
+    if (s == "GELU") {
+        *out = static_cast<int32_t>(GGML_UNARY_OP_GELU);
+        return true;
+    }
+    if (s == "GELU_ERF") {
+        *out = static_cast<int32_t>(GGML_UNARY_OP_GELU_ERF);
+        return true;
+    }
+    if (s == "RELU") {
+        *out = static_cast<int32_t>(GGML_UNARY_OP_RELU);
+        return true;
+    }
     return false;
 }
 
@@ -464,126 +492,128 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         iluvatar_arg_role role;
     };
     static constexpr role_entry k_roles[] = {
-        { "src0",            iluvatar_arg_role::src0            },
-        { "src1",            iluvatar_arg_role::src1            },
-        { "src2",                iluvatar_arg_role::src2                },
-        { "src3",                iluvatar_arg_role::src3                },
-        { "src4",                iluvatar_arg_role::src4                },
-        { "src5",                iluvatar_arg_role::src5                },
-        { "src6",                iluvatar_arg_role::src6                },
-        { "src7",                iluvatar_arg_role::src7                },
-        { "src8",                iluvatar_arg_role::src8                },
-        { "src9",                iluvatar_arg_role::src9                },
-        { "dst",                 iluvatar_arg_role::dst                 },
-        { "nelements",       iluvatar_arg_role::nelements       },
-        { "nrows",           iluvatar_arg_role::nrows           },
-        { "ne0",             iluvatar_arg_role::ne0             },
-        { "ne1",             iluvatar_arg_role::ne1             },
-        { "ne2",             iluvatar_arg_role::ne2             },
-        { "ne3",             iluvatar_arg_role::ne3             },
-        { "src0_ne0",        iluvatar_arg_role::src0_ne0        },
-        { "src0_ne1",        iluvatar_arg_role::src0_ne1        },
-        { "src0_ne2",        iluvatar_arg_role::src0_ne2        },
-        { "src0_ne3",        iluvatar_arg_role::src0_ne3        },
-        { "src1_ne0",        iluvatar_arg_role::src1_ne0        },
-        { "src1_ne1",        iluvatar_arg_role::src1_ne1        },
-        { "src1_ne2",        iluvatar_arg_role::src1_ne2        },
-        { "src1_ne3",        iluvatar_arg_role::src1_ne3        },
-        { "src2_ne0",        iluvatar_arg_role::src2_ne0        },
-        { "src2_ne1",        iluvatar_arg_role::src2_ne1        },
-        { "src2_ne2",        iluvatar_arg_role::src2_ne2        },
-        { "src2_ne3",        iluvatar_arg_role::src2_ne3        },
-        { "dst_s0",          iluvatar_arg_role::dst_s0          },
-        { "dst_s1",          iluvatar_arg_role::dst_s1          },
-        { "dst_s2",          iluvatar_arg_role::dst_s2          },
-        { "dst_s3",          iluvatar_arg_role::dst_s3          },
-        { "src0_s0",         iluvatar_arg_role::src0_s0         },
-        { "src0_s1",         iluvatar_arg_role::src0_s1         },
-        { "src0_s2",         iluvatar_arg_role::src0_s2         },
-        { "src0_s3",         iluvatar_arg_role::src0_s3         },
-        { "src1_s0",         iluvatar_arg_role::src1_s0         },
-        { "src1_s1",         iluvatar_arg_role::src1_s1         },
-        { "src1_s2",         iluvatar_arg_role::src1_s2         },
-        { "src1_s3",         iluvatar_arg_role::src1_s3         },
-        { "src2_s0",         iluvatar_arg_role::src2_s0         },
-        { "src2_s1",         iluvatar_arg_role::src2_s1         },
-        { "src2_s2",         iluvatar_arg_role::src2_s2         },
-        { "src2_s3",         iluvatar_arg_role::src2_s3         },
-        { "src3_s0",         iluvatar_arg_role::src3_s0         },
-        { "src3_s1",         iluvatar_arg_role::src3_s1         },
-        { "src3_s2",             iluvatar_arg_role::src3_s2             },
-        { "src3_s3",             iluvatar_arg_role::src3_s3             },
-        { "src4_s1",             iluvatar_arg_role::src4_s1             },
-        { "src4_s2",             iluvatar_arg_role::src4_s2             },
-        { "src4_s3",             iluvatar_arg_role::src4_s3             },
-        { "src5_s3",             iluvatar_arg_role::src5_s3             },
-        { "src6_s1",             iluvatar_arg_role::src6_s1             },
-        { "src6_s2",             iluvatar_arg_role::src6_s2             },
-        { "src6_s3",             iluvatar_arg_role::src6_s3             },
-        { "src7_s1",             iluvatar_arg_role::src7_s1             },
-        { "src7_s2",             iluvatar_arg_role::src7_s2             },
-        { "src7_s3",             iluvatar_arg_role::src7_s3             },
-        { "src8_s1",             iluvatar_arg_role::src8_s1             },
-        { "src8_s2",             iluvatar_arg_role::src8_s2             },
-        { "src8_s3",             iluvatar_arg_role::src8_s3             },
-        { "src0_nb1",            iluvatar_arg_role::src0_nb1            },
-        { "src0_nb2",            iluvatar_arg_role::src0_nb2            },
-        { "src0_nb3",            iluvatar_arg_role::src0_nb3            },
-        { "op_param_f32_0",      iluvatar_arg_role::op_param_f32_0      },
-        { "op_param_f32_1",      iluvatar_arg_role::op_param_f32_1      },
-        { "op_param_f32_2",      iluvatar_arg_role::op_param_f32_2      },
-        { "op_param_i32_0",      iluvatar_arg_role::op_param_i32_0      },
-        { "op_param_i32_1",      iluvatar_arg_role::op_param_i32_1      },
-        { "op_param_i32_2",      iluvatar_arg_role::op_param_i32_2      },
-        { "op_param_i32_3",      iluvatar_arg_role::op_param_i32_3      },
-        { "op_param_i32_4",      iluvatar_arg_role::op_param_i32_4      },
-        { "op_param_i32_5",      iluvatar_arg_role::op_param_i32_5      },
-        { "op_param_i32_6",      iluvatar_arg_role::op_param_i32_6      },
-        { "op_param_i32_7",      iluvatar_arg_role::op_param_i32_7      },
-        { "has_src1",            iluvatar_arg_role::has_src1            },
-        { "has_src2",            iluvatar_arg_role::has_src2            },
-        { "has_src3",            iluvatar_arg_role::has_src3            },
-        { "has_src4",            iluvatar_arg_role::has_src4            },
-        { "has_src6",            iluvatar_arg_role::has_src6            },
-        { "rope_n_dims",         iluvatar_arg_role::rope_n_dims         },
-        { "rope_mode",           iluvatar_arg_role::rope_mode           },
-        { "rope_sec0",           iluvatar_arg_role::rope_sec0           },
-        { "rope_sec1",           iluvatar_arg_role::rope_sec1           },
-        { "rope_sec2",           iluvatar_arg_role::rope_sec2           },
-        { "rope_sec3",           iluvatar_arg_role::rope_sec3           },
-        { "rope_freq_scale",     iluvatar_arg_role::rope_freq_scale     },
-        { "rope_ext_factor",     iluvatar_arg_role::rope_ext_factor     },
-        { "rope_mscale",         iluvatar_arg_role::rope_mscale         },
-        { "rope_corr_dim0",      iluvatar_arg_role::rope_corr_dim0      },
-        { "rope_inv_corr_span",  iluvatar_arg_role::rope_inv_corr_span  },
-        { "rope_log_freq_base",  iluvatar_arg_role::rope_log_freq_base  },
-        { "softmax_n_head_log2", iluvatar_arg_role::softmax_n_head_log2 },
-        { "softmax_m0_exp",      iluvatar_arg_role::softmax_m0_exp      },
-        { "softmax_m1_exp",      iluvatar_arg_role::softmax_m1_exp      },
-        { "fa_n_kv",             iluvatar_arg_role::fa_n_kv             },
-        { "fa_rk2",              iluvatar_arg_role::fa_rk2              },
-        { "fa_rk3",              iluvatar_arg_role::fa_rk3              },
-        { "fa_rv2",              iluvatar_arg_role::fa_rv2              },
-        { "fa_rv3",              iluvatar_arg_role::fa_rv3              },
-        { "fa_mask_ne2",         iluvatar_arg_role::fa_mask_ne2         },
-        { "fa_mask_ne3",         iluvatar_arg_role::fa_mask_ne3         },
-        { "fa_eff_scale",        iluvatar_arg_role::fa_eff_scale        },
-        { "fa_max_bias",         iluvatar_arg_role::fa_max_bias         },
-        { "fa_logit_softcap",    iluvatar_arg_role::fa_logit_softcap    },
-        { "fa_n_head_log2",      iluvatar_arg_role::fa_n_head_log2      },
-        { "fa_m0_exp",           iluvatar_arg_role::fa_m0_exp           },
-        { "fa_m1_exp",           iluvatar_arg_role::fa_m1_exp           },
-        { "fa_n_splits",         iluvatar_arg_role::fa_n_splits         },
-        { "ws_ptr",              iluvatar_arg_role::ws_ptr              },
-        { "gdn_rq3",             iluvatar_arg_role::gdn_rq3             },
-        { "gdn_rk3",             iluvatar_arg_role::gdn_rk3             },
-        { "gdn_kda",             iluvatar_arg_role::gdn_kda             },
-        { "gdn_k_snaps",         iluvatar_arg_role::gdn_k_snaps         },
-        { "gdn_n_pend",          iluvatar_arg_role::gdn_n_pend          },
-        { "gdn_keep",            iluvatar_arg_role::gdn_keep            },
-        { "gdn_scale",           iluvatar_arg_role::gdn_scale           },
-        { "global_scratch",      iluvatar_arg_role::global_scratch      },
-        { "profile_scratch",     iluvatar_arg_role::profile_scratch     },
+        // Device pointers
+        { "src0",                 iluvatar_arg_role::src0                 },
+        { "src1",                 iluvatar_arg_role::src1                 },
+        { "src2",                 iluvatar_arg_role::src2                 },
+        { "src3",                 iluvatar_arg_role::src3                 },
+        { "dst",                  iluvatar_arg_role::dst                  },
+        { "ws_ptr",               iluvatar_arg_role::ws_ptr               },
+        { "zero_ptr",             iluvatar_arg_role::zero_ptr             },
+        { "inv_rms_ptr",          iluvatar_arg_role::inv_rms_ptr          },
+        { "ln_mean_ptr",          iluvatar_arg_role::ln_mean_ptr          },
+        { "ln_rstd_ptr",          iluvatar_arg_role::ln_rstd_ptr          },
+        { "rope_cos_ptr",         iluvatar_arg_role::rope_cos_ptr         },
+        { "rope_sin_ptr",         iluvatar_arg_role::rope_sin_ptr         },
+        { "attn_m_ptr",           iluvatar_arg_role::attn_m_ptr           },
+        { "attn_partial_out_ptr", iluvatar_arg_role::attn_partial_out_ptr },
+        { "attn_partial_l_ptr",   iluvatar_arg_role::attn_partial_l_ptr   },
+        { "attn_partial_m_ptr",   iluvatar_arg_role::attn_partial_m_ptr   },
+        { "global_scratch",       iluvatar_arg_role::global_scratch       },
+        { "profile_scratch",      iluvatar_arg_role::profile_scratch      },
+
+        // Generic dimensions & counts
+        { "nelements",            iluvatar_arg_role::nelements            },
+        { "nrows",                iluvatar_arg_role::nrows                },
+        { "tiles_per_cta",        iluvatar_arg_role::tiles_per_cta        },
+        { "ne0",                  iluvatar_arg_role::ne0                  },
+        { "ne1",                  iluvatar_arg_role::ne1                  },
+        { "ne2",                  iluvatar_arg_role::ne2                  },
+        { "ne3",                  iluvatar_arg_role::ne3                  },
+        { "src0_ne0",             iluvatar_arg_role::src0_ne0             },
+        { "src0_ne1",             iluvatar_arg_role::src0_ne1             },
+        { "src0_ne2",             iluvatar_arg_role::src0_ne2             },
+        { "src0_ne3",             iluvatar_arg_role::src0_ne3             },
+        { "src1_ne0",             iluvatar_arg_role::src1_ne0             },
+        { "src1_ne1",             iluvatar_arg_role::src1_ne1             },
+        { "src1_ne2",             iluvatar_arg_role::src1_ne2             },
+        { "src1_ne3",             iluvatar_arg_role::src1_ne3             },
+
+        // Element strides
+        { "dst_s0",               iluvatar_arg_role::dst_s0               },
+        { "dst_s1",               iluvatar_arg_role::dst_s1               },
+        { "dst_s2",               iluvatar_arg_role::dst_s2               },
+        { "dst_s3",               iluvatar_arg_role::dst_s3               },
+        { "src0_s0",              iluvatar_arg_role::src0_s0              },
+        { "src0_s1",              iluvatar_arg_role::src0_s1              },
+        { "src0_s2",              iluvatar_arg_role::src0_s2              },
+        { "src0_s3",              iluvatar_arg_role::src0_s3              },
+        { "src1_s0",              iluvatar_arg_role::src1_s0              },
+        { "src1_s1",              iluvatar_arg_role::src1_s1              },
+        { "src1_s2",              iluvatar_arg_role::src1_s2              },
+        { "src1_s3",              iluvatar_arg_role::src1_s3              },
+        { "src2_s0",              iluvatar_arg_role::src2_s0              },
+        { "src2_s1",              iluvatar_arg_role::src2_s1              },
+        { "src2_s2",              iluvatar_arg_role::src2_s2              },
+        { "src2_s3",              iluvatar_arg_role::src2_s3              },
+        { "src3_s0",              iluvatar_arg_role::src3_s0              },
+        { "src3_s1",              iluvatar_arg_role::src3_s1              },
+        { "src3_s2",              iluvatar_arg_role::src3_s2              },
+        { "src3_s3",              iluvatar_arg_role::src3_s3              },
+
+        // Constants & ggml op_params
+        { "const_i32_0",          iluvatar_arg_role::const_i32_0          },
+        { "const_i32_1",          iluvatar_arg_role::const_i32_1          },
+        { "const_i64_0",          iluvatar_arg_role::const_i64_0          },
+        { "const_i64_1",          iluvatar_arg_role::const_i64_1          },
+        { "const_f32_0",          iluvatar_arg_role::const_f32_0          },
+        { "const_f32_1",          iluvatar_arg_role::const_f32_1          },
+        { "const_f32_20",         iluvatar_arg_role::const_f32_20         },
+        { "op_param_f32_0",       iluvatar_arg_role::op_param_f32_0       },
+        { "op_param_f32_1",       iluvatar_arg_role::op_param_f32_1       },
+        { "op_param_i32_0",       iluvatar_arg_role::op_param_i32_0       },
+        { "op_param_i32_1",       iluvatar_arg_role::op_param_i32_1       },
+
+        // Matrix ops
+        { "mm_m",                 iluvatar_arg_role::mm_m                 },
+        { "mm_n",                 iluvatar_arg_role::mm_n                 },
+        { "mm_k",                 iluvatar_arg_role::mm_k                 },
+
+        // Flash attention
+        { "attn_z",               iluvatar_arg_role::attn_z               },
+        { "attn_q_heads",         iluvatar_arg_role::attn_q_heads         },
+        { "attn_kv_heads",        iluvatar_arg_role::attn_kv_heads        },
+        { "attn_q_ctx",           iluvatar_arg_role::attn_q_ctx           },
+        { "attn_kv_ctx",          iluvatar_arg_role::attn_kv_ctx          },
+        { "attn_sm_scale",        iluvatar_arg_role::attn_sm_scale        },
+        { "attn_op_sb",           iluvatar_arg_role::attn_op_sb           },
+        { "attn_op_sh",           iluvatar_arg_role::attn_op_sh           },
+        { "attn_op_ss",           iluvatar_arg_role::attn_op_ss           },
+        { "attn_op_sd",           iluvatar_arg_role::attn_op_sd           },
+
+        // Rotary embedding
+        { "rope_seq_len",         iluvatar_arg_role::rope_seq_len         },
+        { "rope_cos_stride_s",    iluvatar_arg_role::rope_cos_stride_s    },
+        { "rope_sin_stride_s",    iluvatar_arg_role::rope_sin_stride_s    },
+        { "rope_pos_stride_s",    iluvatar_arg_role::rope_pos_stride_s    },
+
+        // Index / index_copy_
+        { "idx_dim_size",         iluvatar_arg_role::idx_dim_size         },
+        { "idx_len",              iluvatar_arg_role::idx_len              },
+        { "idx_inner",            iluvatar_arg_role::idx_inner            },
+        { "idx_outer",            iluvatar_arg_role::idx_outer            },
+
+        // Concatenate
+        { "cat_L",                iluvatar_arg_role::cat_L                },
+        { "cat_out_base",         iluvatar_arg_role::cat_out_base         },
+        { "cat_out_row_stride",   iluvatar_arg_role::cat_out_row_stride   },
+        { "cat_outer",            iluvatar_arg_role::cat_outer            },
+        { "cat_s0",               iluvatar_arg_role::cat_s0               },
+        { "cat_s1",               iluvatar_arg_role::cat_s1               },
+        { "cat_s2",               iluvatar_arg_role::cat_s2               },
+        { "cat_s3",               iluvatar_arg_role::cat_s3               },
+        { "cat_s4",               iluvatar_arg_role::cat_s4               },
+        { "cat_s5",               iluvatar_arg_role::cat_s5               },
+        { "cat_s6",               iluvatar_arg_role::cat_s6               },
+        { "cat_s7",               iluvatar_arg_role::cat_s7               },
+        { "cat_k0",               iluvatar_arg_role::cat_k0               },
+        { "cat_k1",               iluvatar_arg_role::cat_k1               },
+        { "cat_k2",               iluvatar_arg_role::cat_k2               },
+        { "cat_k3",               iluvatar_arg_role::cat_k3               },
+        { "cat_k4",               iluvatar_arg_role::cat_k4               },
+        { "cat_k5",               iluvatar_arg_role::cat_k5               },
+        { "cat_k6",               iluvatar_arg_role::cat_k6               },
+        { "cat_k7",               iluvatar_arg_role::cat_k7               },
     };
     for (const role_entry & e : k_roles) {
         if (s == e.name) {
@@ -764,9 +794,9 @@ bool iluvatar_manifest_load(const std::string & manifest_path, const char * expe
     if (!read_req_u32(root, "schema_version", &out->schema_version, detail)) {
         return false;
     }
-    if (out->schema_version != 1u) {
+    if (out->schema_version != 2u) {
         return set_error(detail, "unsupported manifest schema_version " + std::to_string(out->schema_version) +
-                                     ", expected 1");
+                                     ", expected 2 (recompile AOT bundle with FlagGems compile_kernels.py)");
     }
 
     const json_value * target = root.get("target");
@@ -798,6 +828,20 @@ bool iluvatar_manifest_load(const std::string & manifest_path, const char * expe
         }
         if (const json_value * v = comp->get("version"); v != nullptr && v->kind == json_value::kind_t::string_v) {
             out->compiler_version = v->sval;
+        }
+        if (const json_value * a = comp->get("api"); a != nullptr && a->kind == json_value::kind_t::string_v) {
+            out->compiler_api = a->sval;
+        }
+    }
+    if (const json_value * fg = root.get("flaggems"); fg != nullptr && fg->kind == json_value::kind_t::object_v) {
+        if (const json_value * b = fg->get("backend"); b != nullptr && b->kind == json_value::kind_t::string_v) {
+            out->flaggems_backend = b->sval;
+        }
+        if (const json_value * c = fg->get("commit"); c != nullptr && c->kind == json_value::kind_t::string_v) {
+            out->flaggems_commit = c->sval;
+        }
+        if (const json_value * m = fg->get("autotune_mode"); m != nullptr && m->kind == json_value::kind_t::string_v) {
+            out->autotune_mode = m->sval;
         }
     }
 
@@ -840,6 +884,12 @@ bool iluvatar_manifest_load(const std::string & manifest_path, const char * expe
                 return set_error(detail, "kernel '" + k.id + "' has non-string sha256");
             }
             k.sha256 = to_lower_ascii(sh->sval);
+        }
+        if (const json_value * ks = kobj.get("kernel_source"); ks != nullptr) {
+            if (ks->kind != json_value::kind_t::string_v) {
+                return set_error(detail, "kernel '" + k.id + "' has non-string kernel_source");
+            }
+            k.kernel_source = ks->sval;
         }
 
         // Contract
@@ -889,11 +939,73 @@ bool iluvatar_manifest_load(const std::string & manifest_path, const char * expe
             }
             k.contract.head_dim = static_cast<int32_t>(hd->ival);
         }
+        if (const json_value * gh = cobj->get("group_head"); gh != nullptr) {
+            if (gh->kind != json_value::kind_t::int_v || gh->ival <= 0 || gh->ival > INT32_MAX) {
+                return set_error(detail, "kernel '" + k.id + "' has invalid contract.group_head");
+            }
+            k.contract.group_head = static_cast<int32_t>(gh->ival);
+        }
+        if (const json_value * sk = cobj->get("split_k"); sk != nullptr) {
+            if (sk->kind != json_value::kind_t::int_v || sk->ival <= 0 || sk->ival > INT32_MAX) {
+                return set_error(detail, "kernel '" + k.id + "' has invalid contract.split_k");
+            }
+            k.contract.split_k = static_cast<int32_t>(sk->ival);
+        }
+        if (const json_value * nh = cobj->get("n_heads"); nh != nullptr) {
+            if (nh->kind != json_value::kind_t::int_v || nh->ival <= 0 || nh->ival > INT32_MAX) {
+                return set_error(detail, "kernel '" + k.id + "' has invalid contract.n_heads");
+            }
+            k.contract.n_heads = static_cast<int32_t>(nh->ival);
+        }
+        if (!read_opt_tristate(*cobj, "rotary_interleaved", &k.contract.rotary_interleaved, detail) ||
+            !read_opt_tristate(*cobj, "has_mask", &k.contract.has_mask, detail) ||
+            !read_opt_tristate(*cobj, "even_k", &k.contract.even_k, detail)) {
+            return false;
+        }
         if (const json_value * vr = cobj->get("variant"); vr != nullptr) {
             if (vr->kind != json_value::kind_t::string_v) {
                 return set_error(detail, "kernel '" + k.id + "' has non-string contract.variant");
             }
             k.contract.variant = vr->sval;
+        }
+        if (const json_value * sb = cobj->get("shape_bucket"); sb != nullptr) {
+            if (sb->kind != json_value::kind_t::object_v) {
+                return set_error(detail, "kernel '" + k.id + "' has non-object contract.shape_bucket");
+            }
+            if (!read_opt_i64(*sb, "min_m", 0, &k.contract.shape_bucket.min_m, detail) ||
+                !read_opt_i64(*sb, "max_m", INT64_MAX, &k.contract.shape_bucket.max_m, detail) ||
+                !read_opt_i64(*sb, "min_n", 0, &k.contract.shape_bucket.min_n, detail) ||
+                !read_opt_i64(*sb, "max_n", INT64_MAX, &k.contract.shape_bucket.max_n, detail) ||
+                !read_opt_i64(*sb, "min_k", 0, &k.contract.shape_bucket.min_k, detail) ||
+                !read_opt_i64(*sb, "max_k", INT64_MAX, &k.contract.shape_bucket.max_k, detail) ||
+                !read_opt_i64(*sb, "min_ne", 0, &k.contract.shape_bucket.min_ne, detail) ||
+                !read_opt_i64(*sb, "max_ne", INT64_MAX, &k.contract.shape_bucket.max_ne, detail)) {
+                return false;
+            }
+        }
+
+        // Autotune metadata (optional)
+        if (const json_value * tobj = kobj.get("tune"); tobj != nullptr) {
+            if (tobj->kind != json_value::kind_t::object_v) {
+                return set_error(detail, "kernel '" + k.id + "' has non-object 'tune'");
+            }
+            if (const json_value * g = tobj->get("group"); g != nullptr) {
+                if (g->kind != json_value::kind_t::string_v) {
+                    return set_error(detail, "kernel '" + k.id + "' has non-string tune.group");
+                }
+                k.tune.group = g->sval;
+            }
+            if (const json_value * cid = tobj->get("config_id"); cid != nullptr) {
+                if (cid->kind != json_value::kind_t::string_v) {
+                    return set_error(detail, "kernel '" + k.id + "' has non-string tune.config_id");
+                }
+                k.tune.config_id = cid->sval;
+            }
+            if (!read_opt_u32(*tobj, "num_stages", 1, &k.tune.num_stages, detail) ||
+                !read_opt_i64(*tobj, "bench_ns", -1, &k.tune.bench_ns, detail) ||
+                !read_opt_bool(*tobj, "is_default", true, &k.tune.is_default, detail)) {
+                return false;
+            }
         }
 
         // Launch geometry
@@ -912,6 +1024,9 @@ bool iluvatar_manifest_load(const std::string & manifest_path, const char * expe
             !read_opt_u32(*lobj, "num_warps", 4, &k.launch.num_warps, detail) ||
             !read_opt_u32(*lobj, "num_ctas", 1, &k.launch.num_ctas, detail) ||
             !read_req_u32(*lobj, "block_elems", &k.launch.block_elems, detail) ||
+            !read_opt_u32(*lobj, "tile_m", 1, &k.launch.tile_m, detail) ||
+            !read_opt_u32(*lobj, "tile_n", 1, &k.launch.tile_n, detail) ||
+            !read_opt_u32(*lobj, "tile_k", 1, &k.launch.tile_k, detail) ||
             !read_opt_u32(*lobj, "shared_mem_bytes", 0, &k.launch.shared_mem_bytes, detail) ||
             !read_opt_size(*lobj, "global_scratch_bytes", 0, &k.launch.global_scratch_bytes, detail) ||
             !read_opt_size(*lobj, "global_scratch_align", 1, &k.launch.global_scratch_align, detail) ||
@@ -920,8 +1035,8 @@ bool iluvatar_manifest_load(const std::string & manifest_path, const char * expe
             return false;
         }
         if (k.launch.block_x == 0 || k.launch.block_y == 0 || k.launch.block_z == 0 || k.launch.block_elems == 0 ||
-            k.launch.num_ctas == 0) {
-            return set_error(detail, "kernel '" + k.id + "' has zero block/cta dimension");
+            k.launch.tile_m == 0 || k.launch.tile_n == 0 || k.launch.tile_k == 0 || k.launch.num_ctas == 0) {
+            return set_error(detail, "kernel '" + k.id + "' has zero block/tile/cta dimension");
         }
 
         // Ordered ABI arguments

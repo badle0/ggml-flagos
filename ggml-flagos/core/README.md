@@ -105,6 +105,10 @@ Provider-specific switches (handled in `providers/<vendor>/`):
 - `FLAGOS_SPACEMIT_DISABLE=1` / `FLAGOS_ILUVATAR_DISABLE=1`: disable a
   provider at probe time.
 - `GGML_FLAGOS_KERNEL_DIR=<dir>`: Iluvatar AOT `manifest.json` root directory.
+- `GGML_FLAGOS_AUTOTUNE=auto|on|off`: Iluvatar runtime `cuEvent` multi-config
+  autotuner mode (default `auto`).
+- `GGML_FLAGOS_AUTOTUNE_CACHE=<path>`: optional file path for persisting
+  Iluvatar runtime autotuner winners across runs.
 - `GGML_FLAGOS_GRAPH_CAPTURE=auto|on|off`: Iluvatar CoreX stream graph capture
   mode (default `auto`, hit-gated).
 

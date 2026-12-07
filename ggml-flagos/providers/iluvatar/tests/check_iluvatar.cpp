@@ -59,28 +59,33 @@ std::string make_manifest_json(int schema_version, const std::string & arch, int
            "  \"schema_version\": " + std::to_string(schema_version) + ",\n" +
            "  \"target\": { \"backend\": \"corex\", \"arch\": \"" + arch +
            "\", \"cc_major\": 7, \"cc_minor\": 1, \"warp_size\": " + std::to_string(warp_size) + " },\n" +
-           "  \"compiler\": { \"name\": \"flagtree\", \"version\": \"0.7.1a1+iluvatar3.6\" },\n" +
+           "  \"compiler\": { \"name\": \"flagtree-triton\", \"version\": \"3.6\", \"api\": \"triton.compile\" },\n" +
+           "  \"flaggems\": { \"backend\": \"_iluvatar\", \"commit\": \"86abef55\", \"autotune_mode\": \"offline\" },\n" +
            "  \"kernels\": [\n" +
            "    {\n" +
-           "      \"id\": \"add_f32_contig_bs256\",\n" +
+           "      \"id\": \"add_f32_rank1\",\n" +
            "      \"op\": \"ADD\",\n" +
            "      \"artifact\": \"" + artifact + "\",\n" +
            "      \"format\": \"cubin\",\n" +
            "      \"sha256\": \"" + sha256 + "\",\n" +
-           "      \"symbol\": \"flagos_add_f32_kernel\",\n" +
+           "      \"symbol\": \"add_func_kernel_rank_1_f32\",\n" +
+           "      \"kernel_source\": \"flag_gems.ops.add::add_func\",\n" +
            "      \"contract\": { \"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f32\"], "
-           "\"contiguous\": true, \"same_shape\": true, \"max_ne\": 2147483647 },\n" +
-           "      \"launch\": { \"block_x\": 256, \"block_y\": 1, \"block_z\": 1, \"num_warps\": 4, "
-           "\"num_ctas\": 1, \"block_elems\": 256, \"shared_mem_bytes\": 0, "
+           "\"contiguous\": true, \"same_shape\": true, \"max_ne\": 2147483647, \"variant\": \"rank1\", "
+           "\"shape_bucket\": { \"min_ne\": 1, \"max_ne\": 65536 } },\n" +
+           "      \"tune\": { \"group\": \"add_f32_rank1\", \"config_id\": \"t512_w4\", \"num_stages\": 1, "
+           "\"bench_ns\": 10000, \"is_default\": true },\n" +
+           "      \"launch\": { \"grid_mode\": \"tiles_1d\", \"block_x\": 256, \"block_y\": 1, \"block_z\": 1, \"num_warps\": 4, "
+           "\"num_ctas\": 1, \"block_elems\": 512, \"tile_m\": 1, \"tile_n\": 1, \"tile_k\": 1, \"shared_mem_bytes\": 0, "
            "\"global_scratch_bytes\": 0, \"global_scratch_align\": 1, "
            "\"profile_scratch_bytes\": 0, \"profile_scratch_align\": 1 },\n" +
            "      \"args\": [\n" +
            "        { \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 },\n" +
            "        { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 },\n" +
+           "        { \"role\": \"const_f32_1\", \"kind\": \"f32\", \"bytes\": 4 },\n" +
            "        { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 },\n" +
-           "        { \"role\": \"nelements\", \"kind\": \"i32\", \"bytes\": 4 },\n" +
-           "        { \"role\": \"global_scratch\", \"kind\": \"ptr\", \"bytes\": 8 },\n" +
-           "        { \"role\": \"profile_scratch\", \"kind\": \"ptr\", \"bytes\": 8 }\n" +
+           "        { \"role\": \"nelements\", \"kind\": \"i64\", \"bytes\": 8 },\n" +
+           "        { \"role\": \"tiles_per_cta\", \"kind\": \"i32\", \"bytes\": 4 }\n" +
            "      ]\n" +
            "    }\n" +
            "  ]\n" +
@@ -136,15 +141,19 @@ void test_manifest_validation_and_resolution() {
                                                      cubin_payload.size());
 
     const std::string mpath = nested + "/manifest.json";
-    write_file_str(mpath, make_manifest_json(1, "ivcore11", 64, "add_f32_contig_bs256.cubin", good_sha));
+    write_file_str(mpath, make_manifest_json(2, "ivcore11", 64, "add_f32_contig_bs256.cubin", good_sha));
 
-    // Positive load
+    // Positive load (schema_version 2 + FlagGems metadata + shape_bucket + tune)
     iluvatar_manifest m;
     std::string       detail;
     CHECK(iluvatar_manifest_load(mpath, "ivcore11", 64, &m, &detail));
-    CHECK(m.schema_version == 1 && m.target_arch == "ivcore11" && m.target_warp_size == 64);
+    CHECK(m.schema_version == 2 && m.target_arch == "ivcore11" && m.target_warp_size == 64);
+    CHECK(m.compiler_api == "triton.compile" && m.flaggems_backend == "_iluvatar" && m.flaggems_commit == "86abef55");
     CHECK(m.kernels.size() == 1);
-    CHECK(m.kernels[0].id == "add_f32_contig_bs256" && m.kernels[0].args.size() == 6);
+    CHECK(m.kernels[0].id == "add_f32_rank1" && m.kernels[0].args.size() == 6);
+    CHECK(m.kernels[0].kernel_source == "flag_gems.ops.add::add_func");
+    CHECK(m.kernels[0].contract.shape_bucket.min_ne == 1 && m.kernels[0].contract.shape_bucket.max_ne == 65536);
+    CHECK(m.kernels[0].tune.group == "add_f32_rank1" && m.kernels[0].tune.bench_ns == 10000 && m.kernels[0].tune.is_default);
     CHECK(m.kernels[0].artifact_bytes.size() == cubin_payload.size());
 
     // Env resolution: nested root under GGML_FLAGOS_KERNEL_DIR
@@ -163,27 +172,28 @@ void test_manifest_validation_and_resolution() {
         unsetenv("GGML_FLAGOS_KERNEL_DIR");
     }
 
-    // Negative manifest checks
+    // Negative manifest checks (including rejecting legacy schema_version 1 bundles)
     const std::string bad_path = nested + "/bad.json";
 
-    write_file_str(bad_path, make_manifest_json(2, "ivcore11", 64, "add_f32_contig_bs256.cubin", good_sha));
+    write_file_str(bad_path, make_manifest_json(1, "ivcore11", 64, "add_f32_contig_bs256.cubin", good_sha));
+    CHECK(!iluvatar_manifest_load(bad_path, "ivcore11", 64, &m, &detail));
+    CHECK(detail.find("expected 2") != std::string::npos);
+
+    write_file_str(bad_path, make_manifest_json(2, "ivcore10", 64, "add_f32_contig_bs256.cubin", good_sha));
     CHECK(!iluvatar_manifest_load(bad_path, "ivcore11", 64, &m, &detail));
 
-    write_file_str(bad_path, make_manifest_json(1, "ivcore10", 64, "add_f32_contig_bs256.cubin", good_sha));
+    write_file_str(bad_path, make_manifest_json(2, "ivcore11", 32, "add_f32_contig_bs256.cubin", good_sha));
     CHECK(!iluvatar_manifest_load(bad_path, "ivcore11", 64, &m, &detail));
 
-    write_file_str(bad_path, make_manifest_json(1, "ivcore11", 32, "add_f32_contig_bs256.cubin", good_sha));
-    CHECK(!iluvatar_manifest_load(bad_path, "ivcore11", 64, &m, &detail));
-
-    write_file_str(bad_path, make_manifest_json(1, "ivcore11", 64, "add_f32_contig_bs256.cubin",
+    write_file_str(bad_path, make_manifest_json(2, "ivcore11", 64, "add_f32_contig_bs256.cubin",
                                                 "0000000000000000000000000000000000000000000000000000000000000000"));
     CHECK(!iluvatar_manifest_load(bad_path, "ivcore11", 64, &m, &detail));
     CHECK(detail.find("sha256") != std::string::npos);
 
-    write_file_str(bad_path, make_manifest_json(1, "ivcore11", 64, "../escape.cubin", good_sha));
+    write_file_str(bad_path, make_manifest_json(2, "ivcore11", 64, "../escape.cubin", good_sha));
     CHECK(!iluvatar_manifest_load(bad_path, "ivcore11", 64, &m, &detail));
 
-    write_file_str(bad_path, make_manifest_json(1, "ivcore11", 64, "missing.cubin", good_sha));
+    write_file_str(bad_path, make_manifest_json(2, "ivcore11", 64, "missing.cubin", good_sha));
     CHECK(!iluvatar_manifest_load(bad_path, "ivcore11", 64, &m, &detail));
 
     std::remove(bad_path.c_str());
@@ -430,7 +440,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_free(ctx_in);
     }
 
-    // Case 4: Rejected FP16 ADD -> CPU
+    // Case 4: Accepted FP16 ADD (FlagGems covers F16!) + fail-closed rejection of quantized Q4_K MUL_MAT to CPU
     {
         ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
         ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
@@ -438,18 +448,25 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_context *        ctx    = ggml_init(p);
         ggml_tensor *         a      = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F16, 64);
         ggml_tensor *         b      = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F16, 64);
+        ggml_tensor *         w_q4k  = ggml_new_tensor_2d(ctx_in, GGML_TYPE_Q4_K, 256, 32);
+        ggml_tensor *         x_f32  = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 256);
         ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
         CHECK(in_buf != nullptr);
 
-        ggml_tensor * out = ggml_add(ctx, a, b);
-        ggml_set_output(out);
-        CHECK(!ggml_backend_dev_supports_op(dev_iluv, out));
+        ggml_tensor * out_f16 = ggml_add(ctx, a, b);
+        ggml_set_output(out_f16);
+        CHECK(ggml_backend_dev_supports_op(dev_iluv, out_f16));
+
+        // Quantized Q4_K MUL_MAT must cleanly fail-closed to CPU (not covered by FlagGems).
+        ggml_tensor * out_q4k = ggml_mul_mat(ctx, w_q4k, x_f32);
+        ggml_set_output(out_q4k);
+        CHECK(!ggml_backend_dev_supports_op(dev_iluv, out_q4k));
 
         ggml_cgraph * gf = ggml_new_graph(ctx);
-        ggml_build_forward_expand(gf, out);
+        ggml_build_forward_expand(gf, out_f16);
         ggml_backend_sched_reset(sched);
         CHECK(ggml_backend_sched_alloc_graph(sched, gf));
-        CHECK(ggml_backend_sched_get_tensor_backend(sched, out) == be_cpu);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, out_f16) == be_iluv);
 
         std::vector<ggml_fp16_t> hA(64), hB(64), hOut(64);
         for (size_t i = 0; i < 64; ++i) {
@@ -458,11 +475,8 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         }
         ggml_backend_tensor_set(a, hA.data(), 0, hA.size() * sizeof(ggml_fp16_t));
         ggml_backend_tensor_set(b, hB.data(), 0, hB.size() * sizeof(ggml_fp16_t));
-        flagos_core_plan_counters_take();
         CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
-        const flagos_core_plan_counters pc4 = flagos_core_plan_counters_take();
-        CHECK(pc4.misses == 0 && pc4.hits_uid == 0);
-        ggml_backend_tensor_get(out, hOut.data(), 0, hOut.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_get(out_f16, hOut.data(), 0, hOut.size() * sizeof(ggml_fp16_t));
         for (size_t i = 0; i < 64; ++i) {
             CHECK(std::fabs(ggml_fp16_to_fp32(hOut[i]) - (float(i) * 0.25f + 1.5f)) < 1e-3f);
         }
@@ -584,7 +598,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
     }
 
     // Case 7: Mini-transformer block (GET_ROWS -> RMS_NORM -> ROPE -> SET_ROWS -> FLASH_ATTN_EXT -> MUL_MAT)
-    // Runs in 1 graph split on FlagOS:Iluvatar:0 and exercises BLAS + workspace + FlashAttention under ASan/UBSan.
+    // Runs in 1 graph split on FlagOS:Iluvatar:0 and exercises FlagGems MUL_MAT + workspace + FlashAttention under ASan/UBSan.
     {
         ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
         ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
@@ -676,135 +690,143 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_free(ctx_in);
     }
 
-    // Case 8: Mini-Qwen3.5 hybrid block (transposed CONCAT -> SSM_CONV -> SILU -> L2_NORM ->
-    // GATED_DELTA_NET + IMROPE partial RoPE -> FLASH_ATTN_EXT d=256 Split-KV -> SIGMOID + Q4_K mr4 GEMV)
+    // Case 8: Multi-config C++ runtime cuEvent autotuner + disk cache + FlagGems linear/mv/FlashAttention +
+    //         NORM/GELU (+ optional CONCAT) + 0-row CPY no-op
     {
         ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
         ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
         ggml_context *        ctx_in = ggml_init(pin);
         ggml_context *        ctx    = ggml_init(p);
 
-        constexpr int S = 32, H_K = 2, H_V = 4, D_CONV = 4, N_TOK = 4, D_INNER = S * H_V;
-        constexpr int D_FA = 256, H_FA = 2, N_Q_FA = 2, N_KV_FA = 512;
-        constexpr int K_QK = 256, M_QK = 64;
+        constexpr int K = 64, M_w = 32, N_x = 8;
+        constexpr int D_DEC = 128, H_DEC = 4, HKV_DEC = 2, KV_DEC = 128;
 
-        ggml_tensor * conv_st  = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, D_CONV - 1, D_INNER, 1);
-        ggml_tensor * x_raw    = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, D_INNER, N_TOK, 1);
-        ggml_tensor * conv_w   = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, D_CONV, D_INNER);
-        ggml_tensor * q_gdn    = ggml_new_tensor_4d(ctx_in, GGML_TYPE_F32, S, H_K, N_TOK, 1);
-        ggml_tensor * k_gdn    = ggml_new_tensor_4d(ctx_in, GGML_TYPE_F32, S, H_K, N_TOK, 1);
-        ggml_tensor * g_raw    = ggml_new_tensor_4d(ctx_in, GGML_TYPE_F32, 1, H_V, N_TOK, 1);
-        ggml_tensor * b_raw    = ggml_new_tensor_4d(ctx_in, GGML_TYPE_F32, 1, H_V, N_TOK, 1);
-        ggml_tensor * st0      = ggml_new_tensor_4d(ctx_in, GGML_TYPE_F32, S, S, H_V, 1);
-
-        ggml_tensor * q_fa_in  = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, D_FA, H_FA, N_Q_FA);
-        ggml_tensor * pos_im   = ggml_new_tensor_1d(ctx_in, GGML_TYPE_I32, N_Q_FA * 4);
-        ggml_tensor * k_fa     = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D_FA, N_KV_FA, H_FA);
-        ggml_tensor * v_fa     = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D_FA, N_KV_FA, H_FA);
-        ggml_tensor * gate_fa  = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, D_FA, H_FA, N_Q_FA);
-
-        ggml_tensor * w_q4k    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_Q4_K, K_QK, M_QK);
-        ggml_tensor * x_q4k    = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, K_QK);
-
+        ggml_tensor * w_f32    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, M_w);
+        ggml_tensor * x_f32    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, N_x);
+        ggml_tensor * x_vec    = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, K);
+        ggml_tensor * w_f16    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F16, K, M_w);
+        ggml_tensor * q_dec    = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, D_DEC, 1, H_DEC);
+        ggml_tensor * k_dec    = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D_DEC, KV_DEC, HKV_DEC);
+        ggml_tensor * v_dec    = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D_DEC, KV_DEC, HKV_DEC);
+        ggml_tensor * cat_a    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 16, 4);
+        ggml_tensor * cat_b    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, 16, 4);
         ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
         CHECK(in_buf != nullptr);
-        ggml_backend_buffer_clear(in_buf, 0);
 
-        // DeltaNet recurrent branch
-        ggml_tensor * x_tr     = ggml_transpose(ctx, x_raw);
-        ggml_tensor * conv_in  = ggml_concat(ctx, conv_st, x_tr, 0);
-        ggml_tensor * conv_out = ggml_ssm_conv(ctx, conv_in, conv_w);
-        ggml_tensor * conv_act = ggml_silu(ctx, conv_out);
-        ggml_tensor * v_gdn    = ggml_reshape_4d(ctx, conv_act, S, H_V, N_TOK, 1);
-        ggml_tensor * qn       = ggml_l2_norm(ctx, q_gdn, 1e-6f);
-        ggml_tensor * kn       = ggml_l2_norm(ctx, k_gdn, 1e-6f);
-        ggml_tensor * g_sp     = ggml_scale(ctx, ggml_softplus(ctx, g_raw), -1.0f);
-        ggml_tensor * b_sig    = ggml_sigmoid(ctx, b_raw);
-        ggml_tensor * gdn      = ggml_gated_delta_net_ext(ctx, qn, kn, v_gdn, g_sp, b_sig, st0,
-                                                          nullptr, nullptr, nullptr, nullptr, false);
-        ggml_set_output(gdn);
-
-        // Full-attention d=256 IMROPE + Split-KV + Sigmoid gate branch
-        int           secs[4]  = { 11, 11, 10, 0 };
-        ggml_tensor * q_im     = ggml_rope_multi(ctx, q_fa_in, pos_im, nullptr, 64, secs, GGML_ROPE_TYPE_IMROPE, 0,
-                                                 10000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
-        ggml_tensor * q_p      = ggml_permute(ctx, q_im, 0, 2, 1, 3);
-        ggml_tensor * fa256    = ggml_flash_attn_ext(ctx, q_p, k_fa, v_fa, nullptr, 1.0f / std::sqrt(float(D_FA)),
-                                                     0.0f, 0.0f);
-        ggml_tensor * fa_gated = ggml_mul(ctx, fa256, ggml_sigmoid(ctx, gate_fa));
-        ggml_set_output(fa_gated);
-
-        // Q4_K multi-row decode GEMV branch
-        ggml_tensor * y_q4k    = ggml_mul_mat(ctx, w_q4k, x_q4k);
-        ggml_set_output(y_q4k);
+        // Multi-config F32 linear_kernel (triggers cuEvent autotuner: _slow vs _fast)
+        ggml_tensor * mm_lin   = ggml_mul_mat(ctx, w_f32, x_f32);
+        // Decode GEMV (N == 1, F16 weight x F32 vec -> mv_kernel)
+        ggml_tensor * mm_mv    = ggml_mul_mat(ctx, w_f16, x_vec);
+        // Unmasked decode FlashAttention (Q_CTX == 1 -> _attn_decode_splitk + _attn_decode_reduce)
+        ggml_tensor * fa_dec   = ggml_flash_attn_ext(ctx, q_dec, k_dec, v_dec, nullptr,
+                                                     1.0f / std::sqrt(float(D_DEC)), 0.0f, 0.0f);
+        // LayerNorm + GELU (+ CONCAT when the loaded FlagGems bundle ships _iluvatar concatenate kernels)
+        ggml_tensor * cat_out    = ggml_concat(ctx, cat_a, cat_b, 0);
+        const bool    has_concat = ggml_backend_dev_supports_op(dev_iluv, cat_out);
+        ggml_tensor * ln_out     = ggml_norm(ctx, has_concat ? cat_out : cat_a, 1e-5f);
+        ggml_tensor * gelu_out   = ggml_gelu(ctx, ln_out);
+        ggml_set_output(mm_lin);
+        ggml_set_output(mm_mv);
+        ggml_set_output(fa_dec);
+        ggml_set_output(gelu_out);
 
         ggml_cgraph * gf = ggml_new_graph(ctx);
-        ggml_build_forward_expand(gf, gdn);
-        ggml_build_forward_expand(gf, fa_gated);
-        ggml_build_forward_expand(gf, y_q4k);
+        ggml_build_forward_expand(gf, mm_lin);
+        ggml_build_forward_expand(gf, mm_mv);
+        ggml_build_forward_expand(gf, fa_dec);
+        ggml_build_forward_expand(gf, gelu_out);
+
+        // Run with FlagGems Triton + runtime cuEvent autotuner enabled + disk cache verification
+        const std::string at_cache_path = "/tmp/flagos-iluvatar-autotune-test-" + std::to_string(::getpid()) + ".cache";
+        std::remove(at_cache_path.c_str());
+        setenv("GGML_FLAGOS_AUTOTUNE", "on", 1);
+        setenv("GGML_FLAGOS_AUTOTUNE_CACHE", at_cache_path.c_str(), 1);
         ggml_backend_sched_reset(sched);
         CHECK(ggml_backend_sched_alloc_graph(sched, gf));
         CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
-        CHECK(ggml_backend_sched_get_tensor_backend(sched, gdn) == be_iluv);
-        CHECK(ggml_backend_sched_get_tensor_backend(sched, fa_gated) == be_iluv);
-        CHECK(ggml_backend_sched_get_tensor_backend(sched, y_q4k) == be_iluv);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, mm_lin) == be_iluv);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, mm_mv) == be_iluv);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, fa_dec) == be_iluv);
+        CHECK(ggml_backend_sched_get_tensor_backend(sched, gelu_out) == be_iluv);
 
-        auto fill_f32 = [](ggml_tensor * t, float scale, float bias) {
-            std::vector<float> v(static_cast<size_t>(ggml_nelements(t)));
-            for (size_t i = 0; i < v.size(); ++i) {
-                v[i] = float(int(i % 17) - 8) * scale + bias;
-            }
-            ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
-        };
-        auto fill_f16 = [](ggml_tensor * t, float scale) {
-            std::vector<ggml_fp16_t> v(static_cast<size_t>(ggml_nelements(t)));
-            for (size_t i = 0; i < v.size(); ++i) {
-                v[i] = ggml_fp32_to_fp16(float(int(i % 11) - 5) * scale);
-            }
-            ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(ggml_fp16_t));
-        };
-        fill_f32(conv_st, 0.05f, 0.0f);
-        fill_f32(x_raw, 0.1f, 0.0f);
-        fill_f32(conv_w, 0.05f, 0.1f);
-        fill_f32(q_gdn, 0.1f, 0.02f);
-        fill_f32(k_gdn, 0.1f, -0.02f);
-        fill_f32(g_raw, 0.1f, 0.5f);
-        fill_f32(b_raw, 0.1f, 0.0f);
-        fill_f32(st0, 0.02f, 0.0f);
-        fill_f32(q_fa_in, 0.05f, 0.01f);
-        fill_f16(k_fa, 0.03f);
-        fill_f16(v_fa, 0.04f);
-        fill_f32(gate_fa, 0.1f, 0.2f);
-        fill_f32(x_q4k, 0.05f, 0.1f);
-        std::vector<int32_t> hPosIm = { 0, 1, 0, 1, 0, 1, 0, 0 };
-        ggml_backend_tensor_set(pos_im, hPosIm.data(), 0, hPosIm.size() * sizeof(int32_t));
-        // Valid Q4_K weights: quantize deterministic floats via ggml_quantize_chunk
-        std::vector<float>   hWq4f(static_cast<size_t>(K_QK * M_QK));
-        for (size_t i = 0; i < hWq4f.size(); ++i) hWq4f[i] = float(int(i % 19) - 9) * 0.05f;
-        std::vector<uint8_t> hWq4(ggml_nbytes(w_q4k));
-        ggml_quantize_chunk(GGML_TYPE_Q4_K, hWq4f.data(), hWq4.data(), 0, M_QK, K_QK, nullptr);
-        ggml_backend_tensor_set(w_q4k, hWq4.data(), 0, hWq4.size());
+        std::vector<float>       hW(static_cast<size_t>(K * M_w));
+        std::vector<ggml_fp16_t> hWf16(static_cast<size_t>(K * M_w));
+        std::vector<float>       hX(static_cast<size_t>(K * N_x));
+        std::vector<float>       hXv(static_cast<size_t>(K));
+        for (size_t i = 0; i < hW.size(); ++i) {
+            hW[i]    = float(int(i % 11) - 5) * 0.05f;
+            hWf16[i] = ggml_fp32_to_fp16(hW[i]);
+        }
+        for (size_t i = 0; i < hX.size(); ++i)  hX[i]  = float(int(i % 13) - 6) * 0.05f;
+        for (size_t i = 0; i < hXv.size(); ++i) hXv[i] = float(int(i % 7) - 3) * 0.1f;
+
+        std::vector<float>       hQd(static_cast<size_t>(D_DEC * H_DEC), 0.1f);
+        std::vector<ggml_fp16_t> hKd(static_cast<size_t>(D_DEC * KV_DEC * HKV_DEC), ggml_fp32_to_fp16(0.05f));
+        std::vector<ggml_fp16_t> hVd(static_cast<size_t>(D_DEC * KV_DEC * HKV_DEC), ggml_fp32_to_fp16(0.25f));
+        std::vector<float>       hCatA(64, 0.5f), hCatB(64, -0.25f);
+
+        ggml_backend_tensor_set(w_f32, hW.data(), 0, hW.size() * sizeof(float));
+        ggml_backend_tensor_set(w_f16, hWf16.data(), 0, hWf16.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(x_f32, hX.data(), 0, hX.size() * sizeof(float));
+        ggml_backend_tensor_set(x_vec, hXv.data(), 0, hXv.size() * sizeof(float));
+        ggml_backend_tensor_set(q_dec, hQd.data(), 0, hQd.size() * sizeof(float));
+        ggml_backend_tensor_set(k_dec, hKd.data(), 0, hKd.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(v_dec, hVd.data(), 0, hVd.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(cat_a, hCatA.data(), 0, hCatA.size() * sizeof(float));
+        ggml_backend_tensor_set(cat_b, hCatB.data(), 0, hCatB.size() * sizeof(float));
 
         CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
 
-        auto check_finite_nonzero = [](ggml_tensor * t) {
-            std::vector<float> out(static_cast<size_t>(ggml_nelements(t)), 0.0f);
-            ggml_backend_tensor_get(t, out.data(), 0, out.size() * sizeof(float));
-            bool any_nz = false;
-            for (float v : out) {
-                CHECK(!std::isnan(v) && !std::isinf(v));
-                if (std::fabs(v) > 1e-6f) any_nz = true;
-            }
-            CHECK(any_nz);
-        };
-        check_finite_nonzero(gdn);
-        check_finite_nonzero(fa_gated);
-        check_finite_nonzero(y_q4k);
+        std::vector<float> out_lin_triton(static_cast<size_t>(M_w * N_x), 0.0f);
+        std::vector<float> out_mv(static_cast<size_t>(M_w), 0.0f);
+        std::vector<float> out_fa(static_cast<size_t>(D_DEC * H_DEC), 0.0f);
+        std::vector<float> out_gelu(static_cast<size_t>(ggml_nelements(gelu_out)), 0.0f);
+        ggml_backend_tensor_get(mm_lin, out_lin_triton.data(), 0, out_lin_triton.size() * sizeof(float));
+        ggml_backend_tensor_get(mm_mv, out_mv.data(), 0, out_mv.size() * sizeof(float));
+        ggml_backend_tensor_get(fa_dec, out_fa.data(), 0, out_fa.size() * sizeof(float));
+        ggml_backend_tensor_get(gelu_out, out_gelu.data(), 0, out_gelu.size() * sizeof(float));
 
-        // Verify 0-row CPY into a pre-allocated device view (llama.cpp build_rs() pattern)
-        // is claimed by supports_op and skipped cleanly as a no-op during graph compute.
-        ggml_tensor * empty_src = ggml_view_2d(ctx, conv_st, conv_st->ne[0], 0, conv_st->nb[1], 0);
-        ggml_tensor * empty_dst = ggml_view_2d(ctx, conv_st, conv_st->ne[0], 0, conv_st->nb[1], 0);
+        // Exact reference checks for linear_kernel & mv_kernel
+        std::vector<float> ref_lin(static_cast<size_t>(M_w * N_x), 0.0f);
+        for (int n = 0; n < N_x; ++n) {
+            for (int m = 0; m < M_w; ++m) {
+                double s = 0.0;
+                for (int k = 0; k < K; ++k) s += double(hW[size_t(m * K + k)]) * double(hX[size_t(n * K + k)]);
+                ref_lin[size_t(n * M_w + m)] = float(s);
+            }
+        }
+        CHECK(max_abs_diff(out_lin_triton, ref_lin) < 1e-4f);
+
+        std::vector<float> ref_mv(static_cast<size_t>(M_w), 0.0f);
+        for (int m = 0; m < M_w; ++m) {
+            double s = 0.0;
+            for (int k = 0; k < K; ++k) s += double(ggml_fp16_to_fp32(hWf16[size_t(m * K + k)])) * double(hXv[size_t(k)]);
+            ref_mv[size_t(m)] = float(s);
+        }
+        CHECK(max_abs_diff(out_mv, ref_mv) < 1e-3f);
+        for (float v : out_fa) { CHECK(std::fabs(v - 0.25f) < 1e-3f); }
+        for (float v : out_gelu) { CHECK(!std::isnan(v) && !std::isinf(v)); }
+
+        unsetenv("GGML_FLAGOS_AUTOTUNE");
+        unsetenv("GGML_FLAGOS_AUTOTUNE_CACHE");
+
+        // Verify cuEvent autotuner deterministically chose the fast sibling on the host mock multi-config bundle
+        // (on real hardware with offline-autotuned 1-cubin-per-group bundles, no runtime sibling race occurs).
+        {
+            const bool    is_host_mock = std::strstr(ggml_backend_dev_description(dev_iluv), "host mock") != nullptr;
+            std::ifstream ifs(at_cache_path);
+            std::string   cache_text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            if (is_host_mock) {
+                CHECK(cache_text.find("linear_f32_out_f32_evenk__bm128_fast") != std::string::npos);
+            } else if (!cache_text.empty()) {
+                CHECK(cache_text.find("linear_f32_out_f32_evenk") != std::string::npos);
+            }
+            std::remove(at_cache_path.c_str());
+        }
+
+        // Verify 0-row CPY into a pre-allocated device view is claimed & skipped cleanly as a no-op
+        ggml_tensor * empty_src = ggml_view_2d(ctx, cat_a, cat_a->ne[0], 0, cat_a->nb[1], 0);
+        ggml_tensor * empty_dst = ggml_view_2d(ctx, cat_a, cat_a->ne[0], 0, cat_a->nb[1], 0);
         ggml_tensor * empty_cpy = ggml_cpy(ctx, empty_src, empty_dst);
         CHECK(ggml_backend_dev_supports_op(dev_iluv, empty_cpy));
         ggml_cgraph * gf_empty = ggml_new_graph(ctx);
@@ -813,14 +835,6 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         CHECK(ggml_backend_sched_alloc_graph(sched, gf_empty));
         CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
         CHECK(ggml_backend_sched_graph_compute(sched, gf_empty) == GGML_STATUS_SUCCESS);
-
-        // Verify GGML_FLAGOS_DISABLE_OPS=GATED_DELTA_NET cleanly disables recurrent op and restores
-        setenv("GGML_FLAGOS_DISABLE_OPS", "GATED_DELTA_NET", 1);
-        flagos_core_diagnostics_reset();
-        CHECK(!ggml_backend_dev_supports_op(dev_iluv, gdn));
-        unsetenv("GGML_FLAGOS_DISABLE_OPS");
-        flagos_core_diagnostics_reset();
-        CHECK(ggml_backend_dev_supports_op(dev_iluv, gdn));
 
         ggml_backend_buffer_free(in_buf);
         ggml_free(ctx);
