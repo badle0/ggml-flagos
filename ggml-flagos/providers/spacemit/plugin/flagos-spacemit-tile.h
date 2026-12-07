@@ -19,3 +19,25 @@ bool spacemit_pair_wait(const spacemit_tile & tile);
 // read each other's memory between two pair waits; false on the host's serial executor, where a tile must not read
 // what its partner will only write after it ran
 bool spacemit_pair_shared(const spacemit_tile & tile);
+
+// Host-executor stand-in for spert::Context* when running mock AOT kernels in non-riscv64 tests.
+struct spacemit_host_tile_ctx {
+    uint32_t ith;
+    uint32_t nth;
+};
+
+// Returns the live spert::Context* (or spacemit_host_tile_ctx* on host tests) for the currently executing tile step,
+// set for the duration of one step inside spacemit_tile_main / host_executor::run and cleared before every barrier.
+void * spacemit_current_spert_ctx();
+
+class spacemit_spert_ctx_scope {
+  public:
+    explicit spacemit_spert_ctx_scope(void * ctx);
+    ~spacemit_spert_ctx_scope();
+
+    spacemit_spert_ctx_scope(const spacemit_spert_ctx_scope &)             = delete;
+    spacemit_spert_ctx_scope & operator=(const spacemit_spert_ctx_scope &) = delete;
+
+  private:
+    void * prev_;
+};

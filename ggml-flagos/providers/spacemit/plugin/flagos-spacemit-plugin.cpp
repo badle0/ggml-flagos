@@ -6,6 +6,7 @@
 #include "../core/flagos-spacemit-plugin.h"
 #include "flagos-spacemit-test-api.h"  // the test-only names of get_proc_address
 
+#include "flagos-spacemit-aot.h"
 #include "flagos-spacemit-attn.h"
 #include "flagos-spacemit-exec.h"
 #include "flagos-spacemit-f16.h"
@@ -176,6 +177,7 @@ enum spacemit_status plugin_device_open(uint32_t index, spacemit_plugin_device *
     (void) spacemit_dense_q4_0_threshold();
     (void) spacemit_f16_route_pairs();
     (void) spacemit_f16_stats_on();
+    spacemit_aot_read_switch();
     return SPACEMIT_STATUS_SUCCESS;
 }
 
@@ -377,8 +379,10 @@ enum spacemit_status plugin_stream_synchronize(spacemit_plugin_stream * stream) 
 
 const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
     static const spacemit_plugin_kernel kernels[] = {
-        { "add.f32",          spacemit_kernel_add_f32,       nullptr,                     nullptr                              },
-        { "mul.f32",          spacemit_kernel_mul_f32,       nullptr,                     nullptr                              },
+        { "add.f32.aot",      spacemit_kernel_add_f32_aot,     spacemit_aot_add_f32_supported,     nullptr                    },
+        { "add.f32",          spacemit_kernel_add_f32,         nullptr,                            nullptr                    },
+        { "mul.f32.aot",      spacemit_kernel_mul_f32_aot,     spacemit_aot_mul_f32_supported,     nullptr                    },
+        { "mul.f32",          spacemit_kernel_mul_f32,         nullptr,                            nullptr                    },
         { "rms_norm.f32",     spacemit_kernel_rms_norm_f32,  nullptr,                     nullptr                              },
         { "rope",             spacemit_kernel_rope,          nullptr,                     spacemit_rope_workspace              },
         { "set_rows",         spacemit_kernel_set_rows,      nullptr,                     nullptr                              },
@@ -408,7 +412,8 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
           spacemit_flash_attn_ime2_prepack_workspace                                                                           },
         { "flash_attn.ime2.tiled", spacemit_kernel_flash_attn_ime2_tiled, spacemit_flash_attn_ime2_prepack_supported,
           spacemit_flash_attn_ime2_prepack_workspace                                                                           },
-        { "scale.f32",        spacemit_kernel_scale_f32,     nullptr,                     nullptr                              },
+        { "scale.f32.aot",    spacemit_kernel_scale_f32_aot,   spacemit_aot_scale_f32_supported,   nullptr                    },
+        { "scale.f32",        spacemit_kernel_scale_f32,       nullptr,                            nullptr                    },
         { "cpy.f32",          spacemit_kernel_cpy_f32,       nullptr,                     nullptr                              },
         { "fill.f32",         spacemit_kernel_fill_f32,      nullptr,                     nullptr                              },
         // a state start's step runs on the move CPY (core/flagos-spacemit-ops.h spacemit_state_start)
@@ -416,8 +421,10 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
         { "gdn.f32",          spacemit_kernel_gated_delta_net, nullptr,                   spacemit_gdn_workspace               },
         // the state pass's step runs on the CPY node; the core asks its workspace for the op (spacemit_state_pass)
         { "gated_delta_net.f32.direct", spacemit_kernel_gated_delta_net_direct, nullptr,  spacemit_gdn_workspace               },
-        { "silu.f32",         spacemit_kernel_silu_f32,      nullptr,                     nullptr                              },
-        { "sigmoid.f32",      spacemit_kernel_sigmoid_f32,   nullptr,                     nullptr                              },
+        { "silu.f32.aot",     spacemit_kernel_silu_f32_aot,    spacemit_aot_silu_f32_supported,    nullptr                    },
+        { "silu.f32",         spacemit_kernel_silu_f32,        nullptr,                            nullptr                    },
+        { "sigmoid.f32.aot",  spacemit_kernel_sigmoid_f32_aot, spacemit_aot_sigmoid_f32_supported, nullptr                    },
+        { "sigmoid.f32",      spacemit_kernel_sigmoid_f32,     nullptr,                            nullptr                    },
         { "softplus.f32",     spacemit_kernel_softplus_f32,  nullptr,                     nullptr                              },
         { "l2_norm.f32",      spacemit_kernel_l2_norm_f32,   nullptr,                     nullptr                              },
         { "ssm_conv.f32",     spacemit_kernel_ssm_conv_f32,  nullptr,                     nullptr                              },
@@ -428,7 +435,8 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
         { "soft_max.f32",     spacemit_kernel_soft_max_f32,  nullptr,                     nullptr                              },
         { "argsort.f32",      spacemit_kernel_argsort_f32,   nullptr,                     nullptr                              },
         { "sum_rows.f32",     spacemit_kernel_sum_rows_f32,  nullptr,                     nullptr                              },
-        { "clamp.f32",        spacemit_kernel_clamp_f32,     nullptr,                     nullptr                              },
+        { "clamp.f32.aot",    spacemit_kernel_clamp_f32_aot,   spacemit_aot_clamp_f32_supported,   nullptr                    },
+        { "clamp.f32",        spacemit_kernel_clamp_f32,       nullptr,                            nullptr                    },
         { "div.f32",          spacemit_kernel_div_f32,       nullptr,                     nullptr                              },
     };
     if (count != nullptr) {
@@ -525,6 +533,16 @@ void * plugin_get_proc_address(const char * name) {
     if (std::strcmp(name, "spacemit_mul_mat_f16_sum_reference") == 0) {
         return reinterpret_cast<void *>(static_cast<spacemit_step_fn>(spacemit_mul_mat_f16_sum_reference));
     }
+    if (std::strcmp(name, "spacemit_aot_active") == 0) {
+        return reinterpret_cast<void *>(static_cast<spacemit_aot_active_fn>(spacemit_aot_is_active));
+    }
+    if (std::strcmp(name, "spacemit_aot_paths_take") == 0) {
+        return reinterpret_cast<void *>(static_cast<spacemit_aot_paths_take_fn>(spacemit_aot_paths_take));
+    }
+    if (std::strcmp(name, "spacemit_aot_validate_manifest") == 0) {
+        return reinterpret_cast<void *>(
+            static_cast<spacemit_aot_validate_manifest_fn>(spacemit_aot_validate_manifest_file));
+    }
     return nullptr;
 }
 
@@ -543,6 +561,7 @@ const spacemit_plugin_v1 * flagos_spacemit_plugin_v1(const spacemit_host_v1 * ho
     if (g_log == nullptr) {
         g_log      = host->log;
         g_host_dir = host->plugin_dir != nullptr ? host->plugin_dir : "";
+        spacemit_aot_set_host_dir(g_host_dir.c_str());
     }
 
     static const spacemit_plugin_v1 plugin = {

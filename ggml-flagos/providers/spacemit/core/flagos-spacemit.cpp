@@ -57,6 +57,7 @@ struct spacemit_adapter_context {
     spacemit_plugin_device *        dev                 = nullptr;
     spacemit_run_stats_attach_fn    attach              = nullptr;
     spacemit_switches_generation_fn switches_generation = nullptr;
+    bool (*aot_active)(void)                            = nullptr;
     spacemit_ops                    ops;
     flagos_core_device_context      core_dev;
 };
@@ -451,10 +452,13 @@ bool spacemit_probe_impl(ggml_backend_reg_t owner_reg) {
 
     void * attach_sym = table->get_proc_address("spacemit_run_stats_attach");
     void * gen_sym    = table->get_proc_address("spacemit_switches_generation");
+    void * aot_sym    = table->get_proc_address("spacemit_aot_active");
     static_assert(sizeof(g_device.attach) == sizeof(attach_sym), "function pointer size mismatch");
     static_assert(sizeof(g_device.switches_generation) == sizeof(gen_sym), "function pointer size mismatch");
+    static_assert(sizeof(g_device.aot_active) == sizeof(aot_sym), "function pointer size mismatch");
     std::memcpy(&g_device.attach, &attach_sym, sizeof(g_device.attach));
     std::memcpy(&g_device.switches_generation, &gen_sym, sizeof(g_device.switches_generation));
+    std::memcpy(&g_device.aot_active, &aot_sym, sizeof(g_device.aot_active));
 
     flagos_core_device_context & cd = g_device.core_dev;
     cd.name                         = "FlagOS:SpacemiT:0";
@@ -552,11 +556,12 @@ bool spacemit_device_caps(size_t index, flagos_device_caps * caps) {
     if (caps == nullptr || index != 0) {
         return false;
     }
-    *caps = {
+    const bool aot_on = g_device.aot_active != nullptr && g_device.aot_active();
+    *caps             = {
         /* .kind       = */ flagos_provider_kind::cpu_accelerator,
         /* .memory     = */ FLAGOS_MEMORY_HOST_VISIBLE | FLAGOS_MEMORY_UNIFIED_COHERENT,
-        /* .execution  = */ 0,
-        /* .aot_format = */ nullptr,
+        /* .execution  = */ aot_on ? FLAGOS_EXECUTION_AOT_MODULE : 0ULL,
+        /* .aot_format = */ aot_on ? "elf64-riscv" : nullptr,
     };
     return true;
 }
@@ -581,7 +586,7 @@ bool spacemit_device_profile(size_t index, flagos_device_profile * profile) {
     profile->microarchitecture = "rvv1024-ime2";
     profile->target            = g_device.target.c_str();
     profile->runtime           = g_device.runtime.c_str();
-    profile->aot_format        = nullptr;
+    profile->aot_format        = (g_device.aot_active != nullptr && g_device.aot_active()) ? "elf64-riscv" : nullptr;
     return flagos_device_profile_is_valid(profile);
 }
 
@@ -638,7 +643,8 @@ std::string spacemit_step_label(const std::vector<flagos_core_diag_step> & steps
                 break;
             }
         case GGML_OP_MUL:
-            std::snprintf(buf, sizeof(buf), "MUL %s r%lld", flagos_core_tensor_role(n->src[1]).c_str(), r);
+            std::snprintf(buf, sizeof(buf), "MUL%s %s r%lld", std::strcmp(name, "mul.f32.aot") == 0 ? ".aot" : "",
+                          flagos_core_tensor_role(n->src[1]).c_str(), r);
             break;
         case GGML_OP_ROPE:
             std::snprintf(buf, sizeof(buf), "ROPE %s r%lld",
@@ -660,7 +666,8 @@ std::string spacemit_step_label(const std::vector<flagos_core_diag_step> & steps
                         role = "after " + flagos_core_tensor_role(s->src[0]);
                     }
                 }
-                std::snprintf(buf, sizeof(buf), "ADD %s r%lld", role.c_str(), r);
+                std::snprintf(buf, sizeof(buf), "ADD%s %s r%lld", std::strcmp(name, "add.f32.aot") == 0 ? ".aot" : "",
+                              role.c_str(), r);
                 break;
             }
         case GGML_OP_GLU:
@@ -700,6 +707,21 @@ std::string spacemit_step_label(const std::vector<flagos_core_diag_step> & steps
             } else {
                 std::snprintf(buf, sizeof(buf), "CPY%s r%lld",
                               std::strcmp(name, "cpy.f32.state_start") == 0 ? ".state_start" : "", r);
+            }
+            break;
+        case GGML_OP_SCALE:
+            std::snprintf(buf, sizeof(buf), "SCALE%s r%lld", std::strcmp(name, "scale.f32.aot") == 0 ? ".aot" : "", r);
+            break;
+        case GGML_OP_CLAMP:
+            std::snprintf(buf, sizeof(buf), "CLAMP%s r%lld", std::strcmp(name, "clamp.f32.aot") == 0 ? ".aot" : "", r);
+            break;
+        case GGML_OP_UNARY:
+            if (std::strcmp(name, "silu.f32.aot") == 0) {
+                std::snprintf(buf, sizeof(buf), "SILU.aot r%lld", r);
+            } else if (std::strcmp(name, "sigmoid.f32.aot") == 0) {
+                std::snprintf(buf, sizeof(buf), "SIGMOID.aot r%lld", r);
+            } else {
+                std::snprintf(buf, sizeof(buf), "%s r%lld", ggml_op_name(n->op), r);
             }
             break;
         default:

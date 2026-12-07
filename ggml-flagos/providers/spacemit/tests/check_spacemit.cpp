@@ -75,7 +75,8 @@
 
 #if !defined(_WIN32)
 #    include <sys/mman.h>  // mmap, madvise (--bench-x100's buffer)
-#    include <unistd.h>    // dup, dup2 (the counters' lines read back from stderr)
+#    include <sys/stat.h>  // mkdir (check_aot's temporary bundle dir)
+#    include <unistd.h>    // dup, dup2, rmdir (diagnostics and check_aot)
 #endif
 #ifdef __linux__
 #    include <sched.h>  // sched_getcpu (--bench-x100's readers)
@@ -114,6 +115,9 @@ static spacemit_embd_paths_take_fn g_embd_paths_take = nullptr;
 static spacemit_gdn_paths_take_fn  g_gdn_paths_take  = nullptr;
 static spacemit_repack_take_fn     g_repack_take     = nullptr;
 static spacemit_repack_x100_take_fn g_repack_x100_take = nullptr;
+static spacemit_aot_active_fn            g_aot_active            = nullptr;
+static spacemit_aot_paths_take_fn        g_aot_paths_take        = nullptr;
+static spacemit_aot_validate_manifest_fn g_aot_validate_manifest = nullptr;
 
 static int bind_plugin_names(ggml_backend_dev_t dev) {
     const spacemit_plugin_v1 * table = spacemit_plugin_table(spacemit_device_plugin(dev));
@@ -134,10 +138,16 @@ static int bind_plugin_names(ggml_backend_dev_t dev) {
     g_repack_take = reinterpret_cast<spacemit_repack_take_fn>(table->get_proc_address("spacemit_repack_take"));
     g_repack_x100_take =
         reinterpret_cast<spacemit_repack_x100_take_fn>(table->get_proc_address("spacemit_repack_x100_take"));
+    g_aot_active = reinterpret_cast<spacemit_aot_active_fn>(table->get_proc_address("spacemit_aot_active"));
+    g_aot_paths_take =
+        reinterpret_cast<spacemit_aot_paths_take_fn>(table->get_proc_address("spacemit_aot_paths_take"));
+    g_aot_validate_manifest = reinterpret_cast<spacemit_aot_validate_manifest_fn>(
+        table->get_proc_address("spacemit_aot_validate_manifest"));
     REQUIRE(g_steps_take != nullptr && g_executors_take != nullptr && g_mm_paths_take != nullptr &&
             g_mm_tail_take != nullptr && g_switches_reset != nullptr && g_attn_paths_take != nullptr &&
             g_attn_ime2_paths_take != nullptr && g_embd_paths_take != nullptr && g_gdn_paths_take != nullptr &&
-            g_repack_take != nullptr && g_repack_x100_take != nullptr);
+            g_repack_take != nullptr && g_repack_x100_take != nullptr && g_aot_active != nullptr &&
+            g_aot_paths_take != nullptr && g_aot_validate_manifest != nullptr);
     return 0;
 }
 
@@ -256,7 +266,13 @@ static int check_registry(ggml_backend_dev_t dev, size_t global_index) {
     CHECK(std::strcmp(info.provider.name, "SpacemiT") == 0);
     CHECK(info.identity.provider_id == info.provider.id);
     CHECK(info.caps.kind == flagos_provider_kind::cpu_accelerator);
-    CHECK(info.caps.execution == 0);
+    const bool aot_on = g_aot_active != nullptr && g_aot_active();
+    CHECK(info.caps.execution == (aot_on ? FLAGOS_EXECUTION_AOT_MODULE : 0ULL));
+    if (aot_on) {
+        CHECK(info.caps.aot_format != nullptr && std::strcmp(info.caps.aot_format, "elf64-riscv") == 0);
+    } else {
+        CHECK(info.caps.aot_format == nullptr);
+    }
     CHECK(info.profile.concurrency > 0);
 
     // the profile's vector width, lanes and target are the plugin's props
@@ -339,7 +355,8 @@ static int check_loader(ggml_backend_dev_t dev, size_t global_index) {
                              "spacemit_switches_generation",
                              "spacemit_attn_paths_take", "spacemit_attn_ime2_paths_take", "spacemit_embd_paths_take",
                              "spacemit_gdn_paths_take",
-                             "spacemit_repack_take", "spacemit_repack_x100_take" };
+                             "spacemit_repack_take", "spacemit_repack_x100_take",
+                             "spacemit_aot_active", "spacemit_aot_paths_take", "spacemit_aot_validate_manifest" };
     size_t       n_names = 0;
     for (const char * name : names) {
         n_names += table->get_proc_address(name) != nullptr ? 1 : 0;
@@ -504,7 +521,7 @@ static int check_contracts(ggml_backend_dev_t dev) {
     std::string  detail;
     REQUIRE(spacemit_ops_bind(table, &ops, &detail));
     CHECK(ops.table == table);
-    CHECK(ops.n_ops == 35);
+    CHECK(ops.n_ops == 41);
     for (uint32_t i = 0; i < ops.n_ops; i++) {
         REQUIRE(ops.ops[i].n_steps >= 1 && ops.ops[i].n_steps <= SPACEMIT_MAX_OP_STEPS);
         for (uint32_t s = 0; s < ops.ops[i].n_steps; s++) {
@@ -5040,10 +5057,11 @@ static int check_state_ops(ggml_backend_dev_t dev) {
         }
         return nullptr;
     };
-    const spacemit_plugin_kernel * scale = entry("scale.f32");
-    const spacemit_plugin_kernel * copy  = entry("cpy.f32");
-    const spacemit_plugin_kernel * fill  = entry("fill.f32");
-    REQUIRE(scale != nullptr && copy != nullptr && fill != nullptr);
+    const spacemit_plugin_kernel * scale     = entry("scale.f32");
+    const spacemit_plugin_kernel * scale_aot = entry("scale.f32.aot");
+    const spacemit_plugin_kernel * copy      = entry("cpy.f32");
+    const spacemit_plugin_kernel * fill      = entry("fill.f32");
+    REQUIRE(scale != nullptr && scale_aot != nullptr && copy != nullptr && fill != nullptr);
     spacemit_ops ops;
     std::string  detail;
     REQUIRE(spacemit_ops_bind(table, &ops, &detail));
@@ -5238,7 +5256,9 @@ static int check_state_ops(ggml_backend_dev_t dev) {
             const spacemit_op * got = spacemit_find_op(ops, node, buft);
             return got != nullptr && got->n_steps == 1 && got->steps[0] == want;
         };
-        CHECK(taken(ggml_scale_inplace(ctx, ggml_view_1d(ctx, st, 300, st->nb[1]), 0.0f), scale));
+        const bool aot_on     = g_aot_active != nullptr && g_aot_active();
+        ggml_tensor * sc_node = ggml_scale_inplace(ctx, ggml_view_1d(ctx, st, 300, st->nb[1]), 0.0f);
+        CHECK(taken(sc_node, scale) || (aot_on && taken(sc_node, scale_aot)));
         CHECK(taken(ggml_cpy(ctx, f32, ggml_view_2d(ctx, st, 300, 2, st->nb[1], 0)), copy));
         CHECK(!ggml_backend_dev_supports_op(dev, ggml_scale_bias(ctx, f32, 0.5f, 0.25f)));
         CHECK(!ggml_backend_dev_supports_op(dev, ggml_scale_bias(ctx, f32, 0.0f, 1.0f)));
@@ -6225,10 +6245,13 @@ static int check_moe_ops(ggml_backend_dev_t dev) {
         ggml_tensor * gate_up  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 8, n_t);
         ggml_set_name(gate_inp, "blk.0.ffn_gate_inp.weight");
         ggml_set_name(shexp_g, "blk.0.ffn_gate_inp_shexp.weight");
-        const auto taken = [&](ggml_tensor * node, const spacemit_plugin_kernel * want) {
+        const bool aot_on = g_aot_active != nullptr && g_aot_active();
+        const auto taken  = [&](ggml_tensor * node, const spacemit_plugin_kernel * want,
+                                const spacemit_plugin_kernel * want_aot = nullptr) {
             const spacemit_op * got = spacemit_find_op(ops, node, buft);
             n_claims++;
-            const bool ok = got != nullptr && got->n_steps == 1 && got->steps[0] == want;
+            const bool ok = got != nullptr && got->n_steps == 1 &&
+                            (got->steps[0] == want || (aot_on && want_aot != nullptr && got->steps[0] == want_aot));
             n_claims_ok += ok;
             if (!ok) {
                 std::fprintf(stderr, "FAIL: contracts, %s not taken by %s\n", ggml_op_desc(node), want->name);
@@ -6255,21 +6278,21 @@ static int check_moe_ops(ggml_backend_dev_t dev) {
         ggml_tensor * sum = ggml_sum_rows(ctx, w2);
         taken(sum, k_sum_rows);
         ggml_tensor * clamped = ggml_clamp(ctx, sum, 6.103515625e-5f, INFINITY);
-        taken(clamped, k_clamp);
+        taken(clamped, k_clamp, entry("clamp.f32.aot"));
         ggml_tensor * normed = ggml_div(ctx, w2, clamped);
         taken(normed, k_div);
         ggml_tensor * weighted = ggml_mul(ctx, experts, ggml_reshape_3d(ctx, normed, 1, 8, n_t));
-        taken(weighted, k_mul);
+        taken(weighted, k_mul, entry("mul.f32.aot"));
         taken(ggml_add(ctx, ggml_view_2d(ctx, weighted, 2048, n_t, weighted->nb[2], 0),
                        ggml_view_2d(ctx, weighted, 2048, n_t, weighted->nb[2], weighted->nb[1])),
-              k_add);
+              k_add, entry("add.f32.aot"));
         taken(ggml_swiglu_split(ctx, gate_up, gate_up), entry("swiglu.f32"));
         taken(ggml_mul_mat(ctx, gate_inp, cur), entry("mul_mat.f32"));
         ggml_tensor * shared_gate = ggml_mul_mat(ctx, shexp_g, cur);
         taken(shared_gate, entry("mul_mat.f32"));
         ggml_tensor * shared_sig = ggml_sigmoid(ctx, shared_gate);
-        taken(shared_sig, entry("sigmoid.f32"));
-        taken(ggml_mul(ctx, cur, shared_sig), k_mul);
+        taken(shared_sig, entry("sigmoid.f32"), entry("sigmoid.f32.aot"));
+        taken(ggml_mul(ctx, cur, shared_sig), k_mul, entry("mul.f32.aot"));
         // refused
         refused(ggml_soft_max_ext(ctx, logits, mask, 1.0f, 0.0f), "SOFT_MAX with a mask");
         refused(ggml_soft_max_ext(ctx, logits, mask, 1.0f, 8.0f), "SOFT_MAX with ALiBi");
@@ -6839,10 +6862,13 @@ static int check_seq_ops(ggml_backend_dev_t dev) {
         ggml_tensor * cat_a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, 64, 1);
         ggml_tensor * cat_b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 64, 1);
         ggml_set_name(w32, "blk.0.ssm_alpha.weight");
-        const auto taken = [&](ggml_tensor * node, const spacemit_plugin_kernel * want) {
+        const bool aot_on = g_aot_active != nullptr && g_aot_active();
+        const auto taken  = [&](ggml_tensor * node, const spacemit_plugin_kernel * want,
+                                const spacemit_plugin_kernel * want_aot = nullptr) {
             const spacemit_op * got = spacemit_find_op(ops, node, buft);
             n_claims++;
-            const bool ok = got != nullptr && got->n_steps == 1 && got->steps[0] == want;
+            const bool ok = got != nullptr && got->n_steps == 1 &&
+                            (got->steps[0] == want || (aot_on && want_aot != nullptr && got->steps[0] == want_aot));
             n_claims_ok += ok;
             if (!ok) {
                 std::fprintf(stderr, "FAIL: contracts, %s not taken by %s\n", ggml_op_desc(node), want->name);
@@ -11562,10 +11588,14 @@ static int check_state_pass(ggml_backend_dev_t dev) {
             const std::string text = log.take();
             const char *      names[7] = { " gated_delta_net.f32.direct ", " gdn.f32 ", " cpy.f32.state_start ",
                                            " fill.f32 ", " get_rows.f32 ", " cpy.f32 ", " scale.f32 " };
-            names_ok = ran;
+            const bool aot_on = g_aot_active != nullptr && g_aot_active();
+            names_ok          = ran;
             for (int k = 0; k < 7; k++) {
                 n_names[k] = count_lines_with(text, names[k]);
-                names_ok   = names_ok && n_names[k] == want_n[k];
+                if (k == 6 && aot_on) {
+                    n_names[k] += count_lines_with(text, " scale.f32.aot ");
+                }
+                names_ok = names_ok && n_names[k] == want_n[k];
             }
         }
         const bool ok = dev_ok && close && outside && direct_ok && names_ok && passes == (c.direct ? 1u : 0u) &&
@@ -12867,6 +12897,452 @@ static int check_diagnostics(ggml_backend_dev_t dev) {
                 trace_ok, step_lines, (unsigned long long) n_steps, status_lines, (unsigned long long) n_steps_sync,
                 fail_ok, named_step, stats_stderr ? "yes" : "no", op_stats ? "yes" : "no");
     return 0;
+}
+
+static std::string aot_test_sha256_hex(const uint8_t * data, size_t size) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+    const auto rotr = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); };
+    const auto xform = [&](uint32_t s[8], const uint8_t b[64]) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = ((uint32_t) b[i * 4] << 24) | ((uint32_t) b[i * 4 + 1] << 16) |
+                   ((uint32_t) b[i * 4 + 2] << 8) | (uint32_t) b[i * 4 + 3];
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i]              = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = s[0], b0 = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = h + S1 + ch + k[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t mj = (a & b0) ^ (a & c) ^ (b0 & c);
+            const uint32_t t2 = S0 + mj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b0; b0 = a; a = t1 + t2;
+        }
+        s[0] += a; s[1] += b0; s[2] += c; s[3] += d;
+        s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+    };
+    uint32_t st[8] = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                       0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u };
+    size_t   off   = 0;
+    while (size - off >= 64) {
+        xform(st, data + off);
+        off += 64;
+    }
+    uint8_t      tail[128] = {};
+    const size_t rem       = size - off;
+    if (rem > 0) {
+        std::memcpy(tail, data + off, rem);
+    }
+    tail[rem]         = 0x80u;
+    const size_t pad  = (rem + 9 <= 64) ? 64 : 128;
+    const uint64_t bt = (uint64_t) size * 8ULL;
+    for (int i = 0; i < 8; ++i) {
+        tail[pad - 8 + i] = (uint8_t) ((bt >> (56 - 8 * i)) & 0xffu);
+    }
+    xform(st, tail);
+    if (pad == 128) {
+        xform(st, tail + 64);
+    }
+    static const char hex[] = "0123456789abcdef";
+    std::string       out(64, '0');
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 8; ++j) {
+            out[i * 8 + j] = hex[(st[i] >> (28 - 4 * j)) & 0xfu];
+        }
+    }
+    return out;
+}
+
+// Opt-in FlagGems AOT investigation path: fail-closed manifest + SHA-256 + ELF64 EM_RISCV + ABI validator
+// (all platforms) and full In-Launch host dispatch + plan-cache invalidation + threaded host_executor
+// execution using tests/plugins/mock-aot-kernels (on the host test device).
+static int check_aot(ggml_backend_dev_t dev, bool host) {
+#if defined(_WIN32)
+    (void) dev;
+    (void) host;
+    std::printf("aot      skipped on Windows\n");
+    return 0;
+#else
+    const std::string tmp_dir = std::string(FLAGOS_SPACEMIT_TEST_PLUGIN_DIR) + "/aot-check-tmp";
+    (void) ::mkdir(tmp_dir.c_str(), 0755);
+
+    std::vector<std::string> cleanup_files;
+    struct dir_cleaner {
+        std::string                dir;
+        std::vector<std::string> & files;
+        ~dir_cleaner() {
+            for (const std::string & f : files) {
+                std::remove(f.c_str());
+            }
+            (void) ::rmdir(dir.c_str());
+        }
+    } cleaner{ tmp_dir, cleanup_files };
+
+    const auto write_bytes = [&](const std::string & path, const void * ptr, size_t n) -> bool {
+        cleanup_files.push_back(path);
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            return false;
+        }
+        f.write(reinterpret_cast<const char *>(ptr), (std::streamsize) n);
+        return (bool) f;
+    };
+    const auto write_text = [&](const std::string & path, const std::string & text) -> bool {
+        return write_bytes(path, text.data(), text.size());
+    };
+    const auto make_elf64 = [](uint16_t e_type, uint16_t e_machine) {
+        std::vector<uint8_t> b(64, 0);
+        b[0]  = 0x7fu;
+        b[1]  = 'E';
+        b[2]  = 'L';
+        b[3]  = 'F';
+        b[4]  = 2u;  // ELFCLASS64
+        b[5]  = 1u;  // ELFDATA2LSB
+        b[6]  = 1u;  // EV_CURRENT
+        b[16] = (uint8_t) (e_type & 0xffu);
+        b[17] = (uint8_t) ((e_type >> 8) & 0xffu);
+        b[18] = (uint8_t) (e_machine & 0xffu);
+        b[19] = (uint8_t) ((e_machine >> 8) & 0xffu);
+        return b;
+    };
+
+    // Read host mock library bytes and write copies into tmp_dir for validator + host dispatch tests.
+    const std::string mock_src =
+        std::string(FLAGOS_SPACEMIT_TEST_PLUGIN_DIR) + "/mock-aot-kernels" + FLAGOS_SPACEMIT_TEST_PLUGIN_SUFFIX;
+    std::vector<uint8_t> mock_bytes;
+    {
+        std::ifstream f(mock_src, std::ios::binary | std::ios::ate);
+        REQUIRE((bool) f);
+        const std::streamoff sz = f.tellg();
+        REQUIRE(sz > 0);
+        f.seekg(0, std::ios::beg);
+        mock_bytes.resize((size_t) sz);
+        REQUIRE((bool) f.read(reinterpret_cast<char *>(mock_bytes.data()), sz));
+    }
+    const std::string mock_name = std::string("mock-aot-kernels") + FLAGOS_SPACEMIT_TEST_PLUGIN_SUFFIX;
+    const std::string mock_dst  = tmp_dir + "/" + mock_name;
+    REQUIRE(write_bytes(mock_dst, mock_bytes.data(), mock_bytes.size()));
+    const std::string mock_sha = aot_test_sha256_hex(mock_bytes.data(), mock_bytes.size());
+
+    const std::vector<uint8_t> elf_riscv = make_elf64(3u, 243u);  // ET_DYN, EM_RISCV
+    const std::vector<uint8_t> elf_x86   = make_elf64(3u, 62u);   // ET_DYN, EM_X86_64
+    const std::vector<uint8_t> elf_exec  = make_elf64(2u, 243u);  // ET_EXEC, EM_RISCV
+    REQUIRE(write_bytes(tmp_dir + "/fake_riscv.so", elf_riscv.data(), elf_riscv.size()));
+    REQUIRE(write_bytes(tmp_dir + "/fake_x86.so", elf_x86.data(), elf_x86.size()));
+    REQUIRE(write_bytes(tmp_dir + "/fake_exec.so", elf_exec.data(), elf_exec.size()));
+    const std::string sha_riscv = aot_test_sha256_hex(elf_riscv.data(), elf_riscv.size());
+    const std::string sha_x86   = aot_test_sha256_hex(elf_x86.data(), elf_x86.size());
+    const std::string sha_exec  = aot_test_sha256_hex(elf_exec.data(), elf_exec.size());
+
+    const auto make_single_manifest = [](int schema_ver, const char * arch, const char * artifact, const char * format,
+                                         const std::string & sha, const char * symbol, const char * args_json) {
+        std::string s = "{\n";
+        s += "  \"schema_version\": " + std::to_string(schema_ver) + ",\n";
+        s += "  \"target\": {\"backend\": \"spacemit\", \"arch\": \"" + std::string(arch) +
+             "\", \"arch_id\": \"0xA064\", \"vector_bits\": 1024, \"n_ai_cores\": 8},\n";
+        s += "  \"kernels\": [{\n";
+        s += "    \"id\": \"add_f32\", \"op\": \"ADD\",\n";
+        s += "    \"artifact\": \"" + std::string(artifact) + "\",\n";
+        s += "    \"format\": \"" + std::string(format) + "\",\n";
+        s += "    \"sha256\": \"" + sha + "\",\n";
+        s += "    \"symbol\": \"" + std::string(symbol) + "\",\n";
+        s += "    \"launch_mode\": \"in_launch\", \"num_ctas\": 8,\n";
+        s += "    \"contract\": {\"dtype_src\": [\"f32\", \"f32\"], \"dtype_dst\": \"f32\", \"contiguous\": true, "
+             "\"same_shape\": true, \"max_ne\": 2147483647},\n";
+        s += "    \"args\": " + std::string(args_json) + "\n";
+        s += "  }]\n}\n";
+        return s;
+    };
+    const char * k_add_args =
+        "[{\"role\":\"src0\",\"kind\":\"memref0d\"},{\"role\":\"src1\",\"kind\":\"memref0d\"},"
+        "{\"role\":\"dst\",\"kind\":\"memref0d\"},{\"role\":\"const_f32_one\",\"kind\":\"f32\"},"
+        "{\"role\":\"nelements\",\"kind\":\"i32\"}]";
+    const char * k_bad_role_args =
+        "[{\"role\":\"src0\",\"kind\":\"memref0d\"},{\"role\":\"bogus\",\"kind\":\"memref0d\"},"
+        "{\"role\":\"dst\",\"kind\":\"memref0d\"},{\"role\":\"const_f32_one\",\"kind\":\"f32\"},"
+        "{\"role\":\"nelements\",\"kind\":\"i32\"}]";
+    const char * k_short_args =
+        "[{\"role\":\"src0\",\"kind\":\"memref0d\"},{\"role\":\"src1\",\"kind\":\"memref0d\"},"
+        "{\"role\":\"dst\",\"kind\":\"memref0d\"}]";
+
+    // Part A: Negative fail-closed manifest validation matrix (runs on both host and K3).
+    struct neg_case {
+        const char * name;
+        std::string  json;
+        bool         allow_mock;
+    };
+    const std::string wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+    const std::vector<neg_case> neg_cases = {
+        { "malformed JSON", "{ bad json", false },
+        { "wrong schema_version", make_single_manifest(2, "a100", "fake_riscv.so", "elf64-riscv", sha_riscv, "add_kernel_tt", k_add_args), false },
+        { "wrong target.arch", make_single_manifest(1, "x86_64", "fake_riscv.so", "elf64-riscv", sha_riscv, "add_kernel_tt", k_add_args), false },
+        { "bad SHA-256", make_single_manifest(1, "a100", "fake_riscv.so", "elf64-riscv", wrong_sha, "add_kernel_tt", k_add_args), false },
+        { "wrong ELF e_machine", make_single_manifest(1, "a100", "fake_x86.so", "elf64-riscv", sha_x86, "add_kernel_tt", k_add_args), false },
+        { "wrong ELF e_type", make_single_manifest(1, "a100", "fake_exec.so", "elf64-riscv", sha_exec, "add_kernel_tt", k_add_args), false },
+        { "path traversal", make_single_manifest(1, "a100", "../fake_riscv.so", "elf64-riscv", sha_riscv, "add_kernel_tt", k_add_args), false },
+        { "unknown arg role", make_single_manifest(1, "a100", "fake_riscv.so", "elf64-riscv", sha_riscv, "add_kernel_tt", k_bad_role_args), false },
+        { "wrong arg count", make_single_manifest(1, "a100", "fake_riscv.so", "elf64-riscv", sha_riscv, "add_kernel_tt", k_short_args), false },
+        { "host-test-so forbidden without mock flag", make_single_manifest(1, "a100", mock_name.c_str(), "host-test-so", mock_sha, "add_kernel_tt", k_add_args), false },
+        { "missing symbol via dlsym", make_single_manifest(1, "a100", mock_name.c_str(), "host-test-so", mock_sha, "no_such_symbol_xyz", k_add_args), true },
+    };
+
+    char err_buf[256] = {};
+    int  neg_ok       = 0;
+    CHECK(!g_aot_validate_manifest((tmp_dir + "/absent-manifest.json").c_str(), false, err_buf, sizeof(err_buf)));
+    CHECK(err_buf[0] != '\0');
+    neg_ok += err_buf[0] != '\0';
+
+    for (size_t i = 0; i < neg_cases.size(); ++i) {
+        const std::string mp = tmp_dir + "/neg_" + std::to_string(i) + ".json";
+        REQUIRE(write_text(mp, neg_cases[i].json));
+        err_buf[0]      = '\0';
+        const bool pass = g_aot_validate_manifest(mp.c_str(), neg_cases[i].allow_mock, err_buf, sizeof(err_buf));
+        if (pass || err_buf[0] == '\0') {
+            std::fprintf(stderr, "FAIL: aot negative case '%s' unexpectedly %s (err='%s')\n", neg_cases[i].name,
+                         pass ? "passed" : "gave empty error", err_buf);
+            g_failures++;
+        } else {
+            neg_ok++;
+        }
+    }
+
+#if !defined(__riscv)
+    // On non-riscv64 hosts, a valid synthetic ELF64 EM_RISCV manifest passes header+SHA256 validation.
+    {
+        const std::string mp = tmp_dir + "/valid_riscv_hdr.json";
+        REQUIRE(write_text(
+            mp, make_single_manifest(1, "a100", "fake_riscv.so", "elf64-riscv", sha_riscv, "add_kernel_tt", k_add_args)));
+        err_buf[0] = '\0';
+        CHECK(g_aot_validate_manifest(mp.c_str(), false, err_buf, sizeof(err_buf)));
+    }
+#endif
+
+    // Part B: Full In-Launch dispatch, routing, capability bit, trace label, plan-cache invalidation,
+    // and multi-threaded host_executor test using mock-aot-kernels on the host test device.
+    bool host_dispatch_ok = false;
+    if (host) {
+        std::string m = "{\n";
+        m += "  \"schema_version\": 1,\n";
+        m += "  \"target\": {\"backend\": \"spacemit\", \"arch\": \"a100\", \"arch_id\": \"0xA064\", \"vector_bits\": 1024, \"n_ai_cores\": 8},\n";
+        m += "  \"kernels\": [\n";
+        m += "    {\"id\":\"add_f32\",\"op\":\"ADD\",\"artifact\":\"" + mock_name + "\",\"format\":\"host-test-so\",\"sha256\":\"" + mock_sha +
+             "\",\"symbol\":\"add_kernel_tt\",\"launch_mode\":\"in_launch\",\"num_ctas\":8,"
+             "\"contract\":{\"dtype_src\":[\"f32\",\"f32\"],\"dtype_dst\":\"f32\",\"contiguous\":true,\"same_shape\":true,\"max_ne\":2147483647},"
+             "\"args\":[{\"role\":\"src0\",\"kind\":\"memref0d\"},{\"role\":\"src1\",\"kind\":\"memref0d\"},{\"role\":\"dst\",\"kind\":\"memref0d\"},{\"role\":\"const_f32_one\",\"kind\":\"f32\"},{\"role\":\"nelements\",\"kind\":\"i32\"}]},\n";
+        m += "    {\"id\":\"mul_f32\",\"op\":\"MUL\",\"artifact\":\"" + mock_name + "\",\"format\":\"host-test-so\",\"sha256\":\"" + mock_sha +
+             "\",\"symbol\":\"mul_kernel_tt\",\"launch_mode\":\"in_launch\",\"num_ctas\":8,"
+             "\"contract\":{\"dtype_src\":[\"f32\",\"f32\"],\"dtype_dst\":\"f32\",\"contiguous\":true,\"same_shape\":true,\"max_ne\":2147483647},"
+             "\"args\":[{\"role\":\"src0\",\"kind\":\"memref0d\"},{\"role\":\"src1\",\"kind\":\"memref0d\"},{\"role\":\"dst\",\"kind\":\"memref0d\"},{\"role\":\"nelements\",\"kind\":\"i32\"}]},\n";
+        m += "    {\"id\":\"scale_f32\",\"op\":\"SCALE\",\"artifact\":\"" + mock_name + "\",\"format\":\"host-test-so\",\"sha256\":\"" + mock_sha +
+             "\",\"symbol\":\"mul_kernel_ts\",\"launch_mode\":\"in_launch\",\"num_ctas\":8,"
+             "\"contract\":{\"dtype_src\":[\"f32\"],\"dtype_dst\":\"f32\",\"contiguous\":true,\"same_shape\":true,\"require_zero_bias\":true,\"max_ne\":2147483647},"
+             "\"args\":[{\"role\":\"src0\",\"kind\":\"memref0d\"},{\"role\":\"dst\",\"kind\":\"memref0d\"},{\"role\":\"op_param_f32_0\",\"kind\":\"f32\"},{\"role\":\"nelements\",\"kind\":\"i32\"}]},\n";
+        m += "    {\"id\":\"clamp_f32\",\"op\":\"CLAMP\",\"artifact\":\"" + mock_name + "\",\"format\":\"host-test-so\",\"sha256\":\"" + mock_sha +
+             "\",\"symbol\":\"clamp_kernel\",\"launch_mode\":\"in_launch\",\"num_ctas\":8,"
+             "\"contract\":{\"dtype_src\":[\"f32\"],\"dtype_dst\":\"f32\",\"contiguous\":true,\"same_shape\":true,\"max_ne\":2147483647},"
+             "\"args\":[{\"role\":\"src0\",\"kind\":\"memref0d\"},{\"role\":\"dst\",\"kind\":\"memref0d\"},{\"role\":\"op_param_f32_0\",\"kind\":\"f32\"},{\"role\":\"op_param_f32_1\",\"kind\":\"f32\"},{\"role\":\"nelements\",\"kind\":\"i32\"}]},\n";
+        m += "    {\"id\":\"silu_f32\",\"op\":\"UNARY\",\"artifact\":\"" + mock_name + "\",\"format\":\"host-test-so\",\"sha256\":\"" + mock_sha +
+             "\",\"symbol\":\"silu_forward_kernel\",\"launch_mode\":\"in_launch\",\"num_ctas\":8,"
+             "\"contract\":{\"unary_op\":\"silu\",\"dtype_src\":[\"f32\"],\"dtype_dst\":\"f32\",\"contiguous\":true,\"same_shape\":true,\"max_nrows\":1,\"max_ne\":2147483647},"
+             "\"args\":[{\"role\":\"src0\",\"kind\":\"memref0d\"},{\"role\":\"dst\",\"kind\":\"memref0d\"},{\"role\":\"nelements\",\"kind\":\"i32\"}]},\n";
+        m += "    {\"id\":\"sigmoid_f32\",\"op\":\"UNARY\",\"artifact\":\"" + mock_name + "\",\"format\":\"host-test-so\",\"sha256\":\"" + mock_sha +
+             "\",\"symbol\":\"sigmoid_forward_kernel\",\"launch_mode\":\"in_launch\",\"num_ctas\":8,"
+             "\"contract\":{\"unary_op\":\"sigmoid\",\"dtype_src\":[\"f32\"],\"dtype_dst\":\"f32\",\"contiguous\":true,\"same_shape\":true,\"max_nrows\":1,\"max_ne\":2147483647},"
+             "\"args\":[{\"role\":\"src0\",\"kind\":\"memref0d\"},{\"role\":\"dst\",\"kind\":\"memref0d\"},{\"role\":\"nelements\",\"kind\":\"i32\"}]}\n";
+        m += "  ]\n}\n";
+
+        const std::string manifest_path = tmp_dir + "/manifest.json";
+        REQUIRE(write_text(manifest_path, m));
+        err_buf[0] = '\0';
+        REQUIRE(g_aot_validate_manifest(manifest_path.c_str(), true, err_buf, sizeof(err_buf)));
+        CHECK(!g_aot_validate_manifest(manifest_path.c_str(), false, err_buf, sizeof(err_buf)));
+
+        // Build a graph covering all 6 AOT ops plus 3 native fallback cases (broadcast MUL, nrows=4 SILU/SIGMOID).
+        struct aot_graph {
+            ggml_context *        ctx  = nullptr;
+            ggml_backend_buffer_t buf  = nullptr;
+            ggml_cgraph *         g    = nullptr;
+            ggml_tensor *         a4   = nullptr;
+            ggml_tensor *         b4   = nullptr;
+            ggml_tensor *         b1   = nullptr;
+            ggml_tensor *         x1   = nullptr;
+            ggml_tensor *         outs[9] = {};
+
+            void init(ggml_backend_buffer_type_t buft, const std::vector<float> & va4, const std::vector<float> & vb4,
+                      const std::vector<float> & vb1, const std::vector<float> & vx1) {
+                ggml_init_params p = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+                ctx                = ggml_init(p);
+                a4                 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 4);
+                b4                 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 4);
+                b1                 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1);
+                x1                 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1);
+                outs[0]            = ggml_add(ctx, a4, b4);                // AOT add
+                outs[1]            = ggml_mul(ctx, a4, b4);                // AOT mul
+                outs[2]            = ggml_mul(ctx, a4, b1);                // broadcast -> native mul
+                outs[3]            = ggml_scale(ctx, a4, 1.75f);           // AOT scale
+                outs[4]            = ggml_clamp(ctx, a4, -0.5f, 0.5f);     // AOT clamp
+                outs[5]            = ggml_silu(ctx, x1);                   // nrows=1 -> AOT silu
+                outs[6]            = ggml_silu(ctx, a4);                   // nrows=4 -> native unless silu_all
+                outs[7]            = ggml_sigmoid(ctx, x1);                // nrows=1 -> AOT sigmoid
+                outs[8]            = ggml_sigmoid(ctx, a4);                // nrows=4 -> native unless sigmoid_all
+                buf                = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+                g                  = ggml_new_graph(ctx);
+                for (ggml_tensor * o : outs) {
+                    ggml_build_forward_expand(g, o);
+                }
+                ggml_backend_tensor_set(a4, va4.data(), 0, ggml_nbytes(a4));
+                ggml_backend_tensor_set(b4, vb4.data(), 0, ggml_nbytes(b4));
+                ggml_backend_tensor_set(b1, vb1.data(), 0, ggml_nbytes(b1));
+                ggml_backend_tensor_set(x1, vx1.data(), 0, ggml_nbytes(x1));
+            }
+            std::vector<float> read_out(int idx) const {
+                std::vector<float> v((size_t) ggml_nelements(outs[idx]));
+                ggml_backend_tensor_get(outs[idx], v.data(), 0, ggml_nbytes(outs[idx]));
+                return v;
+            }
+            ~aot_graph() {
+                if (buf != nullptr) ggml_backend_buffer_free(buf);
+                if (ctx != nullptr) ggml_free(ctx);
+            }
+        };
+
+        const std::vector<float> va4 = random_values(256 * 4, 101, 2.0f);
+        const std::vector<float> vb4 = random_values(256 * 4, 102, 2.0f);
+        const std::vector<float> vb1 = random_values(256 * 1, 103, 2.0f);
+        const std::vector<float> vx1 = random_values(256 * 1, 104, 2.0f);
+
+        ggml_backend_t cpu = cpu_init();
+        REQUIRE(cpu != nullptr);
+        cpu_set_n_threads(cpu, 1);
+        aot_graph g_ref;
+        g_ref.init(ggml_backend_cpu_buffer_type(), va4, vb4, vb1, vx1);
+        REQUIRE(ggml_backend_graph_compute(cpu, g_ref.g) == GGML_STATUS_SUCCESS);
+        std::vector<float> refs[9];
+        for (int i = 0; i < 9; ++i) {
+            refs[i] = g_ref.read_out(i);
+        }
+        ggml_backend_free(cpu);
+
+        const auto check_outputs = [&](const aot_graph & g_dev, const char * label) -> bool {
+            bool all_ok = true;
+            for (int i = 0; i < 9; ++i) {
+                const std::vector<float> got = g_dev.read_out(i);
+                const double             e   = nmse(got.data(), refs[i].data(), (int64_t) got.size());
+                const double             lim = (i < 5) ? 0.0 : 1e-12;
+                if (!(e <= lim)) {
+                    std::fprintf(stderr, "FAIL: aot %s out[%d] NMSE %.3e > %.3e\n", label, i, e, lim);
+                    g_failures++;
+                    all_ok = false;
+                }
+            }
+            return all_ok;
+        };
+
+        env_override kdir("GGML_FLAGOS_SPACEMIT_KERNEL_DIR", tmp_dir.c_str());
+        env_override allow_mock("FLAGOS_SPACEMIT_AOT_ALLOW_HOST_MOCK", "1");
+        env_override aot_sw("FLAGOS_SPACEMIT_AOT", "all");
+
+        CHECK(g_aot_active());
+        const flagos_provider_v1 * prov = flagos_spacemit_provider();
+        REQUIRE(prov != nullptr);
+        flagos_device_caps caps = {};
+        REQUIRE(prov->device_caps(0, &caps));
+        CHECK(flagos_device_caps_are_valid(&caps));
+        CHECK((caps.execution & FLAGOS_EXECUTION_AOT_MODULE) != 0);
+        CHECK(caps.aot_format != nullptr && std::strcmp(caps.aot_format, "elf64-riscv") == 0);
+
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        REQUIRE(backend != nullptr);
+        aot_graph g_dev;
+        g_dev.init(ggml_backend_dev_buffer_type(dev), va4, vb4, vb1, vx1);
+
+        // 1. FLAGOS_SPACEMIT_AOT=all with TRACE_LAUNCH: all 6 Tier-1 ops dispatch to AOT; broadcast MUL & nrows=4 stay native.
+        uint64_t c_add = 0, c_mul = 0, c_scale = 0, c_clamp = 0, c_silu = 0, c_sig = 0;
+        g_aot_paths_take(&c_add, &c_mul, &c_scale, &c_clamp, &c_silu, &c_sig);
+        std::string trace_text;
+        {
+            env_override trace("GGML_FLAGOS_TRACE_LAUNCH", "1");
+            log_capture  log;
+            REQUIRE(ggml_backend_graph_compute(backend, g_dev.g) == GGML_STATUS_SUCCESS);
+            trace_text = log.take();
+        }
+        g_aot_paths_take(&c_add, &c_mul, &c_scale, &c_clamp, &c_silu, &c_sig);
+        const bool ok_all = check_outputs(g_dev, "all") &&
+                            c_add == 1 && c_mul == 1 && c_scale == 1 && c_clamp == 1 && c_silu == 1 && c_sig == 1 &&
+                            trace_text.find(" add.f32.aot ") != std::string::npos &&
+                            trace_text.find(" mul.f32.aot ") != std::string::npos &&
+                            trace_text.find(" scale.f32.aot ") != std::string::npos &&
+                            trace_text.find(" clamp.f32.aot ") != std::string::npos &&
+                            trace_text.find(" silu.f32.aot ") != std::string::npos &&
+                            trace_text.find(" sigmoid.f32.aot ") != std::string::npos;
+        CHECK(ok_all);
+
+        // 2. Plan-cache invalidation on the SAME backend: silu_all,sigmoid_all hits both nrows=1 and nrows=4.
+        bool ok_unaries_all = false;
+        {
+            env_override sw2("FLAGOS_SPACEMIT_AOT", "silu_all,sigmoid_all");
+            REQUIRE(ggml_backend_graph_compute(backend, g_dev.g) == GGML_STATUS_SUCCESS);
+            g_aot_paths_take(&c_add, &c_mul, &c_scale, &c_clamp, &c_silu, &c_sig);
+            ok_unaries_all = check_outputs(g_dev, "silu_all,sigmoid_all") &&
+                             c_add == 0 && c_mul == 0 && c_scale == 0 && c_clamp == 0 && c_silu == 2 && c_sig == 2;
+            CHECK(ok_unaries_all);
+        }
+
+        // 3. Plan-cache invalidation back to off on the SAME backend: 0 AOT calls, capability bit clears.
+        bool ok_off = false;
+        {
+            env_override sw_off("FLAGOS_SPACEMIT_AOT", "off");
+            CHECK(!g_aot_active());
+            flagos_device_caps caps_off = {};
+            REQUIRE(prov->device_caps(0, &caps_off));
+            CHECK(caps_off.execution == 0 && caps_off.aot_format == nullptr);
+            REQUIRE(ggml_backend_graph_compute(backend, g_dev.g) == GGML_STATUS_SUCCESS);
+            g_aot_paths_take(&c_add, &c_mul, &c_scale, &c_clamp, &c_silu, &c_sig);
+            ok_off = check_outputs(g_dev, "off") &&
+                     c_add == 0 && c_mul == 0 && c_scale == 0 && c_clamp == 0 && c_silu == 0 && c_sig == 0;
+            CHECK(ok_off);
+        }
+        ggml_backend_free(backend);
+
+        // 4. Multi-threaded host_executor (8 OS threads executing mock-aot-kernels concurrently).
+        bool ok_threaded = false;
+        {
+            env_override thr("FLAGOS_SPACEMIT_TEST_THREADS", "1");
+            ggml_backend_t b_thr = ggml_backend_dev_init(dev, nullptr);
+            REQUIRE(b_thr != nullptr);
+            REQUIRE(ggml_backend_graph_compute(b_thr, g_dev.g) == GGML_STATUS_SUCCESS);
+            g_aot_paths_take(&c_add, &c_mul, &c_scale, &c_clamp, &c_silu, &c_sig);
+            ok_threaded = check_outputs(g_dev, "threaded") &&
+                          c_add == 1 && c_mul == 1 && c_scale == 1 && c_clamp == 1 && c_silu == 1 && c_sig == 1;
+            CHECK(ok_threaded);
+            ggml_backend_free(b_thr);
+        }
+
+        host_dispatch_ok = ok_all && ok_unaries_all && ok_off && ok_threaded;
+    }
+
+    std::printf("aot      fail-closed manifest validator (%d/%zu negative cases rejected)%s\n", neg_ok,
+                neg_cases.size() + 1,
+                host ? (host_dispatch_ok ? ", host In-Launch dispatch + plan-cache + threaded: PASS" :
+                                           ", host In-Launch dispatch: FAIL") :
+                       ", device mode (host mock dispatch skipped)");
+    return 0;
+#endif
 }
 
 // how many of rounds runs of l on backend failed or differ from ref; it holds no check, so a thread may call it
@@ -14426,7 +14902,7 @@ int main(int argc, char ** argv) {
         check_router_q8(dev) != 0 || check_mul_mat_f16(dev, host) != 0 || check_conv_pair(dev) != 0 || check_moe_ops(dev) != 0 ||
         check_flash_attn(dev, host) != 0 ||
         check_layer(dev) != 0 || check_plan(dev) != 0 || check_diagnostics(dev) != 0 ||
-        check_shared_stream(dev, host) != 0) {
+        check_aot(dev, host) != 0 || check_shared_stream(dev, host) != 0) {
         return 1;
     }
     if (run_bench ? bench(dev) != 0 :

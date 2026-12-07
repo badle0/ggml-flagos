@@ -106,7 +106,9 @@ static bool fake_step(const spacemit_tile * tile, struct ggml_tensor * node) {
 
 static const spacemit_plugin_kernel * fake_kernels(uint32_t * count) {
     static const spacemit_plugin_kernel kernels[] = {
+        { "add.f32.aot", fake_step, NULL, NULL },
         { "add.f32", fake_step, NULL, NULL },
+        { "mul.f32.aot", fake_step, NULL, NULL },
         { "mul.f32", fake_step, NULL, NULL },
         { "rms_norm.f32", fake_step, NULL, NULL },
         { "rope", fake_step, NULL, NULL },
@@ -129,11 +131,14 @@ static const spacemit_plugin_kernel * fake_kernels(uint32_t * count) {
         { "flash_attn.kvh.merge", fake_step, NULL, NULL },
         { "flash_attn.ime2.prepack", fake_step, NULL, NULL },
         { "flash_attn.ime2.tiled", fake_step, NULL, NULL },
+        { "scale.f32.aot", fake_step, NULL, NULL },
         { "scale.f32", fake_step, NULL, NULL },
         { "cpy.f32", fake_step, NULL, NULL },
         { "fill.f32", fake_step, NULL, NULL },
         { "gdn.f32", fake_step, NULL, NULL },
+        { "silu.f32.aot", fake_step, NULL, NULL },
         { "silu.f32", fake_step, NULL, NULL },
+        { "sigmoid.f32.aot", fake_step, NULL, NULL },
         { "sigmoid.f32", fake_step, NULL, NULL },
         { "softplus.f32", fake_step, NULL, NULL },
         { "l2_norm.f32", fake_step, NULL, NULL },
@@ -147,6 +152,7 @@ static const spacemit_plugin_kernel * fake_kernels(uint32_t * count) {
         { "soft_max.f32", fake_step, NULL, NULL },
         { "argsort.f32", fake_step, NULL, NULL },
         { "sum_rows.f32", fake_step, NULL, NULL },
+        { "clamp.f32.aot", fake_step, NULL, NULL },
         { "clamp.f32", fake_step, NULL, NULL },
         { "div.f32", fake_step, NULL, NULL },
     };

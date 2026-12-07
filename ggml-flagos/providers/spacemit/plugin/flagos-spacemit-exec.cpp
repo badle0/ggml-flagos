@@ -70,6 +70,22 @@ bool spacemit_pair_shared(const spacemit_tile & tile) {
 }
 
 namespace {
+thread_local void * g_tile_spert_ctx = nullptr;
+}  // namespace
+
+void * spacemit_current_spert_ctx() {
+    return g_tile_spert_ctx;
+}
+
+spacemit_spert_ctx_scope::spacemit_spert_ctx_scope(void * ctx) : prev_(g_tile_spert_ctx) {
+    g_tile_spert_ctx = ctx;
+}
+
+spacemit_spert_ctx_scope::~spacemit_spert_ctx_scope() {
+    g_tile_spert_ctx = prev_;
+}
+
+namespace {
 
 std::atomic<uint64_t> g_steps_launched{ 0 };    // test-only (spacemit_steps_take)
 std::atomic<uint64_t> g_executors_created{ 0 };  // test-only (spacemit_executors_take)
@@ -167,8 +183,11 @@ void spacemit_tile_main(spert::Context * ctx, spacemit_launch * launch) noexcept
     uint64_t barrier_ns = 0;  // test-only (E3c)
     for (size_t i = 0; i < launch->n_steps; i++) {
         const spacemit_clock::time_point t0 = spacemit_stats_now(*launch);
-        if (!launch->failed.load() && !spacemit_run_step(*launch, i, tile)) {
-            launch->failed.store(true);
+        if (!launch->failed.load()) {
+            spacemit_spert_ctx_scope ctx_scope(ctx);
+            if (!spacemit_run_step(*launch, i, tile)) {
+                launch->failed.store(true);
+            }
         }
         const spacemit_clock::time_point t1     = spacemit_stats_now(*launch);
         const spert::Status              status = ctx->sync();
@@ -343,11 +362,15 @@ class host_executor final : public spacemit_executor {
                 threads.emplace_back([&, ith] {
                     const spacemit_tile tile = { ith,       n_tiles,        tcm_of(ith), tcm_size,
                                                  workspace, workspace_size, &launch.pairs };
-                    uint64_t            barrier_ns = 0;
+                    spacemit_host_tile_ctx hctx = { ith, n_tiles };
+                    uint64_t               barrier_ns = 0;
                     for (size_t i = 0; i < launch.n_steps; i++) {
                         const spacemit_clock::time_point t0 = spacemit_stats_now(launch);
-                        if (!launch.failed.load() && !spacemit_run_step(launch, i, tile)) {
-                            launch.failed.store(true);
+                        if (!launch.failed.load()) {
+                            spacemit_spert_ctx_scope ctx_scope(&hctx);
+                            if (!spacemit_run_step(launch, i, tile)) {
+                                launch.failed.store(true);
+                            }
                         }
                         const spacemit_clock::time_point t1 = spacemit_stats_now(launch);
                         barrier.wait();
@@ -371,8 +394,15 @@ class host_executor final : public spacemit_executor {
         for (size_t i = 0; i < n_steps && !launch.failed.load(); i++) {
             for (uint32_t ith = 0; ith < n_tiles; ith++) {
                 const spacemit_clock::time_point t0 = spacemit_stats_now(launch);
-                if (!spacemit_run_step(launch, i,
-                                       { ith, n_tiles, tcm_of(ith), tcm_size, workspace, workspace_size, &launch.pairs })) {
+                spacemit_host_tile_ctx           hctx = { ith, n_tiles };
+                bool                             ok   = false;
+                {
+                    spacemit_spert_ctx_scope ctx_scope(&hctx);
+                    ok = spacemit_run_step(launch, i,
+                                           { ith, n_tiles, tcm_of(ith), tcm_size, workspace, workspace_size,
+                                             &launch.pairs });
+                }
+                if (!ok) {
                     launch.failed.store(true);
                 }
                 if (launch.stats != nullptr) {

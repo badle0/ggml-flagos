@@ -21,7 +21,7 @@ struct spacemit_op {
 };
 
 // the number of contracts in the core's table (k_contracts in flagos-spacemit-ops.cpp, which asserts it)
-constexpr uint32_t SPACEMIT_MAX_CONTRACTS = 35;
+constexpr uint32_t SPACEMIT_MAX_CONTRACTS = 41;
 
 // the core's contracts bound to one plugin's kernel table (spacemit_ops_bind); the table is kept for the layout rule
 struct spacemit_ops {

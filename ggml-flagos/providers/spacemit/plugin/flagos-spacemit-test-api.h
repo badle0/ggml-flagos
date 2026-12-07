@@ -30,3 +30,11 @@ typedef void (*spacemit_repack_x100_take_fn)(uint64_t * through_stream, uint64_t
 // test-only: the plugin parses its switches (FLAGOS_SPACEMIT_MM, ATTN, ATTN_KVH, EXPERT_Q4_0) once; a test that
 // changes them inside one process calls this so the next read parses again
 typedef void (*spacemit_switches_reset_fn)(void);
+// test/diagnostic: whether the opt-in FlagGems AOT bundle is active (FLAGOS_SPACEMIT_AOT != off and bundle loaded)
+typedef bool (*spacemit_aot_active_fn)(void);
+// test-only: counts In-Launch AOT kernel executions (tile 0) since the last call
+typedef void (*spacemit_aot_paths_take_fn)(uint64_t * add, uint64_t * mul, uint64_t * scale, uint64_t * clamp,
+                                           uint64_t * silu, uint64_t * sigmoid);
+// test-only: fail-closed manifest + artifact validator (does not mutate active plugin AOT state)
+typedef bool (*spacemit_aot_validate_manifest_fn)(const char * manifest_path, bool allow_host_mock, char * err_buf,
+                                                  size_t err_buf_size);

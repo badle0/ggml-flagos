@@ -7,6 +7,8 @@
 
 add_library(flagos-provider-spacemit SHARED
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-plugin.cpp"
+    "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-aot.h"
+    "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-aot.cpp"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-exec.h"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-exec.cpp"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-kernels.h"
@@ -40,7 +42,7 @@ add_library(flagos-provider-spacemit SHARED
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-gdn.cpp"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-moe.h"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-moe.cpp")
-target_link_libraries(flagos-provider-spacemit PRIVATE ggml-base)
+target_link_libraries(flagos-provider-spacemit PRIVATE ggml-base ${CMAKE_DL_LIBS})
 if (DEFINED GGML_SRC_DIR)
     target_include_directories(flagos-provider-spacemit PRIVATE "${GGML_SRC_DIR}")
 else()

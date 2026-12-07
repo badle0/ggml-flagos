@@ -539,13 +539,16 @@ struct spacemit_contract {
 // for a few tokens, 2 to 8, turned off by FLAGOS_SPACEMIT_ATTN_KVH=off (plan.md "The KV-head split for a
 // few tokens, from SpacemiT's fork")
 static const spacemit_contract k_contracts[] = {
+    { GGML_OP_ADD,             spacemit_binary_f32_supported,   { "add.f32.aot" },                                  1 },
     { GGML_OP_ADD,             spacemit_binary_f32_supported,   { "add.f32" },                                      1 },
+    { GGML_OP_MUL,             spacemit_binary_f32_supported,   { "mul.f32.aot" },                                  1 },
     { GGML_OP_MUL,             spacemit_binary_f32_supported,   { "mul.f32" },                                      1 },
     { GGML_OP_RMS_NORM,        spacemit_rms_norm_f32_supported, { "rms_norm.f32" },                                  1 },
     { GGML_OP_ROPE,            spacemit_rope_supported,         { "rope" },                                          1 },
     { GGML_OP_SET_ROWS,        spacemit_set_rows_supported,     { "set_rows" },                                      1 },
     { GGML_OP_CPY,             spacemit_cpy_quant_supported,    { "cpy.quant" },                                     1 },
     { GGML_OP_CPY,             spacemit_cpy_f32_supported,      { "cpy.f32" },                                       1 },
+    { GGML_OP_SCALE,           spacemit_scale_f32_supported,    { "scale.f32.aot" },                                 1 },
     { GGML_OP_SCALE,           spacemit_scale_f32_supported,    { "scale.f32" },                                     1 },
     { GGML_OP_GET_ROWS,        spacemit_get_rows_f32_supported, { "get_rows.f32" },                                  1 },
     { GGML_OP_GET_ROWS,        spacemit_get_rows_quant_supported, { "get_rows.quant" },                              1 },
@@ -562,7 +565,9 @@ static const spacemit_contract k_contracts[] = {
     { GGML_OP_FLASH_ATTN_EXT,  spacemit_always, { "flash_attn" },                                                    1 },
     { GGML_OP_GATED_DELTA_NET, spacemit_gdn_f32_supported,      { "gdn.f32" },                                       1 },
     // Qwen3.5's Gated DeltaNet layers, the ops beside the state update (plan.md "Step 2 spec", pieces D to G)
+    { GGML_OP_UNARY,           spacemit_silu_f32_supported,     { "silu.f32.aot" },                                  1 },
     { GGML_OP_UNARY,           spacemit_silu_f32_supported,     { "silu.f32" },                                      1 },
+    { GGML_OP_UNARY,           spacemit_sigmoid_f32_supported,  { "sigmoid.f32.aot" },                               1 },
     { GGML_OP_UNARY,           spacemit_sigmoid_f32_supported,  { "sigmoid.f32" },                                   1 },
     { GGML_OP_UNARY,           spacemit_softplus_f32_supported, { "softplus.f32" },                                  1 },
     { GGML_OP_L2_NORM,         spacemit_l2_norm_f32_supported,  { "l2_norm.f32" },                                   1 },
@@ -576,6 +581,7 @@ static const spacemit_contract k_contracts[] = {
     { GGML_OP_SOFT_MAX,        spacemit_soft_max_f32_supported, { "soft_max.f32" },                                  1 },
     { GGML_OP_ARGSORT,         spacemit_argsort_f32_supported,  { "argsort.f32" },                                   1 },
     { GGML_OP_SUM_ROWS,        spacemit_sum_rows_f32_supported, { "sum_rows.f32" },                                  1 },
+    { GGML_OP_CLAMP,           spacemit_clamp_f32_supported,    { "clamp.f32.aot" },                                 1 },
     { GGML_OP_CLAMP,           spacemit_clamp_f32_supported,    { "clamp.f32" },                                     1 },
     { GGML_OP_DIV,             spacemit_div_f32_supported,      { "div.f32" },                                       1 },
 };
