@@ -115,6 +115,8 @@ GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
   ./build-spacemit/bin/llama-completion -m /path/to/model.gguf -ngl 999 -p "Hello" -n 64
 ```
 
+> 关于 SpacemiT K3 上 FlagGems AOT（`spine-triton`）与原生 RVV 1.0 + IME2 算子的实测对比（以及当前版本保留原生 RVV/IME2 作为默认实现的原因），详见 [`docs/spacemit-flaggems-aot-investigation.md`](docs/spacemit-flaggems-aot-investigation.md)。
+
 ### Iluvatar BI-V150 (`ivcore11`)
 
 **环境要求：**
