@@ -2947,6 +2947,13 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
     }
     wide_cases.push_back({ "1 token at 4096", { 16, 4, 256, 4096, 1, 4095 }, split_p });
     wide_cases.push_back({ "Qwen3.5-0.8B-like, 4 tokens, 4 chunks", { 8, 2, 256, 1024, 4, 1020 }, kvh_p });
+    wide_cases.push_back({ "D=256 GQA8 1 token (split_paired IME2 m8)", { 16, 2, 256, 1024, 1, 1023 }, split_p });
+    wide_cases.push_back(
+        { "D=256 GQA8 1 token partial tail (split_paired)", { 16, 2, 256, 1000, 1, 999 }, split_p, -1,
+          attn_mask::none });
+    wide_cases.push_back({ "D=256 GQA8 3 tokens (kvh 16+8 pass)", { 16, 2, 256, 1024, 3, 1021 }, kvh_p });
+    wide_cases.push_back({ "D=256 GQA8 4 tokens (kvh 16+16 pass)", { 16, 2, 256, 1024, 4, 1020 }, kvh_p });
+    wide_cases.push_back({ "D=256 GQA8 1 KV head 3 tokens (kvh pv4)", { 8, 1, 256, 1024, 3, 1021 }, kvh_p });
     const auto named = [&](const char * name) -> const spacemit_plugin_kernel * {
         for (uint32_t k = 0; kernels != nullptr && k < n_kernels; k++) {
             if (kernels[k].name != nullptr && std::strcmp(kernels[k].name, name) == 0) {

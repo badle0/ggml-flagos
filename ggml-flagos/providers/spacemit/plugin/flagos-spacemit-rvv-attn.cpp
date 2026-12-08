@@ -52,6 +52,7 @@
 
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
 
+#    include "flagos-spacemit-ime-attn.h"
 #    include "flagos-spacemit-ime-kernels.h"
 
 #    include "ggml-impl.h"
@@ -62,6 +63,7 @@
 #    include <array>
 #    include <cmath>
 #    include <cstdint>
+#    include <cstring>
 
 #    if defined(__GNUC__)
 #        pragma GCC diagnostic ignored "-Wcast-qual"
@@ -506,49 +508,6 @@ static inline void rvv_pv_accumulate_f16_x4(float *          dst0,
         __riscv_vse32_v_f32m4(dst1 + d_off, acc1, vl);
         __riscv_vse32_v_f32m4(dst2 + d_off, acc2, vl);
         __riscv_vse32_v_f32m4(dst3 + d_off, acc3, vl);
-        d_left -= vl;
-        d_off += vl;
-    }
-}
-
-// flagos: ggml-spacemit's version (4e782bc, rvv_kernels.cpp:582-598), as forward_tiled: it takes the K tile's row
-// stride apart from the number of positions
-static inline void rvv_qk_dot_tile(float *       dst,
-                                   const float * q_row,
-                                   const float * k_pack,
-                                   int64_t       dk,
-                                   int64_t       kv_stride,
-                                   int64_t       kv_tile,
-                                   float         scale) {
-    const size_t vl  = __riscv_vsetvl_e32m4(kv_tile);
-    vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
-
-    for (int64_t d = 0; d < dk; ++d) {
-        const vfloat32m4_t k_vec = __riscv_vle32_v_f32m4(k_pack + d * kv_stride, vl);
-        acc                      = __riscv_vfmacc_vf_f32m4(acc, q_row[d] * scale, k_vec, vl);
-    }
-
-    __riscv_vse32_v_f32m4(dst, acc, vl);
-}
-
-static inline void rvv_pv_accumulate(float *       dst,
-                                     const float * prob,
-                                     const float * v_pack,
-                                     int64_t       kv_tile,
-                                     int64_t       dv) {
-    int64_t d_left = dv;
-    int64_t d_off  = 0;
-
-    while (d_left > 0) {
-        const size_t vl  = __riscv_vsetvl_e32m4(d_left);
-        vfloat32m4_t acc = __riscv_vle32_v_f32m4(dst + d_off, vl);
-
-        for (int64_t tk = 0; tk < kv_tile; ++tk) {
-            const vfloat32m4_t v_vec = __riscv_vle32_v_f32m4(v_pack + tk * dv + d_off, vl);
-            acc                      = __riscv_vfmacc_vf_f32m4(acc, prob[tk], v_vec, vl);
-        }
-
-        __riscv_vse32_v_f32m4(dst + d_off, acc, vl);
         d_left -= vl;
         d_off += vl;
     }
@@ -1018,8 +977,10 @@ static inline bool rvv_any_visible(const float * mask32, int64_t n) {
 struct split_layout {
     int64_t n_head = 0, n_head_kv = 0, DK = 0, DV = 0, n_kv = 0;
     int64_t block  = 0;  // positions per block, a multiple of 8 up to 64; 0 when fewer than 8 fit
+    bool    ime2_m8 = false;  // D=256 GQA8: pack Q once into off_q_m8 and run fa_qk_f16f16f32_m8n32
     size_t  k_cell = 0, v_cell = 0;
-    size_t  off_v = 0, off_kt = 0, off_q = 0, off_acc = 0, off_max = 0, off_sum = 0, off_mask = 0, off_scores = 0;
+    size_t  off_v = 0, off_kt = 0, off_q = 0, off_q_m8 = 0, off_acc = 0, off_max = 0, off_sum = 0, off_mask = 0,
+            off_scores = 0;
     size_t  total = 0;
 };
 
@@ -1037,24 +998,32 @@ static split_layout split_layout_of(const ggml_tensor * dst, size_t tcm_size) {
     L.n_kv      = k->ne[1];
     L.k_cell    = k->nb[1];
     L.v_cell    = v->nb[1];
-    const auto layout_for = [&](int64_t block) {
-        size_t off  = GGML_PAD((size_t) block * L.k_cell, 64);
-        L.off_v     = off;
-        off         = GGML_PAD(off + (size_t) block * L.v_cell, 64);
-        L.off_kt    = off;
-        off         = GGML_PAD(off + (size_t) (L.DK * KV) * sizeof(_Float16), 64);
-        L.off_q     = off;
-        off         = GGML_PAD(off + (size_t) (L.n_head * L.DK) * sizeof(_Float16), 64);
-        L.off_acc   = off;
-        off         = GGML_PAD(off + (size_t) (L.n_head * L.DV) * sizeof(float), 64);
-        L.off_max   = off;
-        off         = GGML_PAD(off + (size_t) L.n_head * sizeof(float), 64);
-        L.off_sum   = off;
-        off         = GGML_PAD(off + (size_t) L.n_head * sizeof(float), 64);
-        L.off_mask  = off;
-        off         = GGML_PAD(off + (size_t) KV * sizeof(float), 64);
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+    L.ime2_m8 = L.DK == 256 && L.DV == 256 && L.n_head_kv > 0 && (L.n_head / L.n_head_kv) == 8;
+#endif
+    const int64_t score_rows = L.ime2_m8 ? 8 : 4;
+    const auto    layout_for = [&](int64_t block) {
+        size_t off   = GGML_PAD((size_t) block * L.k_cell, 64);
+        L.off_v      = off;
+        off          = GGML_PAD(off + (size_t) block * L.v_cell, 64);
+        L.off_kt     = off;
+        off          = GGML_PAD(off + (size_t) (L.DK * KV) * sizeof(_Float16), 64);
+        L.off_q      = off;
+        off          = GGML_PAD(off + (size_t) (L.n_head * L.DK) * sizeof(_Float16), 128);
+        L.off_q_m8   = off;
+        if (L.ime2_m8) {
+            off = GGML_PAD(off + (size_t) (L.n_head * L.DK) * sizeof(_Float16), 64);
+        }
+        L.off_acc    = off;
+        off          = GGML_PAD(off + (size_t) (L.n_head * L.DV) * sizeof(float), 64);
+        L.off_max    = off;
+        off          = GGML_PAD(off + (size_t) L.n_head * sizeof(float), 64);
+        L.off_sum    = off;
+        off          = GGML_PAD(off + (size_t) L.n_head * sizeof(float), 64);
+        L.off_mask   = off;
+        off          = GGML_PAD(off + (size_t) KV * sizeof(float), 64);
         L.off_scores = off;
-        return off + (size_t) (4 * KV) * sizeof(float);
+        return off + (size_t) (score_rows * KV) * sizeof(float);
     };
     for (int64_t block = KV; block >= 8; block -= 8) {
         L.total = layout_for(block);
@@ -1227,6 +1196,281 @@ static void one_chunk_m1_segmented(const float *       pq,
     flash_attn_ext_finalize_row_f16(dst, VKQ16, DV, S, M, sinks);
 }
 
+// Decode D=256 GQA8 pipelined QK/PV helpers (ported from spacemit-com/llama.cpp@v0.2.6 rvv_kernels.cpp:160-173, 647-995)
+enum class fa_decode_kernel { generic, packed_pv4, packed_pv8 };
+
+constexpr fa_decode_kernel select_fa_decode(int64_t q_heads, int64_t kv_heads, int64_t dk, int64_t dv) {
+    if (dk == 256 && dv == 256 && kv_heads > 0 && (q_heads / kv_heads) == 8) {
+        return kv_heads == 1 ? fa_decode_kernel::packed_pv4 : fa_decode_kernel::packed_pv8;
+    }
+    return fa_decode_kernel::generic;
+}
+
+static __attribute__((noinline)) void fa_decode_qk4_pipeline(float * out, const _Float16 * q, const _Float16 * k,
+                                                             int64_t depth, int64_t stride, int64_t count,
+                                                             float scale) {
+    GGML_ASSERT(depth >= 2 && depth % 2 == 0 && count > 0 && count <= 64);
+    const _Float16 * q0         = q;
+    const _Float16 * q1         = q + depth;
+    const _Float16 * q2         = q + 2 * depth;
+    const _Float16 * q3         = q + 3 * depth;
+    int64_t          pairs      = depth / 2 - 1;
+    const int64_t    k_stride   = stride * (int64_t) sizeof(_Float16);
+    const int64_t    out_stride = stride * (int64_t) sizeof(float);
+    __asm__ volatile(
+        "vsetvli t0, zero, e32, m8\n\t"
+        "vxor.vv v8, v8, v8\n\t"
+        "vsetvli t0, %[count], e16, m1\n\t"
+        "vle16.v v1, (%[k])\n\t"
+        "add %[k], %[k], %[ks]\n\t"
+        "flh f0, 0(%[q0])\n\t"
+        "flh f1, 0(%[q1])\n\t"
+        "flh f2, 0(%[q2])\n\t"
+        "flh f3, 0(%[q3])\n\t"
+        "beqz %[pairs], QK4_PIPE_TAIL%=\n\t"
+        ".align 4\n\t"
+        "QK4_PIPE_LOOP%=:\n\t"
+        "vle16.v v2, (%[k])\n\t"
+        "add %[k], %[k], %[ks]\n\t"
+        "flh f4, 2(%[q0])\n\t"
+        "flh f5, 2(%[q1])\n\t"
+        "flh f6, 2(%[q2])\n\t"
+        "flh f7, 2(%[q3])\n\t"
+        "vfwmacc.vf v8, f0, v1\n\t"
+        "vfwmacc.vf v10, f1, v1\n\t"
+        "vfwmacc.vf v12, f2, v1\n\t"
+        "vfwmacc.vf v14, f3, v1\n\t"
+        "vle16.v v1, (%[k])\n\t"
+        "add %[k], %[k], %[ks]\n\t"
+        "flh f0, 4(%[q0])\n\t"
+        "flh f1, 4(%[q1])\n\t"
+        "flh f2, 4(%[q2])\n\t"
+        "flh f3, 4(%[q3])\n\t"
+        "vfwmacc.vf v8, f4, v2\n\t"
+        "vfwmacc.vf v10, f5, v2\n\t"
+        "vfwmacc.vf v12, f6, v2\n\t"
+        "vfwmacc.vf v14, f7, v2\n\t"
+        "addi %[q0], %[q0], 4\n\t"
+        "addi %[q1], %[q1], 4\n\t"
+        "addi %[q2], %[q2], 4\n\t"
+        "addi %[q3], %[q3], 4\n\t"
+        "addi %[pairs], %[pairs], -1\n\t"
+        "bnez %[pairs], QK4_PIPE_LOOP%=\n\t"
+        "QK4_PIPE_TAIL%=:\n\t"
+        "vle16.v v2, (%[k])\n\t"
+        "flh f4, 2(%[q0])\n\t"
+        "flh f5, 2(%[q1])\n\t"
+        "flh f6, 2(%[q2])\n\t"
+        "flh f7, 2(%[q3])\n\t"
+        "vfwmacc.vf v8, f0, v1\n\t"
+        "vfwmacc.vf v10, f1, v1\n\t"
+        "vfwmacc.vf v12, f2, v1\n\t"
+        "vfwmacc.vf v14, f3, v1\n\t"
+        "vfwmacc.vf v8, f4, v2\n\t"
+        "vfwmacc.vf v10, f5, v2\n\t"
+        "vfwmacc.vf v12, f6, v2\n\t"
+        "vfwmacc.vf v14, f7, v2\n\t"
+        "vsetvli t0, %[count], e32, m2\n\t"
+        "vfmul.vf v8, v8, %[scale]\n\t"
+        "vse32.v v8, (%[out])\n\t"
+        "add %[out], %[out], %[os]\n\t"
+        "vfmul.vf v10, v10, %[scale]\n\t"
+        "vse32.v v10, (%[out])\n\t"
+        "add %[out], %[out], %[os]\n\t"
+        "vfmul.vf v12, v12, %[scale]\n\t"
+        "vse32.v v12, (%[out])\n\t"
+        "add %[out], %[out], %[os]\n\t"
+        "vfmul.vf v14, v14, %[scale]\n\t"
+        "vse32.v v14, (%[out])\n\t"
+        : [q0] "+&r"(q0), [q1] "+&r"(q1), [q2] "+&r"(q2), [q3] "+&r"(q3), [k] "+&r"(k), [out] "+&r"(out),
+          [pairs] "+&r"(pairs)
+        : [count] "r"(count), [ks] "r"(k_stride), [os] "r"(out_stride), [scale] "f"(scale)
+        : "memory", "t0", "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "v1", "v2", "v8", "v9", "v10", "v11", "v12",
+          "v13", "v14", "v15");
+}
+
+static void fa_pack_decode_prob_f16(_Float16 * out, const float * prob, int64_t stride, int64_t count) {
+    for (int64_t row = 0; row < 8; ++row) {
+        for (int64_t i = 0; i < count;) {
+            const size_t vl     = __riscv_vsetvl_e32m4(count - i);
+            const auto   values = __riscv_vle32_v_f32m4(prob + row * stride + i, vl);
+            __riscv_vse16_v_f16m2(out + row * stride + i, __riscv_vfncvt_f_f_w_f16m2(values, vl), vl);
+            i += (int64_t) vl;
+        }
+    }
+}
+
+static void fa_decode_pv4_prob(_Float16 * out, const _Float16 * prob, const char * v, int64_t row_bytes, int64_t width,
+                               int64_t stride, int64_t count) {
+    for (int64_t d = 0; d < width;) {
+        const size_t vl = __riscv_vsetvl_e16m4(width - d);
+        for (int64_t g = 0; g < 8; g += 4) {
+            auto a0 = __riscv_vle16_v_f16m4(out + (g + 0) * width + d, vl);
+            auto a1 = __riscv_vle16_v_f16m4(out + (g + 1) * width + d, vl);
+            auto a2 = __riscv_vle16_v_f16m4(out + (g + 2) * width + d, vl);
+            auto a3 = __riscv_vle16_v_f16m4(out + (g + 3) * width + d, vl);
+            for (int64_t t = 0; t < count; ++t) {
+                const auto vv = __riscv_vle16_v_f16m4(reinterpret_cast<const _Float16 *>(v + t * row_bytes) + d, vl);
+                a0            = __riscv_vfmacc_vf_f16m4(a0, prob[(g + 0) * stride + t], vv, vl);
+                a1            = __riscv_vfmacc_vf_f16m4(a1, prob[(g + 1) * stride + t], vv, vl);
+                a2            = __riscv_vfmacc_vf_f16m4(a2, prob[(g + 2) * stride + t], vv, vl);
+                a3            = __riscv_vfmacc_vf_f16m4(a3, prob[(g + 3) * stride + t], vv, vl);
+            }
+            __riscv_vse16_v_f16m4(out + (g + 0) * width + d, a0, vl);
+            __riscv_vse16_v_f16m4(out + (g + 1) * width + d, a1, vl);
+            __riscv_vse16_v_f16m4(out + (g + 2) * width + d, a2, vl);
+            __riscv_vse16_v_f16m4(out + (g + 3) * width + d, a3, vl);
+        }
+        d += (int64_t) vl;
+    }
+}
+
+static __attribute__((noinline)) void fa_decode_pv8_pipeline(_Float16 * out, const _Float16 * prob, const char * v,
+                                                             int64_t row_bytes, int64_t width, int64_t stride,
+                                                             int64_t count) {
+    GGML_ASSERT(count >= 2 && count % 2 == 0 && stride >= count);
+    for (int64_t d = 0; d < width;) {
+        const size_t     vl    = __riscv_vsetvl_e16m2(width - d);
+        const _Float16 * p0    = prob + 0 * stride;
+        const _Float16 * p1    = prob + 1 * stride;
+        const _Float16 * p2    = prob + 2 * stride;
+        const _Float16 * p3    = prob + 3 * stride;
+        const _Float16 * p4    = prob + 4 * stride;
+        const _Float16 * p5    = prob + 5 * stride;
+        const _Float16 * p6    = prob + 6 * stride;
+        const _Float16 * p7    = prob + 7 * stride;
+        const char *     vp    = v + d * (int64_t) sizeof(_Float16);
+        int64_t          pairs = count / 2 - 1;
+        __asm__ volatile(
+            "vsetvli zero, %[vl], e16, m2\n\t"
+            "mv t0, %[out]\n\t"
+            "vle16.v v0, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vle16.v v2, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vle16.v v4, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vle16.v v6, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vle16.v v8, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vle16.v v10, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vle16.v v12, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vle16.v v14, (t0)\n\t"
+            "vle16.v v16, (%[vp])\n\t"
+            "add %[vp], %[vp], %[row_bytes]\n\t"
+            "flh f0, 0(%[p0])\n\t"
+            "flh f1, 0(%[p1])\n\t"
+            "flh f2, 0(%[p2])\n\t"
+            "flh f3, 0(%[p3])\n\t"
+            "flh f4, 0(%[p4])\n\t"
+            "flh f5, 0(%[p5])\n\t"
+            "flh f6, 0(%[p6])\n\t"
+            "flh f7, 0(%[p7])\n\t"
+            "beqz %[pairs], PV8_PIPE_TAIL%=\n\t"
+            ".align 4\n\t"
+            "PV8_PIPE_LOOP%=:\n\t"
+            "vle16.v v18, (%[vp])\n\t"
+            "add %[vp], %[vp], %[row_bytes]\n\t"
+            "flh f8, 2(%[p0])\n\t"
+            "flh f9, 2(%[p1])\n\t"
+            "flh f10, 2(%[p2])\n\t"
+            "flh f11, 2(%[p3])\n\t"
+            "flh f12, 2(%[p4])\n\t"
+            "flh f13, 2(%[p5])\n\t"
+            "flh f14, 2(%[p6])\n\t"
+            "flh f15, 2(%[p7])\n\t"
+            "vfmacc.vf v0, f0, v16\n\t"
+            "vfmacc.vf v2, f1, v16\n\t"
+            "vfmacc.vf v4, f2, v16\n\t"
+            "vfmacc.vf v6, f3, v16\n\t"
+            "vfmacc.vf v8, f4, v16\n\t"
+            "vfmacc.vf v10, f5, v16\n\t"
+            "vfmacc.vf v12, f6, v16\n\t"
+            "vfmacc.vf v14, f7, v16\n\t"
+            "vle16.v v16, (%[vp])\n\t"
+            "add %[vp], %[vp], %[row_bytes]\n\t"
+            "flh f0, 4(%[p0])\n\t"
+            "flh f1, 4(%[p1])\n\t"
+            "flh f2, 4(%[p2])\n\t"
+            "flh f3, 4(%[p3])\n\t"
+            "flh f4, 4(%[p4])\n\t"
+            "flh f5, 4(%[p5])\n\t"
+            "flh f6, 4(%[p6])\n\t"
+            "flh f7, 4(%[p7])\n\t"
+            "vfmacc.vf v0, f8, v18\n\t"
+            "vfmacc.vf v2, f9, v18\n\t"
+            "vfmacc.vf v4, f10, v18\n\t"
+            "vfmacc.vf v6, f11, v18\n\t"
+            "vfmacc.vf v8, f12, v18\n\t"
+            "vfmacc.vf v10, f13, v18\n\t"
+            "vfmacc.vf v12, f14, v18\n\t"
+            "vfmacc.vf v14, f15, v18\n\t"
+            "addi %[p0], %[p0], 4\n\t"
+            "addi %[p1], %[p1], 4\n\t"
+            "addi %[p2], %[p2], 4\n\t"
+            "addi %[p3], %[p3], 4\n\t"
+            "addi %[p4], %[p4], 4\n\t"
+            "addi %[p5], %[p5], 4\n\t"
+            "addi %[p6], %[p6], 4\n\t"
+            "addi %[p7], %[p7], 4\n\t"
+            "addi %[pairs], %[pairs], -1\n\t"
+            "bnez %[pairs], PV8_PIPE_LOOP%=\n\t"
+            "PV8_PIPE_TAIL%=:\n\t"
+            "vle16.v v18, (%[vp])\n\t"
+            "flh f8, 2(%[p0])\n\t"
+            "flh f9, 2(%[p1])\n\t"
+            "flh f10, 2(%[p2])\n\t"
+            "flh f11, 2(%[p3])\n\t"
+            "flh f12, 2(%[p4])\n\t"
+            "flh f13, 2(%[p5])\n\t"
+            "flh f14, 2(%[p6])\n\t"
+            "flh f15, 2(%[p7])\n\t"
+            "vfmacc.vf v0, f0, v16\n\t"
+            "vfmacc.vf v2, f1, v16\n\t"
+            "vfmacc.vf v4, f2, v16\n\t"
+            "vfmacc.vf v6, f3, v16\n\t"
+            "vfmacc.vf v8, f4, v16\n\t"
+            "vfmacc.vf v10, f5, v16\n\t"
+            "vfmacc.vf v12, f6, v16\n\t"
+            "vfmacc.vf v14, f7, v16\n\t"
+            "vfmacc.vf v0, f8, v18\n\t"
+            "vfmacc.vf v2, f9, v18\n\t"
+            "vfmacc.vf v4, f10, v18\n\t"
+            "vfmacc.vf v6, f11, v18\n\t"
+            "vfmacc.vf v8, f12, v18\n\t"
+            "vfmacc.vf v10, f13, v18\n\t"
+            "vfmacc.vf v12, f14, v18\n\t"
+            "vfmacc.vf v14, f15, v18\n\t"
+            "mv t0, %[out]\n\t"
+            "vse16.v v0, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vse16.v v2, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vse16.v v4, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vse16.v v6, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vse16.v v8, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vse16.v v10, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vse16.v v12, (t0)\n\t"
+            "add t0, t0, %[out_step]\n\t"
+            "vse16.v v14, (t0)\n\t"
+            : [p0] "+&r"(p0), [p1] "+&r"(p1), [p2] "+&r"(p2), [p3] "+&r"(p3), [p4] "+&r"(p4), [p5] "+&r"(p5),
+              [p6] "+&r"(p6), [p7] "+&r"(p7), [vp] "+&r"(vp), [pairs] "+&r"(pairs)
+            : [out] "r"(out + d), [out_step] "r"(width * (int64_t) sizeof(_Float16)), [vl] "r"(vl),
+              [row_bytes] "r"(row_bytes)
+            : "memory", "t0", "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13",
+              "f14", "f15", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13",
+              "v14", "v15", "v16", "v17", "v18", "v19");
+        d += (int64_t) vl;
+    }
+}
+
 // flagos: ggml-spacemit's flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow, the KV-head split's kernel and, with
 // partial null, forward_one_chunk's for rows that do not fit one register group; partial and the mask rows no longer
 // defaulted
@@ -1249,13 +1493,15 @@ static void kvh_inner_mrow(float **            pq,
                            size_t              tcm_buffer_size,
                            float **            partial,
                            int64_t             n_mask_rows,
-                           size_t              mask_row_stride) {
+                           size_t              mask_row_stride,
+                           fa_decode_kernel    kernel = fa_decode_kernel::generic) {
     // QLEN rows share K/V; groups of 4 rows are computed from the packed K/V tile in TCM.
     // Rows may come from n_mask_rows query tokens (QLEN / n_mask_rows consecutive rows per token), each with
     // its own mask row at mp + m * mask_row_stride bytes; a KV position is packed if any token can see it.
     // With partial != nullptr row i writes {M, S, unnormalized VKQ[DV]} to partial[i] (for a later split-KV
     // reduction) instead of the normalized output to dst[i].
     static_assert(QLEN == 2 || QLEN == 4 || QLEN == 8 || QLEN == 16, "unsupported QLEN");
+    (void) kernel;
     GGML_ASSERT(n_mask_rows >= 1 && QLEN % n_mask_rows == 0 && n_mask_rows <= 16);
     GGML_ASSERT(partial != nullptr || (dst != nullptr && sinks != nullptr));
     const int64_t rows_per_mask = QLEN / n_mask_rows;
@@ -1271,9 +1517,6 @@ static void kvh_inner_mrow(float **            pq,
     }
 
     // rows longer than vlmax(e16m2) = 128 are processed in segments; flagos: (h) each loop advances by the vl it got.
-    // ggml-spacemit's advanced by 128, but for 128 < n < 256 RVV 1.0 lets the first vl be anything from ceil(n / 2) to
-    // 128, and a shorter one would skip elements
-
     _Float16 *   kq16_buffer          = (_Float16 *) tcm_buffer;
     _Float16 *   qv_buffer            = kq16_buffer + QLEN * DV;
     const size_t qkv_temp_buffer_size = (QLEN * DV + QLEN * DK) * sizeof(_Float16);
@@ -1285,7 +1528,7 @@ static void kvh_inner_mrow(float **            pq,
             const size_t vl = __riscv_vsetvl_e16m2(DK - d0);
             __riscv_vse16_v_f16m2(qv_buffer + i * DK + d0,
                                   __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(pq[i] + d0, vl), vl), vl);
-            d0 += vl;
+            d0 += (int64_t) vl;
         }
     }
 
@@ -1303,6 +1546,31 @@ static void kvh_inner_mrow(float **            pq,
     const uintptr_t k_tile_addr  = kq_tile_addr + QLEN * ic_tile_step * sizeof(float);
     const uintptr_t v_tile_addr  = k_tile_addr + DK * ic_tile_step * sizeof(_Float16);
     const uintptr_t mv_tile_addr = v_tile_addr + ic_tile_step * DV * sizeof(_Float16);
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+    [[maybe_unused]] const uintptr_t q_m8_addr =
+        align_up(mv_tile_addr + n_mask_rows * ic_tile_step * sizeof(float), 128);
+    [[maybe_unused]] bool   decode_m8     = false;
+    [[maybe_unused]] char * k_stage       = nullptr;
+    [[maybe_unused]] size_t k_stage_bytes = 0;
+    if constexpr (QLEN == 8) {
+        const uintptr_t scratch_end = reinterpret_cast<uintptr_t>(tcm_buffer) + tcm_buffer_size;
+        decode_m8 = kernel != fa_decode_kernel::generic && partial != nullptr && n_mask_rows == 1 && DK == 256 &&
+                    DV == 256 && ic_tile_step == 64 && q_m8_addr <= scratch_end &&
+                    8 * (size_t) DK * sizeof(_Float16) <= scratch_end - q_m8_addr;
+        if (decode_m8) {
+            spacemit_ime_attn::pack_f16_k8(reinterpret_cast<uint16_t *>(q_m8_addr),
+                                           reinterpret_cast<const char *>(qv_buffer), (size_t) DK * sizeof(_Float16), 8,
+                                           (int) DK, 8);
+            const uintptr_t stage_addr = align_up(q_m8_addr + 8 * (size_t) DK * sizeof(_Float16), 128);
+            const size_t    row_bytes  = (size_t) DK * sizeof(_Float16);
+            if (stage_addr <= scratch_end && scratch_end - stage_addr >= row_bytes && (size_t) nbk1 >= row_bytes &&
+                (size_t) nbk1 <= (scratch_end - stage_addr - row_bytes) / (size_t) (ic_tile_step - 1)) {
+                k_stage       = reinterpret_cast<char *>(stage_addr);
+                k_stage_bytes = (size_t) (ic_tile_step - 1) * (size_t) nbk1 + row_bytes;
+            }
+        }
+    }
+#endif
 
     if (ic_tile_step >= 8) {
         float *    kq_tile_buffer = reinterpret_cast<float *>(kq_tile_addr);
@@ -1314,9 +1582,79 @@ static void kvh_inner_mrow(float **            pq,
 
         int64_t ic_step = 0;
         for (int64_t ic = 0; ic < nek1; ++ic) {
+            if constexpr (QLEN == 8) {
+                if (partial != nullptr && n_mask_rows == 1 && ic_step == 0 && mask_at(0, ic) == -INFINITY) {
+                    continue;
+                }
+            }
+            const char * direct_v    = nullptr;
+            bool         packed_tile = false;
+            if constexpr (QLEN == 4) {
+                if (partial != nullptr && n_mask_rows == 1 && DK == 256 && DV == 256 && ic_step == 0 &&
+                    ic + ic_tile_step <= nek1) {
+                    bool all_visible = true;
+                    for (int64_t tk = 0; tk < ic_tile_step; ++tk) {
+                        mv_tile_pack[tk] = mask_at(0, ic + tk);
+                        all_visible &= mv_tile_pack[tk] != -INFINITY;
+                    }
+                    if (all_visible) {
+                        rvv_transposed_s16_mn_to_nm((int8_t *) k_tile_pack, k_tile_byte_stride,
+                                                    (int8_t *) k_data_row + ic * nbk1, nbk1, ic_tile_step, DK);
+                        direct_v    = v_data_row + ic * nbv1;
+                        ic += ic_tile_step - 1;
+                        ic_step     = ic_tile_step;
+                        packed_tile = true;
+                    }
+                }
+            }
+            if constexpr (QLEN == 8) {
+                if (partial != nullptr && n_mask_rows == 1 && DK == 256 && DV == 256 && ic_step == 0 &&
+                    ic + ic_tile_step <= nek1) {
+                    bool all_visible = true;
+                    for (int64_t tk = 0; tk < ic_tile_step; ++tk) {
+                        mv_tile_pack[tk] = mask_at(0, ic + tk);
+                        if (mv_tile_pack[tk] == -INFINITY) {
+                            all_visible = false;
+                            break;
+                        }
+                    }
+                    if (all_visible) {
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+                        if (decode_m8) {
+                            const char * tile_src = k_data_row + ic * nbk1;
+                            if (k_stage != nullptr) {
+                                std::memcpy(k_stage, tile_src, k_stage_bytes);
+                                tile_src = k_stage;
+                            }
+                            spacemit_ime_attn::pack_f16_k8(reinterpret_cast<uint16_t *>(k_tile_pack), tile_src,
+                                                           (size_t) nbk1, (int) ic_tile_step, (int) DK, 32);
+                        } else
+#endif
+                        {
+                            rvv_transposed_s16_mn_to_nm((int8_t *) k_tile_pack, k_tile_byte_stride,
+                                                        (int8_t *) k_data_row + ic * nbk1, nbk1, ic_tile_step, DK);
+                        }
+                        if (kernel != fa_decode_kernel::generic) {
+                            direct_v = v_data_row + ic * nbv1;
+                        } else if (nbv1 == DV * (int64_t) sizeof(_Float16)) {
+                            std::memcpy(v_tile_pack, v_data_row + ic * nbv1,
+                                        (size_t) (ic_tile_step * DV) * sizeof(_Float16));
+                        } else {
+                            for (int64_t tk = 0; tk < ic_tile_step; ++tk) {
+                                std::memcpy(v_tile_pack + tk * DV, v_data_row + (ic + tk) * nbv1,
+                                            (size_t) DV * sizeof(_Float16));
+                            }
+                        }
+                        ic += ic_tile_step - 1;
+                        ic_step     = ic_tile_step;
+                        packed_tile = true;
+                    }
+                }
+            }
+
             float mvs[16];
             bool  visible = false;
-            for (int64_t m = 0; m < n_mask_rows; ++m) {
+            for (int64_t m = 0; !packed_tile && m < n_mask_rows; ++m) {
                 mvs[m] = mask_at(m, ic);
                 visible |= mvs[m] != -INFINITY;
             }
@@ -1325,19 +1663,19 @@ static void kvh_inner_mrow(float **            pq,
                 const _Float16 * k_data = (const _Float16 *) (k_data_row + ic * nbk1);
                 const _Float16 * v_data = (const _Float16 *) (v_data_row + ic * nbv1);
 
-                // K tile is stored transposed (d-major), V tile row-major
+                // K tile is stored transposed (d-major), V tile row-major (flagos (h): advance by vl)
                 for (int64_t d0 = 0; d0 < DK;) {
                     const size_t       vl       = __riscv_vsetvl_e16m2(DK - d0);
                     const vfloat16m2_t k_data_v = __riscv_vle16_v_f16m2(k_data + d0, vl);
                     __riscv_vsse16_v_f16m2(k_tile_pack + d0 * ic_tile_step + ic_step, k_tile_byte_stride, k_data_v,
                                            vl);
-                    d0 += vl;
+                    d0 += (int64_t) vl;
                 }
                 for (int64_t d0 = 0; d0 < DV;) {
                     const size_t       vl       = __riscv_vsetvl_e16m2(DV - d0);
                     const vfloat16m2_t v_data_v = __riscv_vle16_v_f16m2(v_data + d0, vl);
                     __riscv_vse16_v_f16m2(v_tile_pack + ic_step * DV + d0, v_data_v, vl);
-                    d0 += vl;
+                    d0 += (int64_t) vl;
                 }
                 for (int64_t m = 0; m < n_mask_rows; ++m) {
                     mv_tile_pack[m * ic_tile_step + ic_step] = mvs[m];
@@ -1347,7 +1685,34 @@ static void kvh_inner_mrow(float **            pq,
 
             if (ic_step > 0 && (ic_step == ic_tile_step || ic == (nek1 - 1))) {
                 const size_t qk_vl = __riscv_vsetvl_e16m1(ic_step);
-                for (size_t g = 0; g < QLEN; g += 4) {
+                bool         qk8   = false;
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+                if constexpr (QLEN == 8) {
+                    if (decode_m8 && packed_tile) {
+                        for (int64_t tk = 0; tk < ic_step; tk += 32) {
+                            spacemit_ime_attn::fa_qk_f16f16f32_m8n32(
+                                (size_t) DK, reinterpret_cast<const uint16_t *>(k_tile_pack + tk * DK),
+                                reinterpret_cast<const uint16_t *>(q_m8_addr), kq_tile_buffer + tk,
+                                (size_t) ic_tile_step);
+                        }
+                        for (size_t row = 0; row < QLEN; ++row) {
+                            rvv_scale_f32(kq_tile_buffer + row * ic_tile_step, scale, ic_step);
+                        }
+                        qk8 = true;
+                    }
+                }
+#endif
+                if constexpr (QLEN == 8) {
+                    if (!qk8 && kernel != fa_decode_kernel::generic && partial != nullptr && n_mask_rows == 1 &&
+                        DK == 256 && ic_step <= 64) {
+                        for (size_t g = 0; g < QLEN; g += 4) {
+                            fa_decode_qk4_pipeline(kq_tile_buffer + g * ic_tile_step, qv_buffer + g * DK, k_tile_pack,
+                                                   DK, ic_tile_step, ic_step, scale);
+                        }
+                        qk8 = true;
+                    }
+                }
+                for (size_t g = 0; !qk8 && g < QLEN; g += 4) {
                     if constexpr (QLEN >= 4) {
                         const _Float16 * q0 = qv_buffer + (g + 0) * DK;
                         const _Float16 * q1 = qv_buffer + (g + 1) * DK;
@@ -1418,7 +1783,50 @@ static void kvh_inner_mrow(float **            pq,
                     S[i] += rvv_softmax_exp_inplace_f32(row_ptr, ic_step, M[i]);
                 }
 
-                for (int64_t d0 = 0; d0 < DV;) {
+                const char *  pv_data      = direct_v != nullptr ? direct_v : reinterpret_cast<const char *>(v_tile_pack);
+                const int64_t pv_row_bytes = direct_v != nullptr ? nbv1 : DV * (int64_t) sizeof(_Float16);
+                bool          pv_done      = false;
+                if constexpr (QLEN == 8) {
+                    if (kernel != fa_decode_kernel::generic && partial != nullptr && n_mask_rows == 1 && DK == 256 &&
+                        DV == 256 && ic_tile_step <= 64) {
+                        // Reuse now-dead k_tile_pack scratch for F16 probabilities across all V segments.
+                        _Float16 * p16 = k_tile_pack;
+                        fa_pack_decode_prob_f16(p16, kq_tile_buffer, ic_tile_step, ic_step);
+                        if (kernel == fa_decode_kernel::packed_pv8 && ic_tile_step == 64 && ic_step == 64) {
+                            fa_decode_pv8_pipeline(kq16_buffer, p16, pv_data, pv_row_bytes, DV, ic_tile_step, ic_step);
+                        } else {
+                            fa_decode_pv4_prob(kq16_buffer, p16, pv_data, pv_row_bytes, DV, ic_tile_step, ic_step);
+                        }
+                        pv_done = true;
+                    }
+                }
+                if constexpr (QLEN == 4) {
+                    if (!pv_done && partial != nullptr && n_mask_rows == 1 && DK == 256 && DV == 256) {
+                        const size_t  vl      = __riscv_vsetvl_e16m4(DV);
+                        vfloat16m4_t  pv_acc0 = __riscv_vle16_v_f16m4(kq16_buffer + 0 * DV, vl);
+                        vfloat16m4_t  pv_acc1 = __riscv_vle16_v_f16m4(kq16_buffer + 1 * DV, vl);
+                        vfloat16m4_t  pv_acc2 = __riscv_vle16_v_f16m4(kq16_buffer + 2 * DV, vl);
+                        vfloat16m4_t  pv_acc3 = __riscv_vle16_v_f16m4(kq16_buffer + 3 * DV, vl);
+                        const float * p0      = kq_tile_buffer + 0 * ic_tile_step;
+                        const float * p1      = kq_tile_buffer + 1 * ic_tile_step;
+                        const float * p2      = kq_tile_buffer + 2 * ic_tile_step;
+                        const float * p3      = kq_tile_buffer + 3 * ic_tile_step;
+                        for (int64_t tk = 0; tk < ic_step; ++tk) {
+                            const _Float16 * vrow = reinterpret_cast<const _Float16 *>(pv_data + tk * pv_row_bytes);
+                            const vfloat16m4_t v16 = __riscv_vle16_v_f16m4(vrow, vl);
+                            pv_acc0 = __riscv_vfmacc_vf_f16m4(pv_acc0, (_Float16) p0[tk], v16, vl);
+                            pv_acc1 = __riscv_vfmacc_vf_f16m4(pv_acc1, (_Float16) p1[tk], v16, vl);
+                            pv_acc2 = __riscv_vfmacc_vf_f16m4(pv_acc2, (_Float16) p2[tk], v16, vl);
+                            pv_acc3 = __riscv_vfmacc_vf_f16m4(pv_acc3, (_Float16) p3[tk], v16, vl);
+                        }
+                        __riscv_vse16_v_f16m4(kq16_buffer + 0 * DV, pv_acc0, vl);
+                        __riscv_vse16_v_f16m4(kq16_buffer + 1 * DV, pv_acc1, vl);
+                        __riscv_vse16_v_f16m4(kq16_buffer + 2 * DV, pv_acc2, vl);
+                        __riscv_vse16_v_f16m4(kq16_buffer + 3 * DV, pv_acc3, vl);
+                        pv_done = true;
+                    }
+                }
+                for (int64_t d0 = 0; !pv_done && d0 < DV;) {
                     const size_t vl = __riscv_vsetvl_e16m2(DV - d0);
                     for (size_t g = 0; g < QLEN; g += 4) {
                         if constexpr (QLEN >= 4) {
@@ -1437,7 +1845,8 @@ static void kvh_inner_mrow(float **            pq,
                             vfloat16m2_t pv_acc3 = __riscv_vle16_v_f16m2(o3, vl);
 
                             for (int64_t tk = 0; tk < ic_step; ++tk) {
-                                const vfloat16m2_t v16 = __riscv_vle16_v_f16m2(v_tile_pack + tk * DV + d0, vl);
+                                const _Float16 * vrow = reinterpret_cast<const _Float16 *>(pv_data + tk * pv_row_bytes);
+                                const vfloat16m2_t v16 = __riscv_vle16_v_f16m2(vrow + d0, vl);
                                 pv_acc0 = __riscv_vfmacc_vf_f16m2(pv_acc0, (_Float16) p0[tk], v16, vl);
                                 pv_acc1 = __riscv_vfmacc_vf_f16m2(pv_acc1, (_Float16) p1[tk], v16, vl);
                                 pv_acc2 = __riscv_vfmacc_vf_f16m2(pv_acc2, (_Float16) p2[tk], v16, vl);
@@ -1453,7 +1862,8 @@ static void kvh_inner_mrow(float **            pq,
                             vfloat16m2_t pv_acc1 = __riscv_vle16_v_f16m2(kq16_buffer + 1 * DV + d0, vl);
 
                             for (int64_t tk = 0; tk < ic_step; ++tk) {
-                                const vfloat16m2_t v16 = __riscv_vle16_v_f16m2(v_tile_pack + tk * DV + d0, vl);
+                                const _Float16 * vrow = reinterpret_cast<const _Float16 *>(pv_data + tk * pv_row_bytes);
+                                const vfloat16m2_t v16 = __riscv_vle16_v_f16m2(vrow + d0, vl);
                                 pv_acc0 = __riscv_vfmacc_vf_f16m2(
                                     pv_acc0, (_Float16) kq_tile_buffer[0 * ic_tile_step + tk], v16, vl);
                                 pv_acc1 = __riscv_vfmacc_vf_f16m2(
@@ -1464,7 +1874,7 @@ static void kvh_inner_mrow(float **            pq,
                             __riscv_vse16_v_f16m2(kq16_buffer + 1 * DV + d0, pv_acc1, vl);
                         }
                     }
-                    d0 += vl;
+                    d0 += (int64_t) vl;
                 }
 
                 ic_step = 0;
@@ -1515,7 +1925,7 @@ static void kvh_inner_mrow(float **            pq,
                 __riscv_vse32_v_f32m4(
                     pr + 2 + d0, __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(kq16_buffer + i * DV + d0, vl), vl),
                     vl);
-                d0 += vl;
+                d0 += (int64_t) vl;
             }
         } else {
             flash_attn_ext_finalize_row_f16(dst[i], kq16_buffer + i * DV, DV, S[i], M[i], sinks[i]);
@@ -1524,11 +1934,15 @@ static void kvh_inner_mrow(float **            pq,
 }
 
 // the rows kvh_inner_mrow takes at once for dst (kvh_partial): every token of a unit when query heads x tokens is 2, 4,
-// 8 or 16, else one token's query heads
+// 8 or 16; else 2 tokens at once (16 rows) when rk2 == 8 and nq >= 3 (halving KV reads on q=3..8), else rk2
 static int64_t kvh_pass_rows(const ggml_tensor * dst) {
     const int64_t rk2  = dst->src[0]->ne[2] / dst->src[1]->ne[2];
-    const int64_t rows = rk2 * dst->src[0]->ne[1];
-    return rows == 2 || rows == 4 || rows == 8 || rows == 16 ? rows : rk2;
+    const int64_t nq   = dst->src[0]->ne[1];
+    const int64_t rows = rk2 * nq;
+    if (rows == 2 || rows == 4 || rows == 8 || rows == 16) {
+        return rows;
+    }
+    return rk2 == 8 && nq >= 3 ? 16 : rk2;
 }
 
 }  // namespace
@@ -1537,13 +1951,12 @@ bool supported_shape(int64_t DK, int64_t DV) {
     return flash_attn_ext_supported_shape_vlen1024_vf16(DK, DV);
 }
 
-// flagos: the tiled kernel's scratch (its layout comment below), without ggml-cpu's padding between threads; a multiple
-// of 256 bytes
+// flagos: F16 tiled kernel scratch (matching mtmd-backend fa_tiled_thread_bytes: 112 KiB at D=128, 192 KiB at D=256)
 size_t tiled_scratch_bytes(int64_t DK, int64_t DV) {
     constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
     constexpr int64_t KV_TILE_SZ = ggml_fa_tile_config::KV;
-    return (size_t) (Q_TILE_SZ * DK + 2 * Q_TILE_SZ * KV_TILE_SZ + Q_TILE_SZ * DV + KV_TILE_SZ * DV + KV_TILE_SZ * DK) *
-           sizeof(float);
+    return (size_t) (Q_TILE_SZ * DK + KV_TILE_SZ * (DK + DV)) * sizeof(_Float16) +
+           (size_t) (2 * Q_TILE_SZ * KV_TILE_SZ + Q_TILE_SZ * DV) * sizeof(float);
 }
 
 // flagos: the interface of flagos-spacemit-rvv-attn.h; no ggml_compute_params (its ith was unused here)
@@ -1806,7 +2219,7 @@ void forward_tiled(const ggml_tensor * dst, int64_t ir0, int64_t ir1, void * scr
     GGML_ASSERT(nb2 <= nb3);
 
     GGML_ASSERT(k->type == v->type);
-    const ggml_type kv_type = k->type;
+    GGML_ASSERT(k->type == GGML_TYPE_F16);
 
     // broadcast factors
     const int64_t rk2 = neq2 / nek2;
@@ -1837,21 +2250,23 @@ void forward_tiled(const ggml_tensor * dst, int64_t ir0, int64_t ir1, void * scr
     // a shorter VLEN they would count only part of it, silently
     GGML_ASSERT(__riscv_vsetvlmax_e32m2() >= (size_t) std::max(Q_TILE_SZ, KV_TILE_SZ));
 
-    // Per-thread scratch layout:
-    // Q_f32:   Q_TILE_SZ * DK
-    // KQ:      Q_TILE_SZ * KV_TILE_SZ
-    // mask32:  Q_TILE_SZ * KV_TILE_SZ
-    // VKQ32:   Q_TILE_SZ * DV
-    // V32:     KV_TILE_SZ * DV
-    // K_f32:   DK * KV_TILE_SZ (transposed K tile)
-    // flagos: in the caller's scratch (tiled_scratch_bytes), float-aligned for the vector loads and stores
+    // Per-thread F16 scratch layout (matching mtmd-backend fa_tiled_thread_bytes: 112 KiB at D=128, 192 KiB at D=256):
+    // Q_f16:   Q_TILE_SZ * DK * 2
+    // KQ:      Q_TILE_SZ * KV_TILE_SZ * 4
+    // mask32:  Q_TILE_SZ * KV_TILE_SZ * 4
+    // VKQ32:   Q_TILE_SZ * DV * 4
+    // V_f16:   KV_TILE_SZ * DV * 2
+    // K_f16:   DK * KV_TILE_SZ * 2 (transposed K tile)
     GGML_ASSERT(scratch != nullptr && (uintptr_t) scratch % alignof(float) == 0 &&
                 scratch_size >= tiled_scratch_bytes(DK, DV));
-    float * base = (float *) scratch;
+    char * base = (char *) scratch;
 
     float   S_M_Buf[Q_TILE_SZ * 2];  // buffer to hold S, M, bias for one tile to reduce register pressure in main loop
     float * S = S_M_Buf;
     float * M = S_M_Buf + Q_TILE_SZ;
+
+    const size_t q_bytes = (size_t) (Q_TILE_SZ * DK) * sizeof(_Float16);
+    const size_t v_bytes = (size_t) (KV_TILE_SZ * DV) * sizeof(_Float16);
 
     int ir = ir0;
     while (ir < ir1) {
@@ -1876,15 +2291,12 @@ void forward_tiled(const ggml_tensor * dst, int64_t ir0, int64_t ir1, void * scr
             M[i] = -INFINITY;
         }
 
-        float *    Q_f32  = base;
-        float *    KQ     = (float *) ((char *) base + Q_TILE_SZ * DK * sizeof(float));
+        _Float16 * Q_f16  = (_Float16 *) base;
+        float *    KQ     = (float *) (base + q_bytes);
         float *    mask32 = KQ + Q_TILE_SZ * KV_TILE_SZ;
         float *    VKQ32  = mask32 + Q_TILE_SZ * KV_TILE_SZ;
-        float *    V32    = VKQ32 + Q_TILE_SZ * DV;
-        float *    K_f32  = V32 + KV_TILE_SZ * DV;
-        _Float16 * Q_f16  = (_Float16 *) Q_f32;
-        _Float16 * V_f16  = (_Float16 *) V32;
-        _Float16 * K_f16  = (_Float16 *) K_f32;
+        _Float16 * V_f16  = (_Float16 *) (VKQ32 + Q_TILE_SZ * DV);
+        _Float16 * K_f16  = (_Float16 *) ((char *) V_f16 + v_bytes);
 
         rvv_zero_f32(VKQ32, Q_TILE_SZ * DV);
 
@@ -1897,20 +2309,13 @@ void forward_tiled(const ggml_tensor * dst, int64_t ir0, int64_t ir1, void * scr
         const int iv2 = iq2 / rv2;
 
         const float * pq = (const float *) ((char *) q->data + (iq1 * nbq1 + iq2 * nbq2 + iq3 * nbq3));
-        if (kv_type == GGML_TYPE_F16) {
-            rvv_pack_f32_as_scaled_f16((uint8_t *) Q_f16, DK * sizeof(_Float16), (uint8_t *) pq, nbq1, tile_rows, DK,
-                                       scale);
-        } else {
-            memcpy2d(Q_f32, DK * sizeof(float), pq, nbq1, tile_rows, DK * sizeof(float));
-        }
+        rvv_pack_f32_as_scaled_f16((uint8_t *) Q_f16, DK * sizeof(_Float16), (uint8_t *) pq, nbq1, tile_rows, DK,
+                                   scale);
 
         for (int64_t ic = 0; ic < nek1; ic += KV_TILE_SZ) {
             const int kv_tile = (int) std::min((int64_t) KV_TILE_SZ, nek1 - ic);
             int       active_kv[Q_TILE_SZ];
             int       max_active_kv = kv_tile;
-
-            rvv_zero_f32(K_f32, DK * KV_TILE_SZ);
-            rvv_zero_f32(V32, KV_TILE_SZ * DV);
 
             // skip the tile entirely if all the masks are -inf
             if (mask) {
@@ -1941,43 +2346,24 @@ void forward_tiled(const ggml_tensor * dst, int64_t ir0, int64_t ir1, void * scr
                 std::fill_n(active_kv, tile_rows, kv_tile);
             }
 
-            if (kv_type == GGML_TYPE_F16) {
-                rvv_transposed_s16_mn_to_nm((int8_t *) K_f16, KV_TILE_SZ * sizeof(_Float16),
-                                            (int8_t *) k->data + ic * nbk1 + ik2 * nbk2 + ik3 * nbk3, nbk1,
-                                            max_active_kv,
-                                            DK);
+            rvv_transposed_s16_mn_to_nm((int8_t *) K_f16, KV_TILE_SZ * sizeof(_Float16),
+                                        (int8_t *) k->data + ic * nbk1 + ik2 * nbk2 + ik3 * nbk3, nbk1, max_active_kv,
+                                        DK);
 
-                int tq = 0;
-                for (; tq + 3 < tile_rows; tq += 4) {
-                    const int group_active = std::max(std::max(active_kv[tq + 0], active_kv[tq + 1]),
-                                                      std::max(active_kv[tq + 2], active_kv[tq + 3]));
-                    if (group_active > 0) {
-                        rvv_qk_dot_tile_f16_x4(KQ + (tq + 0) * KV_TILE_SZ, KQ + (tq + 1) * KV_TILE_SZ,
-                                               KQ + (tq + 2) * KV_TILE_SZ, KQ + (tq + 3) * KV_TILE_SZ,
-                                               Q_f16 + (tq + 0) * DK, Q_f16 + (tq + 1) * DK, Q_f16 + (tq + 2) * DK,
-                                               Q_f16 + (tq + 3) * DK, K_f16, DK, group_active);
-                    }
+            int tq = 0;
+            for (; tq + 3 < tile_rows; tq += 4) {
+                const int group_active = std::max(std::max(active_kv[tq + 0], active_kv[tq + 1]),
+                                                  std::max(active_kv[tq + 2], active_kv[tq + 3]));
+                if (group_active > 0) {
+                    rvv_qk_dot_tile_f16_x4(KQ + (tq + 0) * KV_TILE_SZ, KQ + (tq + 1) * KV_TILE_SZ,
+                                           KQ + (tq + 2) * KV_TILE_SZ, KQ + (tq + 3) * KV_TILE_SZ,
+                                           Q_f16 + (tq + 0) * DK, Q_f16 + (tq + 1) * DK, Q_f16 + (tq + 2) * DK,
+                                           Q_f16 + (tq + 3) * DK, K_f16, DK, group_active);
                 }
-                for (; tq < tile_rows; ++tq) {
-                    if (active_kv[tq] > 0) {
-                        rvv_qk_dot_tile_f16_x1(KQ + tq * KV_TILE_SZ, Q_f16 + tq * DK, K_f16, DK, active_kv[tq]);
-                    }
-                }
-            } else {
-                for (int tk = 0; tk < max_active_kv; tk++) {
-                    const char *  k_data = (const char *) k->data + (ic + tk) * nbk1 + ik2 * nbk2 + ik3 * nbk3;
-                    float *       k_col  = K_f32 + tk;
-                    const float * k_src  = (const float *) k_data;
-                    for (int64_t dk = 0; dk < DK; ++dk) {
-                        k_col[dk * KV_TILE_SZ] = k_src[dk];
-                    }
-                }
-
-                for (int tq = 0; tq < tile_rows; ++tq) {
-                    if (active_kv[tq] > 0) {
-                        rvv_qk_dot_tile(KQ + tq * KV_TILE_SZ, Q_f32 + tq * DK, K_f32, DK, KV_TILE_SZ, active_kv[tq],
-                                        scale);
-                    }
+            }
+            for (; tq < tile_rows; ++tq) {
+                if (active_kv[tq] > 0) {
+                    rvv_qk_dot_tile_f16_x1(KQ + tq * KV_TILE_SZ, Q_f16 + tq * DK, K_f16, DK, active_kv[tq]);
                 }
             }
 
@@ -2020,46 +2406,35 @@ void forward_tiled(const ggml_tensor * dst, int64_t ir0, int64_t ir1, void * scr
             }
 
             // Pack V as contiguous [KV_TILE_SZ][DV].
-            if (kv_type == GGML_TYPE_F16) {
-                const char * v_data = (const char *) v->data + ic * nbv1 + iv2 * nbv2 + iv3 * nbv3;
-                memcpy2d(V_f16, DV * sizeof(_Float16), v_data, nbv1, max_active_kv, DV * sizeof(_Float16));
+            const char * v_data = (const char *) v->data + ic * nbv1 + iv2 * nbv2 + iv3 * nbv3;
+            memcpy2d(V_f16, DV * sizeof(_Float16), v_data, nbv1, max_active_kv, DV * sizeof(_Float16));
 
-                int tq = 0;
-                for (; tq + 3 < tile_rows; tq += 4) {
-                    if (skip[tq + 0] || skip[tq + 1] || skip[tq + 2] || skip[tq + 3]) {
-                        for (int i = 0; i < 4; ++i) {
-                            if (!skip[tq + i]) {
-                                rvv_pv_accumulate_f16_x1(VKQ32 + (tq + i) * DV, KQ + (tq + i) * KV_TILE_SZ, V_f16,
-                                                         active_kv[tq + i], DV);
-                            }
-                        }
-                        continue;
-                    }
-
-                    const int group_active = std::max(std::max(active_kv[tq + 0], active_kv[tq + 1]),
-                                                      std::max(active_kv[tq + 2], active_kv[tq + 3]));
+            int tq_v = 0;
+            for (; tq_v + 3 < tile_rows; tq_v += 4) {
+                if (skip[tq_v + 0] || skip[tq_v + 1] || skip[tq_v + 2] || skip[tq_v + 3]) {
                     for (int i = 0; i < 4; ++i) {
-                        std::fill(KQ + (tq + i) * KV_TILE_SZ + active_kv[tq + i],
-                                  KQ + (tq + i) * KV_TILE_SZ + group_active, 0.0f);
+                        if (!skip[tq_v + i]) {
+                            rvv_pv_accumulate_f16_x1(VKQ32 + (tq_v + i) * DV, KQ + (tq_v + i) * KV_TILE_SZ, V_f16,
+                                                     active_kv[tq_v + i], DV);
+                        }
                     }
-                    rvv_pv_accumulate_f16_x4(VKQ32 + (tq + 0) * DV, VKQ32 + (tq + 1) * DV, VKQ32 + (tq + 2) * DV,
-                                             VKQ32 + (tq + 3) * DV, KQ + (tq + 0) * KV_TILE_SZ,
-                                             KQ + (tq + 1) * KV_TILE_SZ, KQ + (tq + 2) * KV_TILE_SZ,
-                                             KQ + (tq + 3) * KV_TILE_SZ, V_f16, group_active, DV);
+                    continue;
                 }
-                for (; tq < tile_rows; ++tq) {
-                    if (!skip[tq]) {
-                        rvv_pv_accumulate_f16_x1(VKQ32 + tq * DV, KQ + tq * KV_TILE_SZ, V_f16, active_kv[tq], DV);
-                    }
-                }
-            } else {
-                const char * v_data = (const char *) v->data + ic * nbv1 + iv2 * nbv2 + iv3 * nbv3;
-                memcpy2d(V32, DV * sizeof(float), v_data, nbv1, max_active_kv, DV * sizeof(float));
 
-                for (int tq = 0; tq < tile_rows; ++tq) {
-                    if (!skip[tq]) {
-                        rvv_pv_accumulate(VKQ32 + tq * DV, KQ + tq * KV_TILE_SZ, V32, active_kv[tq], DV);
-                    }
+                const int group_active = std::max(std::max(active_kv[tq_v + 0], active_kv[tq_v + 1]),
+                                                  std::max(active_kv[tq_v + 2], active_kv[tq_v + 3]));
+                for (int i = 0; i < 4; ++i) {
+                    std::fill(KQ + (tq_v + i) * KV_TILE_SZ + active_kv[tq_v + i],
+                              KQ + (tq_v + i) * KV_TILE_SZ + group_active, 0.0f);
+                }
+                rvv_pv_accumulate_f16_x4(VKQ32 + (tq_v + 0) * DV, VKQ32 + (tq_v + 1) * DV, VKQ32 + (tq_v + 2) * DV,
+                                         VKQ32 + (tq_v + 3) * DV, KQ + (tq_v + 0) * KV_TILE_SZ,
+                                         KQ + (tq_v + 1) * KV_TILE_SZ, KQ + (tq_v + 2) * KV_TILE_SZ,
+                                         KQ + (tq_v + 3) * KV_TILE_SZ, V_f16, group_active, DV);
+            }
+            for (; tq_v < tile_rows; ++tq_v) {
+                if (!skip[tq_v]) {
+                    rvv_pv_accumulate_f16_x1(VKQ32 + tq_v * DV, KQ + tq_v * KV_TILE_SZ, V_f16, active_kv[tq_v], DV);
                 }
             }
         }
@@ -2120,6 +2495,16 @@ void split_begin(const ggml_tensor * dst, void * tcm, size_t tcm_size) {
             d0 += (int64_t) vl;
         }
     }
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+    if (L.ime2_m8) {
+        uint16_t * q_m8 = reinterpret_cast<uint16_t *>(base + L.off_q_m8);
+        for (int64_t hk = 0; hk < L.n_head_kv; ++hk) {
+            spacemit_ime_attn::pack_f16_k8(q_m8 + hk * 8 * L.DK,
+                                           reinterpret_cast<const char *>(q16 + hk * 8 * L.DK),
+                                           (size_t) L.DK * sizeof(_Float16), 8, (int) L.DK, 8);
+        }
+    }
+#endif
     rvv_zero_f32((float *) (base + L.off_acc), L.n_head * L.DV);
     float * M = (float *) (base + L.off_max);
     float * S = (float *) (base + L.off_sum);
@@ -2173,10 +2558,47 @@ void split_compute(const ggml_tensor * dst, int64_t b, void * tcm, size_t tcm_si
     const int64_t    v_stride = (int64_t) (L.v_cell / sizeof(_Float16));
 
     for (int64_t hk = 0; hk < L.n_head_kv; ++hk) {
+        const _Float16 * v_head = (const _Float16 *) (base + L.off_v + hk * v->nb[2]);
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+        if (L.ime2_m8 && (np == 32 || np == 64)) {
+            spacemit_ime_attn::pack_f16_k8(reinterpret_cast<uint16_t *>(kt), base + hk * k->nb[2], L.k_cell, (int) np,
+                                           (int) L.DK, 32);
+            const uint16_t * q_m8 = reinterpret_cast<const uint16_t *>(base + L.off_q_m8) + hk * 8 * L.DK;
+            for (int64_t tk = 0; tk < np; tk += 32) {
+                spacemit_ime_attn::fa_qk_f16f16f32_m8n32((size_t) L.DK,
+                                                         reinterpret_cast<const uint16_t *>(kt + tk * L.DK), q_m8,
+                                                         sc + tk, (size_t) KV);
+            }
+            const int64_t h0 = hk * 8;
+            for (int64_t i = 0; i < 8; ++i) {
+                float *       row = sc + i * KV;
+                const int64_t h   = h0 + i;
+                rvv_scale_f32(row, scale, np);
+                const float tile_max = rvv_add_max_inplace_f32(row, mask32, np);
+                if (tile_max == -INFINITY) {
+                    rvv_zero_f32(row, np);
+                    continue;
+                }
+                if (tile_max > M[h]) {
+                    const float ms = expf(M[h] - tile_max);
+                    M[h]           = tile_max;
+                    S[h] *= ms;
+                    rvv_scale_f32(acc + h * L.DV, ms, L.DV);
+                }
+                S[h] += rvv_softmax_exp_inplace_f32(row, np, M[h]);
+            }
+            for (int64_t g = 0; g < 8; g += 4) {
+                rvv_pv_accumulate_f16_x4_strided(acc + (h0 + g + 0) * L.DV, acc + (h0 + g + 1) * L.DV,
+                                                 acc + (h0 + g + 2) * L.DV, acc + (h0 + g + 3) * L.DV,
+                                                 sc + (g + 0) * KV, sc + (g + 1) * KV, sc + (g + 2) * KV,
+                                                 sc + (g + 3) * KV, v_head, v_stride, np, L.DV);
+            }
+            continue;
+        }
+#endif
         // this KV head's K rows, a cell apart in the staged block, transposed for the score helpers
         rvv_transposed_s16_mn_to_nm((int8_t *) kt, KV * sizeof(_Float16), (int8_t *) (base + hk * k->nb[2]),
                                     (int64_t) L.k_cell, np, L.DK);
-        const _Float16 * v_head = (const _Float16 *) (base + L.off_v + hk * v->nb[2]);
 
         for (int64_t g = 0; g < rk2; g += 4) {
             const int64_t nq = std::min<int64_t>(4, rk2 - g);
@@ -2262,7 +2684,8 @@ void kvh_partial(const ggml_tensor * dst,
     const int64_t n_kvh = k->ne[2];
     const int64_t nh    = q->ne[2];
     const int64_t nq    = q->ne[1];
-    const int64_t rk2   = nh / n_kvh;
+    const int64_t          rk2    = nh / n_kvh;
+    const fa_decode_kernel kernel = select_fa_decode(nh, n_kvh, DK, DV);
 
     float scale         = ((const float *) dst->op_params)[0];
     float logit_softcap = ((const float *) dst->op_params)[2];
@@ -2275,11 +2698,11 @@ void kvh_partial(const ggml_tensor * dst,
     std::array<float *, 16> pq;
     std::array<float *, 16> pr;
 
-    // all query tokens of a unit in one pass (one K/V pack) when rk2 * nq is a supported row count
-    const int64_t rows   = rk2 * nq;
-    const bool    fused  = rows == 2 || rows == 4 || rows == 8 || rows == 16;
-    const int64_t n_pass = fused ? 1 : nq;
-    const int64_t prows  = fused ? rows : rk2;
+    // all query tokens of a unit in one pass (one K/V pack) when rk2 * nq is a supported row count;
+    // for rk2 == 8 and nq >= 3, pack 2 tokens per pass (16 rows) to halve KV DRAM reads (mtmd-backend).
+    const int64_t rows             = rk2 * nq;
+    const bool    fused            = rows == 2 || rows == 4 || rows == 8 || rows == 16;
+    const int64_t queries_per_pass = fused ? nq : (rk2 == 8 && nq >= 3 ? 2 : 1);
 
     for (int64_t u = ith; u < n_kvh * n_chunks; u += nth) {
         const int64_t kvh = u / n_chunks;
@@ -2290,22 +2713,22 @@ void kvh_partial(const ggml_tensor * dst,
         const char *  kd  = (const char *) k->data + kvh * k->nb[2] + c0 * k->nb[1];
         const char *  vd  = (const char *) v->data + kvh * v->nb[2] + c0 * v->nb[1];
 
-        for (int64_t p = 0; p < n_pass; ++p) {
+        for (int64_t t0 = 0; t0 < nq; t0 += queries_per_pass) {
+            const int64_t n_mask_rows = std::min(queries_per_pass, nq - t0);
+            const int64_t prows       = rk2 * n_mask_rows;
             for (int64_t r = 0; r < prows; ++r) {
-                const int64_t t = fused ? r / rk2 : p;
-                const int64_t i = fused ? r % rk2 : r;
+                const int64_t t = t0 + r / rk2;
+                const int64_t i = r % rk2;
                 pq[r] = (float *) ((char *) q->data + t * q->nb[1] + (h0 + i) * q->nb[2]);
                 pr[r] = partials + ((t * nh + h0 + i) * n_chunks + c) * (2 + DV);
             }
-            const int64_t       t0 = fused ? 0 : p;
             const ggml_fp16_t * mp =
                 mask ? (const ggml_fp16_t *) ((const char *) mask->data + t0 * mask->nb[1]) + c0 : nullptr;
-            const int64_t n_mask_rows = fused ? nq : 1;
-            const size_t  mstride     = mask ? mask->nb[1] : 0;
+            const size_t mstride = mask ? mask->nb[1] : 0;
 
 #    define KVH_MROW(QL)                                                                                          \
         kvh_inner_mrow<QL>(pq.data(), kd, vd, mp, nullptr, nullptr, scale, logit_softcap, 1.0f, c1 - c0, k->nb[1], \
-                           v->nb[1], DV, DK, tcm_buffer, tcm_buffer_size, pr.data(), n_mask_rows, mstride)
+                           v->nb[1], DV, DK, tcm_buffer, tcm_buffer_size, pr.data(), n_mask_rows, mstride, kernel)
             switch (prows) {
                 case 2: KVH_MROW(2); break;
                 case 4: KVH_MROW(4); break;

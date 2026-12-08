@@ -40,6 +40,10 @@ void forward_tiled(const ggml_tensor * dst, int64_t ir0, int64_t ir1, void * tcm
 // Direct FP16 x FP16 -> FP32 16x32x8 vfwmadot GEMM kernel (reused by small-K dense FP16 matmul split-N/MN paths).
 void gemm_f16f16f32_m16(size_t gemm_k, const uint16_t * b_f16_k8, const uint16_t * a_f16_k8, float * c_ptr,
                         size_t count_m, size_t count_n, size_t ldc, bool accumulate);
+// Decode QK: A is [depth/8][8][8], B is [depth/8][32][8], out is [8][ldc] F32 (ported from mtmd-backend).
+void fa_qk_f16f16f32_m8n32(size_t depth, const uint16_t * b, const uint16_t * a, float * out, size_t ldc);
+// Pack row-major F16 rows into IME2 [depth/8][panel_rows][8] panels.
+void pack_f16_k8(uint16_t * dst, const char * src, size_t row_bytes, int rows, int depth, int panel_rows);
 #endif
 
 }  // namespace spacemit_ime_attn
