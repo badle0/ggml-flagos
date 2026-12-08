@@ -19,3 +19,8 @@ bool spacemit_pair_wait(const spacemit_tile & tile);
 // read each other's memory between two pair waits; false on the host's serial executor, where a tile must not read
 // what its partner will only write after it ran
 bool spacemit_pair_shared(const spacemit_tile & tile);
+
+// Intra-step barrier across all nth tiles of a launch (ABI v4): synchronizes all tiles and refreshes tile.tcm from the
+// active worker's shared buffer (spert.hpp post-barrier contract). Every tile must call this uniformly; returns false
+// on barrier failure, TCM shrink, prior launch failure, or if invoked under explicit serial host test mode.
+bool spacemit_tile_sync(spacemit_tile & tile);

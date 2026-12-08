@@ -8,10 +8,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // how the provider runs one op: its steps run in order on every tile with a barrier after each, so a step may read
-// what all tiles wrote in the step before; kernels never wait inside a step (plan.md §2.4), except the two tiles of a
-// pair for each other in 1-row matmuls and in the FP16 pairs route (the plugin's spacemit_pair_wait)
+// what all tiles wrote in the step before; single-step kernels may also synchronize intra-step via tile->sync() (ABI v4)
+// or wait on their pair partner via spacemit_pair_wait
 constexpr uint32_t SPACEMIT_MAX_OP_STEPS = 2;
 
 // a contract bound to the plugin's kernels: its steps in order, each the plugin's entry under the contract's name
@@ -20,37 +21,43 @@ struct spacemit_op {
     uint32_t                       n_steps;
 };
 
+// a plugin-declared primary op entry bound dynamically via SPACEMIT_KERNEL_FLAG_PRIMARY_OP (extensible without core edits)
+struct spacemit_ext_op {
+    ggml_op     op;
+    spacemit_op impl;
+};
+
 // the number of contracts in the core's table (k_contracts in flagos-spacemit-ops.cpp, which asserts it)
 constexpr uint32_t SPACEMIT_MAX_CONTRACTS = 35;
 
 // the core's contracts bound to one plugin's kernel table (spacemit_ops_bind); the table is kept for the layout rule
 struct spacemit_ops {
-    const spacemit_plugin_v1 * table = nullptr;
-    spacemit_op                ops[SPACEMIT_MAX_CONTRACTS];  // one per contract, in the contract table's order
-    uint32_t                   n_ops = 0;
-    // not contracts: the steps of a convolution pair (spacemit_conv_pair), concat.f32.tail for its CONCAT and
-    // ssm_conv.f32.stashed for its SSM_CONV, one step each, a state pass's one step (spacemit_state_pass), a state
-    // start's one step (spacemit_state_start), and a fused RMS_NORM + MUL pair (spacemit_rms_norm_mul_pair)
-    spacemit_op                conv_pair_concat;
-    spacemit_op                conv_pair_ssm_conv;
-    spacemit_op                state_direct;
-    spacemit_op                state_start;
-    spacemit_op                rms_norm_mul;
+    const spacemit_plugin_v1 *   table = nullptr;
+    spacemit_op                  ops[SPACEMIT_MAX_CONTRACTS];  // one per contract, in the contract table's order
+    uint32_t                     n_ops = 0;
+    std::vector<spacemit_ext_op> plugin_priority_ops;          // PRIMARY_OP | PRIORITY entries checked before core
+    std::vector<spacemit_ext_op> plugin_fallback_ops;          // PRIMARY_OP entries checked after core contracts
+    // optional L1 fusion-pass steps (n_steps == 0 when a plugin omits a pass kernel):
+    // conv_pair_{concat,ssm_conv}, state_direct, state_start, rms_norm_mul
+    spacemit_op                  conv_pair_concat   = {};
+    spacemit_op                  conv_pair_ssm_conv = {};
+    spacemit_op                  state_direct       = {};
+    spacemit_op                  state_start        = {};
+    spacemit_op                  rms_norm_mul       = {};
 };
 
-// binds every contract's step names and the passes' to table->kernels(); false, with detail naming the step, when a
-// name is missing (the loader refuses such a plugin first; this is the core's own guard)
+// binds every contract's step names and optional passes to table->kernels(); false, with detail naming the step, when a
+// required contract step is missing (the loader refuses such a plugin first; this is the core's own guard)
 bool spacemit_ops_bind(const spacemit_plugin_v1 * table, spacemit_ops * out, std::string * detail);
 
-// the op for a node, or nullptr when the provider does not handle exactly this op, type, shape and placement: the
-// first contract of the node's op whose structural check and whose every step's supports (where not NULL) pass, and
-// whose op GGML_FLAGOS_DISABLE_OPS does not name (the diagnostic that sends an op back to the CPU).
+// the op for a node, or nullptr when the provider does not handle exactly this op, type, shape and placement: enforces
+// core safety/disable/placement invariants, then checks plugin priority ops, core contracts, and plugin fallback ops.
 // supports_op and graph_compute both call it, so placement and execution cannot disagree.
 const spacemit_op * spacemit_find_op(const spacemit_ops & ops, const ggml_tensor * op,
                                      ggml_backend_buffer_type_t own_buft);
 
-// the shared workspace the op needs for node: the largest of its steps' workspace_size
-size_t spacemit_op_workspace(const spacemit_op * op, const ggml_tensor * node);
+// the shared workspace the op needs for node on n_tiles tiles: the largest of its steps' workspace_size(node, n_tiles)
+size_t spacemit_op_workspace(const spacemit_op * op, const ggml_tensor * node, uint32_t n_tiles);
 
 // A convolution pair, by the graph's structure alone (no data address): node ci of g is a CONCAT along dimension 0 of
 // F32 [3, C, 1] state columns and F32 [n, C, 1] tokens (any strides) into a contiguous F32 [n + 3, C, 1, 1], not an

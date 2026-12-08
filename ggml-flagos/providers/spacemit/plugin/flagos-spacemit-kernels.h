@@ -55,27 +55,27 @@ inline int64_t div_up(int64_t a, int64_t b) {
     return (a + b - 1) / b;
 }
 
-bool spacemit_kernel_add_f32(const spacemit_tile * tile, ggml_tensor * dst);
-bool spacemit_kernel_mul_f32(const spacemit_tile * tile, ggml_tensor * dst);
-bool spacemit_kernel_rms_norm_f32(const spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_add_f32(spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_mul_f32(spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_rms_norm_f32(spacemit_tile * tile, ggml_tensor * dst);
 // fused MUL(RMS_NORM(x, eps), w) running on the MUL node (core/flagos-spacemit-ops.h spacemit_rms_norm_mul_pair);
 // FLAGOS_SPACEMIT_RMS_NORM_MUL: on, unset or empty (default) enables fusion; off disables it. Read at registration too
 bool spacemit_rms_norm_mul_supported(const ggml_tensor * node);
-bool spacemit_kernel_rms_norm_mul_f32(const spacemit_tile * tile, ggml_tensor * dst);
-bool spacemit_kernel_rope(const spacemit_tile * tile, ggml_tensor * dst);       // F32 or F16
-bool spacemit_kernel_set_rows(const spacemit_tile * tile, ggml_tensor * dst);   // into F32, F16, quantized or BF16 rows
-bool spacemit_kernel_cpy_quant(const spacemit_tile * tile, ggml_tensor * dst);  // F32 into quantized or BF16 rows
-bool spacemit_kernel_cpy_f32(const spacemit_tile * tile, ggml_tensor * dst);    // F32 into F32
-bool spacemit_kernel_scale_f32(const spacemit_tile * tile, ggml_tensor * dst);  // F32 rows, bias 0
-bool spacemit_kernel_fill_f32(const spacemit_tile * tile, ggml_tensor * dst);   // F32 rows, one value
+bool spacemit_kernel_rms_norm_mul_f32(spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_rope(spacemit_tile * tile, ggml_tensor * dst);       // F32 or F16
+bool spacemit_kernel_set_rows(spacemit_tile * tile, ggml_tensor * dst);   // into F32, F16, quantized or BF16 rows
+bool spacemit_kernel_cpy_quant(spacemit_tile * tile, ggml_tensor * dst);  // F32 into quantized or BF16 rows
+bool spacemit_kernel_cpy_f32(spacemit_tile * tile, ggml_tensor * dst);    // F32 into F32
+bool spacemit_kernel_scale_f32(spacemit_tile * tile, ggml_tensor * dst);  // F32 rows, bias 0
+bool spacemit_kernel_fill_f32(spacemit_tile * tile, ggml_tensor * dst);   // F32 rows, one value
 // a state start's one step (core/flagos-spacemit-ops.h spacemit_state_start), running on build_rs' move CPY: the cell
 // cleared when the gathered row is the cell, else the gathered row copied in; the index read at run time
-bool spacemit_kernel_cpy_f32_state_start(const spacemit_tile * tile, ggml_tensor * dst);
-bool spacemit_kernel_get_rows_f32(const spacemit_tile * tile, ggml_tensor * dst);
-bool spacemit_kernel_get_rows_quant(const spacemit_tile * tile, ggml_tensor * dst);  // quantized rows into F32
+bool spacemit_kernel_cpy_f32_state_start(spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_get_rows_f32(spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_get_rows_quant(spacemit_tile * tile, ggml_tensor * dst);  // quantized rows into F32
 // test-only: the calls of spacemit_kernel_get_rows_quant since the last call (counted by tile 0)
 void spacemit_embd_paths_take(uint64_t * calls);
-bool spacemit_kernel_swiglu_f32(const spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_swiglu_f32(spacemit_tile * tile, ggml_tensor * dst);
 
 // ROPE keeps one row of cos/sin values per tile in the workspace
-size_t spacemit_rope_workspace(const ggml_tensor * node);
+size_t spacemit_rope_workspace(const ggml_tensor * node, uint32_t n_tiles);

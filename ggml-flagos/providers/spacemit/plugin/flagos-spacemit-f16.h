@@ -15,9 +15,9 @@
 // q4_1_min_32x256 (FLAGOS_SPACEMIT_DENSE_Q4_1), K % 256 == 0 and K <= 32768, M at or above the threshold,
 // GGML_PAD(M, 16) * GGML_PAD(N, 32) <= 2^24. Otherwise the int8 contract takes the node
 bool   spacemit_mul_mat_f16_supported(const ggml_tensor * op);
-size_t spacemit_mul_mat_f16_workspace(const ggml_tensor * node);
-bool   spacemit_mul_mat_f16_products(const spacemit_tile * tile, ggml_tensor * node);
-bool   spacemit_mul_mat_f16_sum(const spacemit_tile * tile, ggml_tensor * node);
+size_t spacemit_mul_mat_f16_workspace(const ggml_tensor * node, uint32_t n_tiles);
+bool   spacemit_mul_mat_f16_products(spacemit_tile * tile, ggml_tensor * node);
+bool   spacemit_mul_mat_f16_sum(spacemit_tile * tile, ggml_tensor * node);
 
 // FLAGOS_SPACEMIT_DENSE_Q4_0 as parsed: 0 off (int8), else the row threshold (unset, empty, f16 or a bad value: 32,
 // the default; f16:<rows>: 1 to 4096). Test-only: FLAGOS_SPACEMIT_F16_STATS (1 when set). Both read at registration
@@ -47,5 +47,5 @@ void spacemit_mul_mat_f16_route(const ggml_tensor * node, uint32_t nth, size_t t
 
 // test-only: the two steps with the scalar references whatever the build, so safe on any thread (the kernels' IME code
 // runs only on the AI cores)
-bool spacemit_mul_mat_f16_products_reference(const spacemit_tile * tile, ggml_tensor * node);
-bool spacemit_mul_mat_f16_sum_reference(const spacemit_tile * tile, ggml_tensor * node);
+bool spacemit_mul_mat_f16_products_reference(spacemit_tile * tile, ggml_tensor * node);
+bool spacemit_mul_mat_f16_sum_reference(spacemit_tile * tile, ggml_tensor * node);

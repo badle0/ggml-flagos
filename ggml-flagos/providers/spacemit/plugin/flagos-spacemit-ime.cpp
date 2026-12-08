@@ -308,7 +308,8 @@ void gemm_slabs(const spacemit_tile & tile, const uint8_t * qa, const uint8_t * 
 
 }  // namespace
 
-size_t spacemit_mul_mat_workspace(const ggml_tensor * node) {
+size_t spacemit_mul_mat_workspace(const ggml_tensor * node, uint32_t n_tiles) {
+    (void) n_tiles;
     const mm_dims d = mm_dims_of(node);
     return GGML_PAD((size_t) (d.m * d.a_row_bytes), 64);
 }
@@ -332,7 +333,7 @@ void spacemit_mm_tail_take(uint64_t * rows, uint64_t * calls, uint32_t n_tiles) 
 
 // step 1: quantize the activations into the workspace. One row: the tiles split its K blocks. Several rows: the tiles
 // split blocks of 4 rows; full blocks are stored interleaved for the 4-row kernel, the last partial block row by row.
-bool spacemit_mul_mat_quantize(const spacemit_tile * tile_p, ggml_tensor * node) {
+bool spacemit_mul_mat_quantize(spacemit_tile * tile_p, ggml_tensor * node) {
     const spacemit_tile & tile = *tile_p;
     const mm_dims d         = mm_dims_of(node);
     const bool    reference = mm_use_reference();
@@ -368,7 +369,7 @@ bool spacemit_mul_mat_quantize(const spacemit_tile * tile_p, ggml_tensor * node)
 }
 
 // step 2: multiply. The path depends only on the shape and the TCM size, which all tiles agree on.
-bool spacemit_mul_mat_gemm(const spacemit_tile * tile_p, ggml_tensor * node) {
+bool spacemit_mul_mat_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
     const spacemit_tile & tile = *tile_p;
     const mm_dims   d         = mm_dims_of(node);
     const bool      reference = mm_use_reference();

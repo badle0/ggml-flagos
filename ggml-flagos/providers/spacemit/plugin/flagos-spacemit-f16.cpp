@@ -790,23 +790,24 @@ bool spacemit_mul_mat_f16_supported(const ggml_tensor * op) {
            GGML_PAD(m, out_rows) * GGML_PAD(n, out_cols) <= max_elements;
 }
 
-size_t spacemit_mul_mat_f16_workspace(const ggml_tensor * node) {
-    return partials_bytes(dims_of(node)) + bases_bytes + 64 + scratch_tiles * stage_default;
+size_t spacemit_mul_mat_f16_workspace(const ggml_tensor * node, uint32_t n_tiles) {
+    const uint32_t tiles = std::min<uint32_t>(std::max<uint32_t>(1, n_tiles), (uint32_t) scratch_tiles);
+    return partials_bytes(dims_of(node)) + bases_bytes + 64 + tiles * stage_default;
 }
 
-bool spacemit_mul_mat_f16_products(const spacemit_tile * tile, ggml_tensor * node) {
+bool spacemit_mul_mat_f16_products(spacemit_tile * tile, ggml_tensor * node) {
     return f16_products(*tile, node, use_kernels());
 }
 
-bool spacemit_mul_mat_f16_sum(const spacemit_tile * tile, ggml_tensor * node) {
+bool spacemit_mul_mat_f16_sum(spacemit_tile * tile, ggml_tensor * node) {
     return f16_sum(*tile, node, use_kernels());
 }
 
-bool spacemit_mul_mat_f16_products_reference(const spacemit_tile * tile, ggml_tensor * node) {
+bool spacemit_mul_mat_f16_products_reference(spacemit_tile * tile, ggml_tensor * node) {
     return f16_products(*tile, node, false);
 }
 
-bool spacemit_mul_mat_f16_sum_reference(const spacemit_tile * tile, ggml_tensor * node) {
+bool spacemit_mul_mat_f16_sum_reference(spacemit_tile * tile, ggml_tensor * node) {
     return f16_sum(*tile, node, false);
 }
 

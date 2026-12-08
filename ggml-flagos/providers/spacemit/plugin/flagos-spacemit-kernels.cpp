@@ -537,15 +537,16 @@ void swiglu_f32_ref(const spacemit_tile & tile, ggml_tensor * dst) {
 
 }  // namespace
 
-size_t spacemit_rope_workspace(const ggml_tensor * node) {
-    return (size_t) rope_cache_floats(node) * SPACEMIT_MAX_TILES * sizeof(float);
+size_t spacemit_rope_workspace(const ggml_tensor * node, uint32_t n_tiles) {
+    const uint32_t tiles = std::max<uint32_t>(1, n_tiles);
+    return (size_t) rope_cache_floats(node) * tiles * sizeof(float);
 }
 
 //
 // kernels: the ported RVV version where it applies, else the reference
 //
 
-bool spacemit_kernel_add_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_add_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference() && spacemit_rvv::binary_applies(dst)) {
@@ -558,7 +559,7 @@ bool spacemit_kernel_add_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
     return true;
 }
 
-bool spacemit_kernel_mul_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_mul_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference() && spacemit_rvv::binary_applies(dst)) {
@@ -571,7 +572,7 @@ bool spacemit_kernel_mul_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
     return true;
 }
 
-bool spacemit_kernel_rms_norm_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_rms_norm_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference()) {
@@ -588,7 +589,7 @@ bool spacemit_rms_norm_mul_supported(const ggml_tensor *) {
     return rms_norm_mul_from_env() != 0;
 }
 
-bool spacemit_kernel_rms_norm_mul_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_rms_norm_mul_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference()) {
@@ -603,7 +604,7 @@ bool spacemit_kernel_rms_norm_mul_f32(const spacemit_tile * tile_p, ggml_tensor 
 
 // forward_rope_f32 takes F32 only (its branch for other types converts with casts, wrong for ggml_fp16_t); IMROPE
 // goes to the reference on every build (forward_rope_impl's IMROPE branch is not checked on the K3)
-bool spacemit_kernel_rope(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_rope(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (dst->type == GGML_TYPE_F32 && ggml_get_op_params_i32(dst, 2) != GGML_ROPE_TYPE_IMROPE &&
@@ -622,7 +623,7 @@ bool spacemit_kernel_rope(const spacemit_tile * tile_p, ggml_tensor * dst) {
 }
 
 // forward_set_rows takes F32 and F16 rows into F32 and F16 rows only; the quantized and BF16 types on every build
-bool spacemit_kernel_set_rows(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_set_rows(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
     if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16) {
         return set_rows_quant_ref(tile, dst);
@@ -638,7 +639,7 @@ bool spacemit_kernel_set_rows(const spacemit_tile * tile_p, ggml_tensor * dst) {
 
 // CPY of F32 rows into a quantized or BF16 tensor of the same shape (spacemit_cpy_quant_supported): each row converted
 // whole by ggml's reference quantizer, the rows split over the tiles
-bool spacemit_kernel_cpy_quant(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_cpy_quant(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
     const ggml_tensor *   src0 = dst->src[0];
     GGML_TENSOR_UNARY_OP_LOCALS
@@ -660,7 +661,7 @@ bool spacemit_kernel_cpy_quant(const spacemit_tile * tile_p, ggml_tensor * dst) 
 // CPY of F32 into F32 (spacemit_cpy_f32_supported): the source's rows in ggml's order, each to the destination's next
 // ne00 floats when it is contiguous, else to its row of the same index (same shape) by its own strides; the rows split
 // over the tiles. Bytes copied, so the CPU's
-bool spacemit_kernel_cpy_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_cpy_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
     const ggml_tensor *   src0 = dst->src[0];
     GGML_TENSOR_UNARY_OP_LOCALS
@@ -680,7 +681,7 @@ bool spacemit_kernel_cpy_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
 
 // SCALE of F32 rows by s with bias 0 (spacemit_scale_f32_supported): one multiply per element as ggml-cpu's
 // ggml_vec_scale_f32, so the CPU's bits; in place or not, the rows split over the tiles
-bool spacemit_kernel_scale_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_scale_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
     const ggml_tensor *   src0 = dst->src[0];
     GGML_TENSOR_UNARY_OP_LOCALS
@@ -705,7 +706,7 @@ bool spacemit_kernel_scale_f32(const spacemit_tile * tile_p, ggml_tensor * dst) 
 
 // FILL of F32 rows with the op's value (spacemit_fill_f32_supported): every row of dst by its strides, as ggml-cpu's
 // ggml_compute_forward_fill_f32; the rows split over the tiles
-bool spacemit_kernel_fill_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_fill_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
     GGML_TENSOR_LOCALS(int64_t, ne, dst, ne)
     GGML_TENSOR_LOCALS(size_t, nb, dst, nb)
@@ -728,7 +729,7 @@ bool spacemit_kernel_fill_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
 // the move dst of a state start: its source views the GET_ROWS of one row, whose index is read here. The cell is the
 // gathered row itself when llama.cpp clears it at a sequence's start: FILL then wrote +0.0 over it and the move copies
 // it onto itself. Otherwise the move overwrites the fill with the gathered row. Rows of one grid: the same or disjoint
-bool spacemit_kernel_cpy_f32_state_start(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_cpy_f32_state_start(spacemit_tile * tile_p, ggml_tensor * dst) {
     const char * const  name = "cpy.f32.state_start";
     const ggml_tensor * src  = dst->src[0];
     const ggml_tensor * r    = src->view_src != nullptr ? src->view_src : src;
@@ -759,7 +760,7 @@ bool spacemit_kernel_cpy_f32_state_start(const spacemit_tile * tile_p, ggml_tens
     return true;
 }
 
-bool spacemit_kernel_get_rows_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_get_rows_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference()) {
@@ -778,7 +779,7 @@ std::atomic<uint64_t> g_embd_ggml{ 0 };
 }  // namespace
 
 // quantized rows into F32 (the token embedding): ggml's dequantizers
-bool spacemit_kernel_get_rows_quant(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_get_rows_quant(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
     if (tile.ith == 0) {
         g_embd_ggml.fetch_add(1, std::memory_order_relaxed);
@@ -790,7 +791,7 @@ void spacemit_embd_paths_take(uint64_t * calls) {
     *calls = g_embd_ggml.exchange(0);
 }
 
-bool spacemit_kernel_swiglu_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_swiglu_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference()) {

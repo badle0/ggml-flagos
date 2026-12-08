@@ -311,7 +311,7 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool want
                 pl->names.push_back(op->steps[s]->name);
             }
         }
-        pl->workspace_size = std::max(pl->workspace_size, spacemit_op_workspace(op, own));
+        pl->workspace_size = std::max(pl->workspace_size, spacemit_op_workspace(op, own, d->n_ai_cores));
     };
     for (int i = 0; i < n_nodes; i++) {
         const spacemit_op * op = pl->node_op[i];
@@ -643,9 +643,11 @@ std::string spacemit_step_label(const std::vector<flagos_core_diag_step> & steps
         case GGML_OP_MUL_MAT:
             std::snprintf(buf, sizeof(buf), "MUL_MAT.%s %s %s m%lld",
                           std::strcmp(name, "mul_mat.quantize") == 0     ? "quantize" :
+                          std::strcmp(name, "mul_mat.gemm") == 0         ? "gemm" :
                           std::strcmp(name, "mul_mat.f16.products") == 0 ? "f16.products" :
                           std::strcmp(name, "mul_mat.f16.sum") == 0      ? "f16.sum" :
-                                                                           "gemm",
+                          std::strncmp(name, "mul_mat.", 8) == 0         ? name + 8 :
+                                                                           name,
                           flagos_core_tensor_role(n->src[0]).c_str(), ggml_type_name(n->src[0]->type),
                           static_cast<long long>(ggml_nrows(n->src[1])));
             break;

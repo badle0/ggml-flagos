@@ -23,7 +23,7 @@
 #endif
 
 // the core accepts exactly this version (the loader's check, as ggml's backend loader checks its API version)
-#define FLAGOS_SPACEMIT_PLUGIN_API_VERSION 3
+#define FLAGOS_SPACEMIT_PLUGIN_API_VERSION 4
 
 typedef struct spacemit_plugin_device spacemit_plugin_device;  // opaque to the core
 typedef struct spacemit_plugin_stream spacemit_plugin_stream;
@@ -60,28 +60,48 @@ typedef struct {
 
 struct spacemit_pairs;  // the pair waits of one launch, the plugin's (flagos-spacemit-exec.cpp)
 
+struct spacemit_tile;
+
+// Intra-step barrier across all nth tiles of a launch: synchronizes all tiles and refreshes tile->tcm from the active
+// worker's shared buffer (preserving spert.hpp's post-barrier shared_buffer validity rule). Every tile of a launch
+// must reach each sync() call uniformly; returns false if the barrier failed, TCM shrank, or the launch has failed.
+typedef bool (*spacemit_tile_sync_fn)(struct spacemit_tile * tile);
+
 // one AI-core tile of a launch: tile ith of nth, with that core's TCM and the workspace all tiles share.
 // All tiles of a launch see the same tcm_size (0 and tcm == NULL when any tile lacks TCM), so they take the
 // same kernel path.
 typedef struct spacemit_tile {
     uint32_t                ith;
     uint32_t                nth;
-    void *                  tcm;
+    void *                  tcm;            // refreshed by sync() after every barrier
     size_t                  tcm_size;
     void *                  workspace;
     size_t                  workspace_size;
-    struct spacemit_pairs * pairs;  // for spacemit_pair_wait
+    struct spacemit_pairs * pairs;          // for spacemit_pair_wait
+    spacemit_tile_sync_fn   sync;           // NULL only under explicit serial host test mode
+    void *                  sync_ctx;       // opaque executor state for sync()
 } spacemit_tile;
 
 // computes this tile's share of one step of a node; false means the node failed and the graph fails
-typedef bool (*spacemit_step_fn)(const spacemit_tile * tile, struct ggml_tensor * node);
+typedef bool (*spacemit_step_fn)(spacemit_tile * tile, struct ggml_tensor * node);
 
-// one kernel the plugin offers, found by the core under its contract name
+// optional flags describing a plugin-exported kernel entry
+enum spacemit_kernel_flags {
+    SPACEMIT_KERNEL_FLAG_NONE        = 0,
+    SPACEMIT_KERNEL_FLAG_PRIMARY_OP  = 1u << 0,  // plugin-declared GGML_OP step (extensible without core edits)
+    SPACEMIT_KERNEL_FLAG_FUSION_PASS = 1u << 1,  // optional L1 fusion target
+    SPACEMIT_KERNEL_FLAG_USES_SYNC   = 1u << 2,  // calls tile->sync() internally
+    SPACEMIT_KERNEL_FLAG_PRIORITY    = 1u << 3,  // evaluated before built-in core contracts for the same ggml_op
+};
+
+// one kernel the plugin offers, found by the core under its contract name (or bound dynamically via PRIMARY_OP)
 typedef struct {
     const char *     name;  // the step's contract name, "mul_mat.gemm"
+    int32_t          ggml_op;  // enum ggml_op when SPACEMIT_KERNEL_FLAG_PRIMARY_OP is set, else -1
+    uint32_t         flags;    // bitmask of enum spacemit_kernel_flags
     spacemit_step_fn fn;
     bool (*supports)(const struct ggml_tensor * op);  // the kernel's shape facts, or NULL
-    size_t (*workspace_size)(const struct ggml_tensor * node);  // bytes of shared workspace, or NULL for none
+    size_t (*workspace_size)(const struct ggml_tensor * node, uint32_t n_tiles);  // shared workspace bytes, or NULL
 } spacemit_plugin_kernel;
 
 // one step of a captured split: the kernel and the node it runs on; every step gets the whole workspace

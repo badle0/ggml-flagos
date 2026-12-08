@@ -878,8 +878,9 @@ bool gdn_tile_run(const spacemit_tile & tile, ggml_tensor * node, const float * 
 
 }  // namespace
 
-size_t spacemit_gdn_workspace(const ggml_tensor * node) {
-    return (size_t) gdn_tile_floats(gdn_shape_of(node)) * SPACEMIT_MAX_TILES * sizeof(float);
+size_t spacemit_gdn_workspace(const ggml_tensor * node, uint32_t n_tiles) {
+    const uint32_t tiles = std::max<uint32_t>(1, n_tiles);
+    return (size_t) gdn_tile_floats(gdn_shape_of(node)) * tiles * sizeof(float);
 }
 
 void spacemit_gdn_paths_take(uint64_t * reference, uint64_t * fused, uint64_t * two_pass, uint64_t * chunk,
@@ -891,7 +892,7 @@ void spacemit_gdn_paths_take(uint64_t * reference, uint64_t * fused, uint64_t * 
     *tcm       = g_gdn_tcm.exchange(0);
 }
 
-bool spacemit_kernel_gated_delta_net(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_gated_delta_net(spacemit_tile * tile_p, ggml_tensor * dst) {
     const gdn_shape sh = gdn_shape_of(dst);
     return gdn_tile_run(*tile_p, dst, (const float *) dst->src[5]->data,
                         (float *) dst->data + sh.S_v * sh.H * sh.n_tokens * sh.n_seqs, "gdn.f32");
@@ -899,7 +900,7 @@ bool spacemit_kernel_gated_delta_net(const spacemit_tile * tile_p, ggml_tensor *
 
 // the state pass's step runs on the CPY (core/flagos-spacemit-ops.h spacemit_state_pass): its source views the op's
 // new state, and the op's state and the CPY's destination are the same row of the cache, updated in place
-bool spacemit_kernel_gated_delta_net_direct(const spacemit_tile * tile_p, ggml_tensor * cpy) {
+bool spacemit_kernel_gated_delta_net_direct(spacemit_tile * tile_p, ggml_tensor * cpy) {
     ggml_tensor * node = cpy->src[0]->view_src;
     return gdn_tile_run(*tile_p, node, (const float *) node->src[5]->data, (float *) cpy->data,
                         "gated_delta_net.f32.direct");

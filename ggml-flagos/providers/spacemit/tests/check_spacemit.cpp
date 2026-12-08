@@ -322,7 +322,7 @@ static int check_loader(ggml_backend_dev_t dev, size_t global_index) {
     uint32_t                       n_kernels = 0;
     const spacemit_plugin_kernel * kernels   = table->kernels(&n_kernels);
     REQUIRE(kernels != nullptr);
-    CHECK(n_kernels == n_required);
+    CHECK(n_kernels >= n_required);
     for (size_t i = 0; i < n_required; i++) {
         bool found = false;
         for (uint32_t k = 0; k < n_kernels; k++) {
@@ -711,7 +711,7 @@ static int check_contracts(ggml_backend_dev_t dev) {
                 CHECK(g256->steps[0] == entry_named(want256));
                 if (expect_prepack) {
                     CHECK(g256->n_steps == 2 && g256->steps[1] == entry_named("flash_attn.ime2.tiled"));
-                    CHECK(spacemit_op_workspace(g256, n256) == (size_t) (512 * 2 * (256 + 256) * 2));
+                    CHECK(spacemit_op_workspace(g256, n256, 8) == (size_t) (512 * 2 * (256 + 256) * 2));
                 } else {
                     CHECK(g256->n_steps == 1);
                 }
@@ -756,7 +756,7 @@ static int check_contracts(ggml_backend_dev_t dev) {
         CHECK(mm->steps[1] == entry_named("mul_mat.gemm"));
         const spacemit_plugin_kernel * gemm = entry_named("mul_mat.gemm");
         REQUIRE(gemm != nullptr && gemm->workspace_size != nullptr);
-        CHECK(spacemit_op_workspace(mm, node) == gemm->workspace_size(node));
+        CHECK(spacemit_op_workspace(mm, node, 8) == gemm->workspace_size(node, 8));
         ggml_free(ctx);
     }
 
@@ -2724,14 +2724,14 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
         std::vector<float> direct[2];
         for (int k = 0; k < 2; k++) {
             const uint32_t     nth = k == 0 ? 3 : 5;
-            const size_t       ws  = kvh_steps[0]->workspace_size(node);
+            const size_t       ws  = kvh_steps[0]->workspace_size(node, nth);
             std::vector<float> workspace(ws / sizeof(float), NAN);
             float *            out = static_cast<float *>(node->data);
             std::fill(out, out + n, NAN);
             bool ok = true;
             for (int step = 0; step < 2; step++) {
                 for (uint32_t ith = 0; ith < nth; ith++) {
-                    const spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr };
+                    spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr, nullptr, nullptr };
                     ok &= kvh_steps[step]->fn(&tile, node);
                 }
             }
@@ -2741,7 +2741,9 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
             const std::string wd = std::string("KV-head split with ") + std::to_string(nth) + " tiles, " + c.what;
             attn_report(ed, wd.c_str(), c.s);
         }
-        const bool same = std::memcmp(direct[0].data(), direct[1].data(), n * sizeof(float)) == 0;
+        const bool same_chunks = kvh_steps[0]->workspace_size(node, 3) == kvh_steps[0]->workspace_size(node, 5);
+        const bool same        = same_chunks ? std::memcmp(direct[0].data(), direct[1].data(), n * sizeof(float)) == 0 :
+                                               attn_errors(direct[0].data(), direct[1].data(), n, run.out->ne[0]).all <= 1e-6;
         if (!same) {
             std::fprintf(stderr, "FAIL: attention KV-head split, %s: 3 and 5 tiles differ\n", c.what);
             g_failures++;
@@ -2982,22 +2984,24 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
             env_override        no_turns("FLAGOS_SPACEMIT_ATTN", split ? "split" : c.attn);
             const spacemit_op * op = spacemit_find_op(ops, node, buft);
             REQUIRE(op != nullptr);
-            const size_t       ws = spacemit_op_workspace(op, node);
+            const size_t       ws = spacemit_op_workspace(op, node, nth);
             std::vector<float> workspace(ws / sizeof(float) + 1, NAN);
             float *            out = static_cast<float *>(node->data);
             std::fill(out, out + n, NAN);
             bool ok = true;
             for (uint32_t step = 0; step < op->n_steps; step++) {
                 for (uint32_t ith = 0; ith < nth; ith++) {
-                    const spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr };
+                    spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr, nullptr, nullptr };
                     ok &= op->steps[step]->fn(&tile, node);
                 }
             }
             CHECK(ok);
             const attn_error ed = attn_errors(out, ref.data(), n, run.out->ne[0]);
             attn_report(ed, (what + ", directly on " + std::to_string(nth) + " tiles").c_str(), c.s, row_bound);
-            const bool same = std::memcmp(out, o.data(), n * sizeof(float)) == 0;
-            if (expect_reference && (nth == 8 || !split)) {
+            const bool kvh_var = op->steps[0] == kvh_steps[0] &&
+                                 kvh_steps[0]->workspace_size(node, 1) != kvh_steps[0]->workspace_size(node, 8);
+            const bool same    = std::memcmp(out, o.data(), n * sizeof(float)) == 0;
+            if (expect_reference && (nth == 8 || (!split && !kvh_var))) {
                 if (!same) {
                     std::fprintf(stderr, "FAIL: attention %s: directly on %u tiles differs from the backend's run\n",
                                  what.c_str(), nth);
@@ -3718,13 +3722,13 @@ static void rope_imrope_case(ggml_backend_dev_t dev, ggml_backend_t backend, ggm
             // the kernel entry directly on the CPU-buffer node, its output first filled with junk
             bool same_direct = true;
             for (uint32_t nth : { 1u, 8u }) {
-                const size_t       ws = kernel->workspace_size(y_ref);
+                const size_t       ws = kernel->workspace_size(y_ref, nth);
                 std::vector<float> workspace(ws / sizeof(float) + 1, NAN);
                 std::vector<uint8_t> junk(want.size(), 0xA5);
                 ggml_backend_tensor_set(y_ref, junk.data(), 0, junk.size());
                 bool direct_ok = true;
                 for (uint32_t ith = 0; ith < nth; ith++) {
-                    const spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr };
+                    spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr, nullptr, nullptr };
                     direct_ok &= kernel->fn(&tile, y_ref);
                 }
                 std::vector<uint8_t> direct(want.size());
@@ -5067,7 +5071,7 @@ static state_op_result state_op_run(ggml_backend_dev_t dev, ggml_backend_t backe
                 }
                 bool ok = true;
                 for (uint32_t ith = 0; ith < nth; ith++) {
-                    const spacemit_tile tile = { ith, nth, nullptr, 0, nullptr, 0, nullptr };
+                    spacemit_tile tile = { ith, nth, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr };
                     ok &= kernel->fn(&tile, node[2]);
                 }
                 const bool same = ok && bytes(state[2]) == want_state &&
@@ -5664,7 +5668,7 @@ static seq_op_result seq_op_run(ggml_backend_dev_t dev, ggml_backend_t backend, 
                 }
                 bool ok = true;
                 for (uint32_t ith = 0; ith < nth; ith++) {
-                    const spacemit_tile tile = { ith, nth, nullptr, 0, nullptr, 0, nullptr };
+                    spacemit_tile tile = { ith, nth, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr };
                     ok &= kernel->fn(&tile, node[2]);
                 }
                 r.ran = r.ran && ok;
@@ -5795,7 +5799,7 @@ static moe_op_result moe_op_run(ggml_backend_dev_t dev, ggml_backend_t backend, 
                 set_inputs(2);  // a node in place on an input reads that input again
                 bool ok = true;
                 for (uint32_t ith = 0; ith < nth; ith++) {
-                    const spacemit_tile tile = { ith, nth, nullptr, 0, nullptr, 0, nullptr };
+                    spacemit_tile tile = { ith, nth, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr };
                     ok &= kernel->fn(&tile, node[2]);
                 }
                 r.ran = r.ran && ok;
@@ -7719,13 +7723,13 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
             for (size_t i = 0; i < cases.size(); i++) {
                 c_case &           c = cases[i];
                 std::vector<float> nan((size_t) (c.n * c.m), NAN);
-                std::vector<float> ws(k_products->workspace_size(c.run->y) / sizeof(float) + 1);
+                std::vector<float> ws(k_products->workspace_size(c.run->y, nth) / sizeof(float) + 1);
                 ggml_backend_tensor_set(c.run->y, nan.data(), 0, ggml_nbytes(c.run->y));
                 bool ok = true;
                 for (spacemit_step_fn step : { products_ref, sum_ref }) {
                     for (uint32_t ith = 0; ith < nth; ith++) {
-                        const spacemit_tile tile = { ith, nth, stage.data(), stage.size(), ws.data(),
-                                                     ws.size() * sizeof(float), nullptr };
+                        spacemit_tile tile = { ith, nth, stage.data(), stage.size(), ws.data(),
+                                               ws.size() * sizeof(float), nullptr, nullptr, nullptr };
                         ok = step(&tile, c.run->y) && ok;
                     }
                 }
@@ -8315,7 +8319,7 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
             const char * thr_env    = std::getenv("FLAGOS_SPACEMIT_TEST_THREADS");
             const size_t host_tcm   = tcm_env != nullptr ? (size_t) std::max(0LL, std::atoll(tcm_env)) : 0;
             const size_t tcm        = host ? host_tcm : 393216;
-            const bool   concurrent = !host || (thr_env != nullptr && std::strcmp(thr_env, "0") != 0);
+            const bool   concurrent = !host || thr_env == nullptr || *thr_env == '\0' || std::strcmp(thr_env, "0") != 0;
             int64_t      waits      = 0;
             for (const mm_run * r : { &ra, &rb, &rc }) {
                 int64_t q[4] = {};
@@ -8597,7 +8601,7 @@ static int check_mul_mat_f32_split(ggml_backend_dev_t dev) {
             const std::vector<uint8_t> filled(ggml_nbytes(host.y), 0xA5);
             ggml_backend_tensor_set(host.y, filled.data(), 0, filled.size());
             for (uint32_t ith = first; ith < last; ith++) {
-                const spacemit_tile tile = { ith, nth, nullptr, 0, nullptr, 0, nullptr };
+                spacemit_tile tile = { ith, nth, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr };
                 CHECK(k_mm->fn(&tile, host.y));
             }
             return mm_f32_out(host.y);
@@ -8892,7 +8896,7 @@ static int check_conv_pair(ggml_backend_dev_t dev) {
             // the two kernels directly, on a CPU-buffer copy
             conv_pair_graph dir;
             direct_ok = dir.init(c, ggml_backend_cpu_buffer_type(), seed);
-            const size_t       ws = k_stash->workspace_size(dir.out);
+            const size_t       ws = k_stash->workspace_size(dir.out, 8);
             std::vector<float> workspace(ws / sizeof(float) + 1, NAN);
             for (uint32_t nth : { 1u, 3u, 8u }) {
                 if (!direct_ok) {
@@ -8902,11 +8906,11 @@ static int check_conv_pair(ggml_backend_dev_t dev) {
                 dir.junk();
                 bool ok = true;
                 for (uint32_t ith = 0; ith < nth; ith++) {
-                    const spacemit_tile tile = { ith, nth, nullptr, 0, nullptr, 0, nullptr };
+                    spacemit_tile tile = { ith, nth, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr };
                     ok &= k_tail->fn(&tile, dir.cat);
                 }
                 for (uint32_t ith = 0; ith < nth; ith++) {
-                    const spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr };
+                    spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr, nullptr, nullptr };
                     ok &= k_stash->fn(&tile, dir.out);
                 }
                 const bool same = ok && conv_pair_graph::bytes(dir.out) == out && dir.tail() == want_tail;
@@ -9455,7 +9459,7 @@ static int check_mul_mat_id_q4_1_min(ggml_backend_dev_t dev, bool direct, ggml_b
         }
 
         // the two steps directly on 1 and on 8 tiles, with a TCM buffer of their own and without
-        const size_t         ws = step_q->workspace_size(y);
+        const size_t         ws = step_q->workspace_size(y, 8);
         std::vector<uint8_t> workspace(ws);
         std::vector<uint8_t> tcm(393216);
         std::vector<float>   d_out[4];
@@ -9465,8 +9469,8 @@ static int check_mul_mat_id_q4_1_min(ggml_backend_dev_t dev, bool direct, ggml_b
             ggml_backend_tensor_set(y, junk.data(), 0, ggml_nbytes(y));
             for (const spacemit_plugin_kernel * step : { step_q, step_g }) {
                 for (uint32_t ith = 0; ith < nth; ith++) {
-                    const spacemit_tile tile = { ith,  nth, staged ? tcm.data() : nullptr, staged ? tcm.size() : 0,
-                                                 workspace.data(), ws, nullptr };
+                    spacemit_tile tile = { ith,  nth, staged ? tcm.data() : nullptr, staged ? tcm.size() : 0,
+                                           workspace.data(), ws, nullptr, nullptr, nullptr };
                     ok &= step->fn(&tile, y);
                 }
             }
@@ -9785,7 +9789,7 @@ static int check_mul_mat_id_groups(ggml_backend_dev_t dev, bool host) {
         }
 
         // the two steps directly on 1, 3 and 8 tiles, with a TCM buffer of their own and without
-        const size_t         ws = step_q->workspace_size(y);
+        const size_t         ws = step_q->workspace_size(y, 8);
         std::vector<uint8_t> workspace(ws);
         std::vector<uint8_t> tcm(393216);
         std::vector<float>   d_out[6];
@@ -9797,8 +9801,8 @@ static int check_mul_mat_id_groups(ggml_backend_dev_t dev, bool host) {
             ggml_backend_tensor_set(y, junk.data(), 0, ggml_nbytes(y));
             for (const spacemit_plugin_kernel * step : { step_q, step_g }) {
                 for (uint32_t ith = 0; ith < nth; ith++) {
-                    const spacemit_tile tile = { ith,  nth, staged ? tcm.data() : nullptr, staged ? tcm.size() : 0,
-                                                 workspace.data(), ws, nullptr };
+                    spacemit_tile tile = { ith,  nth, staged ? tcm.data() : nullptr, staged ? tcm.size() : 0,
+                                           workspace.data(), ws, nullptr, nullptr, nullptr };
                     ok &= step->fn(&tile, y);
                 }
             }
@@ -10061,18 +10065,20 @@ static int check_mul_mat_id_queue(ggml_backend_dev_t dev, bool host) {
         }
 
         // the two steps directly. The workspace is kept from run to run, so every run after the first needs the reset
-        const size_t         ws = step_q->workspace_size(y);
-        std::vector<uint8_t> raw(ws + 64);
+        const size_t         ws_max = step_q->workspace_size(y, 8);
+        std::vector<uint8_t> raw(ws_max + 64);
         uint8_t * const      wsp = raw.data() + (64 - reinterpret_cast<uintptr_t>(raw.data()) % 64) % 64;
-        const auto * const   counter = reinterpret_cast<const std::atomic<int64_t> *>(wsp + ws - 64);
         std::vector<uint8_t> tcm(8 * tcm_size);
         // order: 0 the tiles in turn, 1 in reverse, 2 tile nth / 2 first and then the others in turn, 3 on threads
         const auto direct_run = [&](uint32_t nth, int order, bool staged, int64_t & claims) {
+            const size_t       ws      = step_q->workspace_size(y, nth);
+            const auto * const counter = reinterpret_cast<const std::atomic<int64_t> *>(wsp + ws - 64);
             ggml_backend_tensor_set(y, junk.data(), 0, ggml_nbytes(y));
             std::atomic<bool> failed{ false };
             const auto        call = [&](const spacemit_plugin_kernel * step, uint32_t ith) {
-                uint8_t * const   own  = tcm.data() + (order == 3 ? ith * tcm_size : 0);
-                const spacemit_tile tile = { ith, nth, staged ? own : nullptr, staged ? tcm_size : 0, wsp, ws, nullptr };
+                uint8_t * const own  = tcm.data() + (order == 3 ? ith * tcm_size : 0);
+                spacemit_tile   tile = { ith, nth, staged ? own : nullptr, staged ? tcm_size : 0, wsp, ws, nullptr,
+                                         nullptr, nullptr };
                 if (!step->fn(&tile, y)) {
                     failed = true;
                 }
@@ -10589,15 +10595,16 @@ static int check_mul_mat_id_q4_0s(ggml_backend_dev_t dev, bool host) {
     std::vector<uint8_t> tcm(8 * tcm_size);
     // the two steps directly on nth tiles, the workspace aligned to 64 as the core's
     const auto direct_run = [&](q40s_node & nd, uint32_t nth, int order, bool staged) {
-        const size_t         ws = step_q->workspace_size(nd.y);
+        const size_t         ws = step_q->workspace_size(nd.y, nth);
         std::vector<uint8_t> raw(ws + 64);
         uint8_t * const      wsp = raw.data() + (64 - reinterpret_cast<uintptr_t>(raw.data()) % 64) % 64;
         const std::vector<float> junk((size_t) nd.n_out, NAN);
         ggml_backend_tensor_set(nd.y, junk.data(), 0, ggml_nbytes(nd.y));
         std::atomic<bool> failed{ false };
         const auto        call = [&](const spacemit_plugin_kernel * step, uint32_t ith) {
-            uint8_t * const     own  = tcm.data() + (order == 3 ? ith * tcm_size : 0);
-            const spacemit_tile tile = { ith, nth, staged ? own : nullptr, staged ? tcm_size : 0, wsp, ws, nullptr };
+            uint8_t * const own  = tcm.data() + (order == 3 ? ith * tcm_size : 0);
+            spacemit_tile   tile = { ith, nth, staged ? own : nullptr, staged ? tcm_size : 0, wsp, ws, nullptr,
+                                     nullptr, nullptr };
             if (!step->fn(&tile, nd.y)) {
                 failed = true;
             }
@@ -11040,14 +11047,14 @@ static int check_mul_mat_id(ggml_backend_dev_t dev, bool host, bool full) {
                 out[r].assign((size_t) n_out, NAN);
                 ggml_backend_tensor_get(y, out[r].data(), 0, ggml_nbytes(y));
             }
-            const size_t         ws = step_q->workspace_size(y);
+            const size_t         ws = step_q->workspace_size(y, 8);
             std::vector<uint8_t> workspace(ws);
             for (int r = 2; r < 4 && dev_ok && direct; r++) {
                 const uint32_t nth = r == 2 ? 1u : 8u;
                 ggml_backend_tensor_set(y, junk.data(), 0, ggml_nbytes(y));
                 for (const spacemit_plugin_kernel * step : { step_q, step_g }) {
                     for (uint32_t ith = 0; ith < nth; ith++) {
-                        const spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr };
+                        spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr, nullptr, nullptr };
                         dev_ok &= step->fn(&tile, y);
                     }
                 }
@@ -11262,7 +11269,7 @@ static int check_gdn(ggml_backend_dev_t dev) {
             }
 
             // the kernel entry called directly on 1 and on 8 tiles, on the CPU-buffer copy
-            const size_t       ws = gdn->workspace_size(dir.node);
+            const size_t       ws = gdn->workspace_size(dir.node, 8);
             std::vector<float> workspace(ws / sizeof(float), NAN);
             std::vector<float> direct[2];
             bool               direct_ok = ws > 0;
@@ -11273,7 +11280,7 @@ static int check_gdn(ggml_backend_dev_t dev) {
                 std::fill(out, out + n, NAN);
                 bool ok = true;
                 for (uint32_t ith = 0; ith < nth; ith++) {
-                    const spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr };
+                    spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr, nullptr, nullptr };
                     ok &= gdn->fn(&tile, dir.node);
                 }
                 direct_ok = ok;
@@ -12022,7 +12029,7 @@ static int check_state_pass(ggml_backend_dev_t dev) {
                 if (c.start && c.idx != c.head) {
                     std::memcpy(cell.data(), dir.persist_in.data() + (size_t) c.idx * dir.row, dir.row);
                 }
-                const size_t       ws = conv ? 0 : k_direct->workspace_size(dir.gdn);
+                const size_t       ws = conv ? 0 : k_direct->workspace_size(dir.gdn, 8);
                 std::vector<float> workspace(ws / sizeof(float) + 1, NAN);
                 std::vector<float> first_out, first_st;
                 for (uint32_t nth : { 1u, 3u, 8u }) {
@@ -12031,7 +12038,7 @@ static int check_state_pass(ggml_backend_dev_t dev) {
                     bool ok = true, cell_ok = true;
                     if (c.start) {
                         for (uint32_t ith = 0; ith < nth; ith++) {
-                            const spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr };
+                            spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr, nullptr, nullptr };
                             ok &= k_start->fn(&tile, dir.move);
                         }
                         std::vector<uint8_t> got_cell(dir.row);
@@ -12040,7 +12047,7 @@ static int check_state_pass(ggml_backend_dev_t dev) {
                     }
                     if (c.direct) {
                         for (uint32_t ith = 0; ith < nth; ith++) {
-                            const spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr };
+                            spacemit_tile tile = { ith, nth, nullptr, 0, workspace.data(), ws, nullptr, nullptr, nullptr };
                             ok &= k_direct->fn(&tile, dir.cpy);
                         }
                     }
@@ -12469,11 +12476,11 @@ struct plan_layer {
 };
 
 // the key probe's stand-in kernels: never run, only compared as the cached steps a hit hands back
-static bool plan_fake_kernel_1(const spacemit_tile *, ggml_tensor *) {
+static bool plan_fake_kernel_1(spacemit_tile *, ggml_tensor *) {
     return true;
 }
 
-static bool plan_fake_kernel_2(const spacemit_tile *, ggml_tensor *) {
+static bool plan_fake_kernel_2(spacemit_tile *, ggml_tensor *) {
     return true;
 }
 
@@ -14872,6 +14879,212 @@ static int bench_mmid(ggml_backend_dev_t dev) {
     return 0;
 }
 
+// ABI v4 checks:
+//   1. n_tiles-scaled workspace sizing across rope, gdn, mul_mat_id, flash_attn.split, flash_attn.kvh
+//   2. intra-step tile->sync() across all tiles on the real/host concurrent stream (including TCM refresh + clean error)
+//   3. plugin-extensible PRIMARY_OP / PRIORITY binding, optional fusion passes, and GGML_FLAGOS_DISABLE_OPS enforcement
+static bool abi_v4_sync_step(spacemit_tile * tile, ggml_tensor * node) {
+    if (tile == nullptr || tile->sync == nullptr || tile->workspace == nullptr || node == nullptr || node->data == nullptr) {
+        return false;
+    }
+    auto * scratch = static_cast<uint32_t *>(tile->workspace);
+    scratch[tile->ith] = (tile->ith + 1u) * 17u;
+    if (!tile->sync(tile)) {
+        return false;
+    }
+    if (tile->tcm_size > 0 && tile->tcm == nullptr) {
+        return false;
+    }
+    auto * out = static_cast<uint32_t *>(node->data);
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < tile->nth; i++) {
+        sum += scratch[i];
+    }
+    out[tile->ith] = sum + scratch[(tile->ith + 1u) % tile->nth];
+    return true;
+}
+
+static bool abi_v4_ext_dummy_step(spacemit_tile *, ggml_tensor *) {
+    return true;
+}
+
+static bool abi_v4_ext_supports_sin(const ggml_tensor * op) {
+    return op != nullptr && op->op == GGML_OP_SIN && op->type == GGML_TYPE_F32;
+}
+
+static bool abi_v4_ext_supports_prio_add(const ggml_tensor * op) {
+    return op != nullptr && op->op == GGML_OP_ADD && op->ne[0] == 77;
+}
+
+static const spacemit_plugin_kernel * g_abi_v4_syn_kernels = nullptr;
+static uint32_t                       g_abi_v4_syn_count   = 0;
+
+static const spacemit_plugin_kernel * abi_v4_syn_kernels_fn(uint32_t * count) {
+    if (count != nullptr) {
+        *count = g_abi_v4_syn_count;
+    }
+    return g_abi_v4_syn_kernels;
+}
+
+static int check_abi_v4(ggml_backend_dev_t dev, bool host) {
+    const spacemit_plugin *    plugin = spacemit_device_plugin(dev);
+    spacemit_plugin_device *   pdev   = spacemit_device_plugin_device(dev);
+    const spacemit_plugin_v1 * table  = spacemit_plugin_table(plugin);
+    REQUIRE(table != nullptr && pdev != nullptr);
+
+    // 1. n_tiles-scaled workspace sizing
+    {
+        uint32_t                       n_k     = 0;
+        const spacemit_plugin_kernel * kernels = table->kernels(&n_k);
+        const auto find_k = [&](const char * name) -> const spacemit_plugin_kernel * {
+            for (uint32_t i = 0; i < n_k; i++) {
+                if (kernels[i].name != nullptr && std::strcmp(kernels[i].name, name) == 0) {
+                    return &kernels[i];
+                }
+            }
+            return nullptr;
+        };
+        ggml_init_params params = { ggml_tensor_overhead() * 32, nullptr, true };
+        ggml_context *   ctx    = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * rx  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 8, 4, 1);
+        ggml_tensor * rp  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
+        ggml_tensor * rop = ggml_rope(ctx, rx, rp, 128, GGML_ROPE_TYPE_NEOX);
+        const auto *  k_rope = find_k("rope");
+        REQUIRE(k_rope != nullptr && k_rope->workspace_size != nullptr);
+        CHECK(k_rope->workspace_size(rop, 8) == 8 * k_rope->workspace_size(rop, 1));
+        CHECK(k_rope->workspace_size(rop, 8) < k_rope->workspace_size(rop, 64));
+
+        ggml_tensor * q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 1, 16, 1);
+        ggml_tensor * k  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 1024, 2, 1);
+        ggml_tensor * v  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 1024, 2, 1);
+        ggml_tensor * fa = ggml_flash_attn_ext(ctx, q, k, v, nullptr, 1.0f, 0.0f, 0.0f);
+        const auto *  k_sp = find_k("flash_attn.split.partial");
+        REQUIRE(k_sp != nullptr && k_sp->workspace_size != nullptr);
+        CHECK(k_sp->workspace_size(fa, 8) == 8 * k_sp->workspace_size(fa, 1));
+        CHECK(k_sp->workspace_size(fa, 8) < k_sp->workspace_size(fa, 64));
+
+        ggml_tensor * q4  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, 16, 1);
+        ggml_tensor * fa4 = ggml_flash_attn_ext(ctx, q4, k, v, nullptr, 1.0f, 0.0f, 0.0f);
+        const auto *  k_kvh = find_k("flash_attn.kvh.partial");
+        REQUIRE(k_kvh != nullptr && k_kvh->workspace_size != nullptr);
+        CHECK(k_kvh->workspace_size(fa4, 8) == 4 * k_kvh->workspace_size(fa4, 2));
+        ggml_free(ctx);
+    }
+
+    // 2. intra-step tile->sync() on a real/threaded stream (and clean failure under serial test mode on host)
+    {
+        spacemit_plugin_device_props props = {};
+        props.struct_size                  = sizeof(props);
+        REQUIRE(table->device_props(pdev, &props) == SPACEMIT_STATUS_SUCCESS);
+        const uint32_t nth = props.n_tiles;
+        REQUIRE(nth >= 1 && nth <= 64);
+
+        ggml_init_params params = { ggml_tensor_overhead() * 4, nullptr, true };
+        ggml_context *   ctx    = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor *         out_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nth);
+        std::vector<uint32_t> out_buf(nth, 0);
+        std::vector<uint32_t> ws_buf(nth, 0);
+        out_t->data = out_buf.data();
+
+        spacemit_plugin_stream * stream = nullptr;
+        REQUIRE(table->stream_create(pdev, nth, &stream) == SPACEMIT_STATUS_SUCCESS);
+        const spacemit_plugin_step step = { abi_v4_sync_step, out_t };
+        for (int iter = 0; iter < 4; iter++) {
+            std::fill(out_buf.begin(), out_buf.end(), 0u);
+            std::fill(ws_buf.begin(), ws_buf.end(), 0u);
+            REQUIRE(table->replay(stream, &step, 1, ws_buf.data(), ws_buf.size() * sizeof(uint32_t), 0) ==
+                    SPACEMIT_STATUS_SUCCESS);
+            const uint32_t expected_sum = nth * (nth + 1u) / 2u * 17u;
+            for (uint32_t i = 0; i < nth; i++) {
+                const uint32_t want = expected_sum + (((i + 1u) % nth) + 1u) * 17u;
+                CHECK(out_buf[i] == want);
+            }
+        }
+        table->stream_destroy(stream);
+
+        if (host) {
+            // Explicitly forcing serial mode must refuse tile->sync() cleanly instead of hanging or crashing
+            env_override             serial_env("FLAGOS_SPACEMIT_TEST_THREADS", "0");
+            spacemit_plugin_stream * s_ser = nullptr;
+            REQUIRE(table->stream_create(pdev, nth, &s_ser) == SPACEMIT_STATUS_SUCCESS);
+            CHECK(table->replay(s_ser, &step, 1, ws_buf.data(), ws_buf.size() * sizeof(uint32_t), 0) ==
+                  SPACEMIT_STATUS_FAILED);
+            table->stream_destroy(s_ser);
+        }
+        ggml_free(ctx);
+    }
+
+    // 3. plugin-extensible PRIMARY_OP / PRIORITY binding, optional fusion passes, and DISABLE_OPS enforcement
+    {
+        uint32_t                       base_n = 0;
+        const spacemit_plugin_kernel * base_k = table->kernels(&base_n);
+        std::vector<spacemit_plugin_kernel> syn;
+        for (uint32_t i = 0; i < base_n; i++) {
+            // Omit an optional fusion pass kernel ("rms_norm_mul.f32") to verify graceful degradation
+            if (base_k[i].name != nullptr && std::strcmp(base_k[i].name, "rms_norm_mul.f32") == 0) {
+                continue;
+            }
+            syn.push_back(base_k[i]);
+        }
+        syn.push_back({ "ext.sin.f32", (int32_t) GGML_OP_SIN, SPACEMIT_KERNEL_FLAG_PRIMARY_OP, abi_v4_ext_dummy_step,
+                        abi_v4_ext_supports_sin, nullptr });
+        syn.push_back({ "ext.add.prio", (int32_t) GGML_OP_ADD,
+                        SPACEMIT_KERNEL_FLAG_PRIMARY_OP | SPACEMIT_KERNEL_FLAG_PRIORITY, abi_v4_ext_dummy_step,
+                        abi_v4_ext_supports_prio_add, nullptr });
+        g_abi_v4_syn_kernels = syn.data();
+        g_abi_v4_syn_count   = (uint32_t) syn.size();
+
+        spacemit_plugin_v1 syn_table = *table;
+        syn_table.kernels            = abi_v4_syn_kernels_fn;
+        spacemit_ops syn_ops;
+        std::string  detail;
+        REQUIRE(spacemit_ops_bind(&syn_table, &syn_ops, &detail));
+        CHECK(syn_ops.rms_norm_mul.n_steps == 0);
+        CHECK(syn_ops.plugin_priority_ops.size() == 1);
+        CHECK(syn_ops.plugin_fallback_ops.size() == 1);
+
+        ggml_backend_buffer_type_t buft   = ggml_backend_dev_buffer_type(dev);
+        ggml_init_params           params = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_context *             ctx    = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * x_sin = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+        ggml_tensor * y_sin = ggml_sin(ctx, x_sin);
+        const spacemit_op * op_sin = spacemit_find_op(syn_ops, y_sin, buft);
+        REQUIRE(op_sin != nullptr && op_sin->n_steps == 1);
+        CHECK(std::strcmp(op_sin->steps[0]->name, "ext.sin.f32") == 0);
+
+        // GGML_FLAGOS_DISABLE_OPS must still block plugin-declared PRIMARY_OPs
+        {
+            env_override dis("GGML_FLAGOS_DISABLE_OPS", "SIN");
+            CHECK(spacemit_find_op(syn_ops, y_sin, buft) == nullptr);
+        }
+
+        // PRIORITY override wins for matching shape; regular shape still hits core contract
+        ggml_tensor * a77 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 77);
+        ggml_tensor * b77 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 77);
+        ggml_tensor * c77 = ggml_add(ctx, a77, b77);
+        const spacemit_op * op_add77 = spacemit_find_op(syn_ops, c77, buft);
+        REQUIRE(op_add77 != nullptr && op_add77->n_steps == 1);
+        CHECK(std::strcmp(op_add77->steps[0]->name, "ext.add.prio") == 0);
+
+        ggml_tensor * a64 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
+        ggml_tensor * b64 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
+        ggml_tensor * c64 = ggml_add(ctx, a64, b64);
+        const spacemit_op * op_add64 = spacemit_find_op(syn_ops, c64, buft);
+        REQUIRE(op_add64 != nullptr && op_add64->n_steps == 1);
+        CHECK(std::strcmp(op_add64->steps[0]->name, "add.f32") == 0);
+
+        ggml_free(ctx);
+        g_abi_v4_syn_kernels = nullptr;
+        g_abi_v4_syn_count   = 0;
+    }
+
+    std::printf("abi v4   n_tiles workspace, tile->sync(), PRIMARY_OP/PRIORITY + optional fusion passes: ok\n");
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     bool expect_device = false;
     bool expect_none   = false;
@@ -14964,7 +15177,7 @@ int main(int argc, char ** argv) {
     const bool         host = flagos_registry_get_device_info(global_index, &info) && info.profile.runtime != nullptr &&
                       std::strcmp(info.profile.runtime, "none") == 0;
     if (check_registry(dev, global_index) != 0 || check_loader(dev, global_index) != 0 || check_contracts(dev) != 0 ||
-        check_buffer(dev) != 0 || check_ops(dev) != 0 ||
+        check_abi_v4(dev, host) != 0 || check_buffer(dev) != 0 || check_ops(dev) != 0 ||
         check_mul_mat(dev, full) != 0 || check_repack_threads(dev, !host) != 0 || check_gemv(dev, host) != 0 || check_mm_paths(dev, host) != 0 ||
         check_rows(dev) != 0 || check_embedding(dev) != 0 || check_cache_ops(dev) != 0 ||
         check_state_ops(dev) != 0 || check_mul_mat_id(dev, host, full) != 0 || check_gdn(dev) != 0 ||

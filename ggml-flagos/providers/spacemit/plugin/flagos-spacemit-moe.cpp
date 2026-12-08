@@ -315,7 +315,7 @@ void sum_rows_f32_rvv(const spacemit_tile & tile, ggml_tensor * op) {
 
 }  // namespace
 
-bool spacemit_kernel_soft_max_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_soft_max_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference()) {
         soft_max_f32_rvv(*tile_p, dst);
@@ -326,12 +326,12 @@ bool spacemit_kernel_soft_max_f32(const spacemit_tile * tile_p, ggml_tensor * ds
     return true;
 }
 
-bool spacemit_kernel_argsort_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_argsort_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
     argsort_f32_ref(*tile_p, dst);
     return true;
 }
 
-bool spacemit_kernel_sum_rows_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_sum_rows_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference()) {
         sum_rows_f32_rvv(*tile_p, dst);
@@ -342,12 +342,12 @@ bool spacemit_kernel_sum_rows_f32(const spacemit_tile * tile_p, ggml_tensor * ds
     return true;
 }
 
-bool spacemit_kernel_clamp_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_clamp_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
     clamp_f32_ref(*tile_p, dst);
     return true;
 }
 
-bool spacemit_kernel_div_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_div_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference() && spacemit_rvv::binary_applies(dst)) {
         auto ctx = rvv_context(*tile_p);

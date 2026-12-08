@@ -18,8 +18,8 @@
 // the shared workspace: the quantized activations, then one id grouping, one gathered group of 4 rows and one 4 x 32
 // result per tile for SPACEMIT_MAX_TILES tiles, each padded to a cache line, then the cache line of step 2's claim
 // counter (several tokens)
-size_t spacemit_mul_mat_id_workspace(const ggml_tensor * node);
+size_t spacemit_mul_mat_id_workspace(const ggml_tensor * node, uint32_t n_tiles);
 // false (the graph fails) when an id is outside [0, n_expert), which ggml-cpu asserts in debug builds only: step 1
 // checks on several tokens, step 2 on one
-bool   spacemit_mul_mat_id_quantize(const spacemit_tile * tile, ggml_tensor * node);
-bool   spacemit_mul_mat_id_gemm(const spacemit_tile * tile, ggml_tensor * node);
+bool   spacemit_mul_mat_id_quantize(spacemit_tile * tile, ggml_tensor * node);
+bool   spacemit_mul_mat_id_gemm(spacemit_tile * tile, ggml_tensor * node);

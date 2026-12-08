@@ -9,7 +9,7 @@
 // exactly the FLASH_ATTN_EXT nodes the kernels handle (buffers are checked by spacemit_find_op)
 bool spacemit_flash_attn_supported(const ggml_tensor * op);
 
-bool spacemit_kernel_flash_attn(const spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_flash_attn(spacemit_tile * tile, ggml_tensor * dst);
 
 // M2e.3 round 2, candidate (a) (plan.md "M2e.3 design"; the default since 2026-10-14): one-token calls from n_kv 512
 // (one stream, llama.cpp's cache layout, no ALiBi or softcap) with the KV positions split over the tiles. Step 1
@@ -31,13 +31,13 @@ void   spacemit_attn_ime2_paths_take(uint64_t * tcm, uint64_t * prepack);
 // IME2 tiled attention with shared KV prepacking (D = 256, >= 32 tokens, single stream): step 1 prepacks all K and V
 // tiles once across the tiles into the shared workspace; step 2 computes tiled IME2 attention reading them
 bool   spacemit_flash_attn_ime2_prepack_supported(const ggml_tensor * op);
-size_t spacemit_flash_attn_ime2_prepack_workspace(const ggml_tensor * node);
-bool   spacemit_kernel_flash_attn_ime2_prepack(const spacemit_tile * tile, ggml_tensor * dst);
-bool   spacemit_kernel_flash_attn_ime2_tiled(const spacemit_tile * tile, ggml_tensor * dst);
-size_t spacemit_flash_attn_split_workspace(const ggml_tensor * node);
-bool   spacemit_kernel_flash_attn_split_partial(const spacemit_tile * tile, ggml_tensor * dst);
-bool   spacemit_kernel_flash_attn_split_partial_paired(const spacemit_tile * tile, ggml_tensor * dst);
-bool   spacemit_kernel_flash_attn_split_merge(const spacemit_tile * tile, ggml_tensor * dst);
+size_t spacemit_flash_attn_ime2_prepack_workspace(const ggml_tensor * node, uint32_t n_tiles);
+bool   spacemit_kernel_flash_attn_ime2_prepack(spacemit_tile * tile, ggml_tensor * dst);
+bool   spacemit_kernel_flash_attn_ime2_tiled(spacemit_tile * tile, ggml_tensor * dst);
+size_t spacemit_flash_attn_split_workspace(const ggml_tensor * node, uint32_t n_tiles);
+bool   spacemit_kernel_flash_attn_split_partial(spacemit_tile * tile, ggml_tensor * dst);
+bool   spacemit_kernel_flash_attn_split_partial_paired(spacemit_tile * tile, ggml_tensor * dst);
+bool   spacemit_kernel_flash_attn_split_merge(spacemit_tile * tile, ggml_tensor * dst);
 
 // the shape facts of each attention kernel, the plugin's `supports` in its kernel table (plan.md "S1 step 2 spec" §4):
 // the core's FLASH_ATTN_EXT contracts are tried in order and the first whose every step's supports passes is taken, so
@@ -54,6 +54,6 @@ bool spacemit_flash_attn_split_any_supported(const ggml_tensor * op);  // the me
 // merges each row's chunks and writes dst. The first attention contract: its supports is false for other calls and
 // under FLAGOS_SPACEMIT_ATTN_KVH=off, so the others decide as before
 bool   spacemit_flash_attn_kvh_supported(const ggml_tensor * op);
-size_t spacemit_flash_attn_kvh_workspace(const ggml_tensor * node);
-bool   spacemit_kernel_flash_attn_kvh_partial(const spacemit_tile * tile, ggml_tensor * dst);
-bool   spacemit_kernel_flash_attn_kvh_merge(const spacemit_tile * tile, ggml_tensor * dst);
+size_t spacemit_flash_attn_kvh_workspace(const ggml_tensor * node, uint32_t n_tiles);
+bool   spacemit_kernel_flash_attn_kvh_partial(spacemit_tile * tile, ggml_tensor * dst);
+bool   spacemit_kernel_flash_attn_kvh_merge(spacemit_tile * tile, ggml_tensor * dst);

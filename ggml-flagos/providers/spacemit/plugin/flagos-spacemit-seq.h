@@ -7,18 +7,18 @@
 // IME layout (ssm_alpha, ssm_beta). Each is a portable reference that follows ggml-cpu's own code, with the rows split
 // over the tiles. CONT needs no kernel of its own: its contract names cpy.f32 (flagos-spacemit-kernels.cpp).
 
-bool spacemit_kernel_silu_f32(const spacemit_tile * tile, ggml_tensor * dst);
-bool spacemit_kernel_sigmoid_f32(const spacemit_tile * tile, ggml_tensor * dst);
-bool spacemit_kernel_softplus_f32(const spacemit_tile * tile, ggml_tensor * dst);
-bool spacemit_kernel_l2_norm_f32(const spacemit_tile * tile, ggml_tensor * dst);
-bool spacemit_kernel_ssm_conv_f32(const spacemit_tile * tile, ggml_tensor * dst);
-bool spacemit_kernel_concat_f32(const spacemit_tile * tile, ggml_tensor * dst);
-bool spacemit_kernel_mul_mat_f32(const spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_silu_f32(spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_sigmoid_f32(spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_softplus_f32(spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_l2_norm_f32(spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_ssm_conv_f32(spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_concat_f32(spacemit_tile * tile, ggml_tensor * dst);
+bool spacemit_kernel_mul_mat_f32(spacemit_tile * tile, ggml_tensor * dst);
 
 // the convolution pair (core/flagos-spacemit-ops.h spacemit_conv_pair; layout in the .cpp): concat.f32.tail writes the
 // CONCAT's true last 3 columns and, in the rest of its buffer, the convolution's input token-major; ssm_conv.f32.stashed
 // reads it, its weights de-interleaved into 4 * C floats of the workspace (spacemit_ssm_conv_stashed_workspace). Both
 // split the channels over the tiles alike; their bits are concat.f32's last columns and ssm_conv.f32's outputs
-bool   spacemit_kernel_concat_f32_tail(const spacemit_tile * tile, ggml_tensor * dst);
-bool   spacemit_kernel_ssm_conv_f32_stashed(const spacemit_tile * tile, ggml_tensor * dst);
-size_t spacemit_ssm_conv_stashed_workspace(const ggml_tensor * node);
+bool   spacemit_kernel_concat_f32_tail(spacemit_tile * tile, ggml_tensor * dst);
+bool   spacemit_kernel_ssm_conv_f32_stashed(spacemit_tile * tile, ggml_tensor * dst);
+size_t spacemit_ssm_conv_stashed_workspace(const ggml_tensor * node, uint32_t n_tiles);

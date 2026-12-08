@@ -712,7 +712,7 @@ void mul_mat_f32_rvv(const spacemit_tile & tile, ggml_tensor * dst) {
 
 }  // namespace
 
-bool spacemit_kernel_silu_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_silu_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference()) {
         unary_f32_rvv<rvv_silu>(*tile_p, dst);
@@ -723,7 +723,7 @@ bool spacemit_kernel_silu_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
     return true;
 }
 
-bool spacemit_kernel_sigmoid_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_sigmoid_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference()) {
         unary_f32_rvv<rvv_sigmoid>(*tile_p, dst);
@@ -734,7 +734,7 @@ bool spacemit_kernel_sigmoid_f32(const spacemit_tile * tile_p, ggml_tensor * dst
     return true;
 }
 
-bool spacemit_kernel_softplus_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_softplus_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference()) {
         unary_f32_rvv<rvv_softplus>(*tile_p, dst);
@@ -745,7 +745,7 @@ bool spacemit_kernel_softplus_f32(const spacemit_tile * tile_p, ggml_tensor * ds
     return true;
 }
 
-bool spacemit_kernel_l2_norm_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_l2_norm_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference()) {
         l2_norm_f32_rvv(*tile_p, dst);
@@ -758,7 +758,7 @@ bool spacemit_kernel_l2_norm_f32(const spacemit_tile * tile_p, ggml_tensor * dst
 
 // one token takes the reference: measured on the K3 at one token only (the RVV SSM_CONV 2.8 ms a token against the
 // reference's 2.0, the RVV CONCAT 1.3 against 1.1)
-bool spacemit_kernel_ssm_conv_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_ssm_conv_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference() && dst->ne[1] != 1 && ssm_conv_f32_rvv(*tile_p, dst)) {
         return true;
@@ -768,7 +768,7 @@ bool spacemit_kernel_ssm_conv_f32(const spacemit_tile * tile_p, ggml_tensor * ds
     return true;
 }
 
-bool spacemit_kernel_concat_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_concat_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference() && dst->src[1]->ne[0] != 1 && concat_dim0_transposed_f32_rvv(*tile_p, dst)) {
         return true;
@@ -778,7 +778,7 @@ bool spacemit_kernel_concat_f32(const spacemit_tile * tile_p, ggml_tensor * dst)
     return true;
 }
 
-bool spacemit_kernel_concat_f32_tail(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_concat_f32_tail(spacemit_tile * tile_p, ggml_tensor * dst) {
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference() && concat_tail_f32_rvv(*tile_p, dst)) {
         return true;
@@ -788,13 +788,14 @@ bool spacemit_kernel_concat_f32_tail(const spacemit_tile * tile_p, ggml_tensor *
     return true;
 }
 
-size_t spacemit_ssm_conv_stashed_workspace(const ggml_tensor * node) {
+size_t spacemit_ssm_conv_stashed_workspace(const ggml_tensor * node, uint32_t n_tiles) {
+    (void) n_tiles;
     return (size_t) (4 * node->src[0]->ne[1]) * sizeof(float);
 }
 
-bool spacemit_kernel_ssm_conv_f32_stashed(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_ssm_conv_f32_stashed(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile   = *tile_p;
-    const size_t          needed = spacemit_ssm_conv_stashed_workspace(dst);
+    const size_t          needed = spacemit_ssm_conv_stashed_workspace(dst, tile.nth);
     if (tile.workspace == nullptr || tile.workspace_size < needed) {
         GGML_LOG_ERROR("FlagOS SpacemiT: ssm_conv.f32.stashed needs %zu workspace bytes, has %zu\n", needed,
                        tile.workspace_size);
@@ -809,7 +810,7 @@ bool spacemit_kernel_ssm_conv_f32_stashed(const spacemit_tile * tile_p, ggml_ten
     return true;
 }
 
-bool spacemit_kernel_mul_mat_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_mul_mat_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     if (!spacemit_use_reference()) {
         mul_mat_f32_rvv(*tile_p, dst);

@@ -116,9 +116,10 @@ mmid_dims mmid_dims_of(const ggml_tensor * node) {
 using mmid_counter = std::atomic<int64_t>;
 static_assert(mmid_counter::is_always_lock_free, "the claim counter must be lock-free");
 
-void * mmid_counter_at(void * workspace, const mmid_dims & d) {
-    const uintptr_t p = reinterpret_cast<uintptr_t>(workspace) + d.act_bytes + SPACEMIT_MAX_TILES * d.tile_bytes;
-    uintptr_t       q = GGML_PAD(p, 64);
+void * mmid_counter_at(void * workspace, const mmid_dims & d, uint32_t n_tiles) {
+    const uint32_t  tiles = std::max<uint32_t>(1, n_tiles);
+    const uintptr_t p     = reinterpret_cast<uintptr_t>(workspace) + d.act_bytes + tiles * d.tile_bytes;
+    uintptr_t       q     = GGML_PAD(p, 64);
     if (q - p > 64 - sizeof(mmid_counter)) {
         q = GGML_PAD(p, alignof(mmid_counter));
     }
@@ -272,9 +273,10 @@ float * out_row(const ggml_tensor * node, const mmid_row & r, int64_t n0) {
 // group and one result slab per tile for SPACEMIT_MAX_TILES tiles, each padded to a cache line, then a cache line for
 // the queue's counter. The q4_0s layout's packed groups take the activations' part at the worst of both arms
 // (mmid_dims_of)
-size_t spacemit_mul_mat_id_workspace(const ggml_tensor * node) {
-    const mmid_dims d = mmid_dims_of(node);
-    return d.act_bytes + SPACEMIT_MAX_TILES * d.tile_bytes + 64;
+size_t spacemit_mul_mat_id_workspace(const ggml_tensor * node, uint32_t n_tiles) {
+    const uint32_t  tiles = std::max<uint32_t>(1, n_tiles);
+    const mmid_dims d     = mmid_dims_of(node);
+    return d.act_bytes + tiles * d.tile_bytes + 64;
 }
 
 // step 1: quantize the activations into the workspace's first part. One token: every activation row (ne11 per
@@ -285,7 +287,7 @@ size_t spacemit_mul_mat_id_workspace(const ggml_tensor * node) {
 // an expert's rows as its packed groups (sgroup_at) at its offset after the aligned base, a group of 8 or 4 gathered
 // first, a single packed from its row. Several tokens: every tile's grouping (and offsets) stays in its part of the
 // workspace for step 2
-bool spacemit_mul_mat_id_quantize(const spacemit_tile * tile_p, ggml_tensor * node) {
+bool spacemit_mul_mat_id_quantize(spacemit_tile * tile_p, ggml_tensor * node) {
     const spacemit_tile & tile      = *tile_p;
     const mmid_dims       d         = mmid_dims_of(node);
     const bool            reference = mm_use_reference();
@@ -294,7 +296,7 @@ bool spacemit_mul_mat_id_quantize(const spacemit_tile * tile_p, ggml_tensor * no
     const bool            by_pair   = d.ne12 > 1;
 
     if (by_pair) {
-        const size_t needed = spacemit_mul_mat_id_workspace(node);
+        const size_t needed = spacemit_mul_mat_id_workspace(node, tile.nth);
         if (tile.nth == 0 || tile.nth > SPACEMIT_MAX_TILES || tile.workspace == nullptr ||
             tile.workspace_size < needed) {
             GGML_LOG_ERROR("FlagOS SpacemiT: mul_mat_id.quantize needs %zu workspace bytes for %u tiles, has %zu\n",
@@ -303,7 +305,7 @@ bool spacemit_mul_mat_id_quantize(const spacemit_tile * tile_p, ggml_tensor * no
         }
         // the queue's reset, made visible to the second step's claims by the barrier between the steps
         if (tile.ith == 0) {
-            new (mmid_counter_at(tile.workspace, d)) mmid_counter(0);
+            new (mmid_counter_at(tile.workspace, d, tile.nth)) mmid_counter(0);
         }
         mmid_work w = mmid_work_of(tile, d);
         if (!group_rows(node->src[2], d, w.start, w.rows)) {
@@ -427,11 +429,11 @@ bool spacemit_mul_mat_id_quantize(const spacemit_tile * tile_p, ggml_tensor * no
 // are then scattered.
 // Either way every output element comes from one kernel call on one (group or pair, slab), so neither the tile count
 // nor the staging can change it; without TCM (or too little of it) the slabs are read from DRAM
-bool spacemit_mul_mat_id_gemm(const spacemit_tile * tile_p, ggml_tensor * node) {
+bool spacemit_mul_mat_id_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
     const spacemit_tile & tile      = *tile_p;
     const mmid_dims       d         = mmid_dims_of(node);
     const bool            reference = mm_use_reference();
-    const size_t          needed    = spacemit_mul_mat_id_workspace(node);
+    const size_t          needed    = spacemit_mul_mat_id_workspace(node, tile.nth);
     if (tile.nth == 0 || tile.nth > SPACEMIT_MAX_TILES || tile.workspace == nullptr || tile.workspace_size < needed) {
         GGML_LOG_ERROR("FlagOS SpacemiT: mul_mat_id.gemm needs %zu workspace bytes for %u tiles, has %zu\n", needed,
                        tile.nth, tile.workspace_size);
@@ -575,7 +577,7 @@ bool spacemit_mul_mat_id_gemm(const spacemit_tile * tile_p, ggml_tensor * node) 
         const int64_t rx = w.start[x + 1] - w.start[x];
         n_chunks += rx > 0 ? div_up(per, chunk_slabs(rx)) : 0;
     }
-    mmid_counter & next = *std::launder(static_cast<mmid_counter *>(mmid_counter_at(tile.workspace, d)));
+    mmid_counter & next = *std::launder(static_cast<mmid_counter *>(mmid_counter_at(tile.workspace, d, tile.nth)));
     int64_t        x = -1, first = 0, n_x = 0, c = 1;  // the last claim's expert, its first chunk, its chunks, its c
     for (;;) {
         const int64_t i = next.fetch_add(1, std::memory_order_relaxed);

@@ -69,6 +69,15 @@ bool spacemit_pair_shared(const spacemit_tile & tile) {
     return (tile.ith ^ 1u) < tile.nth && tile.pairs->concurrent;
 }
 
+bool spacemit_tile_sync(spacemit_tile & tile) {
+    if (tile.sync == nullptr) {
+        GGML_LOG_ERROR("FlagOS SpacemiT: tile %u called spacemit_tile_sync() without a concurrent executor barrier\n",
+                       tile.ith);
+        return false;
+    }
+    return tile.sync(&tile);
+}
+
 namespace {
 
 std::atomic<uint64_t> g_steps_launched{ 0 };    // test-only (spacemit_steps_take)
@@ -89,7 +98,7 @@ struct spacemit_launch {
     spacemit_launch() { pairs.failed = &failed; }
 };
 
-bool spacemit_run_step(const spacemit_launch & launch, size_t i, const spacemit_tile & tile) {
+bool spacemit_run_step(const spacemit_launch & launch, size_t i, spacemit_tile & tile) {
     const spacemit_plugin_step & step = launch.steps[i];
     const bool                   ok   = step.fn(&tile, step.node);
     return ok && !(static_cast<int64_t>(i) == launch.fail_step && tile.ith == 0);
@@ -141,6 +150,35 @@ void spacemit_stats_end(const spacemit_launch & launch, spacemit_clock::time_poi
 
 #if defined(GGML_FLAGOS_SPACEMIT_SPERT)
 
+struct spert_sync_ctx {
+    spert::Context *  ctx             = nullptr;
+    spacemit_launch * launch          = nullptr;
+    size_t            agreed_tcm_size = 0;
+};
+
+bool spert_tile_sync(spacemit_tile * tile) {
+    auto * const        sc     = static_cast<spert_sync_ctx *>(tile->sync_ctx);
+    const spert::Status status = sc->ctx->sync();
+    if (status != spert::Status::Ok) {
+        sc->launch->failed.store(true);
+        return false;
+    }
+    if (sc->agreed_tcm_size > 0) {
+        const spert::SharedBufferView fresh = sc->ctx->shared_buffer();
+        if (fresh.data == nullptr || fresh.size < sc->agreed_tcm_size) {
+            if (!sc->launch->failed.exchange(true)) {
+                GGML_LOG_ERROR("FlagOS SpacemiT: tile %u: shared buffer after intra-step sync holds %zu bytes, "
+                               "%zu agreed at launch start\n",
+                               tile->ith, fresh.data != nullptr ? fresh.size : (size_t) 0, sc->agreed_tcm_size);
+            }
+            tile->tcm = nullptr;
+            return false;
+        }
+        tile->tcm = fresh.data;
+    }
+    return !sc->launch->failed.load();
+}
+
 // every tile reaches every barrier, also after a failure, when it only skips the remaining kernels: a tile that left
 // early would leave the others waiting at the next barrier forever. (Leaving when the flag is set after a barrier is
 // not enough: a faster tile may already have failed in the next step, so tiles would disagree.)
@@ -161,8 +199,16 @@ void spacemit_tile_main(spert::Context * ctx, spacemit_launch * launch) noexcept
     for (uint32_t i = 1; i < nth; i++) {
         tcm_size = std::min(tcm_size, launch->tcm_sizes[i]);
     }
-    spacemit_tile tile = { ith, nth, tcm_size != 0 ? tcm.data : nullptr, tcm_size, launch->workspace,
-                           launch->workspace_size, &launch->pairs };
+    spert_sync_ctx sync_state = { ctx, launch, tcm_size };
+    spacemit_tile  tile       = { ith,
+                                  nth,
+                                  tcm_size != 0 ? tcm.data : nullptr,
+                                  tcm_size,
+                                  launch->workspace,
+                                  launch->workspace_size,
+                                  &launch->pairs,
+                                  spert_tile_sync,
+                                  &sync_state };
 
     uint64_t barrier_ns = 0;  // test-only (E3c)
     for (size_t i = 0; i < launch->n_steps; i++) {
@@ -303,25 +349,52 @@ class host_barrier {
     uint64_t                rounds  = 0;
 };
 
-// runs the tiles on the calling thread, one after another; lets the full path be tested on hosts without the AI cores.
-// test-only: FLAGOS_SPACEMIT_TEST_TCM=<bytes> gives the tiles a stand-in for TCM in heap memory, so that the paths that
-// need TCM (the 1-row path, path A) run there too. FLAGOS_SPACEMIT_TEST_THREADS=1 runs the tiles of a launch at the same
-// time, on threads, as on the AI cores: each with its own TCM stand-in, a barrier after each step, spacemit_tile_main's
-// failure protocol, and pair waits that wait
+struct host_sync_ctx {
+    host_barrier *    barrier = nullptr;
+    spacemit_launch * launch  = nullptr;
+};
+
+bool host_tile_sync(spacemit_tile * tile) {
+    auto * const hc = static_cast<host_sync_ctx *>(tile->sync_ctx);
+    hc->barrier->wait();
+    return !hc->launch->failed.load();
+}
+
+// Host executor for CI and non-K3 machines without spine-runtime.
+// Defaults to a persistent worker pool of n_tiles concurrent threads (matching K3's concurrent SPMD model so
+// spacemit_tile_sync() and spacemit_pair_wait() behave identically to spine-runtime without per-launch thread-spawn
+// overhead). Setting FLAGOS_SPACEMIT_TEST_THREADS=0 explicitly selects legacy serial execution for barrier-free tests.
+// FLAGOS_SPACEMIT_TEST_TCM=<bytes> gives each tile a heap stand-in for TCM.
 class host_executor final : public spacemit_executor {
   public:
-    explicit host_executor(uint32_t n_tiles) : n_tiles(n_tiles) {
+    explicit host_executor(uint32_t n_tiles) : n_tiles(n_tiles), barrier(n_tiles) {
         const char * threads_value = std::getenv("FLAGOS_SPACEMIT_TEST_THREADS");
-        threaded                   = threads_value != nullptr && std::strcmp(threads_value, "0") != 0;
+        threaded                   = threads_value == nullptr || *threads_value == '\0' || std::strcmp(threads_value, "0") != 0;
         const char * value         = std::getenv("FLAGOS_SPACEMIT_TEST_TCM");
         const size_t size          = value != nullptr ? (size_t) std::max(0LL, std::atoll(value)) : 0;
         tcm_stride                 = GGML_PAD(size, 64);
         tcm_bytes                  = tcm_stride * (threaded ? n_tiles : 1);  // one stand-in per tile on threads
         tcm                        = size > 0 ? ggml_aligned_malloc(tcm_bytes) : nullptr;
         tcm_size                   = tcm != nullptr ? size : 0;
+        if (threaded) {
+            workers.reserve(n_tiles);
+            for (uint32_t ith = 0; ith < n_tiles; ith++) {
+                workers.emplace_back([this, ith] { worker_loop(ith); });
+            }
+        }
     }
 
     ~host_executor() override {
+        if (threaded) {
+            {
+                std::lock_guard<std::mutex> lock(pool_mutex);
+                stop = true;
+            }
+            work_cv.notify_all();
+            for (std::thread & t : workers) {
+                t.join();
+            }
+        }
         if (tcm != nullptr) {
             ggml_aligned_free(tcm, tcm_bytes);
         }
@@ -330,38 +403,26 @@ class host_executor final : public spacemit_executor {
     bool run(const spacemit_plugin_step * steps, size_t n_steps, void * workspace, size_t workspace_size,
              const spacemit_run_options & options) override {
         spacemit_launch launch;
-        launch.steps     = steps;
-        launch.n_steps   = n_steps;
-        launch.fail_step = options.fail_step;
+        launch.steps          = steps;
+        launch.n_steps        = n_steps;
+        launch.workspace      = workspace;
+        launch.workspace_size = workspace_size;
+        launch.fail_step      = options.fail_step;
         g_steps_launched += n_steps;
         spacemit_stats_begin(launch, options.stats, n_tiles);
         const spacemit_clock::time_point start = spacemit_stats_now(launch);
         if (threaded) {
-            host_barrier             barrier(n_tiles);
-            std::vector<std::thread> threads;
-            for (uint32_t ith = 0; ith < n_tiles; ith++) {
-                threads.emplace_back([&, ith] {
-                    const spacemit_tile tile = { ith,       n_tiles,        tcm_of(ith), tcm_size,
-                                                 workspace, workspace_size, &launch.pairs };
-                    uint64_t            barrier_ns = 0;
-                    for (size_t i = 0; i < launch.n_steps; i++) {
-                        const spacemit_clock::time_point t0 = spacemit_stats_now(launch);
-                        if (!launch.failed.load() && !spacemit_run_step(launch, i, tile)) {
-                            launch.failed.store(true);
-                        }
-                        const spacemit_clock::time_point t1 = spacemit_stats_now(launch);
-                        barrier.wait();
-                        if (launch.stats != nullptr) {
-                            barrier_ns += spacemit_stats_step(launch, i, ith, t0, t1, spacemit_clock::now());
-                        }
-                    }
-                    if (launch.stats != nullptr) {
-                        launch.stats->barrier_ns[ith] += barrier_ns;
-                    }
-                });
+            {
+                std::lock_guard<std::mutex> lock(pool_mutex);
+                active_launch = &launch;
+                workers_done  = 0;
+                generation++;
             }
-            for (std::thread & t : threads) {
-                t.join();
+            work_cv.notify_all();
+            {
+                std::unique_lock<std::mutex> lock(pool_mutex);
+                done_cv.wait(lock, [&] { return workers_done == n_tiles; });
+                active_launch = nullptr;
             }
             spacemit_stats_end(launch, start);
             return !launch.failed.load();
@@ -370,9 +431,11 @@ class host_executor final : public spacemit_executor {
         launch.pairs.concurrent = false;
         for (size_t i = 0; i < n_steps && !launch.failed.load(); i++) {
             for (uint32_t ith = 0; ith < n_tiles; ith++) {
-                const spacemit_clock::time_point t0 = spacemit_stats_now(launch);
-                if (!spacemit_run_step(launch, i,
-                                       { ith, n_tiles, tcm_of(ith), tcm_size, workspace, workspace_size, &launch.pairs })) {
+                const spacemit_clock::time_point t0   = spacemit_stats_now(launch);
+                spacemit_tile                    tile = { ith,           n_tiles,        tcm_of(ith), tcm_size,
+                                                          workspace,     workspace_size, &launch.pairs,
+                                                          nullptr,       nullptr };
+                if (!spacemit_run_step(launch, i, tile)) {
                     launch.failed.store(true);
                 }
                 if (launch.stats != nullptr) {
@@ -393,16 +456,74 @@ class host_executor final : public spacemit_executor {
     }
 
   private:
+    void worker_loop(uint32_t ith) {
+        uint64_t seen = 0;
+        for (;;) {
+            spacemit_launch * launch = nullptr;
+            {
+                std::unique_lock<std::mutex> lock(pool_mutex);
+                work_cv.wait(lock, [&] { return stop || generation != seen; });
+                if (stop) {
+                    return;
+                }
+                seen   = generation;
+                launch = active_launch;
+            }
+            host_sync_ctx sync_state = { &barrier, launch };
+            spacemit_tile tile       = { ith,
+                                         n_tiles,
+                                         tcm_of(ith),
+                                         tcm_size,
+                                         launch->workspace,
+                                         launch->workspace_size,
+                                         &launch->pairs,
+                                         host_tile_sync,
+                                         &sync_state };
+            uint64_t      barrier_ns = 0;
+            for (size_t i = 0; i < launch->n_steps; i++) {
+                const spacemit_clock::time_point t0 = spacemit_stats_now(*launch);
+                if (!launch->failed.load() && !spacemit_run_step(*launch, i, tile)) {
+                    launch->failed.store(true);
+                }
+                const spacemit_clock::time_point t1 = spacemit_stats_now(*launch);
+                barrier.wait();
+                if (launch->stats != nullptr) {
+                    barrier_ns += spacemit_stats_step(*launch, i, ith, t0, t1, spacemit_clock::now());
+                }
+            }
+            if (launch->stats != nullptr) {
+                launch->stats->barrier_ns[ith] += barrier_ns;
+            }
+            bool all_done = false;
+            {
+                std::lock_guard<std::mutex> lock(pool_mutex);
+                all_done = (++workers_done == n_tiles);
+            }
+            if (all_done) {
+                done_cv.notify_one();
+            }
+        }
+    }
+
     void * tcm_of(uint32_t ith) const {
         return tcm == nullptr ? nullptr : static_cast<uint8_t *>(tcm) + (threaded ? ith * tcm_stride : 0);
     }
 
-    uint32_t n_tiles;
-    bool     threaded   = false;
-    void *   tcm        = nullptr;
-    size_t   tcm_size   = 0;
-    size_t   tcm_stride = 0;
-    size_t   tcm_bytes  = 0;
+    uint32_t                 n_tiles;
+    bool                     threaded   = true;
+    void *                   tcm        = nullptr;
+    size_t                   tcm_size   = 0;
+    size_t                   tcm_stride = 0;
+    size_t                   tcm_bytes  = 0;
+    host_barrier             barrier;
+    std::mutex               pool_mutex;
+    std::condition_variable  work_cv;
+    std::condition_variable  done_cv;
+    std::vector<std::thread> workers;
+    spacemit_launch *        active_launch = nullptr;
+    uint64_t                 generation    = 0;
+    uint32_t                 workers_done  = 0;
+    bool                     stop          = false;
 };
 
 #endif

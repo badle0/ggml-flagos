@@ -374,7 +374,7 @@ bool split_partial(const spacemit_tile & tile, ggml_tensor * dst, bool paired) {
     const int64_t n_head = dst->src[0]->ne[2];
     const int64_t DV     = dst->src[2]->ne[0];
     GGML_ASSERT(tile.nth <= SPACEMIT_MAX_TILES && tile.workspace != nullptr &&
-                tile.workspace_size >= spacemit_flash_attn_split_workspace(dst));
+                tile.workspace_size >= spacemit_flash_attn_split_workspace(dst, tile.nth));
     float * partial = (float *) tile.workspace + (size_t) tile.ith * n_head * (DV + 2);
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     const int64_t DK    = dst->src[1]->ne[0];
@@ -430,12 +430,12 @@ int kvh_setting_from_env() {
     return spacemit_cached_switch(value, seen, parse_kvh_setting);
 }
 
-// the KV-head split's units: a KV head times a chunk of its positions, n_chunks = kvh_units / KV heads (at least 1);
-// the K3's 8 AI cores as a constant, so that the shape, the workspace and both steps agree whatever the tile count
-constexpr int64_t kvh_units = 8;
+// the KV-head split's units: a KV head times a chunk of its positions, n_chunks = max(1, n_tiles / KV heads)
+constexpr uint32_t kvh_default_units = 8;
 
-int64_t kvh_n_chunks(const ggml_tensor * op) {
-    return std::max<int64_t>(1, kvh_units / op->src[1]->ne[2]);
+int64_t kvh_n_chunks(const ggml_tensor * op, uint32_t n_tiles) {
+    const int64_t units = std::max<int64_t>(1, (int64_t) n_tiles);
+    return std::max<int64_t>(1, units / op->src[1]->ne[2]);
 }
 
 // the shapes the KV-head split takes (ggml-spacemit 855a53b, rvv_kernels.cpp:1380-1402, with 2 to 8 tokens for its
@@ -453,7 +453,7 @@ bool kvh_shape(const ggml_tensor * op) {
     return q->ne[1] >= kvh_min_tokens && q->ne[1] <= kvh_max_tokens && q->ne[3] == 1 && k->ne[3] == 1 &&
            v->ne[3] == 1 && k->ne[2] == v->ne[2] && (rk2 == 2 || rk2 == 4 || rk2 == 8) &&
            ggml_get_op_params_f32(op, 1) == 0.0f && (mask == nullptr || (mask->ne[2] == 1 && mask->ne[3] == 1)) &&
-           k->ne[1] >= 128 * kvh_n_chunks(op);
+           k->ne[1] >= 128 * kvh_n_chunks(op, kvh_default_units);
 }
 
 // the reference of the KV-head split's step 1, also its path without the RVV kernels or without TCM: the units, their
@@ -586,7 +586,7 @@ bool spacemit_flash_attn_supported(const ggml_tensor * op) {
 
 // one step: each tile takes a contiguous range of rows (query head x token x stream, ggml-cpu's order) and writes
 // their dst rows only, so tiles neither share scratch nor wait for each other
-bool spacemit_kernel_flash_attn(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_flash_attn(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
     const ggml_tensor *   q    = dst->src[0];
     int64_t             ir0, ir1;
@@ -667,19 +667,21 @@ bool spacemit_flash_attn_ime2_prepack_supported(const ggml_tensor * op) {
            q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1;
 }
 
-size_t spacemit_flash_attn_ime2_prepack_workspace(const ggml_tensor * node) {
+size_t spacemit_flash_attn_ime2_prepack_workspace(const ggml_tensor * node, uint32_t n_tiles) {
+    (void) n_tiles;
     return spacemit_ime_attn::prepack_workspace_bytes(node);
 }
 
-bool spacemit_kernel_flash_attn_ime2_prepack(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_flash_attn_ime2_prepack(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
-    GGML_ASSERT(tile.workspace != nullptr && tile.workspace_size >= spacemit_flash_attn_ime2_prepack_workspace(dst));
+    GGML_ASSERT(tile.workspace != nullptr &&
+                tile.workspace_size >= spacemit_flash_attn_ime2_prepack_workspace(dst, tile.nth));
     spacemit_ime_attn::prepack_kv(dst, tile.ith, tile.nth, tile.workspace, tile.workspace_size,
                                   spacemit_use_reference());
     return true;
 }
 
-bool spacemit_kernel_flash_attn_ime2_tiled(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_flash_attn_ime2_tiled(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
     const ggml_tensor *   q    = dst->src[0];
     int64_t               ir0, ir1;
@@ -712,24 +714,24 @@ bool spacemit_flash_attn_split_any_supported(const ggml_tensor * op) {
 }
 
 // a slice per tile: per query head the maximum, the sum and DV floats
-size_t spacemit_flash_attn_split_workspace(const ggml_tensor * node) {
-    return (size_t) SPACEMIT_MAX_TILES * (size_t) node->src[0]->ne[2] * (size_t) (node->src[2]->ne[0] + 2) *
-           sizeof(float);
+size_t spacemit_flash_attn_split_workspace(const ggml_tensor * node, uint32_t n_tiles) {
+    const uint32_t tiles = std::max<uint32_t>(1, n_tiles);
+    return (size_t) tiles * (size_t) node->src[0]->ne[2] * (size_t) (node->src[2]->ne[0] + 2) * sizeof(float);
 }
 
-bool spacemit_kernel_flash_attn_split_partial(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_flash_attn_split_partial(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
     return split_partial(tile, dst, false);
 }
 
-bool spacemit_kernel_flash_attn_split_partial_paired(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_flash_attn_split_partial_paired(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
     return split_partial(tile, dst, true);
 }
 
 // step 2 of the split: each tile merges the partial results of its query heads, the tiles' maxima brought to the
 // largest, adds the sinks as ggml-cpu does after its positions, and writes dst (one token: query head h's row at h)
-bool spacemit_kernel_flash_attn_split_merge(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_flash_attn_split_merge(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
     const ggml_tensor * q     = dst->src[0];
     const ggml_tensor * sinks = dst->src[4];
@@ -787,17 +789,17 @@ bool spacemit_flash_attn_kvh_supported(const ggml_tensor * op) {
 }
 
 // the partials of every row (token x query head) and chunk: the maximum, the sum and DV floats
-size_t spacemit_flash_attn_kvh_workspace(const ggml_tensor * node) {
-    return (size_t) node->src[0]->ne[1] * (size_t) node->src[0]->ne[2] * (size_t) kvh_n_chunks(node) *
+size_t spacemit_flash_attn_kvh_workspace(const ggml_tensor * node, uint32_t n_tiles) {
+    return (size_t) node->src[0]->ne[1] * (size_t) node->src[0]->ne[2] * (size_t) kvh_n_chunks(node, n_tiles) *
            (size_t) (node->src[2]->ne[0] + 2) * sizeof(float);
 }
 
 // step 1 of the KV-head split: the tile's units into the workspace. The RVV kernel needs TCM for its q and V sums, as
 // ggml-spacemit's dispatch (ime.cpp:1410-1421) needs its shared buffer
-bool spacemit_kernel_flash_attn_kvh_partial(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_flash_attn_kvh_partial(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
-    GGML_ASSERT(tile.workspace != nullptr && tile.workspace_size >= spacemit_flash_attn_kvh_workspace(dst));
-    const int64_t n_chunks = kvh_n_chunks(dst);
+    GGML_ASSERT(tile.workspace != nullptr && tile.workspace_size >= spacemit_flash_attn_kvh_workspace(dst, tile.nth));
+    const int64_t n_chunks = kvh_n_chunks(dst, tile.nth);
     float *       partials = (float *) tile.workspace;
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
     const int64_t DK = dst->src[1]->ne[0];
@@ -815,14 +817,14 @@ bool spacemit_kernel_flash_attn_kvh_partial(const spacemit_tile * tile_p, ggml_t
 // step 2 of the KV-head split: ggml-spacemit's forward_flash_attn_ext_f16_split_kv_reduce_vlen1024_vf16 (855a53b,
 // rvv_kernels.cpp:1479-1543) in scalar loops. Per row (token t x query head h, dealt round-robin over the tiles) the
 // chunks' maximum, their sums weighted in F32 (a chunk the mask hides skipped), the sinks, then dst's row t * ne[1] + h
-bool spacemit_kernel_flash_attn_kvh_merge(const spacemit_tile * tile_p, ggml_tensor * dst) {
+bool spacemit_kernel_flash_attn_kvh_merge(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile     = *tile_p;
     const ggml_tensor *   q        = dst->src[0];
     const ggml_tensor *   sinks    = dst->src[4];
     const int64_t         DV       = dst->src[2]->ne[0];
     const int64_t         nh       = q->ne[2];
     const int64_t         nq       = q->ne[1];
-    const int64_t         n_chunks = kvh_n_chunks(dst);
+    const int64_t         n_chunks = kvh_n_chunks(dst, tile.nth);
     const float *         partials = (const float *) tile.workspace;
 
     for (int64_t r = tile.ith; r < nq * nh; r += tile.nth) {

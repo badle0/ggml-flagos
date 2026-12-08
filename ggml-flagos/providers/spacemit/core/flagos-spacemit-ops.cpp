@@ -584,15 +584,16 @@ static constexpr size_t k_n_contracts = sizeof(k_contracts) / sizeof(k_contracts
 
 static_assert(k_n_contracts == SPACEMIT_MAX_CONTRACTS, "SPACEMIT_MAX_CONTRACTS must count the contracts");
 
-// the steps graph_compute puts in place of a contract's (spacemit_conv_pair, spacemit_state_pass, spacemit_state_start,
-// spacemit_rms_norm_mul_pair)
-static const char * const k_pass_kernels[] = {
-    "concat.f32.tail",
-    "ssm_conv.f32.stashed",
-    "gated_delta_net.f32.direct",
-    "cpy.f32.state_start",
-    "rms_norm_mul.f32",
-};
+// optional fusion-pass step names bound when present (absent passes simply stay disabled)
+static const spacemit_plugin_kernel * spacemit_find_kernel(const spacemit_plugin_kernel * kernels, uint32_t n_kernels,
+                                                           const char * name) {
+    for (uint32_t k = 0; k < n_kernels; k++) {
+        if (kernels[k].name != nullptr && kernels[k].fn != nullptr && std::strcmp(kernels[k].name, name) == 0) {
+            return &kernels[k];
+        }
+    }
+    return nullptr;
+}
 
 const char * const * spacemit_required_kernels(size_t * n) {
     static const std::vector<const char *> names = [] {
@@ -609,9 +610,6 @@ const char * const * spacemit_required_kernels(size_t * n) {
             for (uint32_t s = 0; s < contract.n_steps; s++) {
                 add(contract.steps[s]);
             }
-        }
-        for (const char * name : k_pass_kernels) {
-            add(name);
         }
         return v;
     }();
@@ -636,44 +634,78 @@ bool spacemit_ops_bind(const spacemit_plugin_v1 * table, spacemit_ops * out, std
     }
     out->table = nullptr;
     out->n_ops = 0;
-    // a step name to the plugin's entry, or nullptr with detail set
-    const auto bind = [&](const char * name) -> const spacemit_plugin_kernel * {
-        for (uint32_t k = 0; k < n_kernels; k++) {
-            if (kernels[k].name != nullptr && kernels[k].fn != nullptr && std::strcmp(kernels[k].name, name) == 0) {
-                return &kernels[k];
-            }
+    out->plugin_priority_ops.clear();
+    out->plugin_fallback_ops.clear();
+    out->conv_pair_concat   = {};
+    out->conv_pair_ssm_conv = {};
+    out->state_direct       = {};
+    out->state_start        = {};
+    out->rms_norm_mul       = {};
+
+    const auto bind_required = [&](const char * name) -> const spacemit_plugin_kernel * {
+        const spacemit_plugin_kernel * found = spacemit_find_kernel(kernels, n_kernels, name);
+        if (found == nullptr) {
+            fail(std::string("no kernel ") + name);
         }
-        fail(std::string("no kernel ") + name);
-        return nullptr;
+        return found;
     };
+    const auto bind_optional = [&](const char * name, spacemit_op & slot) {
+        if (const spacemit_plugin_kernel * found = spacemit_find_kernel(kernels, n_kernels, name)) {
+            slot.steps[0] = found;
+            slot.n_steps  = 1;
+        }
+    };
+
     for (size_t i = 0; i < k_n_contracts; i++) {
         const spacemit_contract & contract = k_contracts[i];
         spacemit_op &             op       = out->ops[i];
         op.n_steps                         = contract.n_steps;
         for (uint32_t s = 0; s < contract.n_steps; s++) {
-            op.steps[s] = bind(contract.steps[s]);
+            op.steps[s] = bind_required(contract.steps[s]);
             if (op.steps[s] == nullptr) {
                 return false;
             }
         }
     }
-    out->conv_pair_concat.n_steps     = 1;
-    out->conv_pair_ssm_conv.n_steps   = 1;
-    out->state_direct.n_steps         = 1;
-    out->state_start.n_steps          = 1;
-    out->rms_norm_mul.n_steps         = 1;
-    out->conv_pair_concat.steps[0]     = bind("concat.f32.tail");
-    out->conv_pair_ssm_conv.steps[0]   = bind("ssm_conv.f32.stashed");
-    out->state_direct.steps[0]         = bind("gated_delta_net.f32.direct");
-    out->state_start.steps[0]          = bind("cpy.f32.state_start");
-    out->rms_norm_mul.steps[0]         = bind("rms_norm_mul.f32");
-    if (out->conv_pair_concat.steps[0] == nullptr || out->conv_pair_ssm_conv.steps[0] == nullptr ||
-        out->state_direct.steps[0] == nullptr || out->state_start.steps[0] == nullptr ||
-        out->rms_norm_mul.steps[0] == nullptr) {
-        return false;
+    bind_optional("concat.f32.tail", out->conv_pair_concat);
+    bind_optional("ssm_conv.f32.stashed", out->conv_pair_ssm_conv);
+    bind_optional("gated_delta_net.f32.direct", out->state_direct);
+    bind_optional("cpy.f32.state_start", out->state_start);
+    bind_optional("rms_norm_mul.f32", out->rms_norm_mul);
+
+    for (uint32_t k = 0; k < n_kernels; k++) {
+        const spacemit_plugin_kernel & entry = kernels[k];
+        if (entry.name == nullptr || entry.fn == nullptr || (entry.flags & SPACEMIT_KERNEL_FLAG_PRIMARY_OP) == 0) {
+            continue;
+        }
+        if (entry.ggml_op < 0 || entry.ggml_op >= GGML_OP_COUNT) {
+            return fail(std::string("invalid ggml_op for PRIMARY_OP kernel ") + entry.name);
+        }
+        spacemit_ext_op ext = {};
+        ext.op              = static_cast<ggml_op>(entry.ggml_op);
+        ext.impl.steps[0]   = &entry;
+        ext.impl.n_steps    = 1;
+        if ((entry.flags & SPACEMIT_KERNEL_FLAG_PRIORITY) != 0) {
+            out->plugin_priority_ops.push_back(ext);
+        } else {
+            out->plugin_fallback_ops.push_back(ext);
+        }
     }
     out->table = table;
     out->n_ops = (uint32_t) k_n_contracts;
+    return true;
+}
+
+static bool spacemit_ext_op_placement_ok(const ggml_tensor * op, const spacemit_plugin_v1 * table,
+                                         ggml_backend_buffer_type_t own_buft) {
+    // Repacked weight operands must live in our own buffer (or be unallocated at placement time), never a host buffer.
+    if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) {
+        const ggml_tensor * w = op->src[0];
+        if (w != nullptr && table->tensor_layout(w) != 0 && w->buffer != nullptr &&
+            ggml_backend_buffer_get_type(w->buffer) != own_buft) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -703,6 +735,24 @@ const spacemit_op * spacemit_find_op(const spacemit_ops & ops, const ggml_tensor
             return nullptr;
         }
     }
+    const auto match_ext = [&](const std::vector<spacemit_ext_op> & list) -> const spacemit_op * {
+        for (const spacemit_ext_op & ext : list) {
+            if (ext.op != op->op) {
+                continue;
+            }
+            if (!spacemit_ext_op_placement_ok(op, ops.table, own_buft)) {
+                continue;
+            }
+            const spacemit_plugin_kernel * step = ext.impl.steps[0];
+            if (step->supports == nullptr || step->supports(op)) {
+                return &ext.impl;
+            }
+        }
+        return nullptr;
+    };
+    if (const spacemit_op * prio = match_ext(ops.plugin_priority_ops)) {
+        return prio;
+    }
     for (uint32_t i = 0; i < ops.n_ops; i++) {
         if (k_contracts[i].op != op->op || !k_contracts[i].check(op, ops.table, own_buft)) {
             continue;
@@ -716,20 +766,21 @@ const spacemit_op * spacemit_find_op(const spacemit_ops & ops, const ggml_tensor
             return &impl;
         }
     }
-    return nullptr;
+    return match_ext(ops.plugin_fallback_ops);
 }
 
-size_t spacemit_op_workspace(const spacemit_op * op, const ggml_tensor * node) {
+size_t spacemit_op_workspace(const spacemit_op * op, const ggml_tensor * node, uint32_t n_tiles) {
     if (op == nullptr) {
         return 0;
     }
-    size_t bytes = 0;
+    const uint32_t tiles = n_tiles > 0 ? n_tiles : 1u;
+    size_t         bytes = 0;
     for (uint32_t s = 0; s < op->n_steps; s++) {
-        size_t (*const rule)(const ggml_tensor *) = op->steps[s]->workspace_size;
+        size_t (*const rule)(const ggml_tensor *, uint32_t) = op->steps[s]->workspace_size;
         if (rule == nullptr) {
             continue;
         }
-        const size_t size = rule(node);
+        const size_t size = rule(node, tiles);
         bytes             = size > bytes ? size : bytes;
     }
     return bytes;
@@ -749,6 +800,9 @@ static bool spacemit_conv_pair_window(const ggml_tensor * v, const ggml_tensor *
 
 bool spacemit_conv_pair(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g, int ci,
                         int * si) {
+    if (ops.conv_pair_concat.n_steps == 0 || ops.conv_pair_ssm_conv.n_steps == 0) {
+        return false;
+    }
     const ggml_tensor * c = g->nodes[ci];
     if (c->op != GGML_OP_CONCAT || ggml_get_op_params_i32(c, 0) != 0 || c->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(c) || c->ne[2] != 1 || c->ne[3] != 1 || (c->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
@@ -869,6 +923,9 @@ static int spacemit_state_region(const ggml_tensor * v, const ggml_tensor * gdn,
 
 bool spacemit_state_pass(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g, int gi,
                          int * ci) {
+    if (ops.state_direct.n_steps == 0) {
+        return false;
+    }
     const ggml_tensor * gdn = g->nodes[gi];
     // the step writes no byte of the op's state region, so the op's result is no output
     if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || ggml_get_op_params_i32(gdn, 0) != 1 ||
@@ -944,6 +1001,9 @@ bool spacemit_state_pass(const spacemit_ops & ops, ggml_backend_buffer_type_t ow
 
 bool spacemit_state_start(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g, int mi,
                           int * fi, int * ri) {
+    if (ops.state_start.n_steps == 0) {
+        return false;
+    }
     const ggml_tensor * m = g->nodes[mi];
     if (m->op != GGML_OP_CPY || m->type != GGML_TYPE_F32 || m->src[0] == nullptr ||
         (m->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
@@ -1075,6 +1135,9 @@ static bool spacemit_spans_overlap(const ggml_tensor * a, const ggml_tensor * b)
 
 bool spacemit_rms_norm_mul_pair(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g,
                                 int ri, int * mi) {
+    if (ops.rms_norm_mul.n_steps == 0) {
+        return false;
+    }
     const ggml_tensor * rms = g->nodes[ri];
     if (rms->op != GGML_OP_RMS_NORM || rms->view_src != nullptr || (rms->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
         spacemit_node_empty(rms) || (rms->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
