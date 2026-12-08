@@ -82,6 +82,68 @@ CPU 的困惑度偏差 ≤1%（`-fa on`、`-fa auto`、按名字禁用 op 三种
 `q6_K` / `q8_0` 模型文件均可全量 offload（`q4_1`、`q6_K`、`q5_0` 与 F32 router 会在
 加载时重量化为 `Q8_0` IME 布局）。
 
+### 3.1 本地 K3 同台性能与精度对比（`FlagOS:SpacemiT:0` vs. `SPACEMIT0`）
+
+为直接对比本仓库插件内核（`FlagOS:SpacemiT:0`）与上游原型后端
+（`spacemit-com/llama.cpp@mtmd-backend` 的 `SPACEMIT0`），
+[`ggml-flagos/providers/spacemit/tools/`](ggml-flagos/providers/spacemit/tools)
+提供纯本地 K3 CLI 工具（不接入 CI）：
+
+- **`flagos-spacemit-op-bench`**（`spacemit_op_bench.cpp`，仅依赖公开 `ggml.h` /
+  `ggml-backend.h` API）：冷 DRAM 权重环（默认 `--cold-mb 32`）逐算子微基准，覆盖
+  `mm`、`mmid`、`fa`、`gdn`、`elem`、`repack` 六个子套件，并支持 `--verify` 与 CPU 校验
+  NMSE。同一份源码会分别针对本仓库构建与 `mtmd-backend` 构建各编译一份二进制，确保输入、
+  布局、冷环与计时完全一致。
+- **`spacemit_head2head.py`**：本地总控脚本，支持从零克隆并编译 `mtmd-backend`
+  （`--setup-mtmd`，默认 tag `v0.2.6`，运行时自动注入 `GGML_SPACEMIT_BACKEND=1` 与
+  `GGML_SPACEMIT_WORKERS=8`），在进程隔离 + TCM 清理（`tcmrelease --apply` / `tcmtest info`）
+  + 轮次交替（`FlagOS -> SPACEMIT0` 与 `SPACEMIT0 -> FlagOS`）下执行对比，输出
+  `report.md`、`results.jsonl`、`metadata.json` 与 `raw/` 日志。
+
+**首次在 K3 上运行（含从零编译 `mtmd-backend`，默认聚焦 `Qwen3-0.6B-Q4_0` 与 `Qwen3-4B-Q4_0`）：**
+
+```bash
+cmake --build build-spacemit -j --target flagos-spacemit-op-bench
+python3 ggml-flagos/providers/spacemit/tools/spacemit_head2head.py \
+  --flagos-build build-spacemit \
+  --setup-mtmd ~/spacemit-llama-mtmd \
+  --mtmd-ref v0.2.6 \
+  --spert-dir ~/spine-runtime \
+  --tcm-dir /path/to/tcm-tools \
+  --models ~/models/Qwen3-0.6B-Q4_0.gguf ~/models/Qwen3-4B-Q4_0.gguf \
+  --ppl-text ~/ppl.txt \
+  --suites ops,e2e,ttft,accuracy \
+  --rounds 5
+```
+
+后续复用已编译的 `mtmd-backend`（跳过克隆与编译，快速冒烟可加 `--quick`，完整算子矩阵加
+`--op-suites mm,mmid,fa,gdn,elem,repack`，归因分析加 `ablations`）：
+
+```bash
+python3 ggml-flagos/providers/spacemit/tools/spacemit_head2head.py \
+  --flagos-build build-spacemit \
+  --mtmd-build ~/spacemit-llama-mtmd/build \
+  --mtmd-src ~/spacemit-llama-mtmd \
+  --models ~/models/Qwen3-0.6B-Q4_0.gguf ~/models/Qwen3-4B-Q4_0.gguf \
+  --ppl-text ~/ppl.txt \
+  --suites ops,e2e,ttft,accuracy,ablations \
+  --rounds 5
+```
+
+**报告解读（`h2h-reports/head2head-<timestamp>/report.md`）：**
+
+- **加速比约定：** 所有算子耗时与端到端吞吐均统一折算为“越大越利于 FlagOS”——`> 1.00x`
+  表示 `FlagOS:SpacemiT:0` 更快（`>= 1.05x` 标为胜出），`< 0.95x` 标为回退（`REGR`，阈值
+  可通过 `--warn-regression` 调整）。
+- **算子冷 DRAM 榜单（`ops`）：** 重点隔离 `Q4_0` 576B vs. 608B 带宽、`M=2..31` INT8/FP16
+  交叉点、`FLASH_ATTN_EXT` 配对 KV 切分与 `kvh`/`ime2`、`RMS_NORM+MUL` 融合差、以及加载期
+  `repack` 并行度；一侧支持而另一侧不支持的算子（如量化 `GET_ROWS` / `Q8_0 SET_ROWS`）会单列
+  在能力差异表。
+- **精度对齐（`accuracy`）：** 两个后端共用同一份单线程 CPU `kld-base.bin` 基线，并排展示
+  PPL 相对 CPU 偏差（Δ%）与 512-token / `-ub 1` KL 散度均值。
+- **主机模拟自测（无 K3 硬件）：** 可在带 `FLAGOS_SPACEMIT_HOST_TEST_DEVICE=ON` 的 host 构建上
+  加 `--baseline-cpu --suites ops --quick --rounds 2` 验证整条采集与报告链路。
+
 ## 4. Iluvatar BI-V150 验收（手动）
 
 在板子上运行 `iluvatar_check.py`，或在任意 host 上对着 mock CoreX 驱动运行（`flag_gems==5.4.0` + `flagtree==0.7.1a1+iluvatar3.6` 离线编译并自动调优 236 个 FlagGems AOT `.cubin` 算子）：

@@ -123,6 +123,18 @@ if (GGML_FLAGOS_SPACEMIT)
         add_test(NAME flagos-check-spacemit COMMAND flagos-check-spacemit)
     endif()
     set_tests_properties(flagos-check-spacemit PROPERTIES LABELS "flagos")
+
+    add_executable(flagos-spacemit-op-bench EXCLUDE_FROM_ALL
+        providers/spacemit/tools/spacemit_op_bench.cpp)
+    target_link_libraries(flagos-spacemit-op-bench PRIVATE ggml Threads::Threads)
+    add_dependencies(flagos-spacemit-op-bench ggml-flagos flagos-provider-spacemit)
+    if (GGML_BACKEND_DL)
+        add_dependencies(flagos-spacemit-op-bench ggml-cpu)
+    endif()
+    if (CMAKE_CXX_COMPILER_ID MATCHES "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties(providers/spacemit/tools/spacemit_op_bench.cpp PROPERTIES
+            COMPILE_OPTIONS "-Wno-deprecated-declarations")
+    endif()
 endif()
 
 if (GGML_FLAGOS_ILUVATAR)
