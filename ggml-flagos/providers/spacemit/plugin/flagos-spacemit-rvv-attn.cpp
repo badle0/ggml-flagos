@@ -562,7 +562,7 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
     char *       kv_tile_buffer       = (char *) (qv_buffer + QLEN * DK);
 
     {
-        vfloat16m2_t VKQ16_v = __riscv_vfmv_v_f_f16m2(0.0f, DV);
+        vfloat16m2_t VKQ16_v = __riscv_vfmv_v_f_f16m2((_Float16) 0.0f, DV);
         for (int64_t i = 0; i < QLEN; ++i) {
             __riscv_vse16_v_f16m2(kq16_buffer + i * DV, VKQ16_v, DV);
             vfloat16m2_t Q_q_v = __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(pq[i], DK), DK);
@@ -755,12 +755,12 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_mrow(float **      
                     ms   = expf(Mold - M[i]);
 
                     // V = V*expf(Mold - M)
-                    VKQ16_v = __riscv_vfmul_vf_f16m2(VKQ16_v, ms, DV);
+                    VKQ16_v = __riscv_vfmul_vf_f16m2(VKQ16_v, (_Float16) ms, DV);
                 } else {
                     // no new maximum, ms == 1.0f, vs != 1.0f
                     vs = expf(s - M[i]);
                 }
-                VKQ16_v = __riscv_vfmacc_vf_f16m2(VKQ16_v, vs, v_data_v, DV);
+                VKQ16_v = __riscv_vfmacc_vf_f16m2(VKQ16_v, (_Float16) vs, v_data_v, DV);
                 __riscv_vse16_v_f16m2(kq16_buffer + i * DV, VKQ16_v, DV);
                 S[i] = S[i] * ms + vs;  // scale and increment sum with partial sum
             }
@@ -817,7 +817,7 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_m1(const float *   
     float S = 0.0f;       // sum
     float M = -INFINITY;  // maximum KQ value
 
-    vfloat16m2_t VKQ16_v = __riscv_vfmv_v_f_f16m2(0.0f, DV);
+    vfloat16m2_t VKQ16_v = __riscv_vfmv_v_f_f16m2((_Float16) 0.0f, DV);
 
     vfloat16m2_t Q_q_v = __riscv_vfncvt_f_f_w_f16m2(__riscv_vle32_v_f32m4(pq, DK), DK);
 
@@ -857,13 +857,13 @@ static void flash_attn_ext_f16_one_chunk_inner_vlen1024_vf16_m1(const float *   
             ms = expf(Mold - M);
 
             // V = V*expf(Mold - M)
-            VKQ16_v = __riscv_vfmul_vf_f16m2(VKQ16_v, ms, DV);
+            VKQ16_v = __riscv_vfmul_vf_f16m2(VKQ16_v, (_Float16) ms, DV);
         } else {
             // no new maximum, ms == 1.0f, vs != 1.0f
             vs = expf(s - M);
         }
 
-        VKQ16_v = __riscv_vfmacc_vf_f16m2(VKQ16_v, vs, v_data_v, DV);
+        VKQ16_v = __riscv_vfmacc_vf_f16m2(VKQ16_v, (_Float16) vs, v_data_v, DV);
 
         S = S * ms + vs;  // scale and increment sum with partial sum
     }
@@ -1058,7 +1058,7 @@ static inline void rvv_scale_f16(_Float16 * dst, float scale, int64_t n) {
     for (int64_t d0 = 0; d0 < n;) {
         const size_t vl = __riscv_vsetvl_e16m2(n - d0);
         vfloat16m2_t v  = __riscv_vle16_v_f16m2(dst + d0, vl);
-        __riscv_vse16_v_f16m2(dst + d0, __riscv_vfmul_vf_f16m2(v, scale, vl), vl);
+        __riscv_vse16_v_f16m2(dst + d0, __riscv_vfmul_vf_f16m2(v, (_Float16) scale, vl), vl);
         d0 += vl;
     }
 }
@@ -1069,9 +1069,9 @@ static inline void rvv_scale_mad_f16(_Float16 * acc, float ms, float vs, const _
         const size_t vl = __riscv_vsetvl_e16m2(n - d0);
         vfloat16m2_t a  = __riscv_vle16_v_f16m2(acc + d0, vl);
         if (ms != 1.0f) {
-            a = __riscv_vfmul_vf_f16m2(a, ms, vl);
+            a = __riscv_vfmul_vf_f16m2(a, (_Float16) ms, vl);
         }
-        a = __riscv_vfmacc_vf_f16m2(a, vs, __riscv_vle16_v_f16m2(v + d0, vl), vl);
+        a = __riscv_vfmacc_vf_f16m2(a, (_Float16) vs, __riscv_vle16_v_f16m2(v + d0, vl), vl);
         __riscv_vse16_v_f16m2(acc + d0, a, vl);
         d0 += vl;
     }
