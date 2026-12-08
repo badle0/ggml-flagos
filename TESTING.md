@@ -57,8 +57,8 @@ commit，正在跑的手动运行不受影响）；也可手动 `workflow_dispat
 
 | op | case 数 | op | case 数 | op | case 数 |
 | --- | --- | --- | --- | --- | --- |
-| MUL_MAT | 146 | ROPE | 524 | ADD / MUL | 58 / 48 |
-| MUL_MAT_ID | 286 | SOFT_MAX | 24 | RMS_NORM | 61 |
+| MUL_MAT | 163 | ROPE | 524 | ADD / MUL | 58 / 48 |
+| MUL_MAT_ID | 394 | SOFT_MAX | 24 | RMS_NORM | 61 |
 | FLASH_ATTN_EXT | 2260 | ARGSORT | 98 | SET_ROWS / GET_ROWS | 219 / 63 |
 | TOPK_MOE | 504 | CONCAT | 22 | SWIGLU | 12 |
 | RMS_NORM_MUL_ROPE | 336 | SSM_CONV | 75 | CPY / CONT | 73 / 17 |
@@ -67,20 +67,17 @@ commit，正在跑的手动运行不受影响）；也可手动 `workflow_dispat
 | SUM_ROWS | 11 | ADD_RMS_NORM | 25 | RMS_NORM_MUL_ADD | 71 |
 | ROPE_SET_ROWS | 51 | | | | |
 
-**模型端到端（约 22 项）：** provider 与纯 CPU 各跑一遍 `llama-completion`：权重与
+**模型端到端（约 22 项，速率优先验收规则）：** provider 与纯 CPU 各跑一遍 `llama-completion`：权重与
 KV cache 摆放到 provider（每一层 IGPU offload）、`-fa auto` 时 flash attention 留在
 provider 上、每个 token 占 1 个图分裂、贪心生成速度；Q8_0 KV cache 与 context shift
 运行；多 slot `llama-server`（4 slot 统一 KV cache、prompt cache 复用、
-`--cache-reuse` KV 平移、短追问一致性、贪心回复与 `llama-completion` 一致）；相对
-CPU 的困惑度偏差 ≤1%（`-fa on`、`-fa auto`、按名字禁用 op 三种）；两种 batch 配置下
-对 CPU 的 KL 散度；`llama-bench` provider 与 CPU 吞吐对比。
+`--cache-reuse` KV 平移、短追问一致性、贪心回复与 `llama-completion` 一致）；
+**速率优先的 PPL / KLD / 吞吐门禁**：
+- **单侧 PPL 门禁**：相对 CPU 困惑度仅对升高设限——硬阈值 `≤ +5.0%`（`--ppl-tol`）、告警区 `+2.0% ~ +5.0%`（`--ppl-warn`，`[WARN]` 不阻塞 CI），低于 CPU 从不判失败；自洽性（`-fa auto` vs `-fa on` 及按名禁用 op）放宽至 `≤ 2.0%`；支持 `--cpu-ppl-cache DIR` 缓存单线程 CPU 基线与 `kld-base.bin`，`--fast-ppl`（4 chunk、跳过 `-ub 1` KLD）供每次 push 快速验收；
+- **数值化 KLD 门禁**：`mean KLD ≤ 0.05`（`--kld-limit`）为硬失败线，`≤ 0.01` 为参考目标（超出时输出信息提示）；
+- **吞吐速率门禁（Rate Summary）**：`llama-bench` 输出 `pp128` / `tg128`（及 `--depth` 下的 `tg32@d0/1024/4096`、`pp512@d4096`）汇总表并采集 SoC 温度（>75°C 告警）；配合 `--perf-baseline JSON` / `--save-perf-baseline JSON` 与 `--perf-floor 0.95`，任一指标低于基线 `0.95x` 即判失败。
 
-**模型文件的选择很关键：** 验收模型为 `Qwen3-0.6B-Q4_0` 与 `Qwen3-4B-Q4_0`
-（纯 `Q4_0` 量化）。混合 `_K` 量化（`Q4_K_M`、`Q5_K_M` 等）包含 `q4_K`/`q5_K` 权重，
-而它们**在 K3 上没有 IME 布局**——这些 `MUL_MAT` 会回落到 CPU（repack 后），每层图
-分裂约 8 倍，上面的摆放/分裂检查就会失败（尽管数值仍然正确）。纯 `q4_0` / `q5_0` /
-`q6_K` / `q8_0` 模型文件均可全量 offload（`q4_1`、`q6_K`、`q5_0` 与 F32 router 会在
-加载时重量化为 `Q8_0` IME 布局）。
+**模型文件支持：** 除纯 `Q4_0`（如 `Qwen3-0.6B-Q4_0`、`Qwen3-4B-Q4_0`）、`Q5_0`、`Q6_K`（大词表 / LM-head 走无损 `q6_compact` 紧凑布局）、`Q8_0` 外，现已支持 **`Q4_K`**（采用与 `mtmd-backend` 1:1 兼容的 608B `Q41Block<32, 32, 2>` 布局，涵盖 2-D `MUL_MAT` decode/FP16 prefill 与 3-D MoE `MUL_MAT_ID`，可通过 `FLAGOS_SPACEMIT_DENSE_Q4_K=f16|f16:<rows>|int8|off` 切换），因此 `Q4_K_M` 等主流量化模型也可全量 offload（仅 `Q5_K` 等尚未实现 IME 布局的类型仍回落 CPU）。
 
 ### 3.1 本地 K3 同台性能与精度对比（`FlagOS:SpacemiT:0` vs. `SPACEMIT0`）
 

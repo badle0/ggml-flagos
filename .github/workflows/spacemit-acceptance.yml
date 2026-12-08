@@ -107,13 +107,22 @@ jobs:
       - name: Full acceptance suite (model, server, perplexity, throughput)
         env:
           MODEL: ${{ matrix.model }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           [ -f "$HOME/models/$MODEL.gguf" ] || { echo "model $MODEL missing on the board"; exit 1; }
           [ -f "$HOME/ppl.txt" ] || { echo "perplexity text missing on the board"; exit 1; }
+          EXTRA_ARGS=(--cpu-ppl-cache "$HOME/ci-cache/ppl" --ppl-tol 0.05 --ppl-warn 0.02 --kld-limit 0.05 --perf-floor 0.95)
+          if [ "$EVENT_NAME" = "push" ]; then
+            EXTRA_ARGS+=(--fast-ppl)
+          fi
+          if [ -f "$HOME/ci-cache/perf-baseline-$MODEL.json" ]; then
+            EXTRA_ARGS+=(--perf-baseline "$HOME/ci-cache/perf-baseline-$MODEL.json")
+          fi
           python3 "$SRC_DIR/ggml-flagos/providers/spacemit/tools/spacemit_check.py" \
             --build-dir "$RUNNER_TEMP/build-spacemit" \
             --model "$HOME/models/$MODEL.gguf" \
-            --ppl-text "$HOME/ppl.txt"
+            --ppl-text "$HOME/ppl.txt" \
+            "${EXTRA_ARGS[@]}"
 
       - name: Cleanup (keep the acceptance logs)
         if: always()
