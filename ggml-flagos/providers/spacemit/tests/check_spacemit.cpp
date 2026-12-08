@@ -3438,13 +3438,26 @@ static std::vector<float> f16_to_f32(const std::vector<uint8_t> & bytes) {
 // single matmul's bound. The FFN gives most of it: the attention's own output differs by 4e-5
 constexpr double k_layer_max_nmse = 1e-3;
 
-// every contiguous F32 node of a computed graph is finite. In a layer a NaN from a norm, RoPE or SwiGLU would
-// otherwise reach the output as finite values: the next matmul's activation quantization ignores it in its scale
-static bool graph_finite(ggml_cgraph * g) {
+// every contiguous F32 node of a computed graph that is written is finite. In a layer a NaN from a norm, RoPE or
+// SwiGLU would otherwise reach the output as finite values: the next matmul's activation quantization ignores it in
+// its scale. A fused RMS_NORM + MUL pair skips writing the intermediate RMS_NORM tensor (leaving its buffer untouched),
+// so those skipped nodes are excluded when the fusion applies
+static bool graph_finite(ggml_backend_dev_t dev, ggml_cgraph * g) {
+    const spacemit_plugin *          loaded   = spacemit_device_plugin(dev);
+    const spacemit_plugin_v1 *       table    = loaded != nullptr ? spacemit_plugin_table(loaded) : nullptr;
+    spacemit_ops                     ops;
+    std::string                      detail;
+    const bool                       have_ops = table != nullptr && spacemit_ops_bind(table, &ops, &detail);
+    const ggml_backend_buffer_type_t buft     = ggml_backend_dev_buffer_type(dev);
+
     for (int i = 0; i < ggml_graph_n_nodes(g); i++) {
         ggml_tensor * t = ggml_graph_node(g, i);
         if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
             continue;
+        }
+        int mi = -1;
+        if (have_ops && t->op == GGML_OP_RMS_NORM && spacemit_rms_norm_mul_pair(ops, buft, g, i, &mi)) {
+            continue;  // fused into rms_norm_mul.f32 on node mi; t->data is not written
         }
         std::vector<float> v(ggml_nelements(t));
         ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
@@ -3549,6 +3562,12 @@ static double layer_nmse(ggml_backend_dev_t dev, ggml_backend_t backend, ggml_ba
     const layer_out       oc  = build_layer(ctx_gc, gc, wc, x, pos, kv_idx, out_ids, kc_c, vc_c, mask, n_tokens);
     ggml_backend_buffer_t bgd = ggml_backend_alloc_ctx_tensors_from_buft(ctx_gd, ggml_backend_dev_buffer_type(dev));
     ggml_backend_buffer_t bgc = ggml_backend_alloc_ctx_tensors_from_buft(ctx_gc, ggml_backend_cpu_buffer_type());
+    if (bgd != nullptr) {
+        // Fill with 0xFF (-NaN as F32) so behavior is deterministic across OS allocators (macOS vm_allocate hands back
+        // zeroed pages while Linux posix_memalign recycles dirty heap chunks) and catches any unfused node left
+        // unwritten.
+        ggml_backend_buffer_clear(bgd, 0xFF);
+    }
 
     double worst = -1.0;
     if (bgd != nullptr && bgc != nullptr && ggml_backend_graph_compute(backend, gd) == GGML_STATUS_SUCCESS &&
@@ -3560,7 +3579,8 @@ static double layer_nmse(ggml_backend_dev_t dev, ggml_backend_t backend, ggml_ba
             *full_out = full;
         }
         worst = nmse(full.data(), static_cast<const float *>(oc.full->data), (int64_t) full.size());
-        if (std::memcmp(out.data(), full.data() + (n_tokens - 1) * k_d, k_d * sizeof(float)) != 0 || !graph_finite(gd)) {
+        if (std::memcmp(out.data(), full.data() + (n_tokens - 1) * k_d, k_d * sizeof(float)) != 0 ||
+            !graph_finite(dev, gd)) {
             worst = -1.0;  // GET_ROWS is a copy; a non-finite intermediate is a failure
         }
         for (const auto & caches : { std::pair<ggml_tensor *, ggml_tensor *>{ kc_d, kc_c }, { vc_d, vc_c } }) {
