@@ -8341,8 +8341,9 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
         ggml_tensor * w1_k   = w_of(GGML_TYPE_Q4_1, 2880, 64, 1);  // non-256: q4_1_q8_0_32x32, never f16
         ggml_tensor * w1_3d  = w_of(GGML_TYPE_Q4_1, 512, 64, 4);
         ggml_tensor * w0_2d  = w_of(GGML_TYPE_Q4_0, 512, 64, 1);
-        const std::vector<std::pair<int64_t, bool>> by_def = { { f16_default - 1, false }, { f16_default, true },
-                                                               { 200, true } };
+        const int64_t                               q41_default = 16;
+        const std::vector<std::pair<int64_t, bool>> by_def      = { { q41_default - 1, false }, { q41_default, true },
+                                                                    { 200, true } };
         const struct {
             const char *                          setting;
             std::vector<std::pair<int64_t, bool>> rows;
@@ -8353,7 +8354,7 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
             { "q8",       { { 16, false }, { 32, false }, { 200, false } }, false },
             { "int8",     { { 16, false }, { 32, false }, { 200, false } }, false },
             { "f16",      by_def,                                           false },
-            { "f16:16",   { { 15, false }, { 16, true } },                  false },
+            { "f16:32",   { { 31, false }, { 32, true } },                  false },
             { "f16:128",  { { 127, false }, { 128, true } },                false },
             { "x",        by_def,                                           true  },
             { "f16:0",    by_def,                                           true  },

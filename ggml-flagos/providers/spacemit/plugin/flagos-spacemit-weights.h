@@ -71,7 +71,7 @@ uint32_t spacemit_expert_q4_0();
 uint32_t spacemit_router_q8();
 
 // FLAGOS_SPACEMIT_DENSE_Q4_1 as parsed (2-D Q4_1 weights with K % 256 == 0):
-// f16, unset or empty (default): q4_1_min_32x256 layout, FP16 path from 32 rows;
+// f16, unset or empty (default): q4_1_min_32x256 layout, FP16 path from 16 rows;
 // f16:<rows> (1 to 4096): q4_1_min_32x256 layout, FP16 path from that many rows;
 // int8: q4_1_min_32x256 layout, INT8 path at every row count;
 // q8: legacy q4_1_q8_0_32x32 layout (INT8 at every row count).

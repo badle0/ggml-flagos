@@ -86,11 +86,11 @@ int router_from_env() {
 
 constexpr int dense_q4_1_q8            = -1;
 constexpr int dense_q4_1_int8          = 0;
-constexpr int dense_q4_1_default       = 32;
+constexpr int dense_q4_1_default       = 16;
 constexpr int dense_q4_1_max_threshold = 4096;
 
 // FLAGOS_SPACEMIT_DENSE_Q4_1: how 2-D Q4_1 weights with K % 256 == 0 are stored and multiplied.
-// f16, unset or empty (default): q4_1_min_32x256 layout, FP16 from 32 rows; f16:<rows> (1..4096): FP16 from <rows>;
+// f16, unset or empty (default): q4_1_min_32x256 layout, FP16 from 16 rows; f16:<rows> (1..4096): FP16 from <rows>;
 // int8: q4_1_min_32x256 layout, INT8 at all row counts; q8: legacy q4_1_q8_0_32x32 layout. Parsed once
 // (spacemit_cached_switch); anything else warns once per parse generation and keeps the default. As
 // FLAGOS_SPACEMIT_EXPERT_Q4_0, a process must not change between q8 and min after its first Q4_1 weight
