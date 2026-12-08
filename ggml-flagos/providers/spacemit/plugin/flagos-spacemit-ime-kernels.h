@@ -64,6 +64,13 @@ static_assert(q8_hp_m4al_blk_size == 1216, "m4al group layout");
 static_assert(q8_hp_m8_blk_size == 2176, "m8 group layout");
 constexpr size_t q8_hp_al_align = 128;
 
+// copied from rvv_kernels.h (spacemit-com/llama.cpp@v0.2.6, 57-61): Q8_0 r4_al 4-row activation group (64B padded
+// scales/sums header + four 32B payload lanes = 192B per 4 rows per 32 weights = 48B per row)
+constexpr size_t q8_m4al_hdr_size     = (4 * (sizeof(float) + sizeof(int16_t)) + 63) / 64 * 64;
+constexpr size_t q8_m4al_blk_size     = q8_m4al_hdr_size + 4 * 32;
+constexpr size_t q8_m4al_row_blk_size = q8_m4al_blk_size / 4;
+static_assert(q8_m4al_hdr_size == 64 && q8_m4al_blk_size == 192 && q8_m4al_row_blk_size == 48, "i8i8 r4_al layout");
+
 // bytes of one quantized activation row and of one repacked weight row of length k (a multiple of the layout's K
 // block). Q4_0 keeps its size (18 bytes per 32 values); Q8_0 keeps its 34, which a Q4_1 (20) or Q6_K weight (26.25)
 // grows to
@@ -79,6 +86,9 @@ constexpr size_t q4_1_min_weight_row_bytes(size_t k) {
 }
 constexpr size_t i8_act_row_bytes(size_t k) {
     return k / i8_k_block * q8_blk_size(i8_k_block, true);
+}
+constexpr size_t i8_act_row_stride_bytes(size_t k) {
+    return k / i8_k_block * q8_m4al_row_blk_size;
 }
 constexpr size_t q8_0_weight_row_bytes(size_t k) {
     return k / q8_0_k_block * (sizeof(uint16_t) + q8_0_k_block);

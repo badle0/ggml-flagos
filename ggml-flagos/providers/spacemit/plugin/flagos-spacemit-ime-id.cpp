@@ -392,7 +392,7 @@ bool spacemit_mul_mat_id_quantize(spacemit_tile * tile_p, ggml_tensor * node) {
 
     const int64_t n_rows = d.ne11 * d.ne12;
     if (n_rows == 1) {
-        const int64_t blk_bytes = (int64_t) d.f->act_row_bytes((size_t) d.f->k_block);
+        const int64_t blk_bytes = (int64_t) d.f->act_1row_bytes((size_t) d.f->k_block);
         const int64_t per_tile  = div_up(d.k_blocks, tile.nth);
         const int64_t b0        = tile.ith * per_tile;
         const int64_t b1        = std::min(b0 + per_tile, d.k_blocks);

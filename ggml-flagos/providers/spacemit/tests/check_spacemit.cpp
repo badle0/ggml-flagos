@@ -1553,10 +1553,25 @@ static int check_weight_round_trip(ggml_backend_dev_t dev) {
     const std::vector<float> f1_again = dequantize(GGML_TYPE_Q4_1, again);
     CHECK(nmse(f1_again.data(), f1_read.data(), (int64_t) f1_read.size()) <= k_q4_1_read_max_nmse);
 
-    // Q8_0: the layout permutes the bytes, so it reads back as Q4_0 does
+    // Q8_0: the layout permutes the bytes in mtmd-backend's q8_0x32_lane_arrange order, so it reads back losslessly
     std::vector<uint8_t> q8 = quantize_weights(GGML_TYPE_Q8_0, 512, 64, 11), out8(q8.size());
     ggml_backend_tensor_set(w8, q8.data(), 0, q8.size());
     CHECK(std::memcmp(w8->data, q8.data(), q8.size()) != 0);
+    {
+        // Verify first 32x32 block matches q8_0x32_lane_arrange 1:1 (4 pairs of 256B: low 16B x 8 rows, high 16B x 8)
+        const auto * packed = static_cast<const uint8_t *>(w8->data);
+        const auto * raw    = reinterpret_cast<const block_q8_0 *>(q8.data());
+        const size_t nblk   = 512 / QK8_0;
+        for (int p = 0; p < 4; p++) {
+            const uint8_t * pair = packed + 64 + p * 256;
+            for (int rr = 0; rr < 8; rr++) {
+                const block_q8_0 & blk = raw[(8 * p + rr) * nblk];
+                CHECK(std::memcmp(packed + 2 * (8 * p + rr), &blk.d, 2) == 0);
+                CHECK(std::memcmp(pair + rr * 16, blk.qs, 16) == 0);
+                CHECK(std::memcmp(pair + (8 + rr) * 16, blk.qs + 16, 16) == 0);
+            }
+        }
+    }
     ggml_backend_tensor_get(w8, out8.data(), 0, out8.size());
     CHECK(out8 == q8);
     ggml_backend_tensor_get(w8, out8.data(), 1000, 300);
@@ -1987,12 +2002,12 @@ static int check_gemv(ggml_backend_dev_t dev, bool host) {
 static double ime_row_bytes(ggml_type type, int64_t k);static double ime_row_bytes(ggml_type type, int64_t k);
 
 // bytes of one quantized activation row in the provider's layout for a weight type: the Q4_0 and Q4_1 (K % 256 == 0)
-// 32x256 layouts' 290 per 256 values, the 32x32 layouts' 38 per 32 (flagos-spacemit-ime-kernels.h)
+// 32x256 layouts' 290 per 256 values, the 32x32 layouts' 48 per 32 (r4_al row stride, flagos-spacemit-ime-kernels.h)
 static int64_t ime_act_row_bytes(ggml_type type, int64_t k) {
     if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q4_1 && !stored_as_q8_0(type, k))) {
         return k / 256 * 290;
     }
-    return k / 32 * 38;
+    return k / 32 * 48;
 }
 
 // fusion-and-splitting.md §7.3: the default (fit,staged: path B where TCM holds the activations next to a slab, else

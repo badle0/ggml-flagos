@@ -20,6 +20,7 @@ constexpr int64_t row_align = 4;                       // rows of the 4-row kern
 
 const mm_format k_q4_0_32x256     = { (int64_t) spacemit_ime::q4_0_k_block,
                                       spacemit_ime::q4_0_act_row_bytes,
+                                      spacemit_ime::q4_0_act_row_bytes,
                                       spacemit_ime::q4_0_weight_row_bytes,
                                       spacemit_ime::q4_0_quantize_row,
                                       spacemit_ime::q4_0_quantize_4rows,
@@ -32,8 +33,9 @@ const mm_format k_q4_0_32x256     = { (int64_t) spacemit_ime::q4_0_k_block,
                                       0,
                                       nullptr };
 // Q8_0 weights, Q4_1 and Q6_K weights requantized to Q8_0 at load, and Q5_0 weights stored as Q8_0 exactly: the same
-// layout and kernels
+// layout and kernels (4-row r4_al uses 48 B/row/32w stride; 1-row uses 38 B/row/32w)
 const mm_format k_q8_0_32x32      = { (int64_t) spacemit_ime::q8_0_k_block,
+                                      spacemit_ime::i8_act_row_stride_bytes,
                                       spacemit_ime::i8_act_row_bytes,
                                       spacemit_ime::q8_0_weight_row_bytes,
                                       spacemit_ime::i8_quantize_row,
@@ -50,6 +52,7 @@ const mm_format k_q8_0_32x32      = { (int64_t) spacemit_ime::q8_0_k_block,
 // correction (q4_1_min_gemm); only MUL_MAT_ID reaches this layout
 const mm_format k_q4_1_min_32x256 = { (int64_t) spacemit_ime::q4_0_k_block,
                                       spacemit_ime::q4_0_act_row_bytes,
+                                      spacemit_ime::q4_0_act_row_bytes,
                                       spacemit_ime::q4_1_min_weight_row_bytes,
                                       spacemit_ime::q4_0_quantize_row,
                                       spacemit_ime::q4_0_quantize_4rows,
@@ -65,6 +68,7 @@ const mm_format k_q4_1_min_32x256 = { (int64_t) spacemit_ime::q4_0_k_block,
 // 1 rows; one row is the q4_0 1-row pack (the fork's quantize_a_i8_r1_hp writes the same bytes). Only MUL_MAT_ID
 // reaches this layout, and every one of its multiplies goes by group
 const mm_format k_q4_0s_32x256    = { (int64_t) spacemit_ime::q4_0_k_block,
+                                      spacemit_ime::q4_0_act_row_bytes,
                                       spacemit_ime::q4_0_act_row_bytes,
                                       spacemit_ime::q4_0_weight_row_bytes,
                                       spacemit_ime::q4_0_quantize_row,
@@ -113,21 +117,23 @@ struct mm_dims {
     int64_t           k;  // row length
     int64_t           n;  // weight rows = output columns
     int64_t           k_blocks;
-    int64_t           a_row_bytes;  // quantized activation row
-    int64_t           b_row_bytes;  // repacked weight row
+    int64_t           a_row_bytes;   // quantized activation row stride (covers 4-row groups)
+    int64_t           a_1row_bytes;  // quantized 1-row activation size (for m == 1 K-splitting / TCM copy)
+    int64_t           b_row_bytes;   // repacked weight row
 };
 
 mm_dims mm_dims_of(const ggml_tensor * node) {
     const ggml_tensor * w = node->src[0];
     const ggml_tensor * x = node->src[1];
     mm_dims             d;
-    d.f           = &mm_format_of(w);
-    d.m           = x->ne[1] * x->ne[2] * x->ne[3];
-    d.k           = x->ne[0];
-    d.n           = w->ne[1];
-    d.k_blocks    = d.k / d.f->k_block;
-    d.a_row_bytes = (int64_t) d.f->act_row_bytes(d.k);
-    d.b_row_bytes = (int64_t) d.f->weight_row_bytes(d.k);
+    d.f            = &mm_format_of(w);
+    d.m            = x->ne[1] * x->ne[2] * x->ne[3];
+    d.k            = x->ne[0];
+    d.n            = w->ne[1];
+    d.k_blocks     = d.k / d.f->k_block;
+    d.a_row_bytes  = (int64_t) d.f->act_row_bytes(d.k);
+    d.a_1row_bytes = (int64_t) d.f->act_1row_bytes(d.k);
+    d.b_row_bytes  = (int64_t) d.f->weight_row_bytes(d.k);
     return d;
 }
 
@@ -211,7 +217,7 @@ bool gemv(const spacemit_tile & tile, const uint8_t * w, float * out, const mm_d
     const int64_t ith   = tile.ith;
     const int64_t nth   = tile.nth;
     uint8_t *     tcm   = static_cast<uint8_t *>(tile.tcm);
-    const int64_t a_off = GGML_PAD(d.a_row_bytes, 64);
+    const int64_t a_off = GGML_PAD(d.a_1row_bytes, 64);
     const int64_t fit   = (int64_t) tile.tcm_size > a_off ?
                               ((int64_t) tile.tcm_size - a_off) / d.b_row_bytes / nb_cols * nb_cols :
                               0;
@@ -347,7 +353,7 @@ bool spacemit_mul_mat_quantize(spacemit_tile * tile_p, ggml_tensor * node) {
     uint8_t *     qa        = static_cast<uint8_t *>(tile.workspace);
 
     if (d.m == 1) {
-        const int64_t blk_bytes = (int64_t) d.f->act_row_bytes(d.f->k_block);
+        const int64_t blk_bytes = (int64_t) d.f->act_1row_bytes(d.f->k_block);
         const int64_t per_tile  = div_up(d.k_blocks, tile.nth);
         const int64_t b0        = tile.ith * per_tile;
         const int64_t b1        = std::min(b0 + per_tile, d.k_blocks);
@@ -387,8 +393,8 @@ bool spacemit_mul_mat_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
     const int64_t   nth       = tile.nth;
 
     // one row (generation): the quantized row in TCM, the weights staged through TCM (gemv above)
-    if (d.m == 1 && tcm != nullptr && (size_t) d.a_row_bytes <= tile.tcm_size) {
-        spacemit_ime::copy(tcm, qa, d.a_row_bytes);
+    if (d.m == 1 && tcm != nullptr && (size_t) d.a_1row_bytes <= tile.tcm_size) {
+        spacemit_ime::copy(tcm, qa, d.a_1row_bytes);
         return gemv(tile, w, out, d, reference);
     }
 

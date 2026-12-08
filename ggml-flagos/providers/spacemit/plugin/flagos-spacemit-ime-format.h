@@ -12,7 +12,8 @@ struct ggml_tensor;
 // one IME weight layout: its K block, its row sizes and its kernels
 struct mm_format {
     int64_t k_block;  // K values per block, in the activations and in the weights
-    size_t (*act_row_bytes)(size_t k);
+    size_t (*act_row_bytes)(size_t k);     // row stride in workspace/TCM (accommodates 4-row packed groups)
+    size_t (*act_1row_bytes)(size_t k);    // bytes written by quantize_row (<= act_row_bytes)
     size_t (*weight_row_bytes)(size_t k);
     void (*quantize_row)(const float * a, size_t count_k, uint8_t * qa, bool reference);
     void (*quantize_4rows)(const float * a, size_t count_k, uint8_t * qa, bool reference);

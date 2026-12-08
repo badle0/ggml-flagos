@@ -163,6 +163,9 @@ static int repack_q4_0_to_q4_0_256_32_bl_ref(ggml_tensor *              t,
     GGML_UNUSED(data_size);
 }
 
+// Pack block_q8_0x32 directly in mtmd-backend's q8_0x32_lane_arrange order: four 256B register pairs (8 rows each),
+// where pair p holds rows [8p..8p+7] bytes 0..15 in the first 128B and bytes 16..31 in the second 128B. Eliminates
+// runtime vupack.vv in gemm_kernel_i8i8_{m1,m4} and matches spacemit-com/llama.cpp@v0.2.6 binary layout 1:1.
 static block_q8_0x32 make_block_q8_0x32(block_q8_0 * in, unsigned int blck_size_interleave) {
     block_q8_0x32 out;
     GGML_ASSERT(QK8_0 / blck_size_interleave == 1);
@@ -172,11 +175,24 @@ static block_q8_0x32 make_block_q8_0x32(block_q8_0 * in, unsigned int blck_size_
         out.d[i] = in[i].d;
     }
 
-    for (int i = 0; i < 32; i++) {
-        memcpy(out.qs + i * QK8_0, in[i].qs, QK8_0);
+    static_assert(sizeof(out.qs) == 4 * 256, "q8_0x32 data is four 256B register pairs");
+    for (int p = 0; p < 4; p++) {
+        uint8_t * pair = out.qs + p * 256;
+        for (int rr = 0; rr < 8; rr++) {
+            std::memcpy(pair + rr * 16, in[8 * p + rr].qs, 16);
+            std::memcpy(pair + (8 + rr) * 16, in[8 * p + rr].qs + 16, 16);
+        }
     }
 
     return out;
+}
+
+// Inverse of make_block_q8_0x32's lane arrangement for row i in [0, 32).
+static inline void read_q8_0x32_row(const uint8_t * qs, size_t i, int8_t out[QK8_0]) {
+    const uint8_t * pair = qs + (i / 8) * 256;
+    const size_t    rr   = i % 8;
+    std::memcpy(out, pair + rr * 16, 16);
+    std::memcpy(out + 16, pair + (8 + rr) * 16, 16);
 }
 
 static int repack_q8_0_to_q8_0_32_bl_ref(ggml_tensor *              t,
@@ -500,13 +516,18 @@ void quantize_a_nrow_i8_hp_ref(size_t blk_len, const float * a_ptr, size_t count
 
 template <size_t MB_ROWS>
 void quantize_a_nrow_i8_ref(size_t blk_len, const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr) {
-    int64_t a_blk_stride        = q8_blk_size(blk_len, true);
-    int64_t a_nrow_block_stride = a_blk_stride * MB_ROWS;
+    static_assert(MB_ROWS == 1 || MB_ROWS == 4, "MB_ROWS must be 1 or 4");
+    const size_t  hdr_size = MB_ROWS == 4 ? q8_m4al_hdr_size : sizeof(float) * MB_ROWS + sizeof(int16_t) * MB_ROWS;
+    const int64_t a_nrow_block_stride =
+        MB_ROWS == 4 ? (int64_t) q8_m4al_blk_size : (int64_t) (q8_blk_size(blk_len, true) * MB_ROWS);
     for (size_t k = 0; k < count_k; k += blk_len, quant_a_ptr += a_nrow_block_stride) {
+        if constexpr (MB_ROWS == 4) {
+            std::memset(quant_a_ptr + sizeof(float) * 4 + sizeof(int16_t) * 4, 0,
+                        q8_m4al_hdr_size - sizeof(float) * 4 - sizeof(int16_t) * 4);
+        }
         uint8_t * scale_a_ptr = quant_a_ptr;
         int16_t * a_sum_ptr   = reinterpret_cast<int16_t *>(quant_a_ptr + sizeof(float) * MB_ROWS);
-        int8_t *  quant_a_blk =
-            reinterpret_cast<int8_t *>(quant_a_ptr + sizeof(float) * MB_ROWS + sizeof(int16_t) * MB_ROWS);
+        int8_t *  quant_a_blk = reinterpret_cast<int8_t *>(quant_a_ptr + hdr_size);
 
         for (size_t row = 0; row < MB_ROWS; row++) {
             float max_abs_a = 0.0f;
@@ -540,19 +561,23 @@ void gemm_kernel_i8i8_mrow_ref(size_t          blk_len,
                                size_t          count_n,
                                size_t          k_blks,
                                size_t          ldc) {
-    int64_t b_blk_stride        = (sizeof(ggml_fp16_t) + blk_len);
-    int64_t b_stride            = k_blks * b_blk_stride;
-    int64_t a_blk_stride        = q8_blk_size(blk_len, true);
-    int64_t a_nrow_block_stride = a_blk_stride * MB_ROWS;
-    int64_t b_ncol_block_stride = b_blk_stride * NB_COLS;
+    GGML_UNUSED(quant_b_zp);
+    GGML_UNUSED(count_m);
+    static_assert(MB_ROWS == 1 || MB_ROWS == 4, "MB_ROWS must be 1 or 4");
+    static_assert(NB_COLS == 32, "NB_COLS must be 32");
+    const size_t  hdr_size            = MB_ROWS == 4 ? q8_m4al_hdr_size : sizeof(float) * MB_ROWS + sizeof(int16_t) * MB_ROWS;
+    const int64_t b_blk_stride        = (sizeof(ggml_fp16_t) + blk_len);
+    const int64_t b_stride            = k_blks * b_blk_stride;
+    const int64_t a_nrow_block_stride =
+        MB_ROWS == 4 ? (int64_t) q8_m4al_blk_size : (int64_t) (q8_blk_size(blk_len, true) * MB_ROWS);
+    const int64_t b_ncol_block_stride = b_blk_stride * NB_COLS;
 
     float output[MB_ROWS * NB_COLS] = { 0 };
 
     for (size_t ni = 0; ni < count_n; ni += NB_COLS, c_ptr += NB_COLS) {
-        size_t   nb_real = std::min<size_t>(NB_COLS, count_n - ni);
-        int8_t * b_data  = (int8_t *) quant_b_data + ni * b_stride + NB_COLS * sizeof(ggml_fp16_t);
-
-        int8_t * a_data = (int8_t *) quant_a_ptr + sizeof(float) * MB_ROWS + sizeof(int16_t) * MB_ROWS;
+        size_t          nb_real = std::min<size_t>(NB_COLS, count_n - ni);
+        const uint8_t * b_data  = quant_b_data + ni * b_stride + NB_COLS * sizeof(ggml_fp16_t);
+        const int8_t *  a_data  = reinterpret_cast<const int8_t *>(quant_a_ptr + hdr_size);
 
         for (size_t mi = 0; mi < MB_ROWS; mi++) {
             for (size_t ci = 0; ci < NB_COLS; ci++) {
@@ -561,10 +586,14 @@ void gemm_kernel_i8i8_mrow_ref(size_t          blk_len,
         }
 
         for (size_t ki = 0; ki < k_blks; ki++, a_data += a_nrow_block_stride, b_data += b_ncol_block_stride) {
-            ggml_fp16_t * b_scale_fp16 = (ggml_fp16_t *) (b_data - NB_COLS * sizeof(ggml_fp16_t));
+            const ggml_fp16_t * b_scale_fp16 =
+                reinterpret_cast<const ggml_fp16_t *>(b_data - NB_COLS * sizeof(ggml_fp16_t));
+            const uint8_t * a_scale_row = reinterpret_cast<const uint8_t *>(a_data) - hdr_size;
 
-            const uint8_t * a_scale_row =
-                reinterpret_cast<const uint8_t *>(a_data) - sizeof(float) * MB_ROWS - sizeof(int16_t) * MB_ROWS;
+            int8_t b_rows[NB_COLS][QK8_0];
+            for (size_t ci = 0; ci < NB_COLS; ci++) {
+                read_q8_0x32_row(b_data, ci, b_rows[ci]);
+            }
 
             for (size_t mi = 0; mi < MB_ROWS; mi++) {
                 float a_scale;  // flagos: memcpy, as 1-row blocks (38 bytes) are unaligned
@@ -574,7 +603,7 @@ void gemm_kernel_i8i8_mrow_ref(size_t          blk_len,
                     int32_t acc     = 0;
                     for (size_t bi = 0; bi < blk_len; bi++) {
                         int8_t a0 = a_data[mi * blk_len + bi];
-                        int8_t b0 = b_data[ci * blk_len + bi];
+                        int8_t b0 = b_rows[ci][bi];
                         acc += static_cast<int32_t>(a0) * static_cast<int32_t>(b0);
                     }
                     output[ci + mi * NB_COLS] += static_cast<float>(acc) * a_scale * b_scale;
@@ -1699,6 +1728,8 @@ void quantize_a_4row_i8_hp(size_t blk_len, const float * a_ptr, size_t count_k, 
     }
 }
 
+// Ported verbatim from spacemit-com/llama.cpp@v0.2.6 (ime2_kernels.cpp:4246-4330): reads pre-arranged q8_0x32 lanes
+// directly with zero runtime vupack.vv and complete vector clobbers.
 void gemm_kernel_i8i8_m1(size_t          blk_len,
                          const uint8_t * quant_a_ptr,
                          const uint8_t * quant_b_data,
@@ -1708,68 +1739,49 @@ void gemm_kernel_i8i8_m1(size_t          blk_len,
                          size_t          count_n,
                          size_t          k_blks,
                          size_t          ldc) {
+    GGML_UNUSED(quant_b_zp);
+    GGML_UNUSED(count_m);
+    GGML_UNUSED(ldc);
+    GGML_ASSERT(blk_len == 32);
     for (size_t n = 0; n < count_n; n += 32) {
         size_t    nblks         = (count_n - n) > 32 ? 32 : count_n - n;
-        uint8_t * QuantBDataPtr = (uint8_t *) quant_b_data +      //
-                                  n * k_blks * blk_len +          // b data
-                                  n * k_blks * sizeof(_Float16);  // scale
-        float * CPtr = c_ptr + n;
-        size_t  cnt  = k_blks;
+        uint8_t * QuantBDataPtr = (uint8_t *) quant_b_data + n * k_blks * blk_len + n * k_blks * sizeof(_Float16);
+        float *   CPtr          = c_ptr + n;
+        size_t    cnt           = k_blks;
 
-        // A format Version_1 (FP32 SCALE FOR Normal VMADOTins of IME2)
-        // A M1K32 int8    256bit
-        // Ascale fp32 * 1  32bit
-        // || scl*1(fp32) | Asum(int16) | blk0 || scl*1(fp32) | Asum(int16) | blk0 || ...
-        // || Element                          || Element                          || ...
-        // B format
-        // B N8K32 int4    2048bit
-        //   4VRF, N32K32, 8192bit
-        // Bscale fp16 * N32 512bit;
-        // || scl*32..(fp16) | blk0 blk1 ... blk31 || scl*32..(fp16) | blk0 blk1 ... blk31 || ...
-        // || Element                              || Element                              || ...
-
-        //bias always be nullptr
         __asm__ volatile(
-
-            // t3 = k/32
             "mv           t3, %[BCK]              \n\t"
             "mv           t4, %[NBLKS]            \n\t"
-            "mv           s2, %[pA]               \n\t"  // s2 = pASCL
-            "addi         s3, %[pA], 4+2          \n\t"  // s3 = pAData, (pA+AScl+ASum)
-            "mv           s4, %[pB]               \n\t"  // s4 = pBSCL
-            "addi         s5, %[pB], 32*2         \n\t"  // s5 = pBdata;
+            "mv           s2, %[pA]               \n\t"
+            "addi         s3, %[pA], 4+2          \n\t"
+            "mv           s4, %[pB]               \n\t"
+            "addi         s5, %[pB], 32*2         \n\t"
             "mv           s6, %[pC]               \n\t"
 
             "vsetvli      t0, x0, e32, m1         \n\t"
-            "vxor.vv      v2, v0, v0              \n\t"  // clear acc
+            "vxor.vv      v2, v0, v0              \n\t"
 
-            // ordinary vmadot: vle*6 flw*1 vecIns*64 vmadot*8
             ".align 4                             \n\t"
             "_K_LPST%=:                           \n\t"
 
             "vsetvli      t0, x0, e8, m1          \n\t"
-            "vl4r.v       v4, (s5)                \n\t"  // B Data 4VRF * 8Row * 32
+            "vl4r.v       v24, (s5)               \n\t"
             "addi         s5, s5, 128*4           \n\t"
-            "vl4r.v       v8, (s5)                \n\t"  // B Data 4VRF * 8Row * 32
+            "vl4r.v       v28, (s5)               \n\t"
             "addi         s5, s5, 128*4+64        \n\t"
 
             "vsetvli      t0, x0, e8, mf2         \n\t"
-            "vle8.v       v0, (s4)                \n\t"  // B Scale 4VRF*8Row*FP16 = 512bit
+            "vle8.v       v0, (s4)                \n\t"
             "addi         s4, s4, 64+128*8        \n\t"
 
             "vsetvli      t0, x0, e8, mf4         \n\t"
-            "vle8.v       v3, (s3)                \n\t"  // A Data M1*K32*int8 = 256bit
+            "vle8.v       v3, (s3)                \n\t"
             "addi         s3, s3, 32+6            \n\t"
 
-            "flw          f0, (s2)                \n\t"  // A Scale fp32
-            "addi         s2, s2, 6+32            \n\t"  // AScale + Asum(FP32+i16)
+            "flw          f0, (s2)                \n\t"
+            "addi         s2, s2, 6+32            \n\t"
 
             "vsetvli      t0, zero, e32, m1       \n\t"
-            "vupack.vv    v24, v4, v5, 1          \n\t"
-            "vupack.vv    v26, v6, v7, 1          \n\t"
-            "vupack.vv    v28, v8, v9, 1          \n\t"
-            "vupack.vv    v30, v10, v11, 1        \n\t"
-
             "vslidedown.vi  v4, v3, 4             \n\t"
 
             "vxor.vv      v16, v16, v16           \n\t"
@@ -1777,10 +1789,10 @@ void gemm_kernel_i8i8_m1(size_t          blk_len,
             "vxor.vv      v20, v16, v16           \n\t"
             "vxor.vv      v22, v16, v16           \n\t"
 
-            "vmadot       v16, v3, v24, i8         \n\t"  // M0 N0 - N7 INT32(256bit)
-            "vmadot       v18, v3, v26, i8         \n\t"  // M0 N8 - N15
-            "vmadot       v20, v3, v28, i8         \n\t"  // M0 N16 - N23
-            "vmadot       v22, v3, v30, i8         \n\t"  // M0 N24 - N31
+            "vmadot       v16, v3, v24, i8         \n\t"
+            "vmadot       v18, v3, v26, i8         \n\t"
+            "vmadot       v20, v3, v28, i8         \n\t"
+            "vmadot       v22, v3, v30, i8         \n\t"
 
             "vmadot       v16, v4, v25, i8         \n\t"
             "vmadot       v18, v4, v27, i8         \n\t"
@@ -1791,35 +1803,28 @@ void gemm_kernel_i8i8_m1(size_t          blk_len,
             "vpack.vv     v26, v20, v22, 2        \n\t"
             "vpack.vv     v16, v24, v26, 3        \n\t"
 
-            // b_scale fp16 -> fp32
             "vsetvli      t0, x0, e16, mf2        \n\t"
             "vfwcvt.f.f.v v24, v0                 \n\t"
-            // mac result i32 -> fp32
             "vsetvli      t0, x0, e32, m1         \n\t"
             "vfcvt.f.x.v  v26, v16                \n\t"
-            // a_scale * b_scale;
             "vfmul.vf     v1, v24, f0             \n\t"
-            // static_cast<float>(qsum) * a_scale * b_scale;
             "vfmacc.vv    v2, v1, v26             \n\t"
 
             "addi         t3, t3, -1              \n\t"
             "bgtz         t3, _K_LPST%=           \n\t"
-            "_K_LPND%=:                           \n\t"
 
-            //-----------------------------------------
-            // STORE Equal 32N-------------------------
-            "_ST32%=:                             \n\t"
             "vsetvli      t0, t4, e32, m1         \n\t"
-            "vse32.v      v2, (s6)                \n\t"  // M0 [N0 : N32]; FP32(1024bit)
-
-            "_FUNC_END%=:                         \n\t"
-
+            "vse32.v      v2, (s6)                \n\t"
             :
             : [BCK] "r"(cnt), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(QuantBDataPtr), [pC] "r"(CPtr)
-            : "cc", "t0", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6");
+            : "cc", "t0", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6", "v0", "v1", "v2", "v3", "v4", "v16", "v17",
+              "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
+              "memory");
     }
 }
 
+// Ported verbatim from spacemit-com/llama.cpp@v0.2.6 (ime2_kernels.cpp:4068-4165): consumes r4_al 192B A blocks and
+// pre-arranged q8_0x32 B blocks with zero runtime B vupack.vv and read-write %[BK] (eliminating plan.md R13).
 void gemm_kernel_i8i8_m4(size_t          blk_len,
                          const uint8_t * quant_a_ptr,
                          const uint8_t * quant_b_data,
@@ -1829,13 +1834,18 @@ void gemm_kernel_i8i8_m4(size_t          blk_len,
                          size_t          count_n,
                          size_t          k_blks,
                          size_t          ldc) {
+    GGML_UNUSED(quant_b_zp);
+    GGML_UNUSED(count_m);
+    GGML_ASSERT(blk_len == 32);
     int64_t b_data_stride = k_blks * sizeof(ggml_fp16_t) + k_blks * blk_len;
     for (size_t ni = 0; ni < count_n; ni += 32) {
-        uint8_t * b_data = (uint8_t *) quant_b_data + ni * b_data_stride;
-        int8_t *  a_data = (int8_t *) quant_a_ptr;
-        float *   dst_c  = c_ptr + ni;
+        const size_t nb_real = std::min<size_t>(count_n - ni, 32);
+        uint8_t *    b_data  = (uint8_t *) quant_b_data + ni * b_data_stride;
+        int8_t *     a_data  = (int8_t *) quant_a_ptr;
+        float *      dst_c   = c_ptr + ni;
+        size_t       bk      = k_blks;
 
-        asm volatile(
+        __asm__ volatile(
             "vsetvli        t0, x0, e32, m1       \n\t"
             "vxor.vv        v28, v28, v28         \n\t"
             "vxor.vv        v29, v29, v29         \n\t"
@@ -1844,14 +1854,12 @@ void gemm_kernel_i8i8_m4(size_t          blk_len,
 
             ".align 4                             \n\t"
             "BLK_LOOP%=:                          \n\t"
-            // load scale A
             "flw            fa0, (%[A])           \n\t"
             "flw            fa1, 4(%[A])          \n\t"
             "flw            fa2, 8(%[A])          \n\t"
             "flw            fa3, 12(%[A])         \n\t"
-            "addi           %[A], %[A], 16+8      \n\t"  // Ascl+Asum; FP32*4+i16*4
+            "addi           %[A], %[A], %[AHDR]   \n\t"
 
-            // load scale B
             "vsetvli        t0, x0, e16, mf2      \n\t"
             "vle16.v        v12, (%[B])           \n\t"
             "addi           %[B], %[B], 64        \n\t"
@@ -1859,29 +1867,20 @@ void gemm_kernel_i8i8_m4(size_t          blk_len,
 
             "vsetvli        t0, x0, e8, m1        \n\t"
             "vl1r.v         v0, (%[A])            \n\t"
-            "addi           %[A], %[A], 128       \n\t"  // 4*32@i8
-            "vl4r.v         v4, (%[B])            \n\t"  // 32*32@i8
+            "addi           %[A], %[A], 128       \n\t"
+            "vl4r.v         v24, (%[B])           \n\t"
             "addi           %[B], %[B], 512       \n\t"
-            "vl4r.v         v8, (%[B])            \n\t"  // 32*32@i8
+            "vl4r.v         v4, (%[B])            \n\t"
             "addi           %[B], %[B], 512       \n\t"
 
             "vsetvli        t0, zero, e32, m1     \n\t"
             "vupack.vv      v2, v0, v0, 1         \n\t"
 
-            "vupack.vv      v24, v4, v5, 1        \n\t"
-            "vupack.vv      v26, v6, v7, 1        \n\t"
-            "vupack.vv      v4, v8, v9, 1         \n\t"
-            "vupack.vv      v6, v10, v11, 1       \n\t"
-
-            // init the accumu to asum * zp
-            "vsetvli        t0, x0, e32, m1       \n\t"
             "vxor.vv        v16, v16, v16         \n\t"
             "vxor.vv        v18, v16, v16         \n\t"
             "vxor.vv        v20, v16, v16         \n\t"
             "vxor.vv        v22, v16, v16         \n\t"
 
-            // i4 * i4 vmadot
-            "vsetvli        t0, x0, e32, m1       \n\t"
             "vmadot         v16, v2, v24, i8      \n\t"
             "vmadot         v18, v2, v26, i8      \n\t"
             "vmadot         v20, v2, v4, i8       \n\t"
@@ -1901,7 +1900,6 @@ void gemm_kernel_i8i8_m4(size_t          blk_len,
             "vfcvt.f.x.v    v18, v18              \n\t"
             "vfcvt.f.x.v    v19, v19              \n\t"
 
-            // mul scale
             "vfmul.vv       v16, v16, v14         \n\t"
             "vfmul.vv       v17, v17, v14         \n\t"
             "vfmul.vv       v18, v18, v14         \n\t"
@@ -1915,8 +1913,7 @@ void gemm_kernel_i8i8_m4(size_t          blk_len,
 
             "bgtz           %[BK], BLK_LOOP%=     \n\t"
 
-            // save
-            "vsetvli        t0, x0, e32, m1       \n\t"
+            "vsetvli        t0, %[NBLKS], e32, m1 \n\t"
             "add            t2, %[LDC], %[DST]    \n\t"
             "vse32.v        v28, (%[DST])         \n\t"
             "add            t3, %[LDC], t2        \n\t"
@@ -1924,11 +1921,11 @@ void gemm_kernel_i8i8_m4(size_t          blk_len,
             "add            t2, %[LDC], t3        \n\t"
             "vse32.v        v30, (t3)             \n\t"
             "vse32.v        v31, (t2)             \n\t"
-            : [A] "+r"(a_data), [B] "+r"(b_data)
-            : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks)
+            : [A] "+r"(a_data), [B] "+r"(b_data), [BK] "+r"(bk)
+            : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [AHDR] "i"(q8_m4al_hdr_size), [NBLKS] "r"(nb_real)
             : "t0", "t1", "t2", "t3", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12",
               "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
-              "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3");
+              "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3", "memory");
     }
 }
 
@@ -2000,17 +1997,17 @@ void quantize_a_row_i8(size_t blk_len, const float * a_ptr, size_t count_k, uint
     }
 }
 
+// Ported from spacemit-com/llama.cpp@v0.2.6 (rvv_kernels.cpp:6143-6174): packs 4 rows into r4_al 192B blocks (64B
+// header + 4 x 32B payloads).
 void quantize_a_4row_i8(size_t blk_len, const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr) {
     GGML_ASSERT(blk_len == 32);
-    int64_t a_blk_stride        = q8_blk_size(blk_len, true);
-    int64_t a_nrow_block_stride = a_blk_stride * 4;
-    size_t  vlenb               = __riscv_vlenb();
+    const size_t vlenb = __riscv_vlenb();
 
     if (vlenb == 128) {
-        for (size_t k = 0; k < count_k; k += blk_len, quant_a_ptr += a_nrow_block_stride) {
+        for (size_t k = 0; k < count_k; k += blk_len, quant_a_ptr += q8_m4al_blk_size) {
             float *   scale_a_ptr = reinterpret_cast<float *>(quant_a_ptr);
             int16_t * a_sum_ptr   = reinterpret_cast<int16_t *>(quant_a_ptr + sizeof(float) * 4);
-            int8_t *  quant_a_blk = reinterpret_cast<int8_t *>(quant_a_ptr + sizeof(float) * 4 + sizeof(int16_t) * 4);
+            int8_t *  quant_a_blk = reinterpret_cast<int8_t *>(quant_a_ptr + q8_m4al_hdr_size);
 
             for (size_t mi = 0; mi < 4; mi++) {
                 size_t       vl      = __riscv_vsetvl_e32m1(blk_len);
@@ -2038,10 +2035,10 @@ void quantize_a_4row_i8(size_t blk_len, const float * a_ptr, size_t count_k, uin
             }
         }
     } else if (vlenb == 32) {
-        for (size_t k = 0; k < count_k; k += blk_len, quant_a_ptr += a_nrow_block_stride) {
+        for (size_t k = 0; k < count_k; k += blk_len, quant_a_ptr += q8_m4al_blk_size) {
             float *   scale_a_ptr = reinterpret_cast<float *>(quant_a_ptr);
             int16_t * a_sum_ptr   = reinterpret_cast<int16_t *>(quant_a_ptr + sizeof(float) * 4);
-            int8_t *  quant_a_blk = reinterpret_cast<int8_t *>(quant_a_ptr + sizeof(float) * 4 + sizeof(int16_t) * 4);
+            int8_t *  quant_a_blk = reinterpret_cast<int8_t *>(quant_a_ptr + q8_m4al_hdr_size);
 
             for (size_t mi = 0; mi < 4; mi++) {
                 size_t       vl      = __riscv_vsetvl_e32m4(blk_len);
@@ -2906,7 +2903,6 @@ size_t q8_0_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)
     if (!reference) {
         if (count_m >= 4) {
-            GGML_ASSERT(count_n <= row_tile);
             gemm_kernel_i8i8_m4(q8_0_k_block, qa, qb, nullptr, c, count_m, count_n, k_blocks, ldc);
             return 4;
         }
@@ -3143,7 +3139,7 @@ void unpack_q8_0(const ggml_tensor * t, void * data) {
             for (int64_t i = 0; i < 32; i++) {
                 block_q8_0 & out = dst[x + i * nblocks];
                 out.d            = src->d[i];
-                std::memcpy(out.qs, src->qs + i * QK8_0, QK8_0);
+                read_q8_0x32_row(src->qs, (size_t) i, out.qs);
             }
         }
     }
@@ -3169,8 +3165,10 @@ void unpack_q6_k(const ggml_tensor * t, void * data) {
         for (int64_t x = 0; x < nblocks; x++, src++) {
             for (int64_t i = 0; i < 32; i++) {
                 const float d = GGML_FP16_TO_FP32(src->d[i]);
+                int8_t      v[QK8_0];
+                read_q8_0x32_row(src->qs, (size_t) i, v);
                 for (int64_t j = 0; j < QK8_0; j++) {
-                    rows[i * k + x * QK8_0 + j] = d * (float) (int8_t) src->qs[i * QK8_0 + j];
+                    rows[i * k + x * QK8_0 + j] = d * (float) v[j];
                 }
             }
         }
@@ -3356,8 +3354,10 @@ void unpack_f32_q8_0(const ggml_tensor * t, void * data) {
         for (int64_t x = 0; x < k / QK8_0; x++, src++) {
             for (int64_t i = 0; i < nr; i++) {
                 const float d = GGML_FP16_TO_FP32(src->d[i]);
+                int8_t      v[QK8_0];
+                read_q8_0x32_row(src->qs, (size_t) i, v);
                 for (int64_t j = 0; j < QK8_0; j++) {
-                    dst[(b + i) * k + x * QK8_0 + j] = d * (float) (int8_t) src->qs[i * QK8_0 + j];
+                    dst[(b + i) * k + x * QK8_0 + j] = d * (float) v[j];
                 }
             }
         }
@@ -3379,8 +3379,10 @@ void unpack_q4_1_q8_0(const ggml_tensor * t, void * data) {
         for (int64_t x = 0; x < nblocks; x++, src++) {
             for (int64_t i = 0; i < nr; i++) {
                 const float d = GGML_FP16_TO_FP32(src->d[i]);
+                int8_t      v[QK8_0];
+                read_q8_0x32_row(src->qs, (size_t) i, v);
                 for (int64_t j = 0; j < QK8_0; j++) {
-                    rows[i * k + x * QK8_0 + j] = d * (float) (int8_t) src->qs[i * QK8_0 + j];
+                    rows[i * k + x * QK8_0 + j] = d * (float) v[j];
                 }
             }
         }
@@ -3446,9 +3448,10 @@ void unpack_q5_0_q8_0(const ggml_tensor * t, void * data) {
         const int64_t nr = std::min<int64_t>(32, nrow - b);
         for (int64_t x = 0; x < nblocks; x++, src++) {
             for (int64_t i = 0; i < nr; i++) {
-                block_q5_0 &   out = dst[x + i * nblocks];
-                const int8_t * v   = reinterpret_cast<const int8_t *>(src->qs) + i * QK8_0;
-                uint32_t       qh  = 0;
+                block_q5_0 & out = dst[x + i * nblocks];
+                int8_t       v[QK8_0];
+                read_q8_0x32_row(src->qs, (size_t) i, v);
+                uint32_t     qh = 0;
                 out.d              = src->d[i];
                 for (int j = 0; j < QK5_0 / 2; j++) {
                     const uint8_t lo = (uint8_t) (v[j] + 16);
