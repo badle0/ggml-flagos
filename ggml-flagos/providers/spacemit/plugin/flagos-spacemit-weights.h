@@ -28,6 +28,9 @@ enum class spacemit_layout {
                       // quantizer at load and stored in the q8_0 32x32 layout, as SpacemiT's fork does (lossy; reads
                       // give the stored values d x qs as floats). The allocation stays ggml_nbytes; the packed bytes
                       // use the first 34/128 of it
+    q6_k_compact_32x256,  // generalized 2-D Q6_K compact N32/K256 layout (6784 bytes per 32x256 tile = 212 B/row/256w,
+                          // lossless both ways; selected under FLAGOS_SPACEMIT_Q6_COMPACT=auto for LM-head / large-N
+                          // weights or =all for all 2-D Q6_K weights)
 };
 
 // decided from the tensor's type, shape and name alone, never from how the buffer is used: test-backend-ops places
@@ -78,6 +81,10 @@ uint32_t spacemit_router_q8();
 // Read at registration too, so a bad value's warning shows.
 bool     spacemit_dense_q4_1_use_min();
 uint32_t spacemit_dense_q4_1_f16_threshold();
+
+// FLAGOS_SPACEMIT_Q6_COMPACT as parsed: 0 off (legacy q6_k_q8_0_32x32), 1 auto (unset/empty/auto, default: 2-D Q6_K
+// LM-head or N >= 32768 weights take lossless q6_k_compact_32x256), 2 all (all 2-D Q6_K weights take q6_k_compact).
+uint32_t spacemit_q6_compact_mode();
 
 // test-only: the repacks since the last call that ran on several threads (on either route), and the most ranges one of
 // them used. flagos-check-spacemit checks the repack's ranges by it

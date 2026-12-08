@@ -2922,6 +2922,143 @@ size_t q8_0_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count
     return 1;
 }
 
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+// Ported verbatim from spacemit-com/llama.cpp@v0.2.6 (ime2_kernels.cpp:4168-4243)
+#define SPACEMIT_Q6_DOT_HALF(A) \
+    "vl1r.v v12, (t3)\n\t" \
+    "addi t3, t3, 128\n\t" \
+    "vl1r.v v13, (t3)\n\t" \
+    "addi t3, t3, 128\n\t" \
+    "vl1r.v v14, (t3)\n\t" \
+    "addi t3, t3, 128\n\t" \
+    "vsetvli t0, zero, e8, m1, ta, ma\n\t" \
+    "vsra.vi v8, v12, 2\n\t" \
+    "vsra.vi v9, v13, 2\n\t" \
+    "vsra.vi v10, v14, 2\n\t" \
+    "vsll.vi v11, v14, 6\n\t" \
+    "vand.vi v15, v13, 3\n\t" \
+    "vsll.vi v15, v15, 4\n\t" \
+    "vor.vv v11, v11, v15\n\t" \
+    "vand.vi v15, v12, 3\n\t" \
+    "vsll.vi v15, v15, 2\n\t" \
+    "vor.vv v11, v11, v15\n\t" \
+    "vsra.vi v11, v11, 2\n\t" \
+    "vsetvli t0, zero, e8, mf4, ta, ma\n\t" \
+    "vle8.v v5, (%[b])\n\t" \
+    "addi %[b], %[b], 32\n\t" \
+    "vsetvli t0, zero, e32, m1, ta, ma\n\t" \
+    "vxor.vv v16, v16, v16\n\t" \
+    "vxor.vv v18, v16, v16\n\t" \
+    "vxor.vv v20, v16, v16\n\t" \
+    "vxor.vv v22, v16, v16\n\t" \
+    "vmadot v16, " A ", v8, i8\n\t" \
+    "vmadot v18, " A ", v9, i8\n\t" \
+    "vmadot v20, " A ", v10, i8\n\t" \
+    "vmadot v22, " A ", v11, i8\n\t" \
+    "vpack.vv v24, v16, v18, 2\n\t" \
+    "vpack.vv v26, v20, v22, 2\n\t" \
+    "vpack.vv v16, v24, v26, 3\n\t" \
+    "vsext.vf4 v6, v5\n\t"
+
+static void q6_compact_dot_tile_ime2(const uint8_t * quant_a, const uint8_t * packed, float * output,
+                                     size_t k256_blocks) {
+    GGML_ASSERT(k256_blocks > 0);
+    __asm__ volatile(
+        "vsetvli t0, zero, e32, m1, ta, ma\n\t"
+        "vmv.v.i v2, 0\n\t"
+        "1:\n\t"
+        "vsetvli t0, zero, e16, mf2, ta, ma\n\t"
+        "vle16.v v28, (%[b])\n\t"
+        "vfwcvt.f.f.v v30, v28\n\t"
+        "addi %[b], %[b], 64\n\t"
+        "addi t3, %[b], 576\n\t"
+        "li t2, 8\n\t"
+        "2:\n\t"
+        "flw ft0, (%[a])\n\t"
+        "addi t1, %[a], 6\n\t"
+        "vsetvli t0, zero, e8, mf4, ta, ma\n\t"
+        "vle8.v v3, (t1)\n\t"
+        "addi %[a], %[a], 38\n\t"
+        "vsetvli t0, zero, e32, m1, ta, ma\n\t"
+        "vslidedown.vi v4, v3, 4\n\t"
+        SPACEMIT_Q6_DOT_HALF("v3")
+        "vmul.vv v7, v16, v6\n\t"
+        SPACEMIT_Q6_DOT_HALF("v4")
+        "vmacc.vv v7, v16, v6\n\t"
+        "vfcvt.f.x.v v7, v7\n\t"
+        "vfmul.vf v1, v30, ft0\n\t"
+        "vfmacc.vv v2, v1, v7\n\t"
+        "addi t2, t2, -1\n\t"
+        "bnez t2, 2b\n\t"
+        "mv %[b], t3\n\t"
+        "addi %[n], %[n], -1\n\t"
+        "bnez %[n], 1b\n\t"
+        "vse32.v v2, (%[out])\n\t"
+        : [a] "+&r"(quant_a), [b] "+&r"(packed), [n] "+&r"(k256_blocks)
+        : [out] "r"(output)
+        : "memory", "t0", "t1", "t2", "t3", "ft0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
+          "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26",
+          "v27", "v28", "v30");
+}
+#undef SPACEMIT_Q6_DOT_HALF
+#endif
+
+static void q6_compact_dot_tile_ref(const uint8_t * quant_a, const uint8_t * packed, float * output,
+                                    size_t k256_blocks) {
+    float acc[32] = {};
+    for (size_t blk = 0; blk < k256_blocks; ++blk) {
+        const uint8_t * tile = packed + blk * q6_compact_tile_bytes;
+        float           dw[32];
+        for (size_t r = 0; r < 32; ++r) {
+            ggml_fp16_t dh;
+            std::memcpy(&dh, tile + 2 * r, sizeof(dh));
+            dw[r] = GGML_FP16_TO_FP32(dh);
+        }
+        for (size_t t = 0; t < 8; ++t) {
+            const uint8_t * a_blk = quant_a + (blk * 8 + t) * q8_blk_size(32, true);
+            float           da;
+            std::memcpy(&da, a_blk, sizeof(da));
+            const int8_t * qa        = reinterpret_cast<const int8_t *>(a_blk + 6);
+            int32_t        sum32[32] = {};
+            for (size_t h = 0; h < 2; ++h) {
+                const size_t    group   = 2 * t + h;
+                const int8_t *  scales  = reinterpret_cast<const int8_t *>(tile + 64 + group * q6_compact_scale_stride);
+                const uint8_t * payload = tile + q6_compact_payload_offset + group * q6_compact_payload_stride;
+                const int8_t *  qa_half = qa + h * 16;
+                for (size_t r = 0; r < 32; ++r) {
+                    const size_t b   = r / 8;
+                    const size_t rr  = r % 8;
+                    int32_t      dot = 0;
+                    for (size_t i = 0; i < 16; ++i) {
+                        const uint8_t * lane = payload + rr * 16 + i;
+                        const uint8_t   u8   = b < 3 ? (uint8_t) (lane[b * 128] & 0xFCu) :
+                                                       (uint8_t) ((lane[256] << 6) | ((lane[128] & 3u) << 4) |
+                                                                  ((lane[0] & 3u) << 2));
+                        const int32_t   w6   = (int32_t) static_cast<int8_t>(u8) / 4;
+                        dot += (int32_t) qa_half[i] * w6;
+                    }
+                    sum32[r] += dot * (int32_t) scales[r];
+                }
+            }
+            for (size_t r = 0; r < 32; ++r) {
+                acc[r] += (dw[r] * da) * (float) sum32[r];
+            }
+        }
+    }
+    std::memcpy(output, acc, sizeof(acc));
+}
+
+void q6_compact_dot_tile(const uint8_t * qa, const uint8_t * qb, float * out, size_t k256_blocks, bool reference) {
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+    if (!reference) {
+        q6_compact_dot_tile_ime2(qa, qb, out, k256_blocks);
+        return;
+    }
+#endif
+    (void) reference;
+    q6_compact_dot_tile_ref(qa, qb, out, k256_blocks);
+}
+
 // never inlined: memcpy1d's inline asm does not declare the vector registers it overwrites, so it must stay behind a
 // call, where the vector ABI makes every vector register caller-saved
 __attribute__((noinline)) void copy(void * dst, const void * src, size_t size) {
@@ -3038,6 +3175,106 @@ void unpack_q6_k(const ggml_tensor * t, void * data) {
             }
         }
         ggml_quantize_chunk(GGML_TYPE_Q6_K, rows.data(), static_cast<char *>(data) + b * row_size, 0, 32, k, nullptr);
+    }
+}
+
+// Generalized lossless Q6_K compact N32/K256 repack/unpack (ported from spacemit-com/llama.cpp@v0.2.6
+// repack.cpp:1076-1167, generalized from hardcoded 2048x248320 to any K % 256 == 0, nrows % 32 == 0).
+static uint8_t q6_signed_bits(const uint8_t * block, size_t k) {
+    const size_t  chunk   = k / 128;
+    const size_t  quarter = (k / 32) % 4;
+    const size_t  i       = k % 32;
+    const uint8_t lo      = block[64 * chunk + 32 * (quarter % 2) + i];
+    const uint8_t hi      = block[128 + 32 * chunk + i];
+    return (uint8_t) ((((lo >> (4 * (quarter / 2))) & 15u) | (((hi >> (2 * quarter)) & 3u) << 4)) ^ 32u);
+}
+
+static void q6_compact_pack_tile(const void * raw, size_t row_stride_blocks, size_t real_rows, void * packed) {
+    GGML_ASSERT(real_rows <= 32 && row_stride_blocks > 0);
+    const auto * src = static_cast<const uint8_t *>(raw);
+    auto *       dst = static_cast<uint8_t *>(packed);
+    std::memset(dst, 0, q6_compact_tile_bytes);
+    for (size_t r = 0; r < real_rows; ++r) {
+        std::memcpy(dst + 2 * r, src + r * row_stride_blocks * sizeof(block_q6_K) + 208, 2);
+    }
+    for (size_t group = 0; group < 16; ++group) {
+        uint8_t * scales  = dst + 64 + group * q6_compact_scale_stride;
+        uint8_t * payload = dst + q6_compact_payload_offset + group * q6_compact_payload_stride;
+        for (size_t r = 0; r < real_rows; ++r) {
+            scales[r] = src[r * row_stride_blocks * sizeof(block_q6_K) + 192 + group];
+        }
+        for (size_t r = 0; r < 8; ++r) {
+            for (size_t k = 0; k < 16; ++k) {
+                uint8_t q[4] = {};
+                for (size_t b = 0; b < 4; ++b) {
+                    const size_t row = 8 * b + r;
+                    if (row < real_rows) {
+                        q[b] = q6_signed_bits(src + row * row_stride_blocks * sizeof(block_q6_K), group * 16 + k);
+                    }
+                }
+                for (size_t b = 0; b < 3; ++b) {
+                    payload[b * 128 + r * 16 + k] = (uint8_t) ((q[b] << 2) | ((q[3] >> (b * 2)) & 3u));
+                }
+            }
+        }
+    }
+}
+
+static void q6_compact_unpack_tile(const uint8_t * tile, block_q6_K * raw, size_t stride) {
+    for (size_t r = 0; r < 32; ++r) {
+        block_q6_K & block = raw[r * stride];
+        std::memset(&block, 0, sizeof(block));
+        std::memcpy(&block.d, tile + 2 * r, sizeof(block.d));
+        for (size_t group = 0; group < 16; ++group) {
+            const uint8_t * scales  = tile + 64 + group * q6_compact_scale_stride;
+            const uint8_t * payload = tile + q6_compact_payload_offset + group * q6_compact_payload_stride;
+            std::memcpy(&block.scales[group], scales + r, 1);
+            for (size_t i = 0; i < 16; ++i) {
+                const uint8_t * lane = payload + (r % 8) * 16 + i;
+                const uint8_t   bits = r < 24 ? (uint8_t) (lane[(r / 8) * 128] >> 2) :
+                                                (uint8_t) ((lane[0] & 3u) | ((lane[128] & 3u) << 2) |
+                                                           ((lane[256] & 3u) << 4));
+                const uint8_t   code = (uint8_t) (bits ^ 32u);
+                const size_t    k    = group * 16 + i;
+                const size_t    q    = (k / 32) % 4;
+                block.ql[(k / 128) * 64 + (q % 2) * 32 + k % 32] |= (uint8_t) ((code & 15u) << (4 * (q / 2)));
+                block.qh[(k / 128) * 32 + k % 32] |= (uint8_t) ((code >> 4) << (2 * q));
+            }
+        }
+    }
+}
+
+int repack_q6_compact(ggml_tensor * t, const void * data, size_t size) {
+    static_assert(sizeof(block_q6_K) == 210, "block_q6_K size");
+    const int64_t nrow = ggml_nrows(t);
+    if (t->type != GGML_TYPE_Q6_K || size != ggml_nbytes(t) || !ggml_is_contiguous(t) ||
+        t->ne[0] % (int64_t) q6_compact_k_block != 0 || nrow % (int64_t) row_tile != 0) {
+        return -1;
+    }
+    const size_t       blocks = (size_t) t->ne[0] / QK_K;
+    auto *             dst    = static_cast<uint8_t *>(t->data);
+    const block_q6_K * src    = static_cast<const block_q6_K *>(data);
+    for (int64_t n = 0; n < nrow; n += 32) {
+        for (size_t b = 0; b < blocks; ++b) {
+            q6_compact_pack_tile(src + (size_t) n * blocks + b, blocks, 32, dst);
+            dst += q6_compact_tile_bytes;
+        }
+    }
+    return 0;
+}
+
+void unpack_q6_compact(const ggml_tensor * t, void * data) {
+    const int64_t nrow = ggml_nrows(t);
+    GGML_ASSERT(t->type == GGML_TYPE_Q6_K && t->ne[0] % (int64_t) q6_compact_k_block == 0 &&
+                nrow % (int64_t) row_tile == 0);
+    const size_t    blocks = (size_t) t->ne[0] / QK_K;
+    const uint8_t * src    = static_cast<const uint8_t *>(t->data);
+    block_q6_K *    dst    = static_cast<block_q6_K *>(data);
+    for (int64_t n = 0; n < nrow; n += 32) {
+        for (size_t b = 0; b < blocks; ++b) {
+            q6_compact_unpack_tile(src, dst + (size_t) n * blocks + b, blocks);
+            src += q6_compact_tile_bytes;
+        }
     }
 }
 

@@ -8,9 +8,15 @@
 // keep the in-tree path B's waits between the two tiles of a pair (spacemit_pair_wait), and that path A deals the
 // batch's last m % 4 rows to the tiles idle in its last round instead of leaving them all on one.
 
+bool   spacemit_mul_mat_int8_plugin_supported(const ggml_tensor * op);
 size_t spacemit_mul_mat_workspace(const ggml_tensor * node, uint32_t n_tiles);
 bool   spacemit_mul_mat_quantize(spacemit_tile * tile, ggml_tensor * node);
 bool   spacemit_mul_mat_gemm(spacemit_tile * tile, ggml_tensor * node);
+
+// 1-step generalized Q6_K compact LM-head / large-N matmul (ABI v4 PRIMARY_OP | PRIORITY | USES_SYNC)
+bool   spacemit_mul_mat_q6_compact_supported(const ggml_tensor * op);
+size_t spacemit_mul_mat_q6_compact_workspace(const ggml_tensor * node, uint32_t n_tiles);
+bool   spacemit_mul_mat_q6_compact(spacemit_tile * tile, ggml_tensor * node);
 
 // test-only: the multiply steps that took path A, path B (several rows) and path C since the last call, one count per
 // step; the 1-row path is not counted (flagos-check-spacemit checks the paths the default and FLAGOS_SPACEMIT_MM=split

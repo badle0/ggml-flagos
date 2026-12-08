@@ -133,6 +133,43 @@ int dense_q4_1_from_env() {
     return spacemit_cached_switch(value, seen, parse_dense_q4_1);
 }
 
+enum q6_compact_setting : int { q6_compact_off = 0, q6_compact_auto = 1, q6_compact_all = 2 };
+
+// FLAGOS_SPACEMIT_Q6_COMPACT: auto, unset or empty (default): 2-D Q6_K LM-head / large-N (N >= 32768) weights take the
+// lossless q6_k_compact_32x256 layout; all: every 2-D Q6_K weight takes q6_k_compact_32x256; off: all Q6_K keeps
+// q6_k_q8_0_32x32. Parsed once; unknown values warn once per parse generation and keep auto.
+int parse_q6_compact() {
+    const char * v = std::getenv("FLAGOS_SPACEMIT_Q6_COMPACT");
+    if (v == nullptr || *v == '\0' || std::strcmp(v, "auto") == 0) {
+        return q6_compact_auto;
+    }
+    if (std::strcmp(v, "all") == 0) {
+        return q6_compact_all;
+    }
+    if (std::strcmp(v, "off") == 0) {
+        return q6_compact_off;
+    }
+    static std::atomic<uint32_t> warned_in{ 0 };
+    const uint32_t               generation = spacemit_switches_generation();
+    if (warned_in.exchange(generation) != generation) {
+        GGML_LOG_WARN("%s: FLAGOS_SPACEMIT_Q6_COMPACT=%s: not auto, all or off, the default (auto) kept\n", __func__,
+                      v);
+    }
+    return q6_compact_auto;
+}
+
+int q6_compact_from_env() {
+    static std::atomic<int>      value{ q6_compact_auto };
+    static std::atomic<uint32_t> seen{ 0 };
+    return spacemit_cached_switch(value, seen, parse_q6_compact);
+}
+
+constexpr int64_t q6_compact_auto_min_n = 32768;
+
+bool is_q6_compact_name(const char * name) {
+    return std::strcmp(name, "output.weight") == 0 || std::strcmp(name, "token_embd.weight") == 0;
+}
+
 // the MoE router weight as SpacemiT's fork recognizes it: a name containing ffn_gate_inp, not shexp (the shared
 // expert's gate), ending in .weight
 bool is_router_name(const char * name) {
@@ -158,6 +195,10 @@ bool spacemit_dense_q4_1_use_min() {
 uint32_t spacemit_dense_q4_1_f16_threshold() {
     const int v = dense_q4_1_from_env();
     return v > 0 ? (uint32_t) v : 0u;
+}
+
+uint32_t spacemit_q6_compact_mode() {
+    return (uint32_t) q6_compact_from_env();
 }
 
 // a 3-D tensor (MUL_MAT_ID's experts, [K, N, n_expert]) is stored as its ggml_nrows rows in 32-row groups, each
@@ -190,6 +231,13 @@ spacemit_layout spacemit_weight_layout(const ggml_tensor * t) {
         return spacemit_layout::q8_0_32x32;
     }
     if (t->type == GGML_TYPE_Q6_K && t->ne[0] % ggml_blck_size(GGML_TYPE_Q6_K) == 0) {  // always true for Q6_K
+        if (t->ne[2] == 1) {
+            const int mode = q6_compact_from_env();
+            if (mode == q6_compact_all ||
+                (mode == q6_compact_auto && (t->ne[1] >= q6_compact_auto_min_n || is_q6_compact_name(t->name)))) {
+                return spacemit_layout::q6_k_compact_32x256;
+            }
+        }
         return spacemit_layout::q6_k_q8_0_32x32;
     }
     if (t->type == GGML_TYPE_Q5_0 && t->ne[0] % spacemit_ime::q8_0_k_block == 0) {  // always true for Q5_0
@@ -230,6 +278,14 @@ static size_t layout_dst_row_q8_0(const ggml_tensor * t) {
     return spacemit_ime::q8_0_weight_row_bytes((size_t) t->ne[0]);
 }
 
+static size_t layout_alloc_q6_compact(const ggml_tensor * t) {
+    return (size_t) ggml_nrows(t) * spacemit_ime::q6_compact_weight_row_bytes((size_t) t->ne[0]);
+}
+
+static size_t layout_dst_row_q6_compact(const ggml_tensor * t) {
+    return spacemit_ime::q6_compact_weight_row_bytes((size_t) t->ne[0]);
+}
+
 static const spacemit_layout_desc k_layout_descs[] = {
     { spacemit_layout::q4_0_32x256, "q4_0_32x256", false, layout_alloc_nbytes, layout_dst_row_src,
       spacemit_ime::repack_q4_0, spacemit_ime::unpack_q4_0 },
@@ -239,6 +295,8 @@ static const spacemit_layout_desc k_layout_descs[] = {
       spacemit_ime::repack_q8_0, spacemit_ime::unpack_q8_0 },
     { spacemit_layout::q6_k_q8_0_32x32, "q6_k_q8_0_32x32", true, layout_alloc_q8_0, layout_dst_row_q8_0,
       spacemit_ime::repack_q6_k, spacemit_ime::unpack_q6_k },
+    { spacemit_layout::q6_k_compact_32x256, "q6_k_compact_32x256", false, layout_alloc_q6_compact,
+      layout_dst_row_q6_compact, spacemit_ime::repack_q6_compact, spacemit_ime::unpack_q6_compact },
     { spacemit_layout::q5_0_q8_0_32x32, "q5_0_q8_0_32x32", false, layout_alloc_q8_0, layout_dst_row_q8_0,
       spacemit_ime::repack_q5_0_q8_0, spacemit_ime::unpack_q5_0_q8_0 },
     { spacemit_layout::q4_1_min_32x256, "q4_1_min_32x256", false, layout_alloc_nbytes, layout_dst_row_src,

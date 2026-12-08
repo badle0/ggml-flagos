@@ -83,6 +83,16 @@ constexpr size_t i8_act_row_bytes(size_t k) {
 constexpr size_t q8_0_weight_row_bytes(size_t k) {
     return k / q8_0_k_block * (sizeof(uint16_t) + q8_0_k_block);
 }
+// generalized q6_compact (mtmd-backend N32/K256): d[32], scales[16][32], 64B pad, 16 * 384B payloads = 6784B / tile
+// (212 bytes per row per 256-weight block vs. 210 raw Q6_K and 272 in q8_0 32x32; lossless both ways)
+constexpr size_t q6_compact_k_block        = 256;
+constexpr size_t q6_compact_tile_bytes     = 6784;
+constexpr size_t q6_compact_scale_stride   = 32;
+constexpr size_t q6_compact_payload_offset = 640;
+constexpr size_t q6_compact_payload_stride = 384;
+constexpr size_t q6_compact_weight_row_bytes(size_t k) {
+    return (k / q6_compact_k_block) * (q6_compact_tile_bytes / row_tile);
+}
 
 bool have_ime();
 
@@ -110,6 +120,8 @@ void   q4_0s_quantize_8rows(const float * a, size_t count_k, uint8_t * qa, bool 
 void   q4_0s_quantize_4rows(const float * a, size_t count_k, uint8_t * qa, bool reference);
 size_t q4_0s_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t rows, size_t count_n, size_t k_blocks,
                   size_t ldc, bool reference);
+// q6_compact: 1-row i8 quantized activations (38B/32w) times one 32-row q6_compact weight tile (k256_blocks * 6784B)
+void q6_compact_dot_tile(const uint8_t * qa, const uint8_t * qb, float * out, size_t k256_blocks, bool reference);
 // bytes per 256 values of a group of rows (8, 4 or 1) in the q4_0s layout's packs
 constexpr size_t q4_0s_group_blk_bytes(size_t rows) {
     return rows == 8 ? q8_hp_m8_blk_size : rows == 4 ? q8_hp_m4al_blk_size : q8_hp_blk_size(q4_0_k_block, true, true);
@@ -129,6 +141,9 @@ int  repack_q8_0(ggml_tensor * t, const void * data, size_t size);
 void unpack_q8_0(const ggml_tensor * t, void * data);
 int  repack_q6_k(ggml_tensor * t, const void * data, size_t size);
 void unpack_q6_k(const ggml_tensor * t, void * data);
+// Q6_K in generalized q6_compact N32/K256 layout, lossless both ways (212 bytes per row per 256 weights)
+int  repack_q6_compact(ggml_tensor * t, const void * data, size_t size);
+void unpack_q6_compact(const ggml_tensor * t, void * data);
 // Q5_0 as Q8_0, exactly both ways (d (q - 16) is Q8_0's d qs with qs = q - 16): repack writes
 // nrows * q8_0_weight_row_bytes(ne[0]) bytes, more than ggml_nbytes(t); unpack restores the GGUF bytes
 int  repack_q5_0_q8_0(ggml_tensor * t, const void * data, size_t size);

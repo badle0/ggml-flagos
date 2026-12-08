@@ -94,6 +94,7 @@ const mm_format & mm_format_of(const ggml_tensor * w) {
         case spacemit_layout::q5_0_q8_0_32x32:
         case spacemit_layout::f32_q8_0_32x32:
             return k_q8_0_32x32;
+        case spacemit_layout::q6_k_compact_32x256:
         case spacemit_layout::plain:
             break;
     }
@@ -308,6 +309,11 @@ void gemm_slabs(const spacemit_tile & tile, const uint8_t * qa, const uint8_t * 
 
 }  // namespace
 
+bool spacemit_mul_mat_int8_plugin_supported(const ggml_tensor * op) {
+    return op != nullptr && op->src[0] != nullptr &&
+           spacemit_weight_layout(op->src[0]) != spacemit_layout::q6_k_compact_32x256;
+}
+
 size_t spacemit_mul_mat_workspace(const ggml_tensor * node, uint32_t n_tiles) {
     (void) n_tiles;
     const mm_dims d = mm_dims_of(node);
@@ -467,6 +473,157 @@ bool spacemit_mul_mat_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
             gemm_rows(qa + m0 * d.a_row_bytes, w + (n0 + ni) * d.b_row_bytes, out + m0 * d.n + n0 + ni, rows,
                       std::min(cols - ni, n_blk), d, reference);
         }
+    }
+    return true;
+}
+
+bool spacemit_mul_mat_q6_compact_supported(const ggml_tensor * op) {
+    if (op == nullptr || op->op != GGML_OP_MUL_MAT || op->src[2] != nullptr || op->src[3] != nullptr) {
+        return false;
+    }
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * x = op->src[1];
+    if (w == nullptr || x == nullptr || w->view_src != nullptr || w->ne[2] != 1 || w->ne[3] != 1) {
+        return false;
+    }
+    if (spacemit_weight_layout(w) != spacemit_layout::q6_k_compact_32x256) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    // Activations are quantized to int8 (38B/32w) and accumulated in F32.
+    const ggml_prec p1 = ggml_prec_get_src(op, 1);
+    return p1 == GGML_PREC_UNDEFINED || p1 >= GGML_PREC_Q8;
+}
+
+size_t spacemit_mul_mat_q6_compact_workspace(const ggml_tensor * node, uint32_t n_tiles) {
+    (void) n_tiles;
+    const ggml_tensor * x         = node->src[1];
+    const size_t        rows      = (size_t) (x->ne[1] * x->ne[2] * x->ne[3]);
+    const size_t        row_bytes = spacemit_ime::i8_act_row_bytes((size_t) x->ne[0]);
+    return GGML_PAD(rows * row_bytes, 128);
+}
+
+// 1-step generalized q6_compact matmul (ported from mtmd-backend ime.cpp:2592-2680): parallel 1-row i8 activation
+// quantization -> intra-step tile->sync() -> TCM activation + paired TCM weight staging -> q6_compact_dot_tile.
+bool spacemit_mul_mat_q6_compact(spacemit_tile * tile_p, ggml_tensor * node) {
+    const ggml_tensor * w          = node->src[0];
+    const ggml_tensor * x          = node->src[1];
+    const bool          reference  = mm_use_reference();
+    const size_t        k          = (size_t) x->ne[0];
+    const size_t        n          = (size_t) w->ne[1];
+    const size_t        rows       = (size_t) (x->ne[1] * x->ne[2] * x->ne[3]);
+    const size_t        blocks     = k / spacemit_ime::i8_k_block;
+    const size_t        k256       = k / spacemit_ime::q6_compact_k_block;
+    const size_t        row_bytes  = spacemit_ime::i8_act_row_bytes(k);
+    const size_t        tile_bytes = k256 * spacemit_ime::q6_compact_tile_bytes;
+    const size_t        a_bytes    = rows * row_bytes;
+    const size_t        a_padded   = GGML_PAD(a_bytes, 128);
+    const float *       src_x      = static_cast<const float *>(x->data);
+    const uint8_t *     weights    = static_cast<const uint8_t *>(w->data);
+    float *             out        = static_cast<float *>(node->data);
+    uint8_t *           a          = static_cast<uint8_t *>(tile_p->workspace);
+
+    const auto quantize_range = [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end;) {
+            const size_t row   = i / blocks;
+            const size_t blk   = i % blocks;
+            const size_t count = std::min(blocks - blk, end - i);
+            spacemit_ime::i8_quantize_row(src_x + row * k + blk * 32, count * 32,
+                                          a + i * spacemit_ime::q8_blk_size(32, true), reference);
+            i += count;
+        }
+    };
+
+    const size_t total_blocks = rows * blocks;
+    if (tile_p->sync != nullptr) {
+        const size_t begin = total_blocks * tile_p->ith / tile_p->nth;
+        const size_t end   = total_blocks * (tile_p->ith + 1) / tile_p->nth;
+        quantize_range(begin, end);
+        if (!spacemit_tile_sync(*tile_p)) {
+            return false;
+        }
+    } else if (tile_p->ith == 0) {
+        // Serial host test mode (FLAGOS_SPACEMIT_TEST_THREADS=0) or 1-tile direct call: quantize once on tile 0.
+        quantize_range(0, total_blocks);
+    }
+
+    const spacemit_tile & tile       = *tile_p;
+    uint8_t *             stage      = static_cast<uint8_t *>(tile.tcm);
+    size_t                stage_size = tile.tcm_size;
+    if (stage != nullptr) {
+        const size_t padding = (128u - (reinterpret_cast<uintptr_t>(stage) % 128u)) % 128u;
+        if (padding <= stage_size) {
+            stage += padding;
+            stage_size -= padding;
+        } else {
+            stage_size = 0;
+        }
+    }
+
+    const size_t n_tiles = n / spacemit_ime::row_tile;
+    const size_t ith     = tile.ith;
+    const size_t nth     = tile.nth;
+    const bool   staged  = stage != nullptr && tile_bytes <= stage_size;
+    if (staged && a_padded <= stage_size - tile_bytes) {
+        spacemit_ime::copy(stage, a, a_bytes);
+        a = stage;
+        stage += a_padded;
+        stage_size -= a_padded;
+    }
+
+    if (!staged) {
+        for (size_t t = ith; t < n_tiles; t += nth) {
+            const uint8_t * b = weights + t * tile_bytes;
+            for (size_t row = 0; row < rows; ++row) {
+                spacemit_ime::q6_compact_dot_tile(a + row * row_bytes, b, out + row * n + t * 32, k256, reference);
+            }
+        }
+        return true;
+    }
+
+    // Paired TCM weight staging: even and odd tiles of each pair alternate memcpy1d and q6_compact_dot_tile.
+    const size_t first   = ith & ~size_t{ 1 };
+    const size_t rounds  = first < n_tiles ? div_up(n_tiles - first, nth) : 0;
+    const bool   even    = (ith % 2) == 0;
+    const bool   partner = (ith ^ 1u) < nth;
+    const auto   wait    = [&] { return !partner || spacemit_pair_wait(tile); };
+    if (rounds == 0) {
+        return true;
+    }
+    const auto copy_tile = [&](size_t t) {
+        if (t < n_tiles) {
+            spacemit_ime::copy(stage, weights + t * tile_bytes, tile_bytes);
+        }
+    };
+    const auto dot_tile = [&](size_t t) {
+        if (t < n_tiles) {
+            for (size_t row = 0; row < rows; ++row) {
+                spacemit_ime::q6_compact_dot_tile(a + row * row_bytes, stage, out + row * n + t * 32, k256, reference);
+            }
+        }
+    };
+
+    size_t t = ith;
+    if (even) {
+        copy_tile(t);
+    }
+    if (!wait()) {
+        return false;
+    }
+    if (!even) {
+        copy_tile(t);
+    }
+    for (size_t r = 0; r < rounds; ++r, t += nth) {
+        if (!even && !wait()) {
+            return false;
+        }
+        dot_tile(t);
+        if (even && !wait()) {
+            return false;
+        }
+        copy_tile(t + nth);
     }
     return true;
 }

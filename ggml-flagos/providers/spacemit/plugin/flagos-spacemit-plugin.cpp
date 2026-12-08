@@ -175,6 +175,7 @@ enum spacemit_status plugin_device_open(uint32_t index, spacemit_plugin_device *
     (void) spacemit_router_q8();
     (void) spacemit_dense_q4_0_threshold();
     (void) spacemit_dense_q4_1_f16_threshold();
+    (void) spacemit_q6_compact_mode();
     (void) spacemit_rms_norm_mul_supported(nullptr);
     (void) spacemit_f16_route_pairs();
     (void) spacemit_f16_stats_on();
@@ -388,9 +389,13 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
         { "get_rows.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_get_rows_f32, nullptr, nullptr },
         { "get_rows.quant", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_get_rows_quant, nullptr, nullptr },
         { "swiglu.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_swiglu_f32, nullptr, nullptr },
-        { "mul_mat.quantize", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_mul_mat_quantize, nullptr,
+        { "mul_mat.quantize", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_mul_mat_quantize,
+          spacemit_mul_mat_int8_plugin_supported, spacemit_mul_mat_workspace },
+        { "mul_mat.gemm", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_mul_mat_gemm, spacemit_mul_mat_int8_plugin_supported,
           spacemit_mul_mat_workspace },
-        { "mul_mat.gemm", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_mul_mat_gemm, nullptr, spacemit_mul_mat_workspace },
+        { "mul_mat.q6_compact", (int32_t) GGML_OP_MUL_MAT,
+          SPACEMIT_KERNEL_FLAG_PRIMARY_OP | SPACEMIT_KERNEL_FLAG_PRIORITY | SPACEMIT_KERNEL_FLAG_USES_SYNC,
+          spacemit_mul_mat_q6_compact, spacemit_mul_mat_q6_compact_supported, spacemit_mul_mat_q6_compact_workspace },
         { "mul_mat.f16.direct", (int32_t) GGML_OP_MUL_MAT,
           SPACEMIT_KERNEL_FLAG_PRIMARY_OP | SPACEMIT_KERNEL_FLAG_PRIORITY, spacemit_mul_mat_f16_direct,
           spacemit_mul_mat_f16_direct_supported, spacemit_mul_mat_f16_direct_workspace },
