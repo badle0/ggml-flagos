@@ -11,8 +11,9 @@
 // the IME2 kernels (flagos-spacemit-f16-kernels.h), elsewhere the scalar references. The routes, the arithmetic, the
 // passes and the workspace layout are in the .cpp.
 
-// the claim of both steps: the switch on, a 2-D weight in q4_0 32x256, K % 256 == 0 and K <= 32768, M at or above the
-// threshold, GGML_PAD(M, 16) * GGML_PAD(N, 32) <= 2^24. Otherwise the int8 contract takes the node
+// the claim of both steps: the switch on, a 2-D weight in q4_0_32x256 (FLAGOS_SPACEMIT_DENSE_Q4_0) or
+// q4_1_min_32x256 (FLAGOS_SPACEMIT_DENSE_Q4_1), K % 256 == 0 and K <= 32768, M at or above the threshold,
+// GGML_PAD(M, 16) * GGML_PAD(N, 32) <= 2^24. Otherwise the int8 contract takes the node
 bool   spacemit_mul_mat_f16_supported(const ggml_tensor * op);
 size_t spacemit_mul_mat_f16_workspace(const ggml_tensor * node);
 bool   spacemit_mul_mat_f16_products(const spacemit_tile * tile, ggml_tensor * node);

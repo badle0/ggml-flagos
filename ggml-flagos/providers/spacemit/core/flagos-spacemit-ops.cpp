@@ -584,12 +584,14 @@ static constexpr size_t k_n_contracts = sizeof(k_contracts) / sizeof(k_contracts
 
 static_assert(k_n_contracts == SPACEMIT_MAX_CONTRACTS, "SPACEMIT_MAX_CONTRACTS must count the contracts");
 
-// the steps graph_compute puts in place of a contract's (spacemit_conv_pair, spacemit_state_pass)
+// the steps graph_compute puts in place of a contract's (spacemit_conv_pair, spacemit_state_pass, spacemit_state_start,
+// spacemit_rms_norm_mul_pair)
 static const char * const k_pass_kernels[] = {
     "concat.f32.tail",
     "ssm_conv.f32.stashed",
     "gated_delta_net.f32.direct",
     "cpy.f32.state_start",
+    "rms_norm_mul.f32",
 };
 
 const char * const * spacemit_required_kernels(size_t * n) {
@@ -659,12 +661,15 @@ bool spacemit_ops_bind(const spacemit_plugin_v1 * table, spacemit_ops * out, std
     out->conv_pair_ssm_conv.n_steps   = 1;
     out->state_direct.n_steps         = 1;
     out->state_start.n_steps          = 1;
+    out->rms_norm_mul.n_steps         = 1;
     out->conv_pair_concat.steps[0]     = bind("concat.f32.tail");
     out->conv_pair_ssm_conv.steps[0]   = bind("ssm_conv.f32.stashed");
     out->state_direct.steps[0]         = bind("gated_delta_net.f32.direct");
     out->state_start.steps[0]          = bind("cpy.f32.state_start");
+    out->rms_norm_mul.steps[0]         = bind("rms_norm_mul.f32");
     if (out->conv_pair_concat.steps[0] == nullptr || out->conv_pair_ssm_conv.steps[0] == nullptr ||
-        out->state_direct.steps[0] == nullptr || out->state_start.steps[0] == nullptr) {
+        out->state_direct.steps[0] == nullptr || out->state_start.steps[0] == nullptr ||
+        out->rms_norm_mul.steps[0] == nullptr) {
         return false;
     }
     out->table = table;
@@ -1046,4 +1051,114 @@ uint64_t spacemit_state_starts_take() {
 
 void spacemit_state_starts_add(uint64_t n) {
     g_state_starts += n;
+}
+
+static bool spacemit_spans_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a->data == nullptr || b->data == nullptr || ggml_is_empty(a) || ggml_is_empty(b)) {
+        return false;
+    }
+    const auto span = [](const ggml_tensor * t, uintptr_t & lo, uintptr_t & hi) {
+        lo            = reinterpret_cast<uintptr_t>(t->data);
+        size_t extent = ggml_type_size(t->type);
+        for (int d = 0; d < GGML_MAX_DIMS; d++) {
+            if (t->ne[d] > 1) {
+                extent += (size_t) (t->ne[d] - 1) * t->nb[d];
+            }
+        }
+        hi = lo + extent;
+    };
+    uintptr_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+    span(a, a0, a1);
+    span(b, b0, b1);
+    return a0 < b1 && b0 < a1;
+}
+
+bool spacemit_rms_norm_mul_pair(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g,
+                                int ri, int * mi) {
+    const ggml_tensor * rms = g->nodes[ri];
+    if (rms->op != GGML_OP_RMS_NORM || rms->view_src != nullptr || (rms->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        spacemit_node_empty(rms) || (rms->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return false;
+    }
+    const ggml_tensor * x = rms->src[0];
+    if (x == nullptr || !spacemit_f32_rows(rms) || !spacemit_f32_rows(x) || !ggml_are_same_shape(x, rms)) {
+        return false;
+    }
+    // Locate the immediate next non-empty node: disallowing non-empty nodes strictly between ri and mi guarantees that
+    // ggml_gallocr cannot have reused x's buffer for an intervening op.
+    int mul_idx = -1;
+    for (int t = ri + 1; t < g->n_nodes; t++) {
+        const ggml_tensor * n = g->nodes[t];
+        if (spacemit_node_empty(n)) {
+            continue;
+        }
+        if (n->op == GGML_OP_MUL && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && n->src[0] == rms &&
+            n->src[1] != rms) {
+            mul_idx = t;
+        }
+        break;
+    }
+    if (mul_idx < 0) {
+        return false;
+    }
+    // Verify rms has no views and no consumers in g other than mul->src[0].
+    for (int t = 0; t < g->n_nodes; t++) {
+        const ggml_tensor * n = g->nodes[t];
+        if (n == rms) {
+            continue;
+        }
+        if (n->view_src == rms) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            const ggml_tensor * s = n->src[i];
+            if (s == nullptr) {
+                continue;
+            }
+            if (s->view_src == rms) {
+                return false;
+            }
+            if (s == rms && !(t == mul_idx && i == 0)) {
+                return false;
+            }
+        }
+    }
+    const ggml_tensor * mul = g->nodes[mul_idx];
+    const ggml_tensor * w   = mul->src[1];
+    if (w == nullptr || !spacemit_f32_rows(mul) || !spacemit_f32_rows(w) || !ggml_are_same_shape(x, mul) ||
+        w->ne[0] != rms->ne[0] || !ggml_can_repeat(w, rms)) {
+        return false;
+    }
+    // Aliasing / gallocr buffer-reuse safety: mul must never alias w, and may alias x only for exact row-aligned
+    // in-place execution (pass 1 only reads x; pass 2 and the 4-row fast path read each row before storing it).
+    if (spacemit_base_of(mul) == spacemit_base_of(w) || spacemit_spans_overlap(mul, w)) {
+        return false;
+    }
+    const bool same_strides = mul->nb[1] == x->nb[1] && mul->nb[2] == x->nb[2] && mul->nb[3] == x->nb[3];
+    if (mul->data != nullptr && x->data != nullptr) {
+        if (spacemit_spans_overlap(mul, x) && !(mul->data == x->data && same_strides)) {
+            return false;
+        }
+    } else if (spacemit_base_of(mul) == spacemit_base_of(x) && !(mul->view_offs == x->view_offs && same_strides)) {
+        return false;
+    }
+    if (ops.rms_norm_mul.steps[0] == nullptr ||
+        (ops.rms_norm_mul.steps[0]->supports != nullptr && !ops.rms_norm_mul.steps[0]->supports(mul))) {
+        return false;
+    }
+    if (spacemit_find_op(ops, rms, own_buft) == nullptr || spacemit_find_op(ops, mul, own_buft) == nullptr) {
+        return false;
+    }
+    *mi = mul_idx;
+    return true;
+}
+
+static std::atomic<uint64_t> g_rms_norm_mul_pairs{ 0 };
+
+uint64_t spacemit_rms_norm_mul_pairs_take() {
+    return g_rms_norm_mul_pairs.exchange(0);
+}
+
+void spacemit_rms_norm_mul_pairs_add(uint64_t n) {
+    g_rms_norm_mul_pairs += n;
 }

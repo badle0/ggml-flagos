@@ -84,6 +84,55 @@ int router_from_env() {
     return spacemit_cached_switch(value, seen, parse_router);
 }
 
+constexpr int dense_q4_1_q8            = -1;
+constexpr int dense_q4_1_int8          = 0;
+constexpr int dense_q4_1_default       = 32;
+constexpr int dense_q4_1_max_threshold = 4096;
+
+// FLAGOS_SPACEMIT_DENSE_Q4_1: how 2-D Q4_1 weights with K % 256 == 0 are stored and multiplied.
+// f16, unset or empty (default): q4_1_min_32x256 layout, FP16 from 32 rows; f16:<rows> (1..4096): FP16 from <rows>;
+// int8: q4_1_min_32x256 layout, INT8 at all row counts; q8: legacy q4_1_q8_0_32x32 layout. Parsed once
+// (spacemit_cached_switch); anything else warns once per parse generation and keeps the default. As
+// FLAGOS_SPACEMIT_EXPERT_Q4_0, a process must not change between q8 and min after its first Q4_1 weight
+int parse_dense_q4_1() {
+    const char * v = std::getenv("FLAGOS_SPACEMIT_DENSE_Q4_1");
+    if (v == nullptr || *v == '\0' || std::strcmp(v, "f16") == 0) {
+        return dense_q4_1_default;
+    }
+    if (std::strcmp(v, "int8") == 0) {
+        return dense_q4_1_int8;
+    }
+    if (std::strcmp(v, "q8") == 0) {
+        return dense_q4_1_q8;
+    }
+    if (std::strncmp(v, "f16:", 4) == 0) {
+        const char * digits = v + 4;
+        const size_t len    = std::strlen(digits);
+        bool         ok     = len >= 1 && len <= 4;
+        for (size_t i = 0; ok && i < len; i++) {
+            ok = digits[i] >= '0' && digits[i] <= '9';
+        }
+        const int rows = ok ? std::atoi(digits) : 0;
+        if (rows >= 1 && rows <= dense_q4_1_max_threshold) {
+            return rows;
+        }
+    }
+    static std::atomic<uint32_t> warned_in{ 0 };
+    const uint32_t               generation = spacemit_switches_generation();
+    if (warned_in.exchange(generation) != generation) {
+        GGML_LOG_WARN(
+            "%s: FLAGOS_SPACEMIT_DENSE_Q4_1=%s: not q8, int8, f16 or f16:<rows>, the default (f16) kept\n",
+            __func__, v);
+    }
+    return dense_q4_1_default;
+}
+
+int dense_q4_1_from_env() {
+    static std::atomic<int>      value{ dense_q4_1_default };
+    static std::atomic<uint32_t> seen{ 0 };
+    return spacemit_cached_switch(value, seen, parse_dense_q4_1);
+}
+
 // the MoE router weight as SpacemiT's fork recognizes it: a name containing ffn_gate_inp, not shexp (the shared
 // expert's gate), ending in .weight
 bool is_router_name(const char * name) {
@@ -102,13 +151,21 @@ uint32_t spacemit_router_q8() {
     return (uint32_t) router_from_env();
 }
 
+bool spacemit_dense_q4_1_use_min() {
+    return dense_q4_1_from_env() >= dense_q4_1_int8;
+}
+
+uint32_t spacemit_dense_q4_1_f16_threshold() {
+    const int v = dense_q4_1_from_env();
+    return v > 0 ? (uint32_t) v : 0u;
+}
+
 // a 3-D tensor (MUL_MAT_ID's experts, [K, N, n_expert]) is stored as its ggml_nrows rows in 32-row groups, each
-// expert's N rows whole groups (N % 32 == 0), so expert e's rows start at row e * N. Q4_1 takes the Q8_0 route in 2-D
-// only: the requantization's read-back is the nearest Q4_1, on which test-backend-ops' MUL_MAT_ID cases fail under
-// imatrix quantization (NMSE about 6e-4 against 5e-4). A 3-D Q4_1 weight takes the q4_1 min layout (lossless). A 3-D
-// Q4_0 weight takes the q4_0s layout
-// (unless FLAGOS_SPACEMIT_EXPERT_Q4_0=plain), a 2-D one never. An F32 tensor only as the router (2-D), unless
-// FLAGOS_SPACEMIT_ROUTER=f32
+// expert's N rows whole groups (N % 32 == 0), so expert e's rows start at row e * N. Q4_1 takes the lossless
+// q4_1_min_32x256 layout in 3-D and in 2-D when ne[0] % 256 == 0 (unless FLAGOS_SPACEMIT_DENSE_Q4_1=q8), and falls
+// back to q4_1_q8_0_32x32 in 2-D for non-256 multiples (e.g. K = 2880) or under FLAGOS_SPACEMIT_DENSE_Q4_1=q8. A 3-D
+// Q4_0 weight takes the q4_0s layout (unless FLAGOS_SPACEMIT_EXPERT_Q4_0=plain), a 2-D one never. An F32 tensor only
+// as the router (2-D), unless FLAGOS_SPACEMIT_ROUTER=f32
 spacemit_layout spacemit_weight_layout(const ggml_tensor * t) {
     if (t->view_src != nullptr || t->ne[1] % spacemit_ime::row_tile != 0 || t->ne[3] != 1 ||
         !ggml_is_contiguous(t) || spacemit_is_cache_name(t->name)) {
@@ -118,8 +175,13 @@ spacemit_layout spacemit_weight_layout(const ggml_tensor * t) {
         return t->ne[2] > 1 && expert_q4_0_from_env() != expert_q4_0_plain ? spacemit_layout::q4_0s_32x256 :
                                                                                spacemit_layout::q4_0_32x256;
     }
-    if (t->type == GGML_TYPE_Q4_1 && t->ne[0] % spacemit_ime::q8_0_k_block == 0 && t->ne[2] == 1) {
-        return spacemit_layout::q4_1_q8_0_32x32;
+    if (t->type == GGML_TYPE_Q4_1 && t->ne[2] == 1) {
+        if (t->ne[0] % spacemit_ime::q4_0_k_block == 0 && dense_q4_1_from_env() >= dense_q4_1_int8) {
+            return spacemit_layout::q4_1_min_32x256;
+        }
+        if (t->ne[0] % spacemit_ime::q8_0_k_block == 0) {
+            return spacemit_layout::q4_1_q8_0_32x32;
+        }
     }
     if (t->type == GGML_TYPE_Q4_1 && t->ne[2] > 1 && t->ne[0] % spacemit_ime::q4_0_k_block == 0) {
         return spacemit_layout::q4_1_min_32x256;

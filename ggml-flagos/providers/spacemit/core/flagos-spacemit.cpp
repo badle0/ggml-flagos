@@ -42,6 +42,7 @@ struct spacemit_plan_payload {
     std::vector<const spacemit_op *>  node_op;
     std::vector<uint8_t>              conv_role;
     std::vector<int32_t>              state_role;
+    std::vector<uint8_t>              rms_norm_mul_role;
     std::vector<spacemit_plugin_step> steps;
     std::vector<const char *>         names;
     size_t                            workspace_size = 0;
@@ -212,7 +213,7 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool want
         return !ggml_op_is_empty(node->op) && !ggml_is_empty(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
     };
 
-    uint64_t n_pairs = 0, n_passes = 0, n_starts = 0;
+    uint64_t n_pairs = 0, n_passes = 0, n_starts = 0, n_rms_pairs = 0;
     pl->conv_role.clear();
     for (int i = 0; i < n_nodes; i++) {
         if (ggml_graph_node(cgraph, i)->op == GGML_OP_SSM_CONV) {
@@ -260,6 +261,24 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool want
             pl->state_role[i] = c;
             pl->state_role[c] = SPACEMIT_STATE_SKIP;
             n_passes++;
+        }
+    }
+
+    pl->rms_norm_mul_role.clear();
+    for (int i = 0; i < n_nodes; i++) {
+        if (ggml_graph_node(cgraph, i)->op == GGML_OP_RMS_NORM) {
+            pl->rms_norm_mul_role.assign(static_cast<size_t>(n_nodes), 0);
+            break;
+        }
+    }
+    for (int i = 0; i < static_cast<int>(pl->rms_norm_mul_role.size()); i++) {
+        int mi = -1;
+        if (ggml_graph_node(cgraph, i)->op == GGML_OP_RMS_NORM && computed(ggml_graph_node(cgraph, i)) &&
+            pl->rms_norm_mul_role[i] == 0 && spacemit_rms_norm_mul_pair(d->ops, bt, cgraph, i, &mi) &&
+            computed(ggml_graph_node(cgraph, mi)) && pl->rms_norm_mul_role[mi] == 0) {
+            pl->rms_norm_mul_role[i]  = 1;
+            pl->rms_norm_mul_role[mi] = 2;
+            n_rms_pairs++;
         }
     }
 
@@ -312,12 +331,21 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool want
             expand(ggml_graph_node(cgraph, state), &d->ops.state_direct, node);
             continue;
         }
+        const uint8_t rms_role = pl->rms_norm_mul_role.empty() ? 0 : pl->rms_norm_mul_role[i];
+        if (rms_role == 1) {
+            continue;
+        }
+        if (rms_role == 2) {
+            expand(node, &d->ops.rms_norm_mul, node);
+            continue;
+        }
         const uint8_t role = pl->conv_role.empty() ? 0 : pl->conv_role[i];
         expand(node, role == 1 ? &d->ops.conv_pair_concat : role == 2 ? &d->ops.conv_pair_ssm_conv : op, node);
     }
     spacemit_conv_pairs_add(n_pairs);
     spacemit_state_passes_add(n_passes);
     spacemit_state_starts_add(n_starts);
+    spacemit_rms_norm_mul_pairs_add(n_rms_pairs);
 
     out->n_steps        = pl->steps.size();
     out->workspace_size = pl->workspace_size;
@@ -638,7 +666,11 @@ std::string spacemit_step_label(const std::vector<flagos_core_diag_step> & steps
                 break;
             }
         case GGML_OP_MUL:
-            std::snprintf(buf, sizeof(buf), "MUL %s r%lld", flagos_core_tensor_role(n->src[1]).c_str(), r);
+            if (std::strcmp(name, "rms_norm_mul.f32") == 0) {
+                std::snprintf(buf, sizeof(buf), "RMS_NORM_MUL %s r%lld", flagos_core_tensor_role(n->src[1]).c_str(), r);
+            } else {
+                std::snprintf(buf, sizeof(buf), "MUL %s r%lld", flagos_core_tensor_role(n->src[1]).c_str(), r);
+            }
             break;
         case GGML_OP_ROPE:
             std::snprintf(buf, sizeof(buf), "ROPE %s r%lld",

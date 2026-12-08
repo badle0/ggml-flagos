@@ -202,6 +202,18 @@ using _spe_fp16_ = _Float16;
     "vfcvt.f.x.v    v8, v8                                               \n\t" \
     "vfcvt.f.x.v    v16, v16                                             \n\t"
 
+// flagos: unsigned 4-bit nibbles q in [0..15] to fp16 without zero-point subtraction (for q4_1_min_32x256)
+#define PACK_CAST_UNPACK_U4_NOZP_F16_M32K32                                    \
+    "vzext.vf2      v8, v4                                               \n\t" \
+    "vsrl.vi        v16, v8, 4                                           \n\t" \
+    "vand.vi        v8, v8, 15                                           \n\t" \
+    "vsll.vi        v16, v16, 8                                          \n\t" \
+    "vor.vv         v24, v8, v16                                         \n\t" \
+    "vzext.vf2      v8, v24                                              \n\t" \
+    "vzext.vf2      v16, v28                                             \n\t" \
+    "vfcvt.f.x.v    v8, v8                                               \n\t" \
+    "vfcvt.f.x.v    v16, v16                                             \n\t"
+
 #define PACK_CAST_LOAD_SCALE_F16_M16_LO                                        \
     "flh            ft0, 0(t1)                                           \n\t" \
     "flh            ft1, 2(t1)                                           \n\t" \
@@ -291,6 +303,124 @@ using _spe_fp16_ = _Float16;
     "vfmerge.vfm    v2, v2, fa7, v0                                      \n\t" \
     "vfmul.vv       v22, v22, v1                                         \n\t" \
     "vfmul.vv       v23, v23, v2                                         \n\t"
+
+// flagos: exact fp16 FMA d * q + m using vfmadd.vv (vd = +(vs1 * vd) + vs2); v1/v2 hold d, v3/v24 hold m, ft8..ft11
+// load the 4 mins per group from %[min]; preserves v0 and the next packed block in v4..v7
+#define PACK_CAST_SCALE_ADD_F16_M16K32_LO                                      \
+    "flh            ft8,  0(%[min])                                      \n\t" \
+    "flh            ft9,  2(%[min])                                      \n\t" \
+    "flh            ft10, 4(%[min])                                      \n\t" \
+    "flh            ft11, 6(%[min])                                      \n\t" \
+    "vfmv.v.f       v1, ft0                                              \n\t" \
+    "vfmv.v.f       v2, ft2                                              \n\t" \
+    "vfmv.v.f       v3, ft8                                              \n\t" \
+    "vfmv.v.f       v24, ft10                                            \n\t" \
+    "vfmerge.vfm    v1, v1, ft1, v0                                      \n\t" \
+    "vfmerge.vfm    v2, v2, ft3, v0                                      \n\t" \
+    "vfmerge.vfm    v3, v3, ft9, v0                                      \n\t" \
+    "vfmerge.vfm    v24, v24, ft11, v0                                   \n\t" \
+    "vfmadd.vv      v8, v1, v3                                           \n\t" \
+    "vfmadd.vv      v9, v2, v24                                          \n\t" \
+    "flh            ft8,  8(%[min])                                      \n\t" \
+    "flh            ft9,  10(%[min])                                     \n\t" \
+    "flh            ft10, 12(%[min])                                     \n\t" \
+    "flh            ft11, 14(%[min])                                     \n\t" \
+    "vfmv.v.f       v1, ft4                                              \n\t" \
+    "vfmv.v.f       v2, ft6                                              \n\t" \
+    "vfmv.v.f       v3, ft8                                              \n\t" \
+    "vfmv.v.f       v24, ft10                                            \n\t" \
+    "vfmerge.vfm    v1, v1, ft5, v0                                      \n\t" \
+    "vfmerge.vfm    v2, v2, ft7, v0                                      \n\t" \
+    "vfmerge.vfm    v3, v3, ft9, v0                                      \n\t" \
+    "vfmerge.vfm    v24, v24, ft11, v0                                   \n\t" \
+    "vfmadd.vv      v10, v1, v3                                          \n\t" \
+    "vfmadd.vv      v11, v2, v24                                         \n\t" \
+    "flh            ft8,  16(%[min])                                     \n\t" \
+    "flh            ft9,  18(%[min])                                     \n\t" \
+    "flh            ft10, 20(%[min])                                     \n\t" \
+    "flh            ft11, 22(%[min])                                     \n\t" \
+    "vfmv.v.f       v1, fa0                                              \n\t" \
+    "vfmv.v.f       v2, fa2                                              \n\t" \
+    "vfmv.v.f       v3, ft8                                              \n\t" \
+    "vfmv.v.f       v24, ft10                                            \n\t" \
+    "vfmerge.vfm    v1, v1, fa1, v0                                      \n\t" \
+    "vfmerge.vfm    v2, v2, fa3, v0                                      \n\t" \
+    "vfmerge.vfm    v3, v3, ft9, v0                                      \n\t" \
+    "vfmerge.vfm    v24, v24, ft11, v0                                   \n\t" \
+    "vfmadd.vv      v12, v1, v3                                          \n\t" \
+    "vfmadd.vv      v13, v2, v24                                         \n\t" \
+    "flh            ft8,  24(%[min])                                     \n\t" \
+    "flh            ft9,  26(%[min])                                     \n\t" \
+    "flh            ft10, 28(%[min])                                     \n\t" \
+    "flh            ft11, 30(%[min])                                     \n\t" \
+    "vfmv.v.f       v1, fa4                                              \n\t" \
+    "vfmv.v.f       v2, fa6                                              \n\t" \
+    "vfmv.v.f       v3, ft8                                              \n\t" \
+    "vfmv.v.f       v24, ft10                                            \n\t" \
+    "vfmerge.vfm    v1, v1, fa5, v0                                      \n\t" \
+    "vfmerge.vfm    v2, v2, fa7, v0                                      \n\t" \
+    "vfmerge.vfm    v3, v3, ft9, v0                                      \n\t" \
+    "vfmerge.vfm    v24, v24, ft11, v0                                   \n\t" \
+    "vfmadd.vv      v14, v1, v3                                          \n\t" \
+    "vfmadd.vv      v15, v2, v24                                         \n\t"
+
+#define PACK_CAST_SCALE_ADD_F16_M16K32_HI                                      \
+    "flh            ft8,  32(%[min])                                     \n\t" \
+    "flh            ft9,  34(%[min])                                     \n\t" \
+    "flh            ft10, 36(%[min])                                     \n\t" \
+    "flh            ft11, 38(%[min])                                     \n\t" \
+    "vfmv.v.f       v1, ft0                                              \n\t" \
+    "vfmv.v.f       v2, ft2                                              \n\t" \
+    "vfmv.v.f       v3, ft8                                              \n\t" \
+    "vfmv.v.f       v24, ft10                                            \n\t" \
+    "vfmerge.vfm    v1, v1, ft1, v0                                      \n\t" \
+    "vfmerge.vfm    v2, v2, ft3, v0                                      \n\t" \
+    "vfmerge.vfm    v3, v3, ft9, v0                                      \n\t" \
+    "vfmerge.vfm    v24, v24, ft11, v0                                   \n\t" \
+    "vfmadd.vv      v16, v1, v3                                          \n\t" \
+    "vfmadd.vv      v17, v2, v24                                         \n\t" \
+    "flh            ft8,  40(%[min])                                     \n\t" \
+    "flh            ft9,  42(%[min])                                     \n\t" \
+    "flh            ft10, 44(%[min])                                     \n\t" \
+    "flh            ft11, 46(%[min])                                     \n\t" \
+    "vfmv.v.f       v1, ft4                                              \n\t" \
+    "vfmv.v.f       v2, ft6                                              \n\t" \
+    "vfmv.v.f       v3, ft8                                              \n\t" \
+    "vfmv.v.f       v24, ft10                                            \n\t" \
+    "vfmerge.vfm    v1, v1, ft5, v0                                      \n\t" \
+    "vfmerge.vfm    v2, v2, ft7, v0                                      \n\t" \
+    "vfmerge.vfm    v3, v3, ft9, v0                                      \n\t" \
+    "vfmerge.vfm    v24, v24, ft11, v0                                   \n\t" \
+    "vfmadd.vv      v18, v1, v3                                          \n\t" \
+    "vfmadd.vv      v19, v2, v24                                         \n\t" \
+    "flh            ft8,  48(%[min])                                     \n\t" \
+    "flh            ft9,  50(%[min])                                     \n\t" \
+    "flh            ft10, 52(%[min])                                     \n\t" \
+    "flh            ft11, 54(%[min])                                     \n\t" \
+    "vfmv.v.f       v1, fa0                                              \n\t" \
+    "vfmv.v.f       v2, fa2                                              \n\t" \
+    "vfmv.v.f       v3, ft8                                              \n\t" \
+    "vfmv.v.f       v24, ft10                                            \n\t" \
+    "vfmerge.vfm    v1, v1, fa1, v0                                      \n\t" \
+    "vfmerge.vfm    v2, v2, fa3, v0                                      \n\t" \
+    "vfmerge.vfm    v3, v3, ft9, v0                                      \n\t" \
+    "vfmerge.vfm    v24, v24, ft11, v0                                   \n\t" \
+    "vfmadd.vv      v20, v1, v3                                          \n\t" \
+    "vfmadd.vv      v21, v2, v24                                         \n\t" \
+    "flh            ft8,  56(%[min])                                     \n\t" \
+    "flh            ft9,  58(%[min])                                     \n\t" \
+    "flh            ft10, 60(%[min])                                     \n\t" \
+    "flh            ft11, 62(%[min])                                     \n\t" \
+    "vfmv.v.f       v1, fa4                                              \n\t" \
+    "vfmv.v.f       v2, fa6                                              \n\t" \
+    "vfmv.v.f       v3, ft8                                              \n\t" \
+    "vfmv.v.f       v24, ft10                                            \n\t" \
+    "vfmerge.vfm    v1, v1, fa5, v0                                      \n\t" \
+    "vfmerge.vfm    v2, v2, fa7, v0                                      \n\t" \
+    "vfmerge.vfm    v3, v3, ft9, v0                                      \n\t" \
+    "vfmerge.vfm    v24, v24, ft11, v0                                   \n\t" \
+    "vfmadd.vv      v22, v1, v3                                          \n\t" \
+    "vfmadd.vv      v23, v2, v24                                         \n\t"
 
 // Preserve v0 and the next packed block in v4..v7.
 
@@ -816,6 +946,68 @@ SPINE_FORCE_INLINE void _spe_pack_cast_q41_fixed8_f16_m32k32(const void * in,
           [block_bytes] "i"(q4_0_blk_bytes), [scale_offset] "i"(q4_0_scale_offset)  // flagos: our block
         : "cc", "memory", "t0", "t1", "t2", "t3",
           "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7",
+          "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7");
+    // clang-format on
+}
+
+// flagos: q4_1_min_32x256 fp16 dequant: q4_in points at the nibbles of the first block (scales 64 B before it,
+// block stride 576 B); m_in points at the first block's 32 fp16 mins (block stride 64 B); computes exact single-round
+// fp16(d * q + m) via vfmadd.vv
+SPINE_FORCE_INLINE void _spe_pack_cast_q41_min_f16_m32k32(const void * q4_in,
+                                                          const void * m_in,
+                                                          void *       out,
+                                                          int64_t      blocks) {
+    constexpr int64_t q4_0_blk_bytes    = 32 * 2 + 32 * 16;
+    constexpr int64_t q4_0_scale_offset = -(32 * 2);
+    constexpr int64_t q4_1_min_bytes    = 32 * 2;
+    static_assert(sizeof(_spe_fp16_) == 2);
+    if (blocks == 0) {
+        return;
+    }
+    const auto * src     = reinterpret_cast<const uint8_t *>(q4_in);
+    const auto * min_src = reinterpret_cast<const uint8_t *>(m_in);
+    auto *       dst     = reinterpret_cast<uint8_t *>(out);
+
+    // clang-format off
+    __asm__ volatile(
+        "vsetvli        t0, zero, e16, m1, tu, mu                                \n\t"
+        "vid.v          v1                                                       \n\t"
+        "li             t0, 31                                                   \n\t"
+        "vmsgtu.vx      v0, v1, t0                                               \n\t"
+        "vl4re8.v       v4, (%[in])                                              \n\t"
+        "LOOP_Q41_MIN_BLOCK%=:                                                   \n\t"
+        "addi           t1, %[in], %[scale_offset]                               \n\t"
+        "vsetvli        t0, zero, e16, m8, tu, mu                                \n\t"
+        PACK_CAST_UNPACK_U4_NOZP_F16_M32K32
+        "addi           %[blocks], %[blocks], -1                                 \n\t"
+        "beqz           %[blocks], Q41_MIN_SCALE_BLOCK%=                         \n\t"
+        "addi           %[in], %[in], %[block_bytes]                             \n\t"
+        "vl4re8.v       v4, (%[in])                                              \n\t"
+        "Q41_MIN_SCALE_BLOCK%=:                                                  \n\t"
+        "vsetvli        t0, zero, e16, m1, tu, mu                                \n\t"
+        PACK_CAST_LOAD_SCALE_F16_M16_LO
+        PACK_CAST_SCALE_ADD_F16_M16K32_LO
+        PACK_CAST_PACK_F16_M16K32_LO
+        "mv             t2, %[out]                                               \n\t"
+        "addi           t3, t2, 128                                              \n\t"
+        PACK_CAST_STORE_F16_M16K32
+
+        PACK_CAST_LOAD_SCALE_F16_M16_HI
+        PACK_CAST_SCALE_ADD_F16_M16K32_HI
+        PACK_CAST_PACK_F16_M16K32_HI
+        "addi           t2, %[out], 256                                          \n\t"
+        "addi           t3, t2, 128                                              \n\t"
+        PACK_CAST_STORE_F16_M16K32
+        "addi           %[min], %[min], %[min_bytes]                             \n\t"
+        "addi           %[out], %[out], 1024                                     \n\t"
+        "addi           %[out], %[out], 1024                                     \n\t"
+        "bnez           %[blocks], LOOP_Q41_MIN_BLOCK%=                          \n\t"
+        : [in] "+&r"(src), [min] "+&r"(min_src), [out] "+&r"(dst), [blocks] "+&r"(blocks)
+        : [tile_stride] "i"(32 * 8 * sizeof(_spe_fp16_)), [block_bytes] "i"(q4_0_blk_bytes),
+          [scale_offset] "i"(q4_0_scale_offset), [min_bytes] "i"(q4_1_min_bytes)
+        : "cc", "memory", "t0", "t1", "t2", "t3",
+          "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7",
+          "ft8", "ft9", "ft10", "ft11",
           "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7");
     // clang-format on
 }
@@ -1474,6 +1666,14 @@ __attribute__((noinline)) void dequant_tile(const uint8_t * w, int64_t ks, uint1
     GGML_ASSERT(ks % 32 == 0);
     SPE_ASSERT(__riscv_vlenb() == 128);
     _spe_pack_cast_q41_fixed8_f16_m32k32(w + 64, b, 8, ks / 32);
+}
+
+// flagos: q4_1_min_32x256 fp16 dequant, matching dequant_ref_q4_1 bit for bit (single-rounding fp16 FMA d * q + m).
+// Overflow sets OF, which the products step reports.
+__attribute__((noinline)) void dequant_tile_q4_1(const uint8_t * w_q4, const uint8_t * w_m, int64_t ks, uint16_t * b) {
+    GGML_ASSERT(ks % 32 == 0);
+    SPE_ASSERT(__riscv_vlenb() == 128);
+    _spe_pack_cast_q41_min_f16_m32k32(w_q4 + 64, w_m, b, ks / 32);
 }
 
 // flagos: gemm_kernel_f16f16f16_m16_vfwmadot without its accumulate flag (always false there)

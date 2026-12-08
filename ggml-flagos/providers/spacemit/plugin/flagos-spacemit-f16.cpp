@@ -57,7 +57,10 @@ constexpr int     default_threshold = 32;  // rows from which this path is taken
 constexpr int64_t max_elements  = int64_t(1) << 24;  // GGML_PAD(M, 16) * GGML_PAD(N, 32)
 // a 32-row tile's bytes per 32 values of K in q4_0 32x256: [fp16 d x 32][16 bytes x 32]; a tile's blocks follow each
 // other along K, across the 256-value blocks too
-constexpr int64_t q4_0_sub_blk  = 32 * 2 + 32 * 16;
+constexpr int64_t q4_0_sub_blk     = 32 * 2 + 32 * 16;
+// in q4_1_min_32x256 each 32-row tile stores (K / 32) q4_0_sub_blk blocks followed by (K / 32) min blocks of 32 fp16s
+constexpr int64_t q4_1_min_m_blk   = 32 * 2;
+constexpr int64_t q4_1_min_sub_blk = q4_0_sub_blk + q4_1_min_m_blk;
 
 // FLAGOS_SPACEMIT_DENSE_Q4_0: f16, unset or empty (the default): this path from 32 rows; f16:<rows>: from that many
 // rows (1 to 4096); int8: the integer path at every row count. Parsed once (spacemit_cached_switch); anything else
@@ -229,8 +232,8 @@ int64_t pass_rows(const f16_dims & d, int64_t ks, size_t stage_bytes) {
 // what a reference leaf saw: the largest finite magnitudes, and the first finite value that became infinite in fp16
 struct ref_seen {
     float max_act = 0.0f, max_sum = 0.0f;
-    bool  act_overflow = false, sum_overflow = false;
-    float act_value = 0.0f, sum_value = 0.0f;
+    bool  act_overflow = false, weight_overflow = false, sum_overflow = false;
+    float act_value = 0.0f, weight_value = 0.0f, sum_value = 0.0f;
 };
 
 // the references, each the arithmetic of its kernel (flagos-spacemit-f16-kernels.h)
@@ -271,6 +274,68 @@ void dequant_ref(const uint8_t * w, int64_t ks, uint16_t * b) {
             for (int64_t e = 0; e < 32; e++) {
                 const int q                                     = e % 2 == 0 ? qs[e / 2] & 0x0F : qs[e / 2] >> 4;
                 b[((4 * i + e / 8) * out_cols + c) * 8 + e % 8] = GGML_FP32_TO_FP16(d * (float) (q - 8));
+            }
+        }
+    }
+}
+
+// single-rounding IEEE-754 RNE conversion from double to fp16: every finite fp16 (d, m) and integer q in [0..15] has
+// exact d * q + m within 44 bits (2^19 down to 2^-24) < 53-bit double significand, so rounding once to fp16 matches
+// RVV fp16 vfmadd.vv bit for bit including subnormals, signed zero, and overflow to infinity
+uint16_t double_to_fp16_rne(double v) {
+    uint64_t bits;
+    std::memcpy(&bits, &v, sizeof(bits));
+    const uint16_t sign = (uint16_t) ((bits >> 48) & 0x8000u);
+    const int      exp  = (int) ((bits >> 52) & 0x7FFu) - 1023;
+    const uint64_t frac = bits & ((uint64_t(1) << 52) - 1);
+    if (exp == 1024) {
+        return frac == 0 ? (uint16_t) (sign | 0x7C00u) : (uint16_t) (sign | 0x7E00u);
+    }
+    if (exp > 15) {
+        return (uint16_t) (sign | 0x7C00u);
+    }
+    if (exp >= -14) {
+        const uint64_t mant  = frac >> 42;
+        const uint64_t rem   = frac & ((uint64_t(1) << 42) - 1);
+        const uint64_t half  = uint64_t(1) << 41;
+        const uint64_t round = (rem > half || (rem == half && (mant & 1u) != 0)) ? 1u : 0u;
+        const uint16_t h     = (uint16_t) ((((uint32_t) (exp + 15)) << 10) + (uint32_t) (mant + round));
+        return (uint16_t) (sign | (h >= 0x7C00u ? 0x7C00u : h));
+    }
+    if (exp >= -25) {
+        const int      shift = 28 - exp;
+        const uint64_t sig   = (uint64_t(1) << 52) | frac;
+        const uint64_t mant  = sig >> shift;
+        const uint64_t half  = uint64_t(1) << (shift - 1);
+        const uint64_t rem   = sig & ((uint64_t(1) << shift) - 1);
+        const uint64_t round = (rem > half || (rem == half && (mant & 1u) != 0)) ? 1u : 0u;
+        return (uint16_t) (sign | (uint16_t) (mant + round));
+    }
+    return sign;
+}
+
+// one slice of a 32-row q4_1_min_32x256 tile into b[g][c][j] = fp16(d_c * q + m_c): exact in double, rounded once to
+// fp16, matching dequant_tile_q4_1 (vfmadd.vv) bit for bit
+void dequant_ref_q4_1(const uint8_t * w_q4, const uint8_t * w_m, int64_t ks, uint16_t * b, ref_seen & seen) {
+    for (int64_t i = 0; i < ks / 32; i++) {
+        const uint8_t * blk  = w_q4 + i * q4_0_sub_blk;
+        const uint8_t * mblk = w_m + i * q4_1_min_m_blk;
+        for (int64_t c = 0; c < out_cols; c++) {
+            ggml_fp16_t dh, mh;
+            std::memcpy(&dh, blk + 2 * c, sizeof(dh));
+            std::memcpy(&mh, mblk + 2 * c, sizeof(mh));
+            const double    d  = (double) GGML_FP16_TO_FP32(dh);
+            const double    m  = (double) GGML_FP16_TO_FP32(mh);
+            const uint8_t * qs = blk + 2 * out_cols + 16 * c;
+            for (int64_t e = 0; e < 32; e++) {
+                const int      q   = e % 2 == 0 ? qs[e / 2] & 0x0F : qs[e / 2] >> 4;
+                const double   val = d * (double) q + m;
+                const uint16_t h   = double_to_fp16_rne(val);
+                if (std::isfinite(val) && std::isinf(GGML_FP16_TO_FP32(h)) && !seen.weight_overflow) {
+                    seen.weight_overflow = true;
+                    seen.weight_value    = (float) val;
+                }
+                b[((4 * i + e / 8) * out_cols + c) * 8 + e % 8] = h;
             }
         }
     }
@@ -362,12 +427,13 @@ bool overflow_of_kernels(const ggml_tensor * node, const f16_dims & d, const f16
     return overflow(node, "partial sum", 0.0f, false, record);
 }
 
-// the leaves `kernels` chooses, for one tile's products step; cast and products return false at once when a reference
-// saw a finite value become infinite in fp16 (its line printed)
+// the leaves `kernels` chooses, for one tile's products step; cast, dequant and products return false at once when a
+// reference saw a finite value become infinite in fp16 (its line printed)
 struct f16_leaves {
     const ggml_tensor * node;
     bool                kernels;
     bool                record;
+    bool                is_q4_1;
     ref_seen            seen;
 
     bool cast(const float * x, int64_t x_stride, int64_t rows, int64_t ks, uint16_t * a) {
@@ -384,14 +450,33 @@ struct f16_leaves {
         return true;
     }
 
-    void dequant(const uint8_t * w, int64_t ks, uint16_t * b) {
+    bool dequant(const uint8_t * wb, int64_t k, int64_t nt, int64_t k0, int64_t ks, uint16_t * b) {
+        const int64_t n_blk = k / 32;
+        if (is_q4_1) {
+            const uint8_t * tile_p = wb + nt * n_blk * q4_1_min_sub_blk;
+            const uint8_t * w_q4   = tile_p + (k0 / 32) * q4_0_sub_blk;
+            const uint8_t * w_m    = tile_p + n_blk * q4_0_sub_blk + (k0 / 32) * q4_1_min_m_blk;
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+            if (kernels) {
+                spacemit_f16::dequant_tile_q4_1(w_q4, w_m, ks, b);
+                return true;
+            }
+#endif
+            dequant_ref_q4_1(w_q4, w_m, ks, b, seen);
+            if (seen.weight_overflow) {
+                return overflow(node, "weight", seen.weight_value, true, record);
+            }
+            return true;
+        }
+        const uint8_t * w_q4 = wb + (nt * n_blk + k0 / 32) * q4_0_sub_blk;
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)
         if (kernels) {
-            spacemit_f16::dequant_tile(w, ks, b);
-            return;
+            spacemit_f16::dequant_tile(w_q4, ks, b);
+            return true;
         }
 #endif
-        dequant_ref(w, ks, b);
+        dequant_ref(w_q4, ks, b);
+        return true;
     }
 
     bool products(int64_t ks, const uint16_t * b, const uint16_t * a, uint16_t * c, int64_t rows, int64_t c_stride) {
@@ -425,8 +510,6 @@ bool products_plain(const spacemit_tile & tile, const f16_dims & d, const f16_ro
     GGML_ASSERT(m_block >= out_rows);
     uint16_t * const a_stage = stage;
     uint16_t * const b_stage = stage + m_block * r.ks;
-    // a 32-row tile's bytes along K
-    const int64_t    w_tile  = d.k / 32 * q4_0_sub_blk;
 
     for (int64_t s = tile.ith; s < n_slices; s += tile.nth) {
         const int64_t k0 = s * r.ks;
@@ -442,7 +525,9 @@ bool products_plain(const spacemit_tile & tile, const f16_dims & d, const f16_ro
             // as the fork: N and the row tiles rotated by ith, to spread the tiles' stores
             for (int64_t j = 0; j < d.n_tiles; j++) {
                 const int64_t nt = (j + tile.ith) % d.n_tiles;
-                lv.dequant(wb + nt * w_tile + k0 / 32 * q4_0_sub_blk, r.ks, b_stage);
+                if (!lv.dequant(wb, d.k, nt, k0, r.ks, b_stage)) {
+                    return false;
+                }
                 for (int64_t i = 0; i < m_tiles; i++) {
                     const int64_t mt   = (i + tile.ith) % m_tiles;
                     const int64_t tm0  = m0 + mt * out_rows;
@@ -482,7 +567,6 @@ bool products_pairs(const spacemit_tile & tile, const f16_dims & d, const f16_ro
     uint16_t * const b_own     = stage + r.m_fit * r.ks;  // slot 0; slot s at s * b_slot
     const int64_t    b_slot    = out_cols * r.ks;
     const int64_t    m_cap     = 2 * r.m_fit;
-    const int64_t    w_tile    = d.k / 32 * q4_0_sub_blk;
     const int64_t    pair_part = out_rows * pair_slices * out_cols;  // fp16 partials of one output tile
     const uint16_t * b_partner = nullptr;  // the partner's slot 0, read from the table after the first wait
 
@@ -501,9 +585,7 @@ bool products_pairs(const spacemit_tile & tile, const f16_dims & d, const f16_ro
     // of chunk position j, this tile's column tile (own 1) or its partner's (own 0)
     const auto col_tile = [&](int64_t j, bool own) { return 2 * ((j + group) % r.chunks) + (own ? intra : 1 - intra); };
     const auto dequant  = [&](int64_t nt, uint16_t * b) {
-        if (nt < d.n_tiles) {
-            lv.dequant(wb + nt * w_tile + k0 / 32 * q4_0_sub_blk, r.ks, b);
-        }
+        return nt >= d.n_tiles || lv.dequant(wb, d.k, nt, k0, r.ks, b);
     };
 
     for (int64_t mb = 0; mb < d.m; mb += m_cap) {
@@ -538,13 +620,12 @@ bool products_pairs(const spacemit_tile & tile, const f16_dims & d, const f16_ro
             return true;
         };
         if (shared && r.slots == 2) {  // order A
-            dequant(col_tile(0, true), b_own);
-            if (!cast() || !wait()) {
+            if (!dequant(col_tile(0, true), b_own) || !cast() || !wait()) {
                 return false;
             }
             for (int64_t j = 0; j < r.chunks; j++) {
-                if (j + 1 < r.chunks) {
-                    dequant(col_tile(j + 1, true), b_own + (j + 1) % 2 * b_slot);
+                if (j + 1 < r.chunks && !dequant(col_tile(j + 1, true), b_own + (j + 1) % 2 * b_slot)) {
+                    return false;
                 }
                 if (!multiply(col_tile(j, true), b_own + j % 2 * b_slot) ||
                     !multiply(col_tile(j, false), b_partner + j % 2 * b_slot) || !wait()) {
@@ -557,12 +638,11 @@ bool products_pairs(const spacemit_tile & tile, const f16_dims & d, const f16_ro
             return false;
         }
         for (int64_t j = 0; j < r.chunks; j++) {
-            dequant(col_tile(j, true), b_own);
-            if (!wait() || !multiply(col_tile(j, true), b_own)) {
+            if (!dequant(col_tile(j, true), b_own) || !wait() || !multiply(col_tile(j, true), b_own)) {
                 return false;
             }
-            if (!shared) {
-                dequant(col_tile(j, false), b_own);
+            if (!shared && !dequant(col_tile(j, false), b_own)) {
+                return false;
             }
             if (!multiply(col_tile(j, false), shared ? b_partner : b_own) || !wait()) {
                 return false;
@@ -591,7 +671,7 @@ bool f16_products(const spacemit_tile & tile, ggml_tensor * node, bool kernels) 
         st.pairs += r.pairs ? 1 : 0;
         st.shapes[{ d.k, d.n }]++;
     }
-    f16_leaves lv = { node, kernels, record, {} };
+    f16_leaves lv = { node, kernels, record, w->type == GGML_TYPE_Q4_1, {} };
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)
     if (kernels) {
         spacemit_f16::clear_flags();
@@ -681,14 +761,26 @@ uint32_t spacemit_f16_stats_on() {
 
 // the same answer for both steps; never TCM or the tile count
 bool spacemit_mul_mat_f16_supported(const ggml_tensor * op) {
-    const uint32_t threshold = spacemit_dense_q4_0_threshold();
-    if (threshold == 0 || op->op != GGML_OP_MUL_MAT) {
+    if (op->op != GGML_OP_MUL_MAT) {
         return false;
     }
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
-    if (w == nullptr || x == nullptr || w->type != GGML_TYPE_Q4_0 || w->ne[2] != 1 || w->ne[3] != 1 ||
-        spacemit_weight_layout(w) != spacemit_layout::q4_0_32x256) {
+    if (w == nullptr || x == nullptr || w->ne[2] != 1 || w->ne[3] != 1) {
+        return false;
+    }
+    uint32_t threshold = 0;
+    if (w->type == GGML_TYPE_Q4_0) {
+        threshold = spacemit_dense_q4_0_threshold();
+        if (threshold == 0 || spacemit_weight_layout(w) != spacemit_layout::q4_0_32x256) {
+            return false;
+        }
+    } else if (w->type == GGML_TYPE_Q4_1) {
+        threshold = spacemit_dense_q4_1_f16_threshold();
+        if (threshold == 0 || spacemit_weight_layout(w) != spacemit_layout::q4_1_min_32x256) {
+            return false;
+        }
+    } else {
         return false;
     }
     const int64_t k = x->ne[0];
@@ -761,13 +853,22 @@ void spacemit_mul_mat_f16_stats_flush() {
     st.shapes.clear();
 }
 
-// dequant_ref's B tile read back as [32 rows][ks]
+// dequant_ref's B tile read back as [32 rows][ks] (supports Q4_0 and Q4_1 q4_1_min_32x256)
 void spacemit_mul_mat_f16_stage_weights(const ggml_tensor * w, int64_t slice, int64_t col_tile, uint16_t * out) {
-    const int64_t         k  = w->ne[0];
-    const int64_t         ks = k / n_slices;
+    const int64_t         k     = w->ne[0];
+    const int64_t         ks    = k / n_slices;
+    const int64_t         n_blk = k / 32;
+    const uint8_t *       wb    = static_cast<const uint8_t *>(w->data);
     std::vector<uint16_t> b((size_t) (out_cols * ks));
-    dequant_ref(static_cast<const uint8_t *>(w->data) + (col_tile * (k / 32) + slice * ks / 32) * q4_0_sub_blk, ks,
-                b.data());
+    if (w->type == GGML_TYPE_Q4_1) {
+        const uint8_t * tile_p = wb + col_tile * n_blk * q4_1_min_sub_blk;
+        const uint8_t * w_q4   = tile_p + (slice * ks / 32) * q4_0_sub_blk;
+        const uint8_t * w_m    = tile_p + n_blk * q4_0_sub_blk + (slice * ks / 32) * q4_1_min_m_blk;
+        ref_seen        seen;
+        dequant_ref_q4_1(w_q4, w_m, ks, b.data(), seen);
+    } else {
+        dequant_ref(wb + (col_tile * n_blk + slice * ks / 32) * q4_0_sub_blk, ks, b.data());
+    }
     for (int64_t g = 0; g < ks / 8; g++) {
         for (int64_t c = 0; c < out_cols; c++) {
             for (int64_t j = 0; j < 8; j++) {

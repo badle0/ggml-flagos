@@ -26,6 +26,7 @@ bool binary_applies(const ggml_tensor * op);
 
 template <ggml_op op_type, typename T> void forward_binary(context & ctx, ggml_tensor * op);
 void forward_rms_norm_f32(context & ctx, ggml_tensor * op);
+void forward_rms_norm_mul_f32(context & ctx, ggml_tensor * op);
 void forward_rope_f32(context & ctx, ggml_tensor * op);  // needs the workspace of spacemit_rope_workspace()
 bool forward_set_rows(context & ctx, ggml_tensor * op);  // false: an index out of range
 bool forward_get_rows_f32(context & ctx, ggml_tensor * op);  // false: an index out of range

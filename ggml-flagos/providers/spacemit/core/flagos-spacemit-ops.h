@@ -29,12 +29,13 @@ struct spacemit_ops {
     spacemit_op                ops[SPACEMIT_MAX_CONTRACTS];  // one per contract, in the contract table's order
     uint32_t                   n_ops = 0;
     // not contracts: the steps of a convolution pair (spacemit_conv_pair), concat.f32.tail for its CONCAT and
-    // ssm_conv.f32.stashed for its SSM_CONV, one step each, a state pass's one step (spacemit_state_pass) and a state
-    // start's one step (spacemit_state_start)
+    // ssm_conv.f32.stashed for its SSM_CONV, one step each, a state pass's one step (spacemit_state_pass), a state
+    // start's one step (spacemit_state_start), and a fused RMS_NORM + MUL pair (spacemit_rms_norm_mul_pair)
     spacemit_op                conv_pair_concat;
     spacemit_op                conv_pair_ssm_conv;
     spacemit_op                state_direct;
     spacemit_op                state_start;
+    spacemit_op                rms_norm_mul;
 };
 
 // binds every contract's step names and the passes' to table->kernels(); false, with detail naming the step, when a
@@ -111,6 +112,21 @@ uint64_t spacemit_state_passes_take();
 void     spacemit_state_passes_add(uint64_t n);
 uint64_t spacemit_state_starts_take();
 void     spacemit_state_starts_add(uint64_t n);
+
+// A fused RMS_NORM + MUL pair, by graph structure and allocated buffer ranges: node ri of g is an RMS_NORM (F32 rows,
+// not a view, not an output, passing its contract) whose sole consumer in g (with no views of it) is the next non-empty
+// node mi > ri, an F32 MUL with mul->src[0] == rms and mul->src[1] != rms, passing both its contract and the plugin's
+// rms_norm_mul.f32 supports check (FLAGOS_SPACEMIT_RMS_NORM_MUL), with contiguous F32 rows of matching ne[0] and
+// ggml_can_repeat(w, rms). Buffer aliasing is checked: mul must not overlap w, and may overlap x only for exact
+// row-aligned in-place execution. Then ri emits no step and mi runs rms_norm_mul.f32 on mul.
+// Limit, as the other passes': a consumer of rms placed in another backend's split is not in g, so not seen.
+bool spacemit_rms_norm_mul_pair(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g,
+                                int ri, int * mi);
+
+// test-only: the RMS_NORM + MUL pairs graph_compute expanded since the last call (a trusted plan-cache hit reuses its
+// stored steps and counts none), over all backends
+uint64_t spacemit_rms_norm_mul_pairs_take();
+void     spacemit_rms_norm_mul_pairs_add(uint64_t n);
 
 // the kernels spacemit_ops_bind binds, each name once: every step of the contracts, then the passes' steps; *n their
 // count. The loader refuses a plugin whose kernels() misses one (plan.md "S1 design" section 6)

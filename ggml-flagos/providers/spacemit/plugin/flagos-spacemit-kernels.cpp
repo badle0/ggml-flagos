@@ -116,6 +116,85 @@ void rms_norm_f32_ref(const spacemit_tile & tile, ggml_tensor * dst) {
     }
 }
 
+// FLAGOS_SPACEMIT_RMS_NORM_MUL: on, unset or empty (default) enables fused RMS_NORM + MUL; off disables it. Parsed
+// once (spacemit_cached_switch); anything else warns once per parse generation and keeps the default
+int parse_rms_norm_mul() {
+    const char * v = std::getenv("FLAGOS_SPACEMIT_RMS_NORM_MUL");
+    if (v == nullptr || *v == '\0' || std::strcmp(v, "on") == 0) {
+        return 1;
+    }
+    if (std::strcmp(v, "off") == 0) {
+        return 0;
+    }
+    static std::atomic<uint32_t> warned_in{ 0 };
+    const uint32_t               generation = spacemit_switches_generation();
+    if (warned_in.exchange(generation) != generation) {
+        GGML_LOG_WARN("%s: FLAGOS_SPACEMIT_RMS_NORM_MUL=%s: not on or off, the default (on) kept\n", __func__, v);
+    }
+    return 1;
+}
+
+int rms_norm_mul_from_env() {
+    static std::atomic<int>      value{ 1 };
+    static std::atomic<uint32_t> seen{ 0 };
+    return spacemit_cached_switch(value, seen, parse_rms_norm_mul);
+}
+
+// fused MUL(RMS_NORM(x, eps), w) reference: sum of squares in double (matching rms_norm_f32_ref), then
+// y[i] = (x[i] * scale) * wr[i] so the result matches separate RMS_NORM + MUL bit for bit
+SPACEMIT_SCALAR_REF void rms_norm_mul_f32_ref(const spacemit_tile & tile, ggml_tensor * dst) {
+    const ggml_tensor * rms = dst->src[0];
+    const ggml_tensor * x_t = rms->src[0];
+    const ggml_tensor * w_t = dst->src[1];
+
+    const int64_t ne00 = x_t->ne[0];
+    const int64_t ne01 = x_t->ne[1];
+    const int64_t ne02 = x_t->ne[2];
+    const int64_t ne03 = x_t->ne[3];
+    const size_t  nb01 = x_t->nb[1];
+    const size_t  nb02 = x_t->nb[2];
+    const size_t  nb03 = x_t->nb[3];
+
+    const int64_t ne11 = w_t->ne[1];
+    const int64_t ne12 = w_t->ne[2];
+    const int64_t ne13 = w_t->ne[3];
+    const size_t  nb11 = w_t->nb[1];
+    const size_t  nb12 = w_t->nb[2];
+    const size_t  nb13 = w_t->nb[3];
+
+    const size_t nb1 = dst->nb[1];
+    const size_t nb2 = dst->nb[2];
+    const size_t nb3 = dst->nb[3];
+
+    float eps;
+    std::memcpy(&eps, rms->op_params, sizeof(float));
+
+    int64_t ir0, ir1;
+    tile_range(ne01 * ne02 * ne03, tile, ir0, ir1);
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i03 = ir / (ne02 * ne01);
+        const int64_t i02 = (ir - i03 * ne02 * ne01) / ne01;
+        const int64_t i01 = ir - i03 * ne02 * ne01 - i02 * ne01;
+        const int64_t i13 = i03 % ne13;
+        const int64_t i12 = i02 % ne12;
+        const int64_t i11 = i01 % ne11;
+
+        const float * x  = (const float *) ((const char *) x_t->data + i01 * nb01 + i02 * nb02 + i03 * nb03);
+        const float * wr = (const float *) ((const char *) w_t->data + i11 * nb11 + i12 * nb12 + i13 * nb13);
+        float *       y  = (float *) ((char *) dst->data + i01 * nb1 + i02 * nb2 + i03 * nb3);
+
+        double sum = 0.0;
+        for (int64_t i00 = 0; i00 < ne00; i00++) {
+            sum += (double) (x[i00] * x[i00]);
+        }
+        const float mean  = sum / ne00;
+        const float scale = 1.0f / sqrtf(mean + eps);
+        for (int64_t i00 = 0; i00 < ne00; i00++) {
+            y[i00] = (x[i00] * scale) * wr[i00];
+        }
+    }
+}
+
 // ops.cpp rope_yarn_ramp, rope_yarn, ggml_rope_cache_init and rotate_pairs, copied; rotate_pairs converts as ops.cpp
 // does with common.h's type_conversion_table (rope_elem)
 float rope_yarn_ramp(const float low, const float high, const int i0) {
@@ -502,6 +581,23 @@ bool spacemit_kernel_rms_norm_f32(const spacemit_tile * tile_p, ggml_tensor * ds
     }
 #endif
     rms_norm_f32_ref(tile, dst);
+    return true;
+}
+
+bool spacemit_rms_norm_mul_supported(const ggml_tensor *) {
+    return rms_norm_mul_from_env() != 0;
+}
+
+bool spacemit_kernel_rms_norm_mul_f32(const spacemit_tile * tile_p, ggml_tensor * dst) {
+    const spacemit_tile & tile = *tile_p;
+#if defined(GGML_FLAGOS_SPACEMIT_RVV)
+    if (!spacemit_use_reference()) {
+        auto ctx = rvv_context(tile);
+        spacemit_rvv::forward_rms_norm_mul_f32(ctx, dst);
+        return true;
+    }
+#endif
+    rms_norm_mul_f32_ref(tile, dst);
     return true;
 }
 

@@ -143,6 +143,7 @@ static const spacemit_plugin_kernel * fake_kernels(uint32_t * count) {
         { "ssm_conv.f32.stashed", fake_step, NULL, NULL },
         { "gated_delta_net.f32.direct", fake_step, NULL, NULL },
         { "cpy.f32.state_start", fake_step, NULL, NULL },
+        { "rms_norm_mul.f32", fake_step, NULL, NULL },
         { "mul_mat.f32", fake_step, NULL, NULL },
         { "soft_max.f32", fake_step, NULL, NULL },
         { "argsort.f32", fake_step, NULL, NULL },

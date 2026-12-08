@@ -174,6 +174,8 @@ enum spacemit_status plugin_device_open(uint32_t index, spacemit_plugin_device *
     (void) spacemit_expert_q4_0();
     (void) spacemit_router_q8();
     (void) spacemit_dense_q4_0_threshold();
+    (void) spacemit_dense_q4_1_f16_threshold();
+    (void) spacemit_rms_norm_mul_supported(nullptr);
     (void) spacemit_f16_route_pairs();
     (void) spacemit_f16_stats_on();
     return SPACEMIT_STATUS_SUCCESS;
@@ -413,6 +415,8 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
         { "fill.f32",         spacemit_kernel_fill_f32,      nullptr,                     nullptr                              },
         // a state start's step runs on the move CPY (core/flagos-spacemit-ops.h spacemit_state_start)
         { "cpy.f32.state_start", spacemit_kernel_cpy_f32_state_start, nullptr,            nullptr                              },
+        // fused RMS_NORM + MUL running on the MUL node (core/flagos-spacemit-ops.h spacemit_rms_norm_mul_pair)
+        { "rms_norm_mul.f32", spacemit_kernel_rms_norm_mul_f32, spacemit_rms_norm_mul_supported, nullptr                       },
         { "gdn.f32",          spacemit_kernel_gated_delta_net, nullptr,                   spacemit_gdn_workspace               },
         // the state pass's step runs on the CPY node; the core asks its workspace for the op (spacemit_state_pass)
         { "gated_delta_net.f32.direct", spacemit_kernel_gated_delta_net_direct, nullptr,  spacemit_gdn_workspace               },

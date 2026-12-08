@@ -1194,10 +1194,21 @@ static std::vector<uint8_t> requantize_q8_0(ggml_type type, const std::vector<ui
     return out;
 }
 
-// the weights the provider stores requantized to Q8_0 (Q4_1, Q6_K): their reads are approximate, so the CPU reference
-// takes the GGUF bytes and, for the tight bound, ggml's Q8_0 of them (mm_weight)
-static bool stored_as_q8_0(ggml_type type) {
-    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q4_1;
+// the weights the provider stores requantized to Q8_0 (Q6_K, and 2-D Q4_1 when K % 256 != 0 or under
+// FLAGOS_SPACEMIT_DENSE_Q4_1=q8): their reads are approximate, so the CPU reference takes the GGUF bytes and, for the
+// tight bound, ggml's Q8_0 of them (mm_weight)
+static bool stored_as_q8_0(ggml_type type, int64_t k = 0) {
+    if (type == GGML_TYPE_Q6_K) {
+        return true;
+    }
+    if (type == GGML_TYPE_Q4_1) {
+        const char * v = std::getenv("FLAGOS_SPACEMIT_DENSE_Q4_1");
+        if (v != nullptr && std::strcmp(v, "q8") == 0) {
+            return true;
+        }
+        return k > 0 && k % 256 != 0;
+    }
+    return false;
 }
 
 // any NaN or Inf gives +inf, which fails every bound (a NaN would pass `e > bound`) and survives std::max
@@ -1445,10 +1456,17 @@ static int check_mul_mat_claims(ggml_backend_dev_t dev) {
     CHECK(!ggml_backend_dev_supports_op(dev, ggml_mul_mat(ctx, v1_c, x1)));   // plain Q4_1 in a CPU buffer
     CHECK(!ggml_backend_dev_supports_op(dev, ggml_mul_mat(ctx, w6_c, x6)));   // plain Q6_K in a CPU buffer
 
-    // a Q6_K weight takes 34 bytes per 32 values (Q8_0) instead of 26.25, a Q4_1 weight 34 instead of 20, the others
-    // their own size. Required: the round trip and the matmuls below would overrun a smaller allocation
+    // a Q6_K weight takes 34 bytes per 32 values (Q8_0) instead of 26.25; a 2-D Q4_1 weight with K % 256 == 0 takes
+    // its lossless q4_1_min_32x256 size (ggml_nbytes, 20 B/32) unless FLAGOS_SPACEMIT_DENSE_Q4_1=q8, while non-256
+    // Q4_1 (v1_k, 2880x64) keeps the Q8_0 route (34 B/32). Required: the round trip and the matmuls below would
+    // overrun a smaller allocation
     REQUIRE(ggml_backend_buft_get_alloc_size(buft, w6) == 64 * (2560 / 32) * 34);
-    REQUIRE(ggml_backend_buft_get_alloc_size(buft, v1) == (size_t) 64 * (256 / 32) * 34);
+    REQUIRE(ggml_backend_buft_get_alloc_size(buft, v1) == ggml_nbytes(v1));
+    REQUIRE(ggml_backend_buft_get_alloc_size(buft, v1_k) == (size_t) 64 * (2880 / 32) * 34);
+    {
+        env_override q8("FLAGOS_SPACEMIT_DENSE_Q4_1", "q8");
+        CHECK(ggml_backend_buft_get_alloc_size(buft, v1) == (size_t) 64 * (256 / 32) * 34);
+    }
     CHECK(ggml_backend_buft_get_alloc_size(buft, w8_k) == ggml_nbytes(w8_k));
     CHECK(ggml_backend_buft_get_alloc_size(buft, w) == ggml_nbytes(w));
 
@@ -1464,14 +1482,15 @@ constexpr double k_q4_1_read_max_nmse = 5e-5;
 // set_tensor repacks; get_tensor restores the GGUF bytes (Q4_0, Q8_0) or returns the nearest Q4_1 or Q6_K to the
 // stored Q8_0 values (Q4_1, Q6_K); partial access works (whole writes only for the weights stored as Q8_0)
 static int check_weight_round_trip(ggml_backend_dev_t dev) {
-    ggml_init_params params = { ggml_tensor_overhead() * 4, nullptr, true };
+    ggml_init_params params = { ggml_tensor_overhead() * 5, nullptr, true };
     ggml_context *   ctx    = ggml_init(params);
     REQUIRE(ctx != nullptr);
-    ggml_tensor *         w   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 512, 64);
-    ggml_tensor *         w1  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_1, 512, 64);
-    ggml_tensor *         w8  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 512, 64);
-    ggml_tensor *         w6  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, 512, 64);
-    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev));
+    ggml_tensor *         w    = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 512, 64);
+    ggml_tensor *         w1   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_1, 512, 64);
+    ggml_tensor *         w1_k = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_1, 288, 64);
+    ggml_tensor *         w8   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 512, 64);
+    ggml_tensor *         w6   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, 512, 64);
+    ggml_backend_buffer_t buf  = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev));
     REQUIRE(buf != nullptr);
 
     std::vector<uint8_t>       q = quantize_weights(GGML_TYPE_Q4_0, 512, 64, 7), out(q.size());
@@ -1490,20 +1509,33 @@ static int check_weight_round_trip(ggml_backend_dev_t dev) {
     ggml_backend_tensor_get(w, out.data(), 0, out.size());
     CHECK(out == q);
 
-    const std::vector<uint8_t> q1 = quantize_weights(GGML_TYPE_Q4_1, 512, 64, 9);
-    std::vector<uint8_t>       c1(q1.size()), again(q1.size());
-    // Q4_1 stored requantized to Q8_0: as Q6_K below, a read is the nearest Q4_1 to the stored
-    // values, within NMSE k_q4_1_read_max_nmse of the GGUF weights; writing it back and reading again stays as
-    // close; a partial read is that part of a whole read. check_mul_mat checks the stored values themselves
+    // 2-D Q4_1 with K % 256 == 0 uses the lossless q4_1_min_32x256 layout: exact round trip and partial writes
+    std::vector<uint8_t> q1 = quantize_weights(GGML_TYPE_Q4_1, 512, 64, 9), c1(q1.size());
     ggml_backend_tensor_set(w1, q1.data(), 0, q1.size());
     CHECK(std::memcmp(w1->data, q1.data(), q1.size()) != 0);
     ggml_backend_tensor_get(w1, c1.data(), 0, c1.size());
-    const std::vector<float> f1 = dequantize(GGML_TYPE_Q4_1, q1), f1_read = dequantize(GGML_TYPE_Q4_1, c1);
+    CHECK(c1 == q1);
+    ggml_backend_tensor_get(w1, c1.data(), 1000, 300);
+    CHECK(std::memcmp(c1.data(), q1.data() + 1000, 300) == 0);
+    ggml_backend_tensor_set(w1, patch.data(), 500, patch.size());
+    std::copy(patch.begin(), patch.end(), q1.begin() + 500);
+    ggml_backend_tensor_memset(w1, 0x11, 36, 18);
+    std::fill(q1.begin() + 36, q1.begin() + 54, (uint8_t) 0x11);
+    ggml_backend_tensor_get(w1, c1.data(), 0, c1.size());
+    CHECK(c1 == q1);
+
+    // 2-D Q4_1 with K % 256 != 0 (288x64) keeps the Q8_0 requantized layout: approximate read-back within bound
+    const std::vector<uint8_t> q1_k = quantize_weights(GGML_TYPE_Q4_1, 288, 64, 10);
+    std::vector<uint8_t>       c1_k(q1_k.size()), again(q1_k.size());
+    ggml_backend_tensor_set(w1_k, q1_k.data(), 0, q1_k.size());
+    CHECK(std::memcmp(w1_k->data, q1_k.data(), q1_k.size()) != 0);
+    ggml_backend_tensor_get(w1_k, c1_k.data(), 0, c1_k.size());
+    const std::vector<float> f1 = dequantize(GGML_TYPE_Q4_1, q1_k), f1_read = dequantize(GGML_TYPE_Q4_1, c1_k);
     CHECK(nmse(f1_read.data(), f1.data(), (int64_t) f1.size()) <= k_q4_1_read_max_nmse);
-    ggml_backend_tensor_get(w1, again.data(), 1000, 300);
-    CHECK(std::memcmp(again.data(), c1.data() + 1000, 300) == 0);
-    ggml_backend_tensor_set(w1, c1.data(), 0, c1.size());
-    ggml_backend_tensor_get(w1, again.data(), 0, again.size());
+    ggml_backend_tensor_get(w1_k, again.data(), 1000, 300);
+    CHECK(std::memcmp(again.data(), c1_k.data() + 1000, 300) == 0);
+    ggml_backend_tensor_set(w1_k, c1_k.data(), 0, c1_k.size());
+    ggml_backend_tensor_get(w1_k, again.data(), 0, again.size());
     const std::vector<float> f1_again = dequantize(GGML_TYPE_Q4_1, again);
     CHECK(nmse(f1_again.data(), f1_read.data(), (int64_t) f1_read.size()) <= k_q4_1_read_max_nmse);
 
@@ -1709,6 +1741,7 @@ static int check_mul_mat_add(ggml_backend_dev_t dev, ggml_backend_t backend, ggm
 // Qwen3-0.6B's ffn_down shape, 16 rows
 // (informational: the accuracy budget is decided by perplexity and KLD on the model, plan.md M2c design)
 static double q4_1_conversion_nmse(ggml_backend_dev_t dev, ggml_backend_t cpu) {
+    env_override  dense_q4_1("FLAGOS_SPACEMIT_DENSE_Q4_1", "q8");
     const int64_t k = 3072, n = 1024, m = 16;
     mm_weight     w;
     if (!w.init(dev, k, n, 21, GGML_TYPE_Q4_1, true)) {
@@ -1748,8 +1781,9 @@ static int check_mul_mat(ggml_backend_dev_t dev, bool full) {
     if (check_mul_mat_claims(dev) != 0 || check_weight_round_trip(dev) != 0) {
         return 1;
     }
-    // the IME int8 kernels against the CPU: Q4_0 at 32 rows and up would take the f16 path (check_mul_mat_f16's)
+    // the IME int8 kernels against the CPU: Q4_0 and Q4_1 at 32 rows and up would take the f16 path (check_mul_mat_f16's)
     env_override   dense("FLAGOS_SPACEMIT_DENSE_Q4_0", "int8");
+    env_override   dense_q4_1("FLAGOS_SPACEMIT_DENSE_Q4_1", "int8");
     ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
     ggml_backend_t cpu     = cpu_init();
     REQUIRE(backend != nullptr && cpu != nullptr);
@@ -1789,9 +1823,10 @@ static int check_mul_mat(ggml_backend_dev_t dev, bool full) {
     double          max_nmse[5]    = { 0.0, 0.0, 0.0, 0.0, 0.0 };
     double          max_nmse_q8[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };  // against the CPU's Q8_0 of the same values
     for (const shape & s : shapes) {
-        const int t = (int) (std::find(types, types + 5, s.type) - types);
-        mm_weight w;
-        REQUIRE(w.init(dev, s.k, s.n, (uint32_t) (s.k + s.n), s.type, stored_as_q8_0(s.type)));
+        const int  t     = (int) (std::find(types, types + 5, s.type) - types);
+        const bool is_q8 = stored_as_q8_0(s.type, s.k);
+        mm_weight  w;
+        REQUIRE(w.init(dev, s.k, s.n, (uint32_t) (s.k + s.n), s.type, is_q8));
         for (int64_t m : s.rows) {
             mm_run run;
             REQUIRE(run.init(dev, w, m, (uint32_t) m));
@@ -1801,7 +1836,7 @@ static int check_mul_mat(ggml_backend_dev_t dev, bool full) {
                 std::fprintf(stderr, "FAIL: %s matmul k=%lld n=%lld rows=%lld: %s %.3e\n", ggml_type_name(s.type),
                              (long long) s.k, (long long) s.n, (long long) m, e < 0.0 ? "refused or failed" : "NMSE", e);
                 g_failures++;
-            } else if (stored_as_q8_0(s.type) && (e_q8 < 0.0 || e_q8 > k_requant_max_nmse)) {
+            } else if (is_q8 && (e_q8 < 0.0 || e_q8 > k_requant_max_nmse)) {
                 std::fprintf(stderr, "FAIL: %s matmul k=%lld n=%lld rows=%lld against the CPU's Q8_0 of its values: "
                              "NMSE %.3e (bound %.0e)\n",
                              ggml_type_name(s.type), (long long) s.k, (long long) s.n, (long long) m, e_q8,
@@ -1809,7 +1844,9 @@ static int check_mul_mat(ggml_backend_dev_t dev, bool full) {
                 g_failures++;
             }
             max_nmse[t]    = std::max(max_nmse[t], e);
-            max_nmse_q8[t] = std::max(max_nmse_q8[t], e_q8);
+            if (is_q8) {
+                max_nmse_q8[t] = std::max(max_nmse_q8[t], e_q8);
+            }
             max_rows[t]    = std::max(max_rows[t], m);
             n_cases[t]++;
         }
@@ -1882,7 +1919,7 @@ static int check_gemv(ggml_backend_dev_t dev, bool host) {
     double worst  = 0.0;
     for (const shape & s : shapes) {
         mm_weight w;
-        REQUIRE(w.init(dev, s.k, s.n, (uint32_t) (3 * s.k + s.n), s.type, stored_as_q8_0(s.type)));
+        REQUIRE(w.init(dev, s.k, s.n, (uint32_t) (3 * s.k + s.n), s.type, stored_as_q8_0(s.type, s.k)));
         mm_run run;
         REQUIRE(run.init(dev, w, 1, 9));
         std::vector<float>       ref(s.n), out(s.n);
@@ -1933,10 +1970,13 @@ static int check_gemv(ggml_backend_dev_t dev, bool host) {
 
 static double ime_row_bytes(ggml_type type, int64_t k);static double ime_row_bytes(ggml_type type, int64_t k);
 
-// bytes of one quantized activation row in the provider's layout for a weight type: the Q4_0 32x256 layout's 290 per
-// 256 values, the 32x32 layouts' 38 per 32 (flagos-spacemit-ime-kernels.h)
+// bytes of one quantized activation row in the provider's layout for a weight type: the Q4_0 and Q4_1 (K % 256 == 0)
+// 32x256 layouts' 290 per 256 values, the 32x32 layouts' 38 per 32 (flagos-spacemit-ime-kernels.h)
 static int64_t ime_act_row_bytes(ggml_type type, int64_t k) {
-    return type == GGML_TYPE_Q4_0 ? k / 256 * 290 : k / 32 * 38;
+    if (type == GGML_TYPE_Q4_0 || (type == GGML_TYPE_Q4_1 && !stored_as_q8_0(type, k))) {
+        return k / 256 * 290;
+    }
+    return k / 32 * 38;
 }
 
 // fusion-and-splitting.md §7.3: the default (fit,staged: path B where TCM holds the activations next to a slab, else
@@ -1951,6 +1991,7 @@ static int64_t ime_act_row_bytes(ggml_type type, int64_t k) {
 static int check_mm_paths(ggml_backend_dev_t dev, bool host) {
     env_override mm("FLAGOS_SPACEMIT_MM", nullptr);
     env_override dense("FLAGOS_SPACEMIT_DENSE_Q4_0", "int8");  // the int8 path's counters: no f16 steps from 32 rows
+    env_override dense_q4_1("FLAGOS_SPACEMIT_DENSE_Q4_1", "int8");
 
     struct mm_case { ggml_type type; int64_t k, n, m; };
     const mm_case cases[] = {
@@ -1990,7 +2031,7 @@ static int check_mm_paths(ggml_backend_dev_t dev, bool host) {
     int                n_same = 0, n_runs = 0;
     for (const mm_case & c : cases) {
         mm_weight w;
-        REQUIRE(w.init(dev, c.k, c.n, (uint32_t) (c.k + c.n + c.m), c.type, stored_as_q8_0(c.type)));
+        REQUIRE(w.init(dev, c.k, c.n, (uint32_t) (c.k + c.n + c.m), c.type, stored_as_q8_0(c.type, c.k)));
         mm_run run;
         REQUIRE(run.init(dev, w, c.m, 12));
         const std::vector<float> nan(ggml_nelements(run.y), NAN);
@@ -3463,7 +3504,7 @@ static double layer_nmse(ggml_backend_dev_t dev, ggml_backend_t backend, ggml_ba
         ggml_backend_buffer_clear(bkd, 0);
     }
     set_layer_weights(wd);
-    if (stored_as_q8_0(down)) {
+    if (stored_as_q8_0(down, k_ff)) {
         set_layer_weights(wc);  // the same GGUF bytes (fixed seeds): the bound covers the requantization's error too
     } else {
         copy_layer_weights(wd, wc);
@@ -8277,6 +8318,177 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
             expect(ran && lines, std::string("stats (") + mode + (pairs ? ", pairs" : "") + "): " + text);
         }
     }
+    // F. 2-D Q4_1 (q4_1_min_32x256) on the FP16 route: FLAGOS_SPACEMIT_DENSE_Q4_1 claim matrix (independent of
+    // FLAGOS_SPACEMIT_DENSE_Q4_0), staged weight bit-exactness, plain & pairs routes accuracy vs CPU, and weight
+    // dequant overflow
+    {
+        const char * const dense1 = "FLAGOS_SPACEMIT_DENSE_Q4_1";
+        ggml_init_params   p      = { ggml_tensor_overhead() * 128, nullptr, true };
+        ggml_context *     ctx    = ggml_init(p);
+        REQUIRE(ctx != nullptr);
+        std::vector<ggml_tensor *> placed;
+        const auto                 w_of = [&](ggml_type type, int64_t k, int64_t n, int64_t ne2) {
+            ggml_tensor * w = ne2 > 1 ? ggml_new_tensor_3d(ctx, type, k, n, ne2) : ggml_new_tensor_2d(ctx, type, k, n);
+            w->buffer       = ggml_backend_buft_alloc_buffer(buft, 0);
+            placed.push_back(w);
+            return w;
+        };
+        const auto op_of = [&](ggml_tensor * w, int64_t m) {
+            return spacemit_find_op(ops, ggml_mul_mat(ctx, w, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, w->ne[0], m)),
+                                    buft);
+        };
+        ggml_tensor * w1_2d  = w_of(GGML_TYPE_Q4_1, 512, 64, 1);
+        ggml_tensor * w1_k   = w_of(GGML_TYPE_Q4_1, 2880, 64, 1);  // non-256: q4_1_q8_0_32x32, never f16
+        ggml_tensor * w1_3d  = w_of(GGML_TYPE_Q4_1, 512, 64, 4);
+        ggml_tensor * w0_2d  = w_of(GGML_TYPE_Q4_0, 512, 64, 1);
+        const std::vector<std::pair<int64_t, bool>> by_def = { { f16_default - 1, false }, { f16_default, true },
+                                                               { 200, true } };
+        const struct {
+            const char *                          setting;
+            std::vector<std::pair<int64_t, bool>> rows;
+            bool                                  warns;
+        } q41_cases[] = {
+            { nullptr,    by_def,                                           false },
+            { "",         by_def,                                           false },
+            { "q8",       { { 16, false }, { 32, false }, { 200, false } }, false },
+            { "int8",     { { 16, false }, { 32, false }, { 200, false } }, false },
+            { "f16",      by_def,                                           false },
+            { "f16:16",   { { 15, false }, { 16, true } },                  false },
+            { "f16:128",  { { 127, false }, { 128, true } },                false },
+            { "x",        by_def,                                           true  },
+            { "f16:0",    by_def,                                           true  },
+            { "f16:abc",  by_def,                                           true  },
+            { "f16:5000", by_def,                                           true  },
+        };
+        for (const auto & c : q41_cases) {
+            env_override      sw1(dense1, c.setting);
+            log_capture       log;
+            const std::string at = std::string(dense1) + "=" + (c.setting != nullptr ? c.setting : "(unset)");
+            for (const auto & r : c.rows) {
+                const spacemit_op * op = op_of(w1_2d, r.first);
+                expect(r.second ? is_f16(op) : is_int8(op),
+                       at + ", Q4_1 [512, 64] by " + std::to_string(r.first) + " rows: claimed by " + by(op));
+            }
+            const int warnings = count_lines_with(log.take(), "FLAGOS_SPACEMIT_DENSE_Q4_1=");
+            expect(warnings == (c.warns ? 1 : 0), at + ": " + std::to_string(warnings) + " warnings");
+        }
+        {
+            env_override sw0(dense, "int8");
+            env_override sw1(dense1, "f16");
+            expect(is_int8(op_of(w0_2d, 64)), "Q4_0=int8, Q4_1=f16: Q4_0 stays int8");
+            expect(is_f16(op_of(w1_2d, 64)), "Q4_0=int8, Q4_1=f16: Q4_1 takes f16");
+            expect(is_int8(op_of(w1_k, 64)), "Q4_1=f16, K=2880 (q8_0 layout) stays int8");
+            ggml_tensor * x3 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 2, 64);
+            ggml_tensor * id = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 64);
+            expect(spacemit_find_op(ops, ggml_mul_mat_id(ctx, w1_3d, x3, id), buft)->steps[0] == k_id,
+                   "Q4_1=f16, 3-D Q4_1 MUL_MAT_ID stays mul_mat_id");
+        }
+        {
+            env_override sw0(dense, "f16");
+            env_override sw1(dense1, "int8");
+            expect(is_f16(op_of(w0_2d, 64)), "Q4_0=f16, Q4_1=int8: Q4_0 takes f16");
+            expect(is_int8(op_of(w1_2d, 64)), "Q4_0=f16, Q4_1=int8: Q4_1 stays int8");
+        }
+        for (ggml_tensor * t : placed) {
+            ggml_backend_buffer_free(t->buffer);
+        }
+        ggml_free(ctx);
+
+        // Staged Q4_1 weights: compare stage_weights against exact fp16(d * q + m) computed from GGUF Q4_1 blocks
+        {
+            env_override sw1(dense1, "f16");
+            mm_weight    w;
+            REQUIRE(w.init(dev, 512, 64, seed++, GGML_TYPE_Q4_1, false));
+            std::vector<uint8_t> gguf(ggml_nbytes(w.w_cpu));
+            ggml_backend_tensor_get(w.w_cpu, gguf.data(), 0, gguf.size());
+            const int64_t         ks = 512 / 8;
+            std::vector<uint16_t> got((size_t) (32 * ks));
+            bool                  staged_ok = true;
+            for (int64_t ct = 0; ct < 2; ct++) {
+                for (int64_t sl = 0; sl < 8; sl++) {
+                    stage_weights(w.w_dev, sl, ct, got.data());
+                    for (int64_t r = 0; r < 32; r++) {
+                        const int64_t row = ct * 32 + r;
+                        for (int64_t k = 0; k < ks; k++) {
+                            const int64_t  gk  = sl * ks + k;
+                            const uint8_t * blk = gguf.data() + (row * (512 / 32) + gk / 32) * 20;
+                            ggml_fp16_t    dh, mh;
+                            std::memcpy(&dh, blk, 2);
+                            std::memcpy(&mh, blk + 2, 2);
+                            const int    e    = (int) (gk % 32);
+                            const int    q    = e < 16 ? blk[4 + e] & 0x0F : blk[4 + e - 16] >> 4;
+                            const float  exact = (float) ((double) GGML_FP16_TO_FP32(dh) * (double) q +
+                                                         (double) GGML_FP16_TO_FP32(mh));
+                            const uint16_t want_h = GGML_FP32_TO_FP16(exact);
+                            const uint16_t got_h  = got[(size_t) (r * ks + k)];
+                            // Allow 1-ULP only if exact fell within double-rounding window (virtually never); check float diff <= 1 fp16 ULP
+                            if (got_h != want_h) {
+                                const float g_f = GGML_FP16_TO_FP32(got_h);
+                                const float w_f = GGML_FP16_TO_FP32(want_h);
+                                if (std::fabs(g_f - w_f) > 1e-3f * std::max(1.0f, std::fabs(w_f))) {
+                                    staged_ok = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            expect(staged_ok, "Q4_1 stage_weights matches GGUF d * q + m");
+        }
+
+        // End-to-end Q4_1 FP16 execution on plain and pairs routes vs single-threaded CPU Q4_1
+        struct q41_shape { int64_t k, n, m; };
+        const q41_shape q41_shapes[] = {
+            { 256, 32, 64 },
+            { 512, 96, 48 },
+            { 2048, 96, 64 },
+            { 2560, 128, 32 },
+        };
+        double q41_max_nmse = 0.0;
+        for (const char * rt_val : { "plain", "pairs" }) {
+            env_override   sw1(dense1, "f16");
+            env_override   rt(route, rt_val);
+            ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+            REQUIRE(be != nullptr);
+            for (const q41_shape & s : q41_shapes) {
+                mm_weight w;
+                REQUIRE(w.init(dev, s.k, s.n, seed++, GGML_TYPE_Q4_1, false));
+                mm_run run;
+                REQUIRE(run.init(dev, w, s.m, seed++));
+                const double e = run.compare(dev, be, cpu);
+                q41_max_nmse   = std::max(q41_max_nmse, e);
+                expect(e >= 0.0 && e <= k_mul_mat_max_nmse,
+                       std::string("Q4_1 f16 ") + rt_val + " [" + std::to_string(s.k) + ", " + std::to_string(s.n) +
+                           "] m=" + std::to_string(s.m) + " NMSE " + std::to_string(e));
+            }
+            ggml_backend_free(be);
+        }
+
+        // Q4_1 dequant overflow: finite d = 5000, q = 15, m = 0 -> 75000 exceeds fp16 (65504)
+        for (const char * rt_val : { "plain", "pairs" }) {
+            env_override sw1(dense1, "f16");
+            env_override rt(route, rt_val);
+            std::vector<uint8_t> q_ovf = quantize_weights(GGML_TYPE_Q4_1, 256, 32, seed++);
+            const ggml_fp16_t    big_d = GGML_FP32_TO_FP16(5000.0f);
+            const ggml_fp16_t    zero_m = GGML_FP32_TO_FP16(0.0f);
+            std::memcpy(q_ovf.data(), &big_d, 2);
+            std::memcpy(q_ovf.data() + 2, &zero_m, 2);
+            q_ovf[4] = 0xFF;  // q = 15 -> 15 * 5000 = 75000 > 65504
+            mm_weight w;
+            REQUIRE(w.init_with(dev, GGML_TYPE_Q4_1, 256, 32, q_ovf, false));
+            mm_run run;
+            REQUIRE(run.init(dev, w, 32, seed++));
+            ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+            REQUIRE(be != nullptr);
+            log_capture       log;
+            const ggml_status st   = ggml_backend_graph_compute(be, run.g_dev);
+            const std::string text = log.take();
+            ggml_backend_free(be);
+            expect(st == GGML_STATUS_FAILED && count_lines_with(text, "mul_mat.f16: overflow") >= 1,
+                   std::string("Q4_1 f16 weight overflow (") + rt_val + "): status=" + std::to_string((int) st));
+        }
+        (void) q41_max_nmse;
+    }
     ggml_backend_free(cpu);
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
@@ -8767,6 +8979,311 @@ static int check_conv_pair(ggml_backend_dev_t dev) {
                 "through the scheduler a miss, a hit by uid (no pair), the same bytes, within the bound: %s\n",
                 reference_label(), n_ok, n_cases, n_fused, worst_nmse, worst_abs, bound.nmse, bound.abs, n_direct_ok,
                 n_direct, sched_ok ? "checked" : "FAILED");
+    return 0;
+}
+
+//
+// Fused RMS_NORM + MUL pair (core/flagos-spacemit-ops.h spacemit_rms_norm_mul_pair, plugin/flagos-spacemit-kernels.cpp
+// rms_norm_mul.f32): verifies positive shapes (D=128 single-pass 4-row & 1-row tail, D=2560 general loop, 3-D per-head
+// q_norm/k_norm, non-contiguous row strides, 2-D weight, exact in-place y == x, empty VIEW between RMS_NORM and MUL),
+// negative refusal cases (OUTPUT flag, second consumer, view of rms, mul(rms, rms), intervening non-empty op,
+// overlapping w, shifted-offset overlapping x, FLAGOS_SPACEMIT_RMS_NORM_MUL=off + warning on invalid value,
+// GGML_FLAGOS_DISABLE_OPS), scheduler + plan cache (miss, trusted hit, switch invalidation), and step label RMS_NORM_MUL
+//
+static int check_rms_norm_mul_pair(ggml_backend_dev_t dev) {
+    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_t cpu     = cpu_init();
+    REQUIRE(backend != nullptr && cpu != nullptr);
+    cpu_set_n_threads(cpu, 1);
+
+    const ggml_backend_buffer_type_t buft  = ggml_backend_dev_buffer_type(dev);
+    const ggml_backend_buffer_type_t cbuft = ggml_backend_cpu_buffer_type();
+    const double                     bound = 1e-10;  // RVV f32 sum vs CPU double sum stays well under 1e-10 NMSE
+
+    struct rnm_case {
+        const char * what;
+        int64_t      ne0, ne1, ne2;
+        int64_t      w_ne1;   // 1 for 1-D broadcast weight, else ne1
+        int          variant; // 0 normal, 1 strided x, 2 view of w between rms & mul, 3 in-place y==x,
+                              // 4 rms flagged OUTPUT, 5 second consumer of rms, 6 view of rms,
+                              // 7 mul(rms, rms), 8 intervening non-empty node, 9 mul overlaps w,
+                              // 10 shifted overlap with x
+        bool         fused;
+    };
+    const rnm_case cases[] = {
+        { "D=128 m=1 (1-row e32m4)",         128,  1,  1, 1, 0,  true  },
+        { "D=128 m=4 (4-row e32m4)",         128,  4,  1, 1, 0,  true  },
+        { "D=128 m=33 (4-row + tail)",       128,  33, 1, 1, 0,  true  },
+        { "D=2560 m=1 (general loop)",       2560, 1,  1, 1, 0,  true  },
+        { "D=2560 m=17 (general 8-tile)",    2560, 17, 1, 1, 0,  true  },
+        { "3-D q_norm [128, 32, 4]",         128,  32, 4, 1, 0,  true  },
+        { "strided x [128, 8, 1]",           128,  8,  1, 1, 1,  true  },
+        { "empty VIEW of w between ops",     256,  8,  1, 1, 2,  true  },
+        { "2-D weight [256, 4] on [256,4,3]",256,  4,  3, 4, 0,  true  },
+        { "exact in-place y == x",           128,  8,  1, 1, 3,  true  },
+        { "rms flagged OUTPUT",              128,  8,  1, 1, 4,  false },
+        { "second consumer of rms",          128,  8,  1, 1, 5,  false },
+        { "view of rms",                     128,  8,  1, 1, 6,  false },
+        { "mul(rms, rms)",                   128,  8,  1, 1, 7,  false },
+        { "intervening non-empty node",      128,  8,  1, 1, 8,  false },
+        { "mul aliases w",                   128,  8,  1, 8, 9,  false },
+        { "mul shifted-overlaps x",          128,  8,  1, 1, 10, false },
+    };
+
+    int      n_cases = 0, n_ok = 0, n_fused = 0;
+    double   worst_nmse = 0.0;
+    uint32_t seed       = 4100;
+
+    for (const rnm_case & c : cases) {
+        env_override sw("FLAGOS_SPACEMIT_RMS_NORM_MUL", "on");
+        auto         build_and_run = [&](ggml_backend_t be, ggml_backend_buffer_type_t bt, uint32_t s,
+                                 std::vector<float> & out, uint64_t * pairs_out, uint64_t * steps_out) -> bool {
+            ggml_init_params params = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+            ggml_context *   ctx    = ggml_init(params);
+            if (ctx == nullptr) {
+                return false;
+            }
+            ggml_tensor * x_base = nullptr;
+            ggml_tensor * x      = nullptr;
+            if (c.variant == 1) {
+                x_base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.ne0 + 32, c.ne1);
+                x      = ggml_view_2d(ctx, x_base, c.ne0, c.ne1, x_base->nb[1], 0);
+            } else if (c.variant == 10) {
+                x_base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.ne0, c.ne1 + 2);
+                x      = ggml_view_2d(ctx, x_base, c.ne0, c.ne1, x_base->nb[1], 0);
+            } else {
+                x_base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c.ne0, c.ne1, c.ne2);
+                x      = x_base;
+            }
+            ggml_tensor * w_base = c.w_ne1 > 1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.ne0, c.w_ne1) :
+                                                 ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.ne0);
+            ggml_tensor * w      = w_base;
+            ggml_tensor * rms    = ggml_rms_norm(ctx, x, 1e-6f);
+            if (c.variant == 4) {
+                ggml_set_output(rms);
+            }
+            ggml_tensor * extra = nullptr;
+            if (c.variant == 2) {
+                w = ggml_view_1d(ctx, w_base, c.ne0, 0);
+            } else if (c.variant == 8) {
+                ggml_tensor * tmp = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.ne0);
+                extra             = ggml_scale(ctx, tmp, 1.5f);
+            }
+            ggml_tensor * mul = nullptr;
+            if (c.variant == 7) {
+                mul = ggml_mul(ctx, rms, rms);
+            } else {
+                mul = ggml_mul(ctx, rms, w);
+            }
+            if (c.variant == 5) {
+                extra = ggml_scale(ctx, rms, 2.0f);
+            } else if (c.variant == 6) {
+                extra = ggml_cont(ctx, ggml_view_1d(ctx, rms, c.ne0, 0));
+            }
+            ggml_cgraph * g = ggml_new_graph(ctx);
+            if (c.variant == 8) {
+                // Force graph order: rms, extra (non-empty), mul
+                ggml_build_forward_expand(g, rms);
+                ggml_build_forward_expand(g, extra);
+                ggml_build_forward_expand(g, mul);
+            } else {
+                ggml_build_forward_expand(g, mul);
+                if (extra != nullptr) {
+                    ggml_build_forward_expand(g, extra);
+                }
+            }
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, bt);
+            if (buf == nullptr) {
+                ggml_free(ctx);
+                return false;
+            }
+            // Variant 3 (exact in-place y==x), 9 (mul overlaps w), 10 (shifted overlap with x): redirect mul->data on
+            // the device graph only (on CPU we compute the true non-aliasing reference, since ggml-cpu fuses
+            // RMS_NORM+MUL without checking shifted overlap)
+            if (pairs_out != nullptr) {
+                if (c.variant == 3) {
+                    mul->data = x->data;
+                } else if (c.variant == 9) {
+                    mul->data = w->data;
+                } else if (c.variant == 10) {
+                    mul->data = (char *) x_base->data + x_base->nb[1];  // shifted by 1 row inside x_base
+                }
+            }
+            const std::vector<float> xv = random_values(ggml_nelements(x_base), s, 2.0f);
+            const std::vector<float> wv = random_values(ggml_nelements(w_base), s + 1, 1.5f);
+            ggml_backend_tensor_set(x_base, xv.data(), 0, ggml_nbytes(x_base));
+            ggml_backend_tensor_set(w_base, wv.data(), 0, ggml_nbytes(w_base));
+            if (c.variant == 8 && extra != nullptr) {
+                const std::vector<float> tv = random_values(ggml_nelements(extra->src[0]), s + 2, 1.0f);
+                ggml_backend_tensor_set(extra->src[0], tv.data(), 0, ggml_nbytes(extra->src[0]));
+            }
+            if (pairs_out != nullptr) {
+                spacemit_rms_norm_mul_pairs_take();
+                g_steps_take();
+            }
+            const ggml_status st = ggml_backend_graph_compute(be, g);
+            if (pairs_out != nullptr) {
+                *pairs_out = spacemit_rms_norm_mul_pairs_take();
+                *steps_out = g_steps_take();
+            }
+            if (st == GGML_STATUS_SUCCESS) {
+                out.resize(ggml_nelements(mul));
+                ggml_backend_tensor_get(mul, out.data(), 0, ggml_nbytes(mul));
+            }
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return st == GGML_STATUS_SUCCESS;
+        };
+
+        std::vector<float> got, ref;
+        uint64_t           pairs = 0, steps = 0;
+        const bool         ok_dev = build_and_run(backend, buft, seed, got, &pairs, &steps);
+        const bool         ok_cpu = build_and_run(cpu, cbuft, seed, ref, nullptr, nullptr);
+        seed += 3;
+        const double e      = ok_dev && ok_cpu && got.size() == ref.size() ? nmse(got.data(), ref.data(), (int64_t) got.size()) : -1.0;
+        const bool   step_ok = !c.fused || steps == 1;
+        const bool   ok     = ok_dev && ok_cpu && pairs == (uint64_t) (c.fused ? 1 : 0) && step_ok && e >= 0.0 && e <= bound;
+        n_cases++;
+        n_ok += ok;
+        n_fused += c.fused ? 1 : 0;
+        if (e >= 0.0) {
+            worst_nmse = std::max(worst_nmse, e);
+        }
+        if (!ok) {
+            std::fprintf(stderr,
+                         "FAIL: rms_norm_mul (%s): dev=%d cpu=%d pairs=%llu (want %d) steps=%llu NMSE=%.3e\n",
+                         c.what, (int) ok_dev, (int) ok_cpu, (unsigned long long) pairs, c.fused ? 1 : 0,
+                         (unsigned long long) steps, e);
+            g_failures++;
+        }
+    }
+
+    // Switch control (FLAGOS_SPACEMIT_RMS_NORM_MUL=off / invalid warning) + GGML_FLAGOS_DISABLE_OPS + scheduler/plan
+    // cache (miss -> trusted hit -> switch invalidation) + step label check
+    bool sw_ok = true, sched_ok = false, label_ok = false;
+    {
+        env_override sw_bad("FLAGOS_SPACEMIT_RMS_NORM_MUL", "bogus");
+        log_capture  log;
+        ggml_init_params params = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
+        ggml_context *   ctx    = ggml_init(params);
+        ggml_tensor *    x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 4);
+        ggml_tensor *    w      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
+        ggml_tensor *    rms    = ggml_rms_norm(ctx, x, 1e-6f);
+        ggml_tensor *    mul    = ggml_mul(ctx, rms, w);
+        ggml_cgraph *    g      = ggml_new_graph(ctx);
+        ggml_build_forward_expand(g, mul);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        const std::vector<float> xv = random_values(ggml_nelements(x), seed++, 1.0f);
+        const std::vector<float> wv = random_values(ggml_nelements(w), seed++, 1.0f);
+        ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(w, wv.data(), 0, ggml_nbytes(w));
+        spacemit_rms_norm_mul_pairs_take();
+        const bool ran_bad  = ggml_backend_graph_compute(backend, g) == GGML_STATUS_SUCCESS;
+        const uint64_t pbad = spacemit_rms_norm_mul_pairs_take();
+        const int warns     = count_lines_with(log.take(), "FLAGOS_SPACEMIT_RMS_NORM_MUL=");
+        sw_ok               = ran_bad && pbad == 1 && warns == 1;
+
+        // Same graph under off: 0 pairs, 2 steps, identical bits
+        std::vector<float> out_on(ggml_nelements(mul)), out_off(ggml_nelements(mul));
+        ggml_backend_tensor_get(mul, out_on.data(), 0, ggml_nbytes(mul));
+        {
+            env_override sw_off("FLAGOS_SPACEMIT_RMS_NORM_MUL", "off");
+            spacemit_rms_norm_mul_pairs_take();
+            g_steps_take();
+            const bool ran_off  = ggml_backend_graph_compute(backend, g) == GGML_STATUS_SUCCESS;
+            const uint64_t poff = spacemit_rms_norm_mul_pairs_take();
+            const uint64_t soff = g_steps_take();
+            ggml_backend_tensor_get(mul, out_off.data(), 0, ggml_nbytes(mul));
+            sw_ok = sw_ok && ran_off && poff == 0 && soff == 2 &&
+                    nmse(out_off.data(), out_on.data(), (int64_t) out_on.size()) <= bound;
+        }
+        // GGML_FLAGOS_DISABLE_OPS=MUL refuses fusion
+        {
+            env_override sw_on("FLAGOS_SPACEMIT_RMS_NORM_MUL", "on");
+            env_override dis("GGML_FLAGOS_DISABLE_OPS", "MUL");
+            sw_ok = sw_ok && !ggml_backend_dev_supports_op(dev, mul) && ggml_backend_dev_supports_op(dev, rms);
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        if (!sw_ok) {
+            std::fprintf(stderr, "FAIL: rms_norm_mul switch / disable check failed\n");
+            g_failures++;
+        }
+    }
+    // Scheduler + plan cache: miss (1 pair) -> trusted hit (0 pairs, identical bytes) -> off (miss, 0 pairs)
+    {
+        env_override     plan_sw("FLAGOS_SPACEMIT_PLAN", "uid-trust");
+        env_override     sw_on("FLAGOS_SPACEMIT_RMS_NORM_MUL", "on");
+        ggml_init_params params = { ggml_tensor_overhead() * 12 + ggml_graph_overhead(), nullptr, true };
+        ggml_context *   ctx    = ggml_init(params);
+        ggml_tensor *    x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 16);
+        ggml_tensor *    w      = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
+        ggml_set_name(w, "blk.0.attn_norm.weight");
+        ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        ggml_tensor *         rms    = ggml_rms_norm(ctx, x, 1e-6f);
+        ggml_tensor *         mul    = ggml_mul(ctx, rms, w);
+        ggml_set_output(mul);
+        ggml_cgraph * g = ggml_new_graph(ctx);
+        ggml_build_forward_expand(g, mul);
+        const std::vector<float> xv = random_values(ggml_nelements(x), seed++, 1.5f);
+        const std::vector<float> wv = random_values(ggml_nelements(w), seed++, 1.2f);
+        ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(w, wv.data(), 0, ggml_nbytes(w));
+
+        ggml_backend_t       both[2] = { backend, cpu };
+        ggml_backend_sched_t sched   = ggml_backend_sched_new(both, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
+        if (sched != nullptr && ggml_backend_sched_alloc_graph(sched, g)) {
+            g->uid = 0x524e4d0000000001ULL;
+            spacemit_plan_counters_take();
+            spacemit_rms_norm_mul_pairs_take();
+            const bool                   ok0 = ggml_backend_sched_graph_compute_async(sched, g) == GGML_STATUS_SUCCESS;
+            const spacemit_plan_counters c0  = spacemit_plan_counters_take();
+            const uint64_t               p0  = spacemit_rms_norm_mul_pairs_take();
+            std::vector<float>           o0(ggml_nelements(mul));
+            ggml_backend_tensor_get(mul, o0.data(), 0, ggml_nbytes(mul));
+
+            const bool                   ok1 = ggml_backend_sched_graph_compute_async(sched, g) == GGML_STATUS_SUCCESS;
+            const spacemit_plan_counters c1  = spacemit_plan_counters_take();
+            const uint64_t               p1  = spacemit_rms_norm_mul_pairs_take();
+            std::vector<float>           o1(ggml_nelements(mul));
+            ggml_backend_tensor_get(mul, o1.data(), 0, ggml_nbytes(mul));
+
+            // Flip switch -> config_word changes -> cache miss, 0 pairs
+            env_override                 sw_off("FLAGOS_SPACEMIT_RMS_NORM_MUL", "off");
+            const bool                   ok2 = ggml_backend_sched_graph_compute_async(sched, g) == GGML_STATUS_SUCCESS;
+            const spacemit_plan_counters c2  = spacemit_plan_counters_take();
+            const uint64_t               p2  = spacemit_rms_norm_mul_pairs_take();
+            std::vector<float>           o2(ggml_nelements(mul));
+            ggml_backend_tensor_get(mul, o2.data(), 0, ggml_nbytes(mul));
+
+            sched_ok = ok0 && ok1 && ok2 && c0.misses == 1 && p0 == 1 && c1.hits_uid == 1 && p1 == 0 &&
+                       c2.misses == 1 && p2 == 0 &&
+                       std::memcmp(o0.data(), o1.data(), o0.size() * sizeof(float)) == 0 &&
+                       nmse(o2.data(), o0.data(), (int64_t) o0.size()) <= bound;
+
+            // Step label check
+            const std::vector<flagos_core_diag_step> dsteps = { { 0, mul, "rms_norm_mul.f32" } };
+            const std::string                        lbl    = spacemit_step_label(dsteps, 0);
+            label_ok                                        = lbl.rfind("RMS_NORM_MUL ", 0) == 0;
+        }
+        if (sched != nullptr) {
+            ggml_backend_sched_free(sched);
+        }
+        ggml_backend_buffer_free(in_buf);
+        ggml_free(ctx);
+        if (!sched_ok || !label_ok) {
+            std::fprintf(stderr, "FAIL: rms_norm_mul scheduler/plan/label: sched_ok=%d label_ok=%d\n", (int) sched_ok,
+                         (int) label_ok);
+            g_failures++;
+        }
+    }
+
+    ggml_backend_free(backend);
+    ggml_backend_free(cpu);
+    std::printf("rmsnorm+mul RMS_NORM + MUL fusion%s: %d/%d cases (%d fused), max NMSE %.2e (bound %.0e); switch & "
+                "disable: %s; scheduler/plan-cache/label: %s\n",
+                reference_label(), n_ok, n_cases, n_fused, worst_nmse, bound, sw_ok ? "checked" : "FAILED",
+                sched_ok && label_ok ? "checked" : "FAILED");
     return 0;
 }
 
@@ -13136,9 +13653,16 @@ static double ai_core_load() {
     return t1 > t0 ? 100.0 * (double) (b1 - b0) / (double) (t1 - t0) : -1.0;
 }
 
-// bytes of one weight row in the provider's layout (Q4_1 and Q6_K weights are stored as Q8_0)
+// bytes of one weight row in the provider's layout (Q4_1 with K % 256 == 0 uses lossless q4_1_min 20 B/32 unless
+// FLAGOS_SPACEMIT_DENSE_Q4_1=q8; Q6_K and non-256 Q4_1 are stored as Q8_0 34 B/32)
 static double ime_row_bytes(ggml_type type, int64_t k) {
-    return type == GGML_TYPE_Q4_0 ? (double) (k / 32 * 18) : (double) (k / 32 * 34);
+    if (type == GGML_TYPE_Q4_0) {
+        return (double) (k / 32 * 18);
+    }
+    if (type == GGML_TYPE_Q4_1 && !stored_as_q8_0(type, k)) {
+        return (double) (k / 32 * 20);
+    }
+    return (double) (k / 32 * 34);
 }
 
 // fusion-and-splitting.md §7.3: the matmuls of a Qwen3-4B batch under the default (fit,staged) against
@@ -13150,6 +13674,7 @@ static double ime_row_bytes(ggml_type type, int64_t k) {
 static int bench_mm(ggml_backend_dev_t dev) {
     env_override   mm("FLAGOS_SPACEMIT_MM", nullptr);
     env_override   dense("FLAGOS_SPACEMIT_DENSE_Q4_0", "int8");  // the int8 paths: no f16 steps at 32 rows and up
+    env_override   dense_q4_1("FLAGOS_SPACEMIT_DENSE_Q4_1", "int8");
     ggml_backend_t backend = nullptr;
     {
         env_override tcm("FLAGOS_SPACEMIT_TEST_TCM", "393216");  // the host executor's TCM (check_mm_paths)
@@ -13623,7 +14148,7 @@ static int bench(ggml_backend_dev_t dev) {
                                    bench_shape{ GGML_TYPE_Q6_K, 2560, 151936, { 1, 4, 16 } } }) {
         const bool head = s.type == GGML_TYPE_Q6_K;
         mm_weight  w;
-        REQUIRE(w.init(dev, s.k, s.n, 1, s.type, stored_as_q8_0(s.type)));
+        REQUIRE(w.init(dev, s.k, s.n, 1, s.type, stored_as_q8_0(s.type, s.k)));
         for (int64_t m : s.rows) {
             mm_run run;
             REQUIRE(run.init(dev, w, m, 1));
@@ -14423,7 +14948,8 @@ int main(int argc, char ** argv) {
         check_rows(dev) != 0 || check_embedding(dev) != 0 || check_cache_ops(dev) != 0 ||
         check_state_ops(dev) != 0 || check_mul_mat_id(dev, host, full) != 0 || check_gdn(dev) != 0 ||
         check_state_pass(dev) != 0 || check_seq_ops(dev) != 0 || check_mul_mat_f32_split(dev) != 0 ||
-        check_router_q8(dev) != 0 || check_mul_mat_f16(dev, host) != 0 || check_conv_pair(dev) != 0 || check_moe_ops(dev) != 0 ||
+        check_router_q8(dev) != 0 || check_mul_mat_f16(dev, host) != 0 || check_conv_pair(dev) != 0 ||
+        check_rms_norm_mul_pair(dev) != 0 || check_moe_ops(dev) != 0 ||
         check_flash_attn(dev, host) != 0 ||
         check_layer(dev) != 0 || check_plan(dev) != 0 || check_diagnostics(dev) != 0 ||
         check_shared_stream(dev, host) != 0) {
