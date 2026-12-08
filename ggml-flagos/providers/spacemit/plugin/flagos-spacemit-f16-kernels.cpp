@@ -1012,6 +1012,86 @@ SPINE_FORCE_INLINE void _spe_pack_cast_q41_min_f16_m32k32(const void * q4_in,
     // clang-format on
 }
 
+// Per-row uint8 zero points (ported verbatim from spacemit-com/llama.cpp@v0.2.6 spe_kernels_core.h:1213-1354):
+// input is 608-byte Q41Block<32, 32, 2> ([512B nibbles][32B zp][64B fp16 scale]); output is 4 FP16 [32, 8] tiles.
+SPINE_FORCE_INLINE void _spe_pack_cast_q41_f16_m32k32(const void * in, void * out, int64_t blocks) {
+    constexpr int64_t q41_blk_bytes    = 608;
+    constexpr int64_t q41_scale_offset = 544;  // zp is at scale_offset - 32 = 512
+    static_assert(sizeof(_spe_fp16_) == 2);
+    if (blocks == 0) {
+        return;
+    }
+    const auto * src = reinterpret_cast<const uint8_t *>(in);
+    auto *       dst = reinterpret_cast<uint8_t *>(out);
+
+    // clang-format off
+    __asm__ volatile(
+        "vsetvli        t0, zero, e16, m1, tu, mu                                \n\t"
+        "vid.v          v1                                                       \n\t"
+        "li             t0, 31                                                   \n\t"
+        "vmsgtu.vx      v0, v1, t0                                               \n\t"
+        "vl4re8.v       v4, (%[in])                                              \n\t"
+        "LOOP_Q41_ZP_BLOCK%=:                                                    \n\t"
+        "addi           t1, %[in], %[scale_offset]                               \n\t"
+        "vsetvli        t0, zero, e16, m8, tu, mu                                \n\t"
+        "vzext.vf2      v8, v4                                                   \n\t"
+        "vsrl.vi        v16, v8, 4                                               \n\t"
+        "vand.vi        v8, v8, 15                                               \n\t"
+        "vsll.vi        v16, v16, 8                                              \n\t"
+        "vor.vv         v24, v8, v16                                             \n\t"
+        "vzext.vf2      v8, v24                                                  \n\t"
+        "vzext.vf2      v16, v28                                                 \n\t"
+        "vsetvli        t0, zero, e16, m1, tu, mu                                \n\t"
+        "lbu t2, -32(t1)\n\t" "lbu t3, -31(t1)\n\t" "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v8, v8, v1\n\t"
+        "lbu t2, -30(t1)\n\t" "lbu t3, -29(t1)\n\t" "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v9, v9, v1\n\t"
+        "lbu t2, -28(t1)\n\t" "lbu t3, -27(t1)\n\t" "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v10, v10, v1\n\t"
+        "lbu t2, -26(t1)\n\t" "lbu t3, -25(t1)\n\t" "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v11, v11, v1\n\t"
+        "lbu t2, -24(t1)\n\t" "lbu t3, -23(t1)\n\t" "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v12, v12, v1\n\t"
+        "lbu t2, -22(t1)\n\t" "lbu t3, -21(t1)\n\t" "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v13, v13, v1\n\t"
+        "lbu t2, -20(t1)\n\t" "lbu t3, -19(t1)\n\t" "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v14, v14, v1\n\t"
+        "lbu t2, -18(t1)\n\t" "lbu t3, -17(t1)\n\t" "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v15, v15, v1\n\t"
+        "lbu t2, -16(t1)\n\t" "lbu t3, -15(t1)\n\t" "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v16, v16, v1\n\t"
+        "lbu t2, -14(t1)\n\t" "lbu t3, -13(t1)\n\t" "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v17, v17, v1\n\t"
+        "lbu t2, -12(t1)\n\t" "lbu t3, -11(t1)\n\t" "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v18, v18, v1\n\t"
+        "lbu t2, -10(t1)\n\t" "lbu t3, -9(t1)\n\t"  "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v19, v19, v1\n\t"
+        "lbu t2, -8(t1)\n\t"  "lbu t3, -7(t1)\n\t"  "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v20, v20, v1\n\t"
+        "lbu t2, -6(t1)\n\t"  "lbu t3, -5(t1)\n\t"  "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v21, v21, v1\n\t"
+        "lbu t2, -4(t1)\n\t"  "lbu t3, -3(t1)\n\t"  "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v22, v22, v1\n\t"
+        "lbu t2, -2(t1)\n\t"  "lbu t3, -1(t1)\n\t"  "vmv.v.x v1, t2\n\t" "vmerge.vxm v1, v1, t3, v0\n\t" "vsub.vv v23, v23, v1\n\t"
+        "vsetvli        t0, zero, e16, m8, tu, mu                                \n\t"
+        "vfcvt.f.x.v    v8, v8                                                   \n\t"
+        "vfcvt.f.x.v    v16, v16                                                 \n\t"
+        "addi           %[blocks], %[blocks], -1                                 \n\t"
+        "beqz           %[blocks], Q41_ZP_SCALE_BLOCK%=                          \n\t"
+        "addi           %[in], %[in], %[block_bytes]                             \n\t"
+        "vl4re8.v       v4, (%[in])                                              \n\t"
+        "Q41_ZP_SCALE_BLOCK%=:                                                   \n\t"
+        "vsetvli        t0, zero, e16, m1, tu, mu                                \n\t"
+        PACK_CAST_LOAD_SCALE_F16_M16_LO
+        PACK_CAST_SCALE_F16_M16K32_LO
+        PACK_CAST_PACK_F16_M16K32_LO
+        "mv             t2, %[out]                                               \n\t"
+        "addi           t3, t2, 128                                              \n\t"
+        PACK_CAST_STORE_F16_M16K32
+
+        PACK_CAST_LOAD_SCALE_F16_M16_HI
+        PACK_CAST_SCALE_F16_M16K32_HI
+        PACK_CAST_PACK_F16_M16K32_HI
+        "addi           t2, %[out], 256                                          \n\t"
+        "addi           t3, t2, 128                                              \n\t"
+        PACK_CAST_STORE_F16_M16K32
+        "addi           %[out], %[out], 1024                                     \n\t"
+        "addi           %[out], %[out], 1024                                     \n\t"
+        "bnez           %[blocks], LOOP_Q41_ZP_BLOCK%=                           \n\t"
+        : [in] "+&r"(src), [out] "+&r"(dst), [blocks] "+&r"(blocks)
+        : [tile_stride] "i"(32 * 8 * sizeof(_spe_fp16_)), [block_bytes] "i"(q41_blk_bytes),
+          [scale_offset] "i"(q41_scale_offset)
+        : "cc", "memory", "t0", "t1", "t2", "t3",
+          "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7",
+          "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7");
+    // clang-format on
+}
+
 // One K8 tile is already row-major.
 
 SPINE_FORCE_INLINE void _spe_pack_cast_f32_f16_contiguous(const void * in, void * out, int64_t count) {
@@ -1674,6 +1754,13 @@ __attribute__((noinline)) void dequant_tile_q4_1(const uint8_t * w_q4, const uin
     GGML_ASSERT(ks % 32 == 0);
     SPE_ASSERT(__riscv_vlenb() == 128);
     _spe_pack_cast_q41_min_f16_m32k32(w_q4 + 64, w_m, b, ks / 32);
+}
+
+// flagos: q4_k_q41_32x32 (608B Q41Block<32, 32, 2>) fp16 dequant, matching dequant_ref_q41 bit for bit.
+__attribute__((noinline)) void dequant_tile_q41(const uint8_t * w, int64_t ks, uint16_t * b) {
+    GGML_ASSERT(ks % 32 == 0);
+    SPE_ASSERT(__riscv_vlenb() == 128);
+    _spe_pack_cast_q41_f16_m32k32(w, b, ks / 32);
 }
 
 // flagos: gemm_kernel_f16f16f16_m16_vfwmadot without its accumulate flag (always false there)

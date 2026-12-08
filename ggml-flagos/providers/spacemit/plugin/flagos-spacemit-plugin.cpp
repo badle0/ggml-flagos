@@ -175,6 +175,7 @@ enum spacemit_status plugin_device_open(uint32_t index, spacemit_plugin_device *
     (void) spacemit_router_q8();
     (void) spacemit_dense_q4_0_threshold();
     (void) spacemit_dense_q4_1_f16_threshold();
+    (void) spacemit_dense_q4_k_f16_threshold();
     (void) spacemit_q6_compact_mode();
     (void) spacemit_rms_norm_mul_supported(nullptr);
     (void) spacemit_f16_route_pairs();

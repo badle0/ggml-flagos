@@ -2918,6 +2918,328 @@ size_t q8_0_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count
     return 1;
 }
 
+// Q4_K in mtmd-backend's 608-byte Q41Block<32, 32, 2> layout: 32 rows x K32.
+struct block_q41_32x32 {
+    uint8_t     data[32 * 16];  // offset 0..511: low nibble = even K, high nibble = odd K
+    uint8_t     zp[32];         // offset 512..543: per-row uint8 zero point
+    ggml_fp16_t scale[32];      // offset 544..607: per-row fp16 scale
+};
+static_assert(sizeof(block_q41_32x32) == q4_k_q41_block_bytes, "Q41Block<32,32,2> size changed");
+static_assert(offsetof(block_q41_32x32, zp) == 512 && offsetof(block_q41_32x32, scale) == 544,
+              "Q41Block<32,32,2> field offsets changed");
+
+static inline void q4_k_get_scale_min(int j, const uint8_t * q, uint8_t * d, uint8_t * m) {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = (uint8_t) ((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4));
+        *m = (uint8_t) ((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+static inline uint8_t q41_zero_point(float scale, float offset) {
+    if (scale == 0.0f) {
+        return 0;
+    }
+    const float zp = std::round(-offset / scale);
+    if (!(zp > 0.0f)) {
+        return 0;
+    }
+    return zp >= 255.0f ? 255 : static_cast<uint8_t>(zp);
+}
+
+template <size_t MB_ROWS>
+static void gemm_kernel_i8i4_q41_mrow_ref(const uint8_t * quant_a_ptr,
+                                          const uint8_t * quant_b_data,
+                                          float *         c_ptr,
+                                          size_t          count_n,
+                                          size_t          k_blks,
+                                          size_t          ldc) {
+    static_assert(MB_ROWS == 1 || MB_ROWS == 4, "MB_ROWS must be 1 or 4");
+    constexpr size_t NB_COLS          = row_tile;
+    constexpr size_t hdr_size         = MB_ROWS == 4 ? q8_m4al_hdr_size : sizeof(float) + sizeof(int16_t);
+    constexpr size_t a_blk_stride     = MB_ROWS == 4 ? q8_m4al_blk_size : q8_blk_size(q4_k_q41_k_block, true);
+    const auto *     b_blocks         = reinterpret_cast<const block_q41_32x32 *>(quant_b_data);
+
+    for (size_t ni = 0; ni < count_n; ni += NB_COLS) {
+        const size_t            nb_real = std::min<size_t>(count_n - ni, NB_COLS);
+        const block_q41_32x32 * b_tile  = b_blocks + (ni / NB_COLS) * k_blks;
+        float                   output[MB_ROWS][NB_COLS] = {};
+
+        for (size_t ki = 0; ki < k_blks; ++ki) {
+            const uint8_t *         a_blk  = quant_a_ptr + ki * a_blk_stride;
+            const int8_t *          a_data = reinterpret_cast<const int8_t *>(a_blk + hdr_size);
+            const block_q41_32x32 & blk    = b_tile[ki];
+
+            float   a_scale[MB_ROWS];
+            int16_t a_neg_sum[MB_ROWS];
+            for (size_t mi = 0; mi < MB_ROWS; ++mi) {
+                std::memcpy(&a_scale[mi], a_blk + mi * sizeof(float), sizeof(float));
+                std::memcpy(&a_neg_sum[mi], a_blk + MB_ROWS * sizeof(float) + mi * sizeof(int16_t), sizeof(int16_t));
+            }
+
+            for (size_t ci = 0; ci < nb_real; ++ci) {
+                const uint8_t * b_row   = blk.data + ci * 16;
+                const int32_t   zp      = blk.zp[ci];
+                const float     b_scale = GGML_FP16_TO_FP32(blk.scale[ci]);
+                for (size_t mi = 0; mi < MB_ROWS; ++mi) {
+                    const int8_t * a_row = a_data + mi * 32;
+                    int32_t        dot   = 0;
+                    for (size_t p = 0; p < 16; ++p) {
+                        const int32_t q0 = b_row[p] & 0x0F;
+                        const int32_t q1 = (b_row[p] >> 4) & 0x0F;
+                        dot += static_cast<int32_t>(a_row[2 * p]) * q0 + static_cast<int32_t>(a_row[2 * p + 1]) * q1;
+                    }
+                    dot += static_cast<int32_t>(a_neg_sum[mi]) * zp;
+                    output[mi][ci] += (static_cast<float>(dot) * b_scale) * a_scale[mi];
+                }
+            }
+        }
+
+        for (size_t mi = 0; mi < MB_ROWS; ++mi) {
+            for (size_t ci = 0; ci < nb_real; ++ci) {
+                c_ptr[mi * ldc + ni + ci] = output[mi][ci];
+            }
+        }
+    }
+}
+
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+// Ported from spacemit-com/llama.cpp@v0.2.6 (ime2_kernels.cpp:1952-2057, fixed_8 = false) with full vector clobbers.
+static void gemm_kernel_i8i4_m1_q41(const uint8_t * quant_a_ptr,
+                                    const uint8_t * quant_b_data,
+                                    float *         c_ptr,
+                                    size_t          count_n,
+                                    size_t          k_blks) {
+    GGML_ASSERT(k_blks > 0);
+    constexpr size_t a_sum_off     = sizeof(float);
+    constexpr size_t a_data_off    = a_sum_off + sizeof(int16_t);
+    constexpr size_t a_block_bytes = a_data_off + 32 * sizeof(int8_t);
+    for (size_t n = 0; n < count_n; n += 32) {
+        const size_t    nblks = std::min<size_t>(count_n - n, 32);
+        const uint8_t * b     = quant_b_data + (n / 32) * k_blks * sizeof(block_q41_32x32);
+        float *         c     = c_ptr + n;
+        // clang-format off
+        __asm__ volatile(
+            "mv t3, %[BCK]\n\t"
+            "mv t4, %[NBLKS]\n\t"
+            "vsetvli t0, x0, e32, m1\n\t"
+            "mv s2, %[pA]\n\t"
+            "addi s3, %[pA], %[a_data_off]\n\t"
+            "mv s5, %[pB]\n\t"
+            "mv s6, %[pC]\n\t"
+            "vxor.vv v2, v2, v2\n\t"
+            ".align 4\n\t"
+            "Q41_M1_K%=:\n\t"
+            "vsetvli t0, x0, e8, m1\n\t"
+            "vl4r.v v4, (s5)\n\t"
+            "vsetvli t0, x0, e8, mf4\n\t"
+            "vle8.v v3, (s3)\n\t"
+            "addi s3, s3, %[a_block_bytes]\n\t"
+            "flw f0, (s2)\n\t"
+            "lh t2, %[a_sum_off](s2)\n\t"
+            "addi s2, s2, %[a_block_bytes]\n\t"
+            "vsetvli t0, x0, e8, m1\n\t"
+            "vsrl.vi v24, v3, 4\n\t"
+            "vnpack4.vv v8, v3, v3, 3\n\t"
+            "vnpack4.vv v10, v24, v24, 3\n\t"
+            "vsetvli t0, x0, e32, m1\n\t"
+            "vxor.vv v16, v16, v16\n\t"
+            "vxor.vv v18, v18, v18\n\t"
+            "vxor.vv v20, v20, v20\n\t"
+            "vxor.vv v22, v22, v22\n\t"
+            "vmadotsu v16, v10, v4, i4\n\t"
+            "vmadotsu v18, v10, v5, i4\n\t"
+            "vmadotsu v20, v10, v6, i4\n\t"
+            "vmadotsu v22, v10, v7, i4\n\t"
+            "vsll.vi v16, v16, 4\n\t"
+            "vsll.vi v18, v18, 4\n\t"
+            "vsll.vi v20, v20, 4\n\t"
+            "vsll.vi v22, v22, 4\n\t"
+            "vmadotu v16, v8, v4, i4\n\t"
+            "vmadotu v18, v8, v5, i4\n\t"
+            "vmadotu v20, v8, v6, i4\n\t"
+            "vmadotu v22, v8, v7, i4\n\t"
+            "vsetvli t0, x0, e16, m1\n\t"
+            "vpack.vv v24, v16, v18, 2\n\t"
+            "vpack.vv v26, v20, v22, 2\n\t"
+            "vpack.vv v16, v24, v26, 3\n\t"
+            "vsetvli t0, x0, e16, mf2\n\t"
+            "addi s4, s5, %[b_zp_off]\n\t"
+            "vle8.v v28, (s4)\n\t"
+            "vzext.vf2 v26, v28\n\t"
+            "vwmacc.vx v16, t2, v26\n\t"
+            "addi s4, s5, %[b_scale_off]\n\t"
+            "vle16.v v30, (s4)\n\t"
+            "vfwcvt.f.f.v v22, v30\n\t"
+            "vsetvli t0, x0, e32, m1\n\t"
+            "vfcvt.f.x.v v20, v16\n\t"
+            "vfmul.vv v20, v20, v22\n\t"
+            "vfmacc.vf v2, f0, v20\n\t"
+            "addi s5, s5, %[block_bytes]\n\t"
+            "addi t3, t3, -1\n\t"
+            "bgtz t3, Q41_M1_K%=\n\t"
+            "vsetvli t0, t4, e32, m1\n\t"
+            "vse32.v v2, (s6)\n\t"
+            :
+            : [BCK] "r"(k_blks), [NBLKS] "r"(nblks), [pA] "r"(quant_a_ptr), [pB] "r"(b), [pC] "r"(c),
+              [block_bytes] "i"(sizeof(block_q41_32x32)), [b_zp_off] "i"(offsetof(block_q41_32x32, zp)),
+              [b_scale_off] "i"(offsetof(block_q41_32x32, scale)), [a_sum_off] "i"(a_sum_off),
+              [a_data_off] "i"(a_data_off), [a_block_bytes] "i"(a_block_bytes)
+            : "cc", "memory", "t0", "t2", "t3", "t4", "f0", "s2", "s3", "s4", "s5", "s6",
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
+              "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+              "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+        // clang-format on
+    }
+}
+
+// Derived from spacemit-com/llama.cpp@v0.2.6 gemm_kernel_i8i4_m4_q40 (ime2_kernels.cpp:2115-2233): reads our r4_al
+// 192B 4-row activation blocks (64B header + 128B payload) and loads per-row uint8 zp[32] into v24/v26 (keeping
+// FP32 accumulators v28..v31 untouched).
+static void gemm_kernel_i8i4_m4_q41(const uint8_t * quant_a_ptr,
+                                    const uint8_t * quant_b_data,
+                                    float *         c_ptr,
+                                    size_t          count_m,
+                                    size_t          count_n,
+                                    size_t          k_blks,
+                                    size_t          ldc) {
+    GGML_ASSERT(count_m >= 1 && count_m <= 4);
+    GGML_ASSERT(k_blks > 0);
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const uint8_t * b       = quant_b_data + (ni / 32) * k_blks * sizeof(block_q41_32x32);
+        float *         c       = c_ptr + ni;
+        const size_t    nb_real = std::min<size_t>(32, count_n - ni);
+        // clang-format off
+        __asm__ volatile(
+            "mv s1, %[BK]\n\t"
+            "mv s2, %[A]\n\t"
+            "mv s5, %[B]\n\t"
+            "vsetvli t0, x0, e32, m1\n\t"
+            "vxor.vv v28, v28, v28\n\t"
+            "vxor.vv v29, v29, v29\n\t"
+            "vxor.vv v30, v30, v30\n\t"
+            "vxor.vv v31, v31, v31\n\t"
+            ".align 4\n\t"
+            "Q41_M4_K%=:\n\t"
+            "flw fa0, 0(s2)\n\t"
+            "flw fa1, 4(s2)\n\t"
+            "flw fa2, 8(s2)\n\t"
+            "flw fa3, 12(s2)\n\t"
+            "lh t1, 16(s2)\n\t"
+            "lh t2, 18(s2)\n\t"
+            "lh t3, 20(s2)\n\t"
+            "lh t4, 22(s2)\n\t"
+            "addi s3, s2, %[a_hdr_size]\n\t"
+            "addi s2, s2, %[a_blk_bytes]\n\t"
+            "vsetvli t0, x0, e8, m1\n\t"
+            "vl1r.v v0, (s3)\n\t"
+            "vl4r.v v4, (s5)\n\t"
+            "vsrl.vi v1, v0, 4\n\t"
+            "vnpack4.vv v12, v0, v1, 3\n\t"
+            "vupack.vv v2, v12, v12, 2\n\t"
+            "vsetvli t0, x0, e32, m1\n\t"
+            "vxor.vv v16, v16, v16\n\t"
+            "vxor.vv v18, v18, v18\n\t"
+            "vxor.vv v20, v20, v20\n\t"
+            "vxor.vv v22, v22, v22\n\t"
+            "vmadotsu v16, v3, v4, i4\n\t"
+            "vmadotsu v18, v3, v5, i4\n\t"
+            "vmadotsu v20, v3, v6, i4\n\t"
+            "vmadotsu v22, v3, v7, i4\n\t"
+            "vsll.vi v16, v16, 4\n\t"
+            "vsll.vi v18, v18, 4\n\t"
+            "vsll.vi v20, v20, 4\n\t"
+            "vsll.vi v22, v22, 4\n\t"
+            "vmadotu v16, v2, v4, i4\n\t"
+            "vmadotu v18, v2, v5, i4\n\t"
+            "vmadotu v20, v2, v6, i4\n\t"
+            "vmadotu v22, v2, v7, i4\n\t"
+            "vpack.vv v0, v16, v18, 2\n\t"
+            "vpack.vv v2, v20, v22, 2\n\t"
+            "vpack.vv v16, v0, v2, 3\n\t"
+            "vpack.vv v18, v1, v3, 3\n\t"
+            "vsetvli t0, x0, e16, mf2\n\t"
+            "addi s4, s5, %[zp_off]\n\t"
+            "vle8.v v24, (s4)\n\t"
+            "vzext.vf2 v26, v24\n\t"
+            "vwmacc.vx v16, t1, v26\n\t"
+            "vwmacc.vx v17, t2, v26\n\t"
+            "vwmacc.vx v18, t3, v26\n\t"
+            "vwmacc.vx v19, t4, v26\n\t"
+            "addi s4, s5, %[scale_off]\n\t"
+            "vle16.v v12, (s4)\n\t"
+            "vfwcvt.f.f.v v14, v12\n\t"
+            "vsetvli t0, x0, e32, m1\n\t"
+            "vfcvt.f.x.v v16, v16\n\t"
+            "vfcvt.f.x.v v17, v17\n\t"
+            "vfcvt.f.x.v v18, v18\n\t"
+            "vfcvt.f.x.v v19, v19\n\t"
+            "vfmul.vv v16, v16, v14\n\t"
+            "vfmul.vv v17, v17, v14\n\t"
+            "vfmul.vv v18, v18, v14\n\t"
+            "vfmul.vv v19, v19, v14\n\t"
+            "vfmacc.vf v28, fa0, v16\n\t"
+            "vfmacc.vf v29, fa1, v17\n\t"
+            "vfmacc.vf v30, fa2, v18\n\t"
+            "vfmacc.vf v31, fa3, v19\n\t"
+            "addi s5, s5, %[block_bytes]\n\t"
+            "addi s1, s1, -1\n\t"
+            "bgtz s1, Q41_M4_K%=\n\t"
+            "mv s6, %[C]\n\t"
+            "mv t5, %[M]\n\t"
+            "vsetvli t0, %[N], e32, m1\n\t"
+            "vse32.v v28, (s6)\n\t"
+            "addi t5, t5, -1\n\t"
+            "beqz t5, Q41_M4_END%=\n\t"
+            "add s6, s6, %[LDC]\n\t"
+            "vse32.v v29, (s6)\n\t"
+            "addi t5, t5, -1\n\t"
+            "beqz t5, Q41_M4_END%=\n\t"
+            "add s6, s6, %[LDC]\n\t"
+            "vse32.v v30, (s6)\n\t"
+            "addi t5, t5, -1\n\t"
+            "beqz t5, Q41_M4_END%=\n\t"
+            "add s6, s6, %[LDC]\n\t"
+            "vse32.v v31, (s6)\n\t"
+            "Q41_M4_END%=:\n\t"
+            :
+            : [A] "r"(quant_a_ptr), [B] "r"(b), [C] "r"(c), [BK] "r"(k_blks),
+              [M] "r"(count_m), [N] "r"(nb_real), [LDC] "r"(ldc * sizeof(float)),
+              [a_hdr_size] "i"(q8_m4al_hdr_size), [a_blk_bytes] "i"(q8_m4al_blk_size),
+              [zp_off] "i"(offsetof(block_q41_32x32, zp)), [scale_off] "i"(offsetof(block_q41_32x32, scale)),
+              [block_bytes] "i"(sizeof(block_q41_32x32))
+            : "cc", "memory", "t0", "t1", "t2", "t3", "t4", "t5", "s1", "s2", "s3", "s4", "s5", "s6",
+              "fa0", "fa1", "fa2", "fa3",
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
+              "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+              "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+        // clang-format on
+    }
+}
+#endif
+
+size_t q4_k_q41_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count_m, size_t count_n, size_t k_blocks,
+                     size_t ldc, bool reference) {
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+    if (!reference) {
+        if (count_m >= 4) {
+            gemm_kernel_i8i4_m4_q41(qa, qb, c, 4, count_n, k_blocks, ldc);
+            return 4;
+        }
+        gemm_kernel_i8i4_m1_q41(qa, qb, c, count_n, k_blocks);
+        return 1;
+    }
+#endif
+    if (count_m >= 4) {
+        gemm_kernel_i8i4_q41_mrow_ref<4>(qa, qb, c, count_n, k_blocks, ldc);
+        return 4;
+    }
+    gemm_kernel_i8i4_q41_mrow_ref<1>(qa, qb, c, count_n, k_blocks, ldc);
+    return 1;
+}
+
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)
 // Ported verbatim from spacemit-com/llama.cpp@v0.2.6 (ime2_kernels.cpp:4168-4243)
 #define SPACEMIT_Q6_DOT_HALF(A) \
@@ -3526,6 +3848,73 @@ void unpack_q4_1_min(const ggml_tensor * t, void * data) {
                 }
             }
         }
+    }
+}
+
+// Q4_K -> 608-byte Q41Block<32, 32, 2> repack (ported verbatim from spacemit-com/llama.cpp@v0.2.6 repack.cpp:2087-2122)
+int repack_q4_k_q41(ggml_tensor * t, const void * data, size_t size) {
+    GGML_ASSERT(t->type == GGML_TYPE_Q4_K);
+    const int64_t k          = t->ne[0];
+    const int64_t nrow       = ggml_nrows(t);
+    const int64_t kblocks    = k / 32;
+    const int64_t src_blocks = k / QK_K;
+    if (k % QK_K != 0 || t->ne[1] % 32 != 0 || nrow % 32 != 0 || size != ggml_nbytes(t)) {
+        return -1;
+    }
+
+    auto *       dst = static_cast<block_q41_32x32 *>(t->data);
+    const auto * src = static_cast<const block_q4_K *>(data);
+    for (int64_t n0 = 0; n0 < nrow; n0 += 32) {
+        for (int64_t j = 0; j < kblocks; ++j) {
+            block_q41_32x32 & blk = dst[(n0 / 32) * kblocks + j];
+            const int         sub = (int) (j % (QK_K / 32));
+            for (int i = 0; i < 32; ++i) {
+                const block_q4_K & b = src[(n0 + i) * src_blocks + j / (QK_K / 32)];
+                uint8_t            sc, mn;
+                q4_k_get_scale_min(sub, b.scales, &sc, &mn);
+                const ggml_half d = GGML_FP32_TO_FP16(
+                    GGML_FP16_TO_FP32(b.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d) * (float) sc);
+                const float offset =
+                    -GGML_FP16_TO_FP32(b.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.dmin) * (float) mn;
+                blk.scale[i]        = d;
+                blk.zp[i]           = q41_zero_point(GGML_FP16_TO_FP32(d), offset);
+                const uint8_t * qs  = b.qs + (sub / 2) * 32;
+                const int       sh  = (sub % 2) * 4;
+                uint8_t *       row = blk.data + i * 16;
+                for (int p = 0; p < 16; ++p) {
+                    row[p] = (uint8_t) (((qs[2 * p] >> sh) & 0x0F) | (((qs[2 * p + 1] >> sh) & 0x0F) << 4));
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// Approximate inverse of repack_q4_k_q41: reconstruct Q41Block float values and requantize to Q4_K via ggml.
+void unpack_q4_k_q41(const ggml_tensor * t, void * data) {
+    const auto *       src      = static_cast<const block_q41_32x32 *>(t->data);
+    const int64_t      nrow     = ggml_nrows(t);
+    const int64_t      k        = t->ne[0];
+    const int64_t      kblocks  = k / 32;
+    const size_t       row_size = ggml_row_size(GGML_TYPE_Q4_K, k);
+    std::vector<float> rows((size_t) (32 * k));
+
+    for (int64_t n0 = 0; n0 < nrow; n0 += 32) {
+        const int64_t nr = std::min<int64_t>(32, nrow - n0);
+        for (int64_t j = 0; j < kblocks; ++j) {
+            const block_q41_32x32 & blk = src[(n0 / 32) * kblocks + j];
+            for (int64_t i = 0; i < nr; ++i) {
+                const float     d   = GGML_FP16_TO_FP32(blk.scale[i]);
+                const int       zp  = blk.zp[i];
+                const uint8_t * row = blk.data + i * 16;
+                float *         out = rows.data() + i * k + j * 32;
+                for (int p = 0; p < 16; ++p) {
+                    out[2 * p]     = (float) ((int) (row[p] & 0x0F) - zp) * d;
+                    out[2 * p + 1] = (float) ((int) ((row[p] >> 4) & 0x0F) - zp) * d;
+                }
+            }
+        }
+        ggml_quantize_chunk(GGML_TYPE_Q4_K, rows.data(), static_cast<char *>(data) + n0 * row_size, 0, nr, k, nullptr);
     }
 }
 

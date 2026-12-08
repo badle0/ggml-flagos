@@ -164,6 +164,52 @@ int q6_compact_from_env() {
     return spacemit_cached_switch(value, seen, parse_q6_compact);
 }
 
+constexpr int dense_q4_k_off           = -1;
+constexpr int dense_q4_k_int8          = 0;
+constexpr int dense_q4_k_default       = 16;
+constexpr int dense_q4_k_max_threshold = 4096;
+
+// FLAGOS_SPACEMIT_DENSE_Q4_K: f16, unset or empty (default): q4_k_q41_32x32, FP16 from 16 rows;
+// f16:<rows> (1..4096): FP16 from <rows>; int8: INT8 at all row counts; off: plain (CPU fallback).
+int parse_dense_q4_k() {
+    const char * v = std::getenv("FLAGOS_SPACEMIT_DENSE_Q4_K");
+    if (v == nullptr || *v == '\0' || std::strcmp(v, "f16") == 0) {
+        return dense_q4_k_default;
+    }
+    if (std::strcmp(v, "int8") == 0) {
+        return dense_q4_k_int8;
+    }
+    if (std::strcmp(v, "off") == 0) {
+        return dense_q4_k_off;
+    }
+    if (std::strncmp(v, "f16:", 4) == 0) {
+        const char * digits = v + 4;
+        const size_t len    = std::strlen(digits);
+        bool         ok     = len >= 1 && len <= 4;
+        for (size_t i = 0; ok && i < len; i++) {
+            ok = digits[i] >= '0' && digits[i] <= '9';
+        }
+        const int rows = ok ? std::atoi(digits) : 0;
+        if (rows >= 1 && rows <= dense_q4_k_max_threshold) {
+            return rows;
+        }
+    }
+    static std::atomic<uint32_t> warned_in{ 0 };
+    const uint32_t               generation = spacemit_switches_generation();
+    if (warned_in.exchange(generation) != generation) {
+        GGML_LOG_WARN(
+            "%s: FLAGOS_SPACEMIT_DENSE_Q4_K=%s: not off, int8, f16 or f16:<rows>, the default (f16) kept\n",
+            __func__, v);
+    }
+    return dense_q4_k_default;
+}
+
+int dense_q4_k_from_env() {
+    static std::atomic<int>      value{ dense_q4_k_default };
+    static std::atomic<uint32_t> seen{ 0 };
+    return spacemit_cached_switch(value, seen, parse_dense_q4_k);
+}
+
 constexpr int64_t q6_compact_auto_min_n = 32768;
 
 bool is_q6_compact_name(const char * name) {
@@ -199,6 +245,15 @@ uint32_t spacemit_dense_q4_1_f16_threshold() {
 
 uint32_t spacemit_q6_compact_mode() {
     return (uint32_t) q6_compact_from_env();
+}
+
+bool spacemit_dense_q4_k_enabled() {
+    return dense_q4_k_from_env() >= dense_q4_k_int8;
+}
+
+uint32_t spacemit_dense_q4_k_f16_threshold() {
+    const int v = dense_q4_k_from_env();
+    return v > 0 ? (uint32_t) v : 0u;
 }
 
 // a 3-D tensor (MUL_MAT_ID's experts, [K, N, n_expert]) is stored as its ggml_nrows rows in 32-row groups, each
@@ -243,6 +298,10 @@ spacemit_layout spacemit_weight_layout(const ggml_tensor * t) {
     if (t->type == GGML_TYPE_Q5_0 && t->ne[0] % spacemit_ime::q8_0_k_block == 0) {  // always true for Q5_0
         return spacemit_layout::q5_0_q8_0_32x32;
     }
+    if (t->type == GGML_TYPE_Q4_K && t->ne[0] % ggml_blck_size(GGML_TYPE_Q4_K) == 0 &&
+        dense_q4_k_from_env() >= dense_q4_k_int8) {
+        return spacemit_layout::q4_k_q41_32x32;
+    }
     if (t->type == GGML_TYPE_F32 && t->ne[2] == 1 && t->ne[0] % spacemit_ime::q8_0_k_block == 0 &&
         router_from_env() != 0 && is_router_name(t->name)) {
         return spacemit_layout::f32_q8_0_32x32;
@@ -286,6 +345,14 @@ static size_t layout_dst_row_q6_compact(const ggml_tensor * t) {
     return spacemit_ime::q6_compact_weight_row_bytes((size_t) t->ne[0]);
 }
 
+static size_t layout_alloc_q4_k_q41(const ggml_tensor * t) {
+    return (size_t) ggml_nrows(t) * spacemit_ime::q4_k_q41_weight_row_bytes((size_t) t->ne[0]);
+}
+
+static size_t layout_dst_row_q4_k_q41(const ggml_tensor * t) {
+    return spacemit_ime::q4_k_q41_weight_row_bytes((size_t) t->ne[0]);
+}
+
 static const spacemit_layout_desc k_layout_descs[] = {
     { spacemit_layout::q4_0_32x256, "q4_0_32x256", false, layout_alloc_nbytes, layout_dst_row_src,
       spacemit_ime::repack_q4_0, spacemit_ime::unpack_q4_0 },
@@ -305,6 +372,8 @@ static const spacemit_layout_desc k_layout_descs[] = {
       spacemit_ime::repack_q4_0s, spacemit_ime::unpack_q4_0s },
     { spacemit_layout::f32_q8_0_32x32, "f32_q8_0_32x32", true, layout_alloc_nbytes, layout_dst_row_q8_0,
       spacemit_ime::repack_f32_q8_0, spacemit_ime::unpack_f32_q8_0 },
+    { spacemit_layout::q4_k_q41_32x32, "q4_k_q41_32x32", true, layout_alloc_q4_k_q41, layout_dst_row_q4_k_q41,
+      spacemit_ime::repack_q4_k_q41, spacemit_ime::unpack_q4_k_q41 },
 };
 
 static const spacemit_layout_desc * find_layout_desc(spacemit_layout layout) {

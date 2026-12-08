@@ -1732,6 +1732,7 @@ static int check_weight_round_trip(ggml_backend_dev_t dev) {
 }
 
 static int check_q6_compact(ggml_backend_dev_t dev);
+static int check_q4_k(ggml_backend_dev_t dev);
 
 // MUL_MAT then ADD in one launch (3 steps): the residual pattern of every layer
 static int check_mul_mat_add(ggml_backend_dev_t dev, ggml_backend_t backend, ggml_backend_t cpu) {
@@ -1809,7 +1810,8 @@ static double q4_1_conversion_nmse(ggml_backend_dev_t dev, ggml_backend_t cpu) {
 // split's paths give the same bytes (check_mm_paths). Q4_1 and Q6_K (stored as Q8_0) are compared with the GGUF
 // weights and with ggml's Q8_0 of them (mm_weight)
 static int check_mul_mat(ggml_backend_dev_t dev, bool full) {
-    if (check_mul_mat_claims(dev) != 0 || check_weight_round_trip(dev) != 0 || check_q6_compact(dev) != 0) {
+    if (check_mul_mat_claims(dev) != 0 || check_weight_round_trip(dev) != 0 || check_q6_compact(dev) != 0 ||
+        check_q4_k(dev) != 0) {
         return 1;
     }
     // the IME int8 kernels against the CPU: Q4_0 and Q4_1 at 32 rows and up would take the f16 path (check_mul_mat_f16's)
@@ -11048,8 +11050,8 @@ static int check_mul_mat_id(ggml_backend_dev_t dev, bool host, bool full) {
                "Q4_0 rows of 96 (not a multiple of 256)");
         expect(false, ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 64, 4), x1, ids2),
                "an F32 weight");
-        expect(false, ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, 256, 64, 4), x1, ids2),
-               "a Q4_K weight (no layout)");
+        expect(false, ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_Q5_K, 256, 64, 4), x1, ids2),
+               "a Q5_K weight (no layout)");
         expect(false, ggml_mul_mat_id(ctx, ggml_view_3d(ctx, w, 256, 64, 2, w->nb[1], w->nb[2], 0), x1, ids2),
                "a view of a weight");
         expect(false, ggml_mul_mat_id(ctx, w, ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, 1, 512), ids2),
@@ -11332,7 +11334,7 @@ static int check_mul_mat_id(ggml_backend_dev_t dev, bool host, bool full) {
                 n_ok, n_total, n_same, n_total, worst[0], n_runs[0], worst[1], n_runs[1], worst[2], n_runs[2],
                 worst_q8[2], worst[3], n_runs[3], k_mul_mat_max_nmse, k_requant_max_nmse, kernels_used);
     std::printf("mmid     claims and refused forms (a 3-D Q4_1 weight claimed, but not of K 128, also in our buffer; "
-                "rows per expert not a multiple of 32, Q4_0 rows not a multiple of 256, F32 and Q4_K weights, a viewed "
+                "rows per expert not a multiple of 32, Q4_0 rows not a multiple of 256, F32 and Q5_K weights, a viewed "
                 "weight, F16 or strided activations, a CPU-buffer weight, MUL_MAT on a 3-D weight) %d/%d; ids outside "
                 "the experts fail the graph %d/%d\n",
                 n_claims_ok, n_claims, n_bad_ok, n_bad);
@@ -15271,6 +15273,272 @@ static int check_q6_compact(ggml_backend_dev_t dev) {
         std::printf("q6comp   FLAGOS_SPACEMIT_Q6_COMPACT (auto/all/off/bad), lossless round-trip + threaded repack, "
                     "8 shapes (max NMSE %.2e, bound %.0e, mt==st): checked\n",
                     worst_nmse, k_mul_mat_max_nmse);
+    }
+    return 0;
+}
+
+// Q4_K via mtmd-backend's 608-byte Q41Block<32, 32, 2> layout (Phase 2E): FLAGOS_SPACEMIT_DENSE_Q4_K switch,
+// 608B binary layout verification, alloc_size & lossy round-trip + threaded repack, INT8 decode (m1/m4), FP16 direct
+// and split-K prefill, and 3-D MUL_MAT_ID experts.
+static int check_q4_k(ggml_backend_dev_t dev) {
+    const ggml_backend_buffer_type_t buft  = ggml_backend_dev_buffer_type(dev);
+    const spacemit_plugin_v1 *       table = spacemit_plugin_table(spacemit_device_plugin(dev));
+    REQUIRE(table != nullptr);
+    spacemit_ops ops;
+    std::string  detail;
+    REQUIRE(spacemit_ops_bind(table, &ops, &detail));
+
+    // 1. FLAGOS_SPACEMIT_DENSE_Q4_K routing matrix + precision contracts
+    {
+        ggml_init_params params = { ggml_tensor_overhead() * 128, nullptr, true };
+        ggml_context *   ctx    = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * w_sm  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 1024, 64);
+        ggml_tensor * w_lg  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 2048, 64);
+        ggml_tensor * w_3d  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, 512, 64, 4);
+        ggml_tensor * x1_s  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, 1);
+        ggml_tensor * x4_s  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, 4);
+        ggml_tensor * x16_s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, 16);
+        ggml_tensor * x16_l = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 16);
+        ggml_tensor * x3d   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 2, 4);
+        ggml_tensor * id    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 4);
+
+        const auto step0 = [&](ggml_tensor * node) -> std::string {
+            const spacemit_op * op = spacemit_find_op(ops, node, buft);
+            return op != nullptr && op->n_steps > 0 ? op->steps[0]->name : "refused";
+        };
+        {
+            env_override sw("FLAGOS_SPACEMIT_DENSE_Q4_K", "f16");
+            CHECK(step0(ggml_mul_mat(ctx, w_sm, x1_s)) == "mul_mat.quantize");
+            CHECK(step0(ggml_mul_mat(ctx, w_sm, x4_s)) == "mul_mat.quantize");
+            CHECK(step0(ggml_mul_mat(ctx, w_sm, x16_s)) == "mul_mat.f16.direct");
+            CHECK(step0(ggml_mul_mat(ctx, w_lg, x16_l)) == "mul_mat.f16.products");
+            CHECK(step0(ggml_mul_mat_id(ctx, w_3d, x3d, id)) == "mul_mat_id.quantize");
+            // F32 accumulator rejects split-K F16 partials (falls back to INT8), while direct FP32 accepts it
+            ggml_tensor * m_acc_l = ggml_mul_mat(ctx, w_lg, x16_l);
+            ggml_prec_set_acc(m_acc_l, GGML_PREC_F32);
+            CHECK(step0(m_acc_l) == "mul_mat.quantize");
+            ggml_tensor * m_acc_s = ggml_mul_mat(ctx, w_sm, x16_s);
+            ggml_prec_set_acc(m_acc_s, GGML_PREC_F32);
+            CHECK(step0(m_acc_s) == "mul_mat.f16.direct");
+        }
+        {
+            env_override sw("FLAGOS_SPACEMIT_DENSE_Q4_K", "f16:2");
+            CHECK(step0(ggml_mul_mat(ctx, w_sm, x1_s)) == "mul_mat.quantize");
+            CHECK(step0(ggml_mul_mat(ctx, w_sm, x4_s)) == "mul_mat.f16.direct");
+        }
+        {
+            env_override sw("FLAGOS_SPACEMIT_DENSE_Q4_K", "int8");
+            CHECK(step0(ggml_mul_mat(ctx, w_sm, x16_s)) == "mul_mat.quantize");
+            CHECK(step0(ggml_mul_mat(ctx, w_lg, x16_l)) == "mul_mat.quantize");
+            CHECK(step0(ggml_mul_mat_id(ctx, w_3d, x3d, id)) == "mul_mat_id.quantize");
+        }
+        {
+            env_override sw("FLAGOS_SPACEMIT_DENSE_Q4_K", "off");
+            CHECK(step0(ggml_mul_mat(ctx, w_sm, x1_s)) == "refused");
+            CHECK(step0(ggml_mul_mat(ctx, w_sm, x16_s)) == "refused");
+            CHECK(step0(ggml_mul_mat_id(ctx, w_3d, x3d, id)) == "refused");
+        }
+        {
+            log_capture  log;
+            env_override sw("FLAGOS_SPACEMIT_DENSE_Q4_K", "bogus");
+            CHECK(step0(ggml_mul_mat(ctx, w_sm, x16_s)) == "mul_mat.f16.direct");
+            CHECK(count_lines_with(log.take(), "FLAGOS_SPACEMIT_DENSE_Q4_K=") == 1);
+        }
+        ggml_free(ctx);
+    }
+
+    // 2. Alloc size (19 B/row/32w > 18 raw), exact 608-byte Q41Block<32, 32, 2> layout check, lossy round-trip &
+    //    8-way parallel repack
+    {
+        env_override     sw("FLAGOS_SPACEMIT_DENSE_Q4_K", "f16");
+        ggml_init_params params = { ggml_tensor_overhead() * 8, nullptr, true };
+        ggml_context *   ctx    = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        const int64_t k = 256, n = 32;
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, n);
+        CHECK(ggml_backend_buft_get_alloc_size(buft, w) == (size_t) (n * (k / 32) * 19));
+        CHECK(ggml_backend_buft_get_alloc_size(buft, w) > ggml_nbytes(w));
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        REQUIRE(buf != nullptr);
+
+        // Exact 608B binary layout check on known block_q4_K values: row r, sub-block s -> d = 0.25 * sc, zp = round(mn/sc)
+        std::vector<uint8_t> raw = quantize_weights(GGML_TYPE_Q4_K, k, n, 7101);
+        ggml_backend_tensor_set(w, raw.data(), 0, raw.size());
+        const uint8_t * packed = static_cast<const uint8_t *>(w->data);
+        // Verify block 0 (sub-block 0, first 32 weights) of row 0 matches Q41Block<32,32,2> offsets 0/512/544
+        {
+            const uint8_t * b0 = raw.data();
+            ggml_fp16_t     d_sup, dmin_sup;
+            std::memcpy(&d_sup, b0, 2);
+            std::memcpy(&dmin_sup, b0 + 2, 2);
+            const uint8_t sc0    = b0[4] & 63;
+            const uint8_t mn0    = b0[8] & 63;
+            const ggml_fp16_t d0 = GGML_FP32_TO_FP16(GGML_FP16_TO_FP32(d_sup) * (float) sc0);
+            const float   df     = GGML_FP16_TO_FP32(d0);
+            const float   off    = -GGML_FP16_TO_FP32(dmin_sup) * (float) mn0;
+            const uint8_t want_zp =
+                df == 0.0f ? 0 : (uint8_t) std::clamp(std::round(-off / df), 0.0f, 255.0f);
+            ggml_fp16_t got_d;
+            std::memcpy(&got_d, packed + 544, 2);
+            CHECK(got_d == d0);
+            CHECK(packed[512] == want_zp);
+            for (int p = 0; p < 16; p++) {
+                const uint8_t want_byte =
+                    (uint8_t) ((b0[16 + 2 * p] & 0x0F) | ((b0[16 + 2 * p + 1] & 0x0F) << 4));
+                CHECK(packed[p] == want_byte);
+            }
+        }
+        // Lossy round-trip readback NMSE
+        std::vector<uint8_t> back(raw.size(), 0);
+        ggml_backend_tensor_get(w, back.data(), 0, back.size());
+        const std::vector<float> f_orig = dequantize(GGML_TYPE_Q4_K, raw);
+        const std::vector<float> f_back = dequantize(GGML_TYPE_Q4_K, back);
+        const double             rt_err = nmse(f_back.data(), f_orig.data(), k * n);
+        CHECK(rt_err < 1e-2);
+
+        // Large tensor (>= 1 MiB) triggers 8-way threaded repack
+        ggml_tensor * w_big = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 2048, 1024);
+        ggml_backend_buffer_t buf_big = ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, w_big));
+        REQUIRE(buf_big != nullptr);
+        REQUIRE(ggml_backend_tensor_alloc(buf_big, w_big, ggml_backend_buffer_get_base(buf_big)) == GGML_STATUS_SUCCESS);
+        std::vector<uint8_t> raw_big = quantize_weights(GGML_TYPE_Q4_K, 2048, 1024, 7102);
+        uint64_t             thr = 0, mr = 0;
+        g_repack_take(&thr, &mr);
+        ggml_backend_tensor_set(w_big, raw_big.data(), 0, raw_big.size());
+        g_repack_take(&thr, &mr);
+        CHECK(thr == 1 && mr > 1);
+        ggml_backend_buffer_free(buf_big);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    // 3. End-to-end accuracy & mt==st determinism across INT8 decode (m=1,2,4,7), FP16 direct (K=512,1024),
+    //    FP16 split-K (K=2048,2560, pairs/plain), and int8-forced m=16
+    {
+        ggml_backend_t cpu = cpu_init();
+        REQUIRE(cpu != nullptr);
+        struct q4k_case {
+            int64_t      k, n, m;
+            const char * mode;
+            const char * f16_route;
+            const char * tcm;
+            const char * expect_step;
+        };
+        const q4k_case cases[] = {
+            {  256,  64,  1, "f16",  "auto",  "393216", "mul_mat.quantize"     },  // decode m1, TCM
+            { 1024, 128,  1, "f16",  "auto",  "0",      "mul_mat.quantize"     },  // decode m1, no TCM
+            {  512,  64,  2, "f16",  "auto",  "393216", "mul_mat.quantize"     },  // decode m2 (2 x m1)
+            {  512,  96,  4, "f16",  "auto",  "393216", "mul_mat.quantize"     },  // decode m4
+            { 1024, 128,  7, "f16",  "auto",  "393216", "mul_mat.quantize"     },  // decode m7 (m4 + 3 x m1)
+            {  512,  96, 16, "f16",  "auto",  "393216", "mul_mat.f16.direct"   },  // small-K FP16 direct
+            { 1024, 128, 64, "f16",  "auto",  "393216", "mul_mat.f16.direct"   },  // small-K FP16 direct M=64
+            { 2048, 128, 16, "f16",  "auto",  "393216", "mul_mat.f16.products" },  // large-K FP16 split-K pairs
+            { 2560, 128, 32, "f16",  "plain", "393216", "mul_mat.f16.products" },  // large-K FP16 split-K plain
+            {  512,  64, 16, "int8", "auto",  "393216", "mul_mat.quantize"     },  // forced INT8 m=16
+        };
+        // Repacked-weight kernel accuracy (against Q41Block readback) stays within k_mul_mat_max_nmse (5e-4);
+        // raw-GGUF comparison includes the lossy Q4_K -> uint8 zp rounding error.
+        constexpr double k_q4k_gguf_max_nmse = 1e-2;
+        double           worst_nmse          = 0.0;
+        for (const q4k_case & c : cases) {
+            env_override sw("FLAGOS_SPACEMIT_DENSE_Q4_K", c.mode);
+            env_override rt("FLAGOS_SPACEMIT_F16_ROUTE", c.f16_route);
+            env_override tcm_ov("FLAGOS_SPACEMIT_TEST_TCM", c.tcm);
+            mm_weight    w;
+            REQUIRE(w.init(dev, c.k, c.n, (uint32_t) (7200 + c.k + c.n + c.m), GGML_TYPE_Q4_K, false));
+            mm_run run;
+            REQUIRE(run.init(dev, w, c.m, (uint32_t) (7300 + c.m)));
+            const spacemit_op * op = spacemit_find_op(ops, run.y, buft);
+            CHECK(op != nullptr && std::strcmp(op->steps[0]->name, c.expect_step) == 0);
+
+            ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+            REQUIRE(be != nullptr);
+            const double e = run.compare(dev, be, cpu);
+            worst_nmse     = std::max(worst_nmse, e);
+            CHECK(e >= 0.0 && e <= k_mul_mat_max_nmse);
+            std::vector<float> out_mt((size_t) (c.n * c.m));
+            ggml_backend_tensor_get(run.y, out_mt.data(), 0, ggml_nbytes(run.y));
+            ggml_backend_free(be);
+
+            env_override   thr0("FLAGOS_SPACEMIT_TEST_THREADS", "0");
+            ggml_backend_t be0 = ggml_backend_dev_init(dev, nullptr);
+            REQUIRE(be0 != nullptr);
+            CHECK(ggml_backend_graph_compute(be0, run.g_dev) == GGML_STATUS_SUCCESS);
+            std::vector<float> out_st((size_t) (c.n * c.m), NAN);
+            ggml_backend_tensor_get(run.y, out_st.data(), 0, ggml_nbytes(run.y));
+            ggml_backend_free(be0);
+            CHECK(std::memcmp(out_mt.data(), out_st.data(), out_mt.size() * sizeof(float)) == 0);
+        }
+
+        // 4. 3-D Q4_K MUL_MAT_ID experts (1 token & 5 tokens), checked against both readback and raw GGUF
+        double worst_mmid = 0.0, worst_mmid_gguf = 0.0;
+        {
+            env_override sw("FLAGOS_SPACEMIT_DENSE_Q4_K", "f16");
+            env_override tcm_ov("FLAGOS_SPACEMIT_TEST_TCM", "393216");
+            const int64_t k = 512, n = 64, n_as = 4, n_used = 2;
+            const std::vector<uint8_t> w_raw = quantize_weights(GGML_TYPE_Q4_K, k, n * n_as, 7400);
+            for (int64_t n_tok : { int64_t(1), int64_t(5) }) {
+                ggml_init_params p = { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2, nullptr, true };
+                ggml_context *   ctx_d = ggml_init(p);
+                ggml_context *   ctx_c = ggml_init(p);
+                REQUIRE(ctx_d != nullptr && ctx_c != nullptr);
+                ggml_tensor * wd  = ggml_new_tensor_3d(ctx_d, GGML_TYPE_Q4_K, k, n, n_as);
+                ggml_tensor * xd  = ggml_new_tensor_3d(ctx_d, GGML_TYPE_F32, k, 1, n_tok);
+                ggml_tensor * idd = ggml_new_tensor_2d(ctx_d, GGML_TYPE_I32, n_used, n_tok);
+                ggml_tensor * yd  = ggml_mul_mat_id(ctx_d, wd, xd, idd);
+                ggml_tensor * wc  = ggml_new_tensor_3d(ctx_c, GGML_TYPE_Q4_K, k, n, n_as);
+                ggml_tensor * xc  = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F32, k, 1, n_tok);
+                ggml_tensor * idc = ggml_new_tensor_2d(ctx_c, GGML_TYPE_I32, n_used, n_tok);
+                ggml_tensor * yc  = ggml_mul_mat_id(ctx_c, wc, xc, idc);
+                ggml_backend_buffer_t bd = ggml_backend_alloc_ctx_tensors_from_buft(ctx_d, buft);
+                ggml_backend_buffer_t bc = ggml_backend_alloc_ctx_tensors_from_buft(ctx_c, ggml_backend_cpu_buffer_type());
+                REQUIRE(bd != nullptr && bc != nullptr);
+                ggml_backend_tensor_set(wd, w_raw.data(), 0, w_raw.size());
+                std::vector<uint8_t> w_back(w_raw.size());
+                ggml_backend_tensor_get(wd, w_back.data(), 0, w_back.size());
+                const std::vector<float> xv = random_values(ggml_nelements(xd), (uint32_t) (7410 + n_tok), 1.0f);
+                std::vector<int32_t>     iv((size_t) (n_used * n_tok));
+                for (size_t i = 0; i < iv.size(); i++) {
+                    iv[i] = (int32_t) (i % (size_t) n_as);
+                }
+                ggml_backend_tensor_set(xd, xv.data(), 0, ggml_nbytes(xd));
+                ggml_backend_tensor_set(xc, xv.data(), 0, ggml_nbytes(xc));
+                ggml_backend_tensor_set(idd, iv.data(), 0, ggml_nbytes(idd));
+                ggml_backend_tensor_set(idc, iv.data(), 0, ggml_nbytes(idc));
+                ggml_cgraph * gd = ggml_new_graph(ctx_d);
+                ggml_cgraph * gc = ggml_new_graph(ctx_c);
+                ggml_build_forward_expand(gd, yd);
+                ggml_build_forward_expand(gc, yc);
+                ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+                REQUIRE(be != nullptr);
+                CHECK(ggml_backend_graph_compute(be, gd) == GGML_STATUS_SUCCESS);
+                std::vector<float> out_d((size_t) ggml_nelements(yd));
+                ggml_backend_tensor_get(yd, out_d.data(), 0, ggml_nbytes(yd));
+
+                ggml_backend_tensor_set(wc, w_back.data(), 0, w_back.size());
+                CHECK(ggml_backend_graph_compute(cpu, gc) == GGML_STATUS_SUCCESS);
+                const double e_rb = nmse(out_d.data(), static_cast<const float *>(yc->data), ggml_nelements(yd));
+                worst_mmid        = std::max(worst_mmid, e_rb);
+                CHECK(e_rb >= 0.0 && e_rb <= k_mul_mat_max_nmse);
+
+                ggml_backend_tensor_set(wc, w_raw.data(), 0, w_raw.size());
+                CHECK(ggml_backend_graph_compute(cpu, gc) == GGML_STATUS_SUCCESS);
+                const double e_gguf = nmse(out_d.data(), static_cast<const float *>(yc->data), ggml_nelements(yd));
+                worst_mmid_gguf     = std::max(worst_mmid_gguf, e_gguf);
+                CHECK(e_gguf >= 0.0 && e_gguf <= k_q4k_gguf_max_nmse);
+
+                ggml_backend_free(be);
+                ggml_backend_buffer_free(bd);
+                ggml_backend_buffer_free(bc);
+                ggml_free(ctx_d);
+                ggml_free(ctx_c);
+            }
+        }
+        ggml_backend_free(cpu);
+        std::printf("q4_k     FLAGOS_SPACEMIT_DENSE_Q4_K (f16/f16:2/int8/off/bad), 608B Q41Block + threaded repack, "
+                    "10 MUL_MAT shapes (max NMSE %.2e) + 2 MUL_MAT_ID (max NMSE %.2e, raw GGUF %.2e, mt==st): checked\n",
+                    worst_nmse, worst_mmid, worst_mmid_gguf);
     }
     return 0;
 }

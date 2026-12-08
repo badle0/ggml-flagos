@@ -613,6 +613,8 @@ static void run_suite_mm(bench_env & env) {
         }
         for (int64_t M : m_quick_aux) {
             run_mm_case(env, GGML_TYPE_Q4_1, 2560, 9728, M, nullptr, "");
+            run_mm_case(env, GGML_TYPE_Q4_K, 1024, 3072, M, nullptr, "");
+            run_mm_case(env, GGML_TYPE_Q4_K, 2560, 9728, M, nullptr, "");
             run_mm_case(env, GGML_TYPE_Q5_0, 2560, 9728, M, nullptr, "");
             run_mm_case(env, GGML_TYPE_Q6_K, 2560, 9728, M, nullptr, "");
             run_mm_case(env, GGML_TYPE_Q8_0, 2560, 9728, M, nullptr, "");
@@ -629,6 +631,8 @@ static void run_suite_mm(bench_env & env) {
         run_mm_case(env, GGML_TYPE_Q4_0, 2560, 2560, M, nullptr, "");
         run_mm_case(env, GGML_TYPE_Q4_0, 9728, 2560, M, nullptr, "");
         run_mm_case(env, GGML_TYPE_Q4_1, 2560, 9728, M, nullptr, "");
+        run_mm_case(env, GGML_TYPE_Q4_K, 1024, 3072, M, nullptr, "");
+        run_mm_case(env, GGML_TYPE_Q4_K, 2560, 9728, M, nullptr, "");
         run_mm_case(env, GGML_TYPE_Q5_0, 2560, 9728, M, nullptr, "");
         run_mm_case(env, GGML_TYPE_Q6_K, 2560, 9728, M, nullptr, "");
         run_mm_case(env, GGML_TYPE_Q8_0, 2560, 9728, M, nullptr, "");
@@ -2059,7 +2063,7 @@ static void run_suite_repack(bench_env & env) {
         return;
     }
 
-    for (enum ggml_type tp : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
+    for (enum ggml_type tp : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 }) {
         run_repack_case(env, tp, 2560, 9728, 1);
     }
     run_repack_case(env, GGML_TYPE_Q4_0, 2048, 512, 256);

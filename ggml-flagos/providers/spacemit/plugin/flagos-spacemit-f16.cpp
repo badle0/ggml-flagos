@@ -64,6 +64,8 @@ constexpr int64_t q4_0_sub_blk     = 32 * 2 + 32 * 16;
 // in q4_1_min_32x256 each 32-row tile stores (K / 32) q4_0_sub_blk blocks followed by (K / 32) min blocks of 32 fp16s
 constexpr int64_t q4_1_min_m_blk   = 32 * 2;
 constexpr int64_t q4_1_min_sub_blk = q4_0_sub_blk + q4_1_min_m_blk;
+// in q4_k_q41_32x32 each 32-row tile stores (K / 32) 608-byte Q41Block<32, 32, 2> blocks ([512B nibbles][32B zp][64B d])
+constexpr int64_t q4_k_q41_sub_blk = (int64_t) spacemit_ime::q4_k_q41_block_bytes;
 
 // FLAGOS_SPACEMIT_DENSE_Q4_0: f16, unset or empty (the default): this path from 32 rows; f16:<rows>: from that many
 // rows (1 to 4096); int8: the integer path at every row count. Parsed once (spacemit_cached_switch); anything else
@@ -358,6 +360,34 @@ void dequant_ref_q4_1(const uint8_t * w_q4, const uint8_t * w_m, int64_t ks, uin
     }
 }
 
+// one slice of a 32-row q4_k_q41_32x32 tile (608B Q41Block<32, 32, 2>) into b[g][c][j] = fp16(d_c * (q - zp_c)):
+// d_c is fp16 (11-bit mantissa) and q - zp_c in [-255, 15] (<= 8 bits), so the product is exact in float and rounds
+// once to fp16, matching _spe_pack_cast_q41_f16_m32k32 bit for bit
+void dequant_ref_q41(const uint8_t * w, int64_t ks, uint16_t * b, ref_seen & seen) {
+    for (int64_t i = 0; i < ks / 32; i++) {
+        const uint8_t * blk    = w + i * q4_k_q41_sub_blk;
+        const uint8_t * zps    = blk + 512;
+        const uint8_t * scales = blk + 544;
+        for (int64_t c = 0; c < out_cols; c++) {
+            ggml_fp16_t dh;
+            std::memcpy(&dh, scales + 2 * c, sizeof(dh));
+            const float     d  = GGML_FP16_TO_FP32(dh);
+            const int       zp = zps[c];
+            const uint8_t * qs = blk + 16 * c;
+            for (int64_t e = 0; e < 32; e++) {
+                const int      q   = e % 2 == 0 ? qs[e / 2] & 0x0F : qs[e / 2] >> 4;
+                const float    val = d * (float) (q - zp);
+                const uint16_t h   = GGML_FP32_TO_FP16(val);
+                if (std::isfinite(val) && std::isinf(GGML_FP16_TO_FP32(h)) && !seen.weight_overflow) {
+                    seen.weight_overflow = true;
+                    seen.weight_value    = val;
+                }
+                b[((4 * i + e / 8) * out_cols + c) * 8 + e % 8] = h;
+            }
+        }
+    }
+}
+
 // rows x cols outputs over ks: per output a float from +0.0f, and per group of 8 in order acc + the tree of its 8
 // products (each exact in float), stored as fp16. vfwmadot adds a group in the hardware's order, so this is not the
 // kernel bit for bit; flagos-check-spacemit bounds the difference
@@ -470,7 +500,7 @@ struct f16_leaves {
     const ggml_tensor * node;
     bool                kernels;
     bool                record;
-    bool                is_q4_1;
+    ggml_type           weight_type;
     ref_seen            seen;
 
     bool cast(const float * x, int64_t x_stride, int64_t rows, int64_t ks, uint16_t * a) {
@@ -489,7 +519,7 @@ struct f16_leaves {
 
     bool dequant(const uint8_t * wb, int64_t k, int64_t nt, int64_t k0, int64_t ks, uint16_t * b) {
         const int64_t n_blk = k / 32;
-        if (is_q4_1) {
+        if (weight_type == GGML_TYPE_Q4_1) {
             const uint8_t * tile_p = wb + nt * n_blk * q4_1_min_sub_blk;
             const uint8_t * w_q4   = tile_p + (k0 / 32) * q4_0_sub_blk;
             const uint8_t * w_m    = tile_p + n_blk * q4_0_sub_blk + (k0 / 32) * q4_1_min_m_blk;
@@ -500,6 +530,20 @@ struct f16_leaves {
             }
 #endif
             dequant_ref_q4_1(w_q4, w_m, ks, b, seen);
+            if (seen.weight_overflow) {
+                return overflow(node, "weight", seen.weight_value, true, record);
+            }
+            return true;
+        }
+        if (weight_type == GGML_TYPE_Q4_K) {
+            const uint8_t * w_q41 = wb + (nt * n_blk + k0 / 32) * q4_k_q41_sub_blk;
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+            if (kernels) {
+                spacemit_f16::dequant_tile_q41(w_q41, ks, b);
+                return true;
+            }
+#endif
+            dequant_ref_q41(w_q41, ks, b, seen);
             if (seen.weight_overflow) {
                 return overflow(node, "weight", seen.weight_value, true, record);
             }
@@ -721,7 +765,7 @@ bool f16_products(const spacemit_tile & tile, ggml_tensor * node, bool kernels) 
         st.pairs += r.pairs ? 1 : 0;
         st.shapes[{ d.k, d.n }]++;
     }
-    f16_leaves lv = { node, kernels, record, w->type == GGML_TYPE_Q4_1, {} };
+    f16_leaves lv = { node, kernels, record, w->type, {} };
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)
     if (kernels) {
         spacemit_f16::clear_flags();
@@ -818,7 +862,7 @@ bool f16_direct_run(const spacemit_tile & tile, ggml_tensor * node, bool kernels
         st.shapes[{ d.k, d.n }]++;
     }
 
-    f16_leaves lv = { node, kernels, record, w->type == GGML_TYPE_Q4_1, {} };
+    f16_leaves lv = { node, kernels, record, w->type, {} };
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)
     if (kernels) {
         spacemit_f16::clear_flags();
@@ -1043,6 +1087,11 @@ bool spacemit_mul_mat_f16_supported(const ggml_tensor * op) {
         if (threshold == 0 || spacemit_weight_layout(w) != spacemit_layout::q4_1_min_32x256) {
             return false;
         }
+    } else if (w->type == GGML_TYPE_Q4_K) {
+        threshold = spacemit_dense_q4_k_f16_threshold();
+        if (threshold == 0 || spacemit_weight_layout(w) != spacemit_layout::q4_k_q41_32x32) {
+            return false;
+        }
     } else {
         return false;
     }
@@ -1165,6 +1214,9 @@ void spacemit_mul_mat_f16_stage_weights(const ggml_tensor * w, int64_t slice, in
         const uint8_t * w_m    = tile_p + n_blk * q4_0_sub_blk + (slice * ks / 32) * q4_1_min_m_blk;
         ref_seen        seen;
         dequant_ref_q4_1(w_q4, w_m, ks, b.data(), seen);
+    } else if (w->type == GGML_TYPE_Q4_K) {
+        ref_seen seen;
+        dequant_ref_q41(wb + (col_tile * n_blk + slice * ks / 32) * q4_k_q41_sub_blk, ks, b.data(), seen);
     } else {
         dequant_ref(wb + (col_tile * n_blk + slice * ks / 32) * q4_0_sub_blk, ks, b.data());
     }

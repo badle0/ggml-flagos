@@ -31,6 +31,9 @@ enum class spacemit_layout {
     q6_k_compact_32x256,  // generalized 2-D Q6_K compact N32/K256 layout (6784 bytes per 32x256 tile = 212 B/row/256w,
                           // lossless both ways; selected under FLAGOS_SPACEMIT_Q6_COMPACT=auto for LM-head / large-N
                           // weights or =all for all 2-D Q6_K weights)
+    q4_k_q41_32x32,       // Q4_K weights in mtmd-backend's 608-byte Q41Block<32, 32, 2> layout (19 bytes per row per
+                          // 32 weights vs. 18 raw Q4_K; lossy scale/zp folding; 2-D MUL_MAT and 3-D MUL_MAT_ID unless
+                          // FLAGOS_SPACEMIT_DENSE_Q4_K=off)
 };
 
 // decided from the tensor's type, shape and name alone, never from how the buffer is used: test-backend-ops places
@@ -85,6 +88,14 @@ uint32_t spacemit_dense_q4_1_f16_threshold();
 // FLAGOS_SPACEMIT_Q6_COMPACT as parsed: 0 off (legacy q6_k_q8_0_32x32), 1 auto (unset/empty/auto, default: 2-D Q6_K
 // LM-head or N >= 32768 weights take lossless q6_k_compact_32x256), 2 all (all 2-D Q6_K weights take q6_k_compact).
 uint32_t spacemit_q6_compact_mode();
+
+// FLAGOS_SPACEMIT_DENSE_Q4_K as parsed:
+// f16, unset or empty (default): q4_k_q41_32x32 layout, FP16 path from 16 rows;
+// f16:<rows> (1 to 4096): q4_k_q41_32x32 layout, FP16 path from that many rows;
+// int8: q4_k_q41_32x32 layout, INT8 path at every row count;
+// off: plain layout (leaves Q4_K on CPU).
+bool     spacemit_dense_q4_k_enabled();
+uint32_t spacemit_dense_q4_k_f16_threshold();
 
 // test-only: the repacks since the last call that ran on several threads (on either route), and the most ranges one of
 // them used. flagos-check-spacemit checks the repack's ranges by it

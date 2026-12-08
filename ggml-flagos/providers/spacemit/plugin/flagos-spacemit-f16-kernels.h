@@ -21,6 +21,9 @@ void dequant_tile(const uint8_t * w, int64_t ks, uint16_t * b);
 // ks / 32 blocks of [fp16 m x 32] from w_m) into b: b[g][c][j] = fp16(d_c * q + m_c) for k = 8 g + j, exact
 // single-rounding fp16 FMA (vfmadd.vv)
 void dequant_tile_q4_1(const uint8_t * w_q4, const uint8_t * w_m, int64_t ks, uint16_t * b);
+// one slice of one 32-row q4_k_q41_32x32 tile (ks / 32 blocks of 608B Q41Block<32, 32, 2> from w) into b:
+// b[g][c][j] = fp16(d_c * (q - zp_c)) for k = 8 g + j (ported from mtmd-backend _spe_pack_cast_q41_f16_m32k32)
+void dequant_tile_q41(const uint8_t * w, int64_t ks, uint16_t * b);
 // the 16 x 32 product of a and b over ks with fp32 sums, stored as fp16: rows (1 to 16) rows of cols (1 to 32)
 // values, row stride c_stride_elems
 void products(int64_t ks, const uint16_t * b, const uint16_t * a, uint16_t * c, int64_t rows, int64_t cols,
