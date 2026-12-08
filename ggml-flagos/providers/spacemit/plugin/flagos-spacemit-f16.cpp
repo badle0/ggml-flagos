@@ -1,6 +1,7 @@
 #include "flagos-spacemit-f16.h"
 
 #include "flagos-spacemit-f16-kernels.h"  // spacemit_f16: the IME2 leaves
+#include "flagos-spacemit-ime-attn.h"     // spacemit_ime_attn::gemm_f16f16f32_m16
 #include "flagos-spacemit-ime-kernels.h"  // row_tile, q4_0_k_block
 #include "flagos-spacemit-kernels.h"      // spacemit_cached_switch, spacemit_use_reference
 #include "flagos-spacemit-weights.h"      // spacemit_weight_layout
@@ -53,7 +54,9 @@ constexpr size_t  bases_bytes   = 64;  // the pairs route's stage addresses, uin
 constexpr size_t  stage_default = 393216;  // the stage's bytes without TCM (384 KiB, the K3's TCM a tile)
 constexpr int64_t max_ks        = 4096;    // so that 16 rows and a weight tile fit in stage_default
 constexpr int64_t max_threshold = 4096;
-constexpr int     default_threshold = 32;  // rows from which this path is taken unless f16:<rows> says otherwise
+constexpr int     default_threshold = 16;  // rows from which this path is taken unless f16:<rows> says otherwise
+constexpr int64_t direct_split_k_min = 2048;  // K < 2048 uses direct-FP32 split-N/MN under auto route
+constexpr int64_t direct_split_n_m_max = 256;
 constexpr int64_t max_elements  = int64_t(1) << 24;  // GGML_PAD(M, 16) * GGML_PAD(N, 32)
 // a 32-row tile's bytes per 32 values of K in q4_0 32x256: [fp16 d x 32][16 bytes x 32]; a tile's blocks follow each
 // other along K, across the 256-value blocks too
@@ -94,22 +97,36 @@ int parse_dense_q4_0() {
     return default_threshold;
 }
 
-// FLAGOS_SPACEMIT_F16_ROUTE (test-only): unset, empty or pairs: the pairs route where route_of admits it (the
-// default); plain: the plain route. Parsed once; anything else warns once per parse generation and keeps pairs
+enum f16_route_mode : int {
+    f16_route_plain  = 0,
+    f16_route_pairs  = 1,
+    f16_route_auto   = 2,
+    f16_route_direct = 3,
+};
+
+// FLAGOS_SPACEMIT_F16_ROUTE: unset, empty or auto (default): direct split-N/MN for K < 2048, pairs/plain split-K for
+// K >= 2048; pairs: split-K pairs/plain at all K; plain: split-K plain; direct: force direct split-N/MN.
 int parse_f16_route() {
     const char * v = std::getenv("FLAGOS_SPACEMIT_F16_ROUTE");
-    if (v == nullptr || *v == '\0' || std::strcmp(v, "pairs") == 0) {
-        return 1;
+    if (v == nullptr || *v == '\0' || std::strcmp(v, "auto") == 0) {
+        return f16_route_auto;
+    }
+    if (std::strcmp(v, "pairs") == 0) {
+        return f16_route_pairs;
     }
     if (std::strcmp(v, "plain") == 0) {
-        return 0;
+        return f16_route_plain;
+    }
+    if (std::strcmp(v, "direct") == 0) {
+        return f16_route_direct;
     }
     static std::atomic<uint32_t> warned_in{ 0 };
     const uint32_t               generation = spacemit_switches_generation();
     if (warned_in.exchange(generation) != generation) {
-        GGML_LOG_WARN("%s: FLAGOS_SPACEMIT_F16_ROUTE=%s: not plain or pairs, the default (pairs) kept\n", __func__, v);
+        GGML_LOG_WARN("%s: FLAGOS_SPACEMIT_F16_ROUTE=%s: not auto, pairs, plain or direct, the default (auto) kept\n",
+                      __func__, v);
     }
-    return 1;
+    return f16_route_auto;
 }
 
 // FLAGOS_SPACEMIT_F16_STATS=<path> (test-only): the file the stats are appended to; the path kept beside the flag
@@ -371,6 +388,26 @@ SPACEMIT_SCALAR_REF void products_ref(int64_t ks, const uint16_t * b, const uint
     }
 }
 
+// rows x cols outputs over ks accumulated directly into F32 c_ptr (matches gemm_kernel_f16f16f32_m16_vfwmadot).
+SPACEMIT_SCALAR_REF void products_f32_ref(int64_t ks, const uint16_t * b, const uint16_t * a, float * c, int64_t rows,
+                                          int64_t cols, int64_t ldc, bool accumulate) {
+    for (int64_t r = 0; r < rows; r++) {
+        for (int64_t n = 0; n < cols; n++) {
+            float acc = 0.0f;
+            for (int64_t g = 0; g < ks / 8; g++) {
+                const uint16_t * ag = a + (g * out_rows + r) * 8;
+                const uint16_t * bg = b + (g * out_cols + n) * 8;
+                float            p[8];
+                for (int j = 0; j < 8; j++) {
+                    p[j] = GGML_FP16_TO_FP32(ag[j]) * GGML_FP16_TO_FP32(bg[j]);
+                }
+                acc = acc + (((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7])));
+            }
+            c[r * ldc + n] = accumulate ? c[r * ldc + n] + acc : acc;
+        }
+    }
+}
+
 // a partial tile [16][slices][32] into rows x cols floats: from +0.0f the slices in order, as the reduce kernels
 void reduce_ref(const uint16_t * partials, float * out, int64_t out_stride_bytes, int64_t rows, int64_t cols,
                 int64_t slices) {
@@ -490,6 +527,19 @@ struct f16_leaves {
         if (seen.sum_overflow) {
             return overflow(node, "partial sum", seen.sum_value, true, record);
         }
+        return true;
+    }
+
+    bool products_f32(int64_t ks, const uint16_t * b, const uint16_t * a, float * c, int64_t rows, int64_t ldc,
+                      bool accumulate) {
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+        if (kernels) {
+            spacemit_ime_attn::gemm_f16f16f32_m16((size_t) ks, b, a, c, (size_t) rows, (size_t) out_cols, (size_t) ldc,
+                                                  accumulate);
+            return true;
+        }
+#endif
+        products_f32_ref(ks, b, a, c, rows, out_cols, ldc, accumulate);
         return true;
     }
 };
@@ -739,6 +789,219 @@ bool f16_sum(const spacemit_tile & tile, ggml_tensor * node, bool kernels) {
     return true;
 }
 
+// Direct-FP32 split-N (M <= 256) and split-MN (M > 256) FP16 matmul (ported from mtmd-backend ime.cpp:2056-2221):
+// zero partial workspace, zero reduction step, zero barriers.
+bool f16_direct_run(const spacemit_tile & tile, ggml_tensor * node, bool kernels) {
+    const f16_dims      d      = dims_of(node);
+    const ggml_tensor * w      = node->src[0];
+    const uint8_t *     wb     = static_cast<const uint8_t *>(w->data);
+    const float *       x      = static_cast<const float *>(node->src[1]->data);
+    float *             out    = static_cast<float *>(node->data);
+    const bool          record = spacemit_f16_stats_on() != 0;
+
+    constexpr size_t min_stage_bytes = (size_t) ((out_rows + out_cols) * 32) * sizeof(uint16_t);
+    uint16_t *       stage           = nullptr;
+    size_t           stage_bytes     = 0;
+    if (tile.tcm != nullptr && tile.tcm_size >= min_stage_bytes) {
+        stage       = static_cast<uint16_t *>(tile.tcm);
+        stage_bytes = tile.tcm_size;
+    } else {
+        uint8_t * base = workspace_base(tile.workspace);
+        stage          = reinterpret_cast<uint16_t *>(base + (size_t) tile.ith * stage_default);
+        stage_bytes    = stage_default;
+    }
+
+    if (record && tile.ith == 0) {
+        f16_stats &                 st = stats();
+        std::lock_guard<std::mutex> lock(st.mutex);
+        st.matmuls++;
+        st.shapes[{ d.k, d.n }]++;
+    }
+
+    f16_leaves lv = { node, kernels, record, w->type == GGML_TYPE_Q4_1, {} };
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+    if (kernels) {
+        spacemit_f16::clear_flags();
+    }
+#endif
+
+    const auto check_hw_overflow = [&]() -> bool {
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+        if (kernels && spacemit_f16::overflow_raised()) {
+            for (int64_t m = 0; m < d.m; m++) {
+                const float * xr = x + m * d.k;
+                for (int64_t i = 0; i < d.k; i++) {
+                    if (std::isfinite(xr[i]) && std::isinf(GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(xr[i])))) {
+                        return overflow(node, "activation", xr[i], true, record);
+                    }
+                }
+            }
+            return overflow(node, "weight", 0.0f, false, record);
+        }
+#endif
+        return true;
+    };
+
+    const auto finish_record = [&]() {
+        if (record && !kernels) {
+            f16_stats &                 st = stats();
+            std::lock_guard<std::mutex> lock(st.mutex);
+            if (st.act_weight.empty() || lv.seen.max_act > st.max_act) {
+                st.max_act    = lv.seen.max_act;
+                st.act_weight = w->name;
+            }
+        }
+    };
+
+    const int64_t m_pad    = d.m_pad;
+    const int64_t m_tiles  = d.m_tiles;
+    const int64_t nt_count = d.n_tiles;
+
+    if (d.m <= direct_split_n_m_max) {
+        if ((int64_t) tile.ith >= nt_count) {
+            finish_record();
+            return true;
+        }
+        // Fast path 1: keep all padded A rows resident in stage across this worker's N tiles.
+        const size_t  kb_res = (stage_bytes / ((size_t) (m_pad + out_cols) * sizeof(uint16_t))) & ~size_t{ 31 };
+        const int64_t kb_a   = std::min<int64_t>(d.k, (int64_t) kb_res);
+        if (kb_a >= 32 && (size_t) (m_pad + out_cols) * (size_t) kb_a * sizeof(uint16_t) <= stage_bytes) {
+            uint16_t * a_tile = stage;
+            uint16_t * b_tile = a_tile + m_pad * kb_a;
+            for (int64_t k0 = 0; k0 < d.k; k0 += kb_a) {
+                const int64_t kk = std::min(kb_a, d.k - k0);
+                for (int64_t mt = 0; mt < m_tiles; mt++) {
+                    const int64_t tm0 = mt * out_rows;
+                    if (!lv.cast(x + tm0 * d.k + k0, d.k, std::min(out_rows, d.m - tm0), kk,
+                                 a_tile + mt * out_rows * kb_a)) {
+                        return false;
+                    }
+                }
+                for (int64_t nt = tile.ith; nt < nt_count; nt += tile.nth) {
+                    if (!lv.dequant(wb, d.k, nt, k0, kk, b_tile)) {
+                        return false;
+                    }
+                    for (int64_t mt = 0; mt < m_tiles; mt++) {
+                        const int64_t tm0 = mt * out_rows;
+                        if (!lv.products_f32(kk, b_tile, a_tile + mt * out_rows * kb_a,
+                                             out + tm0 * d.n + nt * out_cols, std::min(out_rows, d.m - tm0), d.n,
+                                             k0 != 0)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if (!check_hw_overflow()) {
+                return false;
+            }
+            finish_record();
+            return true;
+        }
+        // Fast path 2: keep one B tile resident and stream M groups through A slot.
+        const size_t  bytes_per_k  = (size_t) (out_rows + out_cols) * sizeof(uint16_t);
+        const int64_t kb           = std::min<int64_t>(d.k, (int64_t) ((stage_bytes / bytes_per_k) & ~size_t{ 31 }));
+        const size_t  b_tile_bytes = (size_t) out_cols * (size_t) kb * sizeof(uint16_t);
+        const size_t  a_budget     = stage_bytes > b_tile_bytes ? stage_bytes - b_tile_bytes : 0;
+        const int64_t m_fit        = kb >= 32 ? (int64_t) ((a_budget / ((size_t) kb * sizeof(uint16_t))) & ~size_t{ 15 }) : 0;
+        GGML_ASSERT(m_fit >= out_rows);
+        uint16_t * a_tile = stage;
+        uint16_t * b_tile = a_tile + m_fit * kb;
+        for (int64_t nt = tile.ith; nt < nt_count; nt += tile.nth) {
+            for (int64_t k0 = 0; k0 < d.k; k0 += kb) {
+                const int64_t kk = std::min(kb, d.k - k0);
+                if (!lv.dequant(wb, d.k, nt, k0, kk, b_tile)) {
+                    return false;
+                }
+                for (int64_t m0 = 0; m0 < d.m; m0 += m_fit) {
+                    const int64_t m_count   = std::min(m_fit, d.m - m0);
+                    const int64_t m_tiles_g = (m_count + out_rows - 1) / out_rows;
+                    for (int64_t mt = 0; mt < m_tiles_g; mt++) {
+                        const int64_t tm0 = m0 + mt * out_rows;
+                        if (!lv.cast(x + tm0 * d.k + k0, d.k, std::min(out_rows, d.m - tm0), kk,
+                                     a_tile + mt * out_rows * kb)) {
+                            return false;
+                        }
+                        if (!lv.products_f32(kk, b_tile, a_tile + mt * out_rows * kb, out + tm0 * d.n + nt * out_cols,
+                                             std::min(out_rows, d.m - tm0), d.n, k0 != 0)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        if (!check_hw_overflow()) {
+            return false;
+        }
+        finish_record();
+        return true;
+    }
+
+    // Split M/N across workers (M > 256): accumulate K chunks directly into F32 output.
+    const size_t  bytes_per_k  = (size_t) (out_rows + out_cols) * sizeof(uint16_t);
+    const int64_t kb           = std::min<int64_t>(d.k, (int64_t) ((stage_bytes / bytes_per_k) & ~size_t{ 31 }));
+    const size_t  b_tile_bytes = (size_t) out_cols * (size_t) kb * sizeof(uint16_t);
+    const size_t  a_budget     = stage_bytes > b_tile_bytes ? stage_bytes - b_tile_bytes : 0;
+    const int64_t m_fit        = kb >= 32 ? (int64_t) ((a_budget / ((size_t) kb * sizeof(uint16_t))) & ~size_t{ 15 }) : 0;
+    GGML_ASSERT(m_fit >= out_rows);
+
+    const int64_t n_parts = tile.nth >= 4 && tile.nth % 2 == 0 && nt_count >= 2 &&
+                                    GGML_PAD((d.m + (int64_t) (tile.nth / 2) - 1) / (int64_t) (tile.nth / 2), out_rows) <= m_fit ?
+                                2 :
+                                1;
+    const int64_t m_parts  = (int64_t) tile.nth / n_parts;
+    const int64_t m_group  = (int64_t) tile.ith / n_parts;
+    const int64_t n_group  = (int64_t) tile.ith % n_parts;
+    const int64_t nt_begin = nt_count * n_group / n_parts;
+    const int64_t nt_end   = nt_count * (n_group + 1) / n_parts;
+    int64_t       mb_count = std::max<int64_t>((d.m + m_fit - 1) / m_fit, m_parts);
+    int64_t       m_block  = 0;
+    do {
+        m_block = GGML_PAD((d.m + mb_count - 1) / mb_count, out_rows);
+        if ((mb_count - 1) * m_block < d.m) {
+            break;
+        }
+        --mb_count;
+    } while (mb_count > 1);
+    if (m_block > m_fit) {
+        m_block  = m_fit;
+        mb_count = (d.m + m_block - 1) / m_block;
+    }
+    uint16_t * a_tile = stage;
+    uint16_t * b_tile = a_tile + m_block * kb;
+    for (int64_t mb_i = m_group; mb_i < mb_count; mb_i += m_parts) {
+        const int64_t mb        = mb_i * m_block;
+        const int64_t m_count   = std::min(m_block, d.m - mb);
+        const int64_t m_tiles_g = (m_count + out_rows - 1) / out_rows;
+        for (int64_t k0 = 0; k0 < d.k; k0 += kb) {
+            const int64_t kk = std::min(kb, d.k - k0);
+            for (int64_t mt = 0; mt < m_tiles_g; mt++) {
+                const int64_t tm0 = mb + mt * out_rows;
+                if (!lv.cast(x + tm0 * d.k + k0, d.k, std::min(out_rows, d.m - tm0), kk,
+                             a_tile + mt * out_rows * kb)) {
+                    return false;
+                }
+            }
+            for (int64_t nt = nt_begin; nt < nt_end; nt++) {
+                if (!lv.dequant(wb, d.k, nt, k0, kk, b_tile)) {
+                    return false;
+                }
+                for (int64_t mt = 0; mt < m_tiles_g; mt++) {
+                    const int64_t tm0 = mb + mt * out_rows;
+                    if (!lv.products_f32(kk, b_tile, a_tile + mt * out_rows * kb, out + tm0 * d.n + nt * out_cols,
+                                         std::min(out_rows, d.m - tm0), d.n, k0 != 0)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if (!check_hw_overflow()) {
+        return false;
+    }
+    finish_record();
+    return true;
+}
+
 }  // namespace
 
 uint32_t spacemit_dense_q4_0_threshold() {
@@ -748,7 +1011,7 @@ uint32_t spacemit_dense_q4_0_threshold() {
 }
 
 uint32_t spacemit_f16_route_pairs() {
-    static std::atomic<int>      value{ 0 };
+    static std::atomic<int>      value{ f16_route_auto };
     static std::atomic<uint32_t> seen{ 0 };
     return (uint32_t) spacemit_cached_switch(value, seen, parse_f16_route);
 }
@@ -793,6 +1056,41 @@ bool spacemit_mul_mat_f16_supported(const ggml_tensor * op) {
 size_t spacemit_mul_mat_f16_workspace(const ggml_tensor * node, uint32_t n_tiles) {
     const uint32_t tiles = std::min<uint32_t>(std::max<uint32_t>(1, n_tiles), (uint32_t) scratch_tiles);
     return partials_bytes(dims_of(node)) + bases_bytes + 64 + tiles * stage_default;
+}
+
+bool spacemit_mul_mat_f16_direct_supported(const ggml_tensor * op) {
+    if (!spacemit_mul_mat_f16_supported(op)) {
+        return false;
+    }
+    if (op->src[2] != nullptr || op->src[3] != nullptr) {
+        return false;
+    }
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * x = op->src[1];
+    if (w->view_src != nullptr || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) ||
+        !ggml_is_contiguous(op)) {
+        return false;
+    }
+    // Activations convert to F16; accumulation is direct FP32, so any accumulator rank (UNDEFINED, F16, BF16, F32) holds.
+    const ggml_prec p1 = ggml_prec_get_src(op, 1);
+    if (p1 != GGML_PREC_UNDEFINED && p1 < GGML_PREC_F16) {
+        return false;
+    }
+    const uint32_t mode = spacemit_f16_route_pairs();
+    if (mode == f16_route_direct) {
+        return true;
+    }
+    return mode == f16_route_auto && x->ne[0] < direct_split_k_min;
+}
+
+size_t spacemit_mul_mat_f16_direct_workspace(const ggml_tensor * node, uint32_t n_tiles) {
+    (void) node;
+    const uint32_t tiles = std::max<uint32_t>(1, n_tiles);
+    return 64 + (size_t) tiles * stage_default;
+}
+
+bool spacemit_mul_mat_f16_direct(spacemit_tile * tile, ggml_tensor * node) {
+    return f16_direct_run(*tile, node, use_kernels());
 }
 
 bool spacemit_mul_mat_f16_products(spacemit_tile * tile, ggml_tensor * node) {

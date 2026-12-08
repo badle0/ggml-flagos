@@ -36,4 +36,10 @@ void prepack_kv(const ggml_tensor * dst, int64_t ith, int64_t nth, void * worksp
 void forward_tiled(const ggml_tensor * dst, int64_t ir0, int64_t ir1, void * tcm, size_t tcm_size,
                    const void * packed_kv, size_t packed_kv_size, bool use_reference);
 
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+// Direct FP16 x FP16 -> FP32 16x32x8 vfwmadot GEMM kernel (reused by small-K dense FP16 matmul split-N/MN paths).
+void gemm_f16f16f32_m16(size_t gemm_k, const uint16_t * b_f16_k8, const uint16_t * a_f16_k8, float * c_ptr,
+                        size_t count_m, size_t count_n, size_t ldc, bool accumulate);
+#endif
+
 }  // namespace spacemit_ime_attn

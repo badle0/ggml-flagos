@@ -1418,4 +1418,13 @@ void forward_tiled(const ggml_tensor * dst, int64_t ir0, int64_t ir1, void * tcm
     forward_tiled_ref(dst, ir0, ir1, packed_kv, packed_kv_size);
 }
 
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+void gemm_f16f16f32_m16(size_t gemm_k, const uint16_t * b_f16_k8, const uint16_t * a_f16_k8, float * c_ptr,
+                        size_t count_m, size_t count_n, size_t ldc, bool accumulate) {
+    gemm_kernel_f16f16f32_m16_vfwmadot_impl<false>(
+        gemm_k, reinterpret_cast<const _Float16 *>(b_f16_k8), reinterpret_cast<const _Float16 *>(a_f16_k8), c_ptr,
+        count_m, count_n, ldc, accumulate);
+}
+#endif
+
 }  // namespace spacemit_ime_attn

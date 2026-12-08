@@ -766,8 +766,8 @@ static int check_contracts(ggml_backend_dev_t dev) {
     // (any), a node the FP16 route refuses going to the int8 route
     int n_forms = 0, n_forms_ok = 0;
     {
-        env_override     dense_switch("FLAGOS_SPACEMIT_DENSE_Q4_0", nullptr);  // the FP16 route from 32 rows
-        ggml_init_params params = { ggml_tensor_overhead() * 160, nullptr, true };
+        env_override     dense_switch("FLAGOS_SPACEMIT_DENSE_Q4_0", nullptr);  // the FP16 route from 16 rows
+        ggml_init_params params = { ggml_tensor_overhead() * 192, nullptr, true };
         ggml_context *   ctx    = ggml_init(params);
         REQUIRE(ctx != nullptr);
         // want: the first step's name, or nullptr for a node supports_op refuses
@@ -793,14 +793,17 @@ static int check_contracts(ggml_backend_dev_t dev) {
         form(rope(), "rope", "ROPE NEOX of 64 of 128 channels");
         form(ggml_rope_set_offset(rope(), 32), nullptr, "ROPE with an offset of 32 channels");
 
-        ggml_tensor * wq  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 256, 32);  // an IME layout
-        ggml_tensor * wf  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 32);   // none: mul_mat.f32
-        ggml_tensor * x4  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 4);
-        ggml_tensor * x64 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 64);
-        ggml_tensor * s_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-        ggml_tensor * s_a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_tensor * wq     = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 256, 32);   // small-K FP16 direct
+        ggml_tensor * wq_lg  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 2048, 32);  // large-K FP16 split-K
+        ggml_tensor * wf     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 32);    // none: mul_mat.f32
+        ggml_tensor * x4     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 4);
+        ggml_tensor * x64    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 64);
+        ggml_tensor * x64_lg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 64);
+        ggml_tensor * s_w    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_tensor * s_a    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
         form(ggml_mul_mat(ctx, wq, x4), "mul_mat.quantize", "MUL_MAT Q4_0 by 4 rows");
-        form(ggml_mul_mat(ctx, wq, x64), "mul_mat.f16.products", "MUL_MAT Q4_0 by 64 rows");
+        form(ggml_mul_mat(ctx, wq, x64), "mul_mat.f16.direct", "MUL_MAT Q4_0 K=256 by 64 rows");
+        form(ggml_mul_mat(ctx, wq_lg, x64_lg), "mul_mat.f16.products", "MUL_MAT Q4_0 K=2048 by 64 rows");
         form(ggml_mul_mat_ext(ctx, wq, x4, s_w, nullptr), nullptr, "MUL_MAT Q4_0 by 4 rows with a weight scale");
         form(ggml_mul_mat_ext(ctx, wq, x64, s_w, nullptr), nullptr, "MUL_MAT Q4_0 by 64 rows with a weight scale");
         form(ggml_mul_mat_ext(ctx, wq, x4, nullptr, s_a), nullptr, "MUL_MAT Q4_0 by 4 rows with an activation scale");
@@ -821,16 +824,20 @@ static int check_contracts(ggml_backend_dev_t dev) {
             const char *  want;
             const char *  what;
         } precs[] = {
-            { wq, x64, U, GGML_PREC_F16, "mul_mat.f16.products", "the FP16 route, src1 F16" },
-            { wq, x64, U, GGML_PREC_Q8, "mul_mat.f16.products", "the FP16 route, src1 Q8" },
-            { wq, x64, U, GGML_PREC_Q4, "mul_mat.f16.products", "the FP16 route, src1 Q4" },
-            { wq, x64, GGML_PREC_F16, U, "mul_mat.f16.products", "the FP16 route, accumulator F16" },
-            { wq, x64, GGML_PREC_F32, U, "mul_mat.quantize", "the FP16 route's node, accumulator F32: the int8 route" },
-            { wq, x64, GGML_PREC_BF16, GGML_PREC_Q8, "mul_mat.quantize",
-              "the FP16 route's node, accumulator BF16, src1 Q8: the int8 route" },
-            { wq, x64, U, GGML_PREC_BF16, nullptr, "the FP16 route's node, src1 BF16" },
-            { wq, x64, U, GGML_PREC_F32, nullptr, "the FP16 route's node, src1 F32" },
-            { wq, x64, GGML_PREC_F32, GGML_PREC_F16, nullptr, "the FP16 route's node, accumulator F32, src1 F16" },
+            { wq_lg, x64_lg, U, GGML_PREC_F16, "mul_mat.f16.products", "the FP16 split-K route, src1 F16" },
+            { wq_lg, x64_lg, U, GGML_PREC_Q8, "mul_mat.f16.products", "the FP16 split-K route, src1 Q8" },
+            { wq_lg, x64_lg, U, GGML_PREC_Q4, "mul_mat.f16.products", "the FP16 split-K route, src1 Q4" },
+            { wq_lg, x64_lg, GGML_PREC_F16, U, "mul_mat.f16.products", "the FP16 split-K route, accumulator F16" },
+            { wq_lg, x64_lg, GGML_PREC_F32, U, "mul_mat.quantize", "the FP16 split-K route, accumulator F32: the int8 route" },
+            { wq_lg, x64_lg, GGML_PREC_BF16, GGML_PREC_Q8, "mul_mat.quantize",
+              "the FP16 split-K route, accumulator BF16, src1 Q8: the int8 route" },
+            { wq_lg, x64_lg, U, GGML_PREC_BF16, nullptr, "the FP16 split-K route, src1 BF16" },
+            { wq_lg, x64_lg, U, GGML_PREC_F32, nullptr, "the FP16 split-K route, src1 F32" },
+            { wq_lg, x64_lg, GGML_PREC_F32, GGML_PREC_F16, nullptr, "the FP16 split-K route, accumulator F32, src1 F16" },
+            { wq, x64, U, GGML_PREC_F16, "mul_mat.f16.direct", "the FP16 direct route, src1 F16" },
+            { wq, x64, GGML_PREC_F32, GGML_PREC_F16, "mul_mat.f16.direct", "the FP16 direct route, accumulator F32, src1 F16" },
+            { wq, x64, U, GGML_PREC_BF16, nullptr, "the FP16 direct route, src1 BF16" },
+            { wq, x64, U, GGML_PREC_F32, nullptr, "the FP16 direct route, src1 F32" },
             { wq, x4, U, GGML_PREC_Q8, "mul_mat.quantize", "the int8 route, src1 Q8" },
             { wq, x4, U, GGML_PREC_Q4, "mul_mat.quantize", "the int8 route, src1 Q4" },
             { wq, x4, GGML_PREC_F32, U, "mul_mat.quantize", "the int8 route, accumulator F32" },
@@ -7484,11 +7491,14 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
     };
     const spacemit_plugin_kernel * k_quantize = entry("mul_mat.quantize");
     const spacemit_plugin_kernel * k_gemm     = entry("mul_mat.gemm");
+    const spacemit_plugin_kernel * k_direct   = entry("mul_mat.f16.direct");
     const spacemit_plugin_kernel * k_products = entry("mul_mat.f16.products");
     const spacemit_plugin_kernel * k_sum      = entry("mul_mat.f16.sum");
     const spacemit_plugin_kernel * k_id       = entry("mul_mat_id.quantize");
-    REQUIRE(k_quantize != nullptr && k_gemm != nullptr && k_products != nullptr && k_sum != nullptr && k_id != nullptr);
-    REQUIRE(k_products->workspace_size != nullptr && k_products->workspace_size == k_sum->workspace_size);
+    REQUIRE(k_quantize != nullptr && k_gemm != nullptr && k_direct != nullptr && k_products != nullptr &&
+            k_sum != nullptr && k_id != nullptr);
+    REQUIRE(k_direct->workspace_size != nullptr && k_products->workspace_size != nullptr &&
+            k_products->workspace_size == k_sum->workspace_size);
     const auto stage_weights =
         reinterpret_cast<spacemit_mul_mat_f16_stage_fn>(table->get_proc_address("spacemit_mul_mat_f16_stage_weights"));
     const auto products_ref =
@@ -7510,7 +7520,7 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
         route_of(node, dev_tiles, 0, r);
         return r[0];
     };
-    const int64_t f16_default = 32;  // the threshold under unset, empty, f16 or a bad value
+    const int64_t f16_default = 16;  // the threshold under unset, empty, f16 or a bad value
 
     int        n_checks = 0, n_ok = 0;
     const auto expect   = [&](bool ok, const std::string & what) {
@@ -7522,9 +7532,13 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
         }
         return ok;
     };
-    const auto is_f16 = [&](const spacemit_op * op) {
+    const auto is_f16_direct = [&](const spacemit_op * op) {
+        return op != nullptr && op->n_steps == 1 && op->steps[0] == k_direct;
+    };
+    const auto is_f16_splitk = [&](const spacemit_op * op) {
         return op != nullptr && op->n_steps == 2 && op->steps[0] == k_products && op->steps[1] == k_sum;
     };
+    const auto is_f16 = [&](const spacemit_op * op) { return is_f16_direct(op) || is_f16_splitk(op); };
     const auto is_int8 = [&](const spacemit_op * op) {
         return op != nullptr && op->n_steps == 2 && op->steps[0] == k_quantize && op->steps[1] == k_gemm;
     };
@@ -7560,7 +7574,7 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
             { "",         by_default,                                       false },
             { "int8",     { { 16, false }, { 32, false }, { 200, false } }, false },
             { "f16",      by_default,                                       false },
-            { "f16:16",   { { 15, false }, { 16, true } },                  false },
+            { "f16:32",   { { 31, false }, { 32, true } },                  false },
             { "f16:128",  { { 127, false }, { 128, true } },                false },
             { "x",        by_default,                                       true  },
             { "f16:0",    by_default,                                       true  },
@@ -7603,8 +7617,8 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
         const spacemit_op * b3 =
             spacemit_find_op(ops, ggml_mul_mat(ctx, w, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 8, 25)), buft);
         const spacemit_op * b2 =
-            spacemit_find_op(ops, ggml_mul_mat(ctx, w, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 5, 6)), buft);
-        expect(is_f16(b3) && is_int8(b2), "f16, [512, 8, 25] and [512, 5, 6] activations: " + by(b3) + ", " + by(b2));
+            spacemit_find_op(ops, ggml_mul_mat(ctx, w, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 3, 5)), buft);
+        expect(is_f16(b3) && is_int8(b2), "f16, [512, 8, 25] and [512, 3, 5] activations: " + by(b3) + ", " + by(b2));
         for (ggml_tensor * t : placed) {
             ggml_backend_buffer_free(t->buffer);
             t->buffer = nullptr;
@@ -8229,53 +8243,187 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
         }
     }
 
-    // H. FLAGOS_SPACEMIT_F16_ROUTE (test-only), K 512 N 96 by 64 rows: unset, empty and pairs the pairs route and the
-    // same bytes, a bad value warned once and pairs kept, plain the plain route. The two routes must differ here: some
-    // outputs are pinned by both models' bounds to different values
+    // H. FLAGOS_SPACEMIT_F16_ROUTE: auto (default: direct for K < 2048, pairs/plain split-K for K >= 2048), pairs,
+    // plain, direct, and a bad value warned once with auto kept.
     {
-        env_override               sw(dense, "f16");
-        const char * const         settings[5] = { nullptr, "", "pairs", "x", "plain" };
-        const char * const         names[5]    = { "unset", "empty", "pairs", "x", "plain" };
-        const std::vector<uint8_t> q           = quantize_weights(GGML_TYPE_Q4_0, 512, 96, seed++);
-        mm_weight                  w;
-        REQUIRE(w.init_with(dev, GGML_TYPE_Q4_0, 512, 96, q));
-        mm_run run;
-        REQUIRE(run.init(dev, w, 64, seed++));
-        std::vector<float> x((size_t) (512 * 64));
-        ggml_backend_tensor_get(run.x, x.data(), 0, ggml_nbytes(run.x));
-        f16_model model4, model8;
-        model4.init(x, dequantize(GGML_TYPE_Q4_0, q), 512, 96, 64, 4);
-        model8.init(x, dequantize(GGML_TYPE_Q4_0, q), 512, 96, 64, 8);
-        int64_t apart = 0;
-        for (size_t i = 0; i < model4.out.size(); i++) {
-            apart += model4.lo[i] == model4.hi[i] && model8.lo[i] == model8.hi[i] && model4.out[i] != model8.out[i];
-        }
-        expect(apart > 0, "FLAGOS_SPACEMIT_F16_ROUTE: no output pinned apart by the two routes' models");
-        std::vector<float> out[5];
-        for (int i = 0; i < 5; i++) {
-            log_capture    log;
-            env_override   rt(route, settings[i]);
-            const int64_t  taken = slices_of(run.y);
-            ggml_backend_t be    = ggml_backend_dev_init(dev, nullptr);
-            REQUIRE(be != nullptr);
-            const bool ran = ggml_backend_graph_compute(be, run.g_dev) == GGML_STATUS_SUCCESS;
-            ggml_backend_free(be);
-            out[i].assign((size_t) (96 * 64), NAN);
-            if (ran) {
-                ggml_backend_tensor_get(run.y, out[i].data(), 0, ggml_nbytes(run.y));
+        env_override       sw(dense, "f16");
+        const char * const settings[7] = { nullptr, "", "auto", "x", "pairs", "plain", "direct" };
+        const char * const names[7]    = { "unset", "empty", "auto", "x", "pairs", "plain", "direct" };
+        // H1: K = 2048 N = 96 by 64 rows -> auto/unset/empty/x/pairs take pairs (4 slices), plain takes plain (8),
+        // direct takes mul_mat.f16.direct.
+        {
+            const std::vector<uint8_t> q = quantize_weights(GGML_TYPE_Q4_0, 2048, 96, seed++);
+            mm_weight                  w;
+            REQUIRE(w.init_with(dev, GGML_TYPE_Q4_0, 2048, 96, q));
+            mm_run run;
+            REQUIRE(run.init(dev, w, 64, seed++));
+            std::vector<float> x((size_t) (2048 * 64));
+            ggml_backend_tensor_get(run.x, x.data(), 0, ggml_nbytes(run.x));
+            f16_model model4, model8;
+            model4.init(x, dequantize(GGML_TYPE_Q4_0, q), 2048, 96, 64, 4);
+            model8.init(x, dequantize(GGML_TYPE_Q4_0, q), 2048, 96, 64, 8);
+            int64_t apart = 0;
+            for (size_t i = 0; i < model4.out.size(); i++) {
+                apart += model4.lo[i] == model4.hi[i] && model8.lo[i] == model8.hi[i] && model4.out[i] != model8.out[i];
             }
-            const int warnings = count_lines_with(log.take(), "FLAGOS_SPACEMIT_F16_ROUTE=");
-            expect(ran && taken == (i == 4 ? 8 : 4) && warnings == (i == 3 ? 1 : 0),
-                   std::string("FLAGOS_SPACEMIT_F16_ROUTE ") + names[i] + ": " + (ran ? "ran" : "failed") + ", " +
-                       std::to_string(taken) + " slices, " + std::to_string(warnings) + " warnings");
+            expect(apart > 0, "FLAGOS_SPACEMIT_F16_ROUTE K=2048: no output pinned apart by pairs vs plain models");
+            std::vector<float> out[7];
+            for (int i = 0; i < 7; i++) {
+                log_capture         log;
+                env_override        rt(route, settings[i]);
+                const spacemit_op * op    = spacemit_find_op(ops, run.y, buft);
+                const int64_t       taken = slices_of(run.y);
+                ggml_backend_t      be    = ggml_backend_dev_init(dev, nullptr);
+                REQUIRE(be != nullptr);
+                const bool ran = ggml_backend_graph_compute(be, run.g_dev) == GGML_STATUS_SUCCESS;
+                ggml_backend_free(be);
+                out[i].assign((size_t) (96 * 64), NAN);
+                if (ran) {
+                    ggml_backend_tensor_get(run.y, out[i].data(), 0, ggml_nbytes(run.y));
+                }
+                const int  warnings = count_lines_with(log.take(), "FLAGOS_SPACEMIT_F16_ROUTE=");
+                const bool route_ok = i == 6 ? is_f16_direct(op) :
+                                               is_f16_splitk(op) && taken == (i == 5 ? 8 : 4);
+                expect(ran && route_ok && warnings == (i == 3 ? 1 : 0),
+                       std::string("FLAGOS_SPACEMIT_F16_ROUTE K=2048 ") + names[i] + ": " +
+                           (ran ? "ran" : "failed") + ", op=" + by(op) + ", slices=" + std::to_string(taken) +
+                           ", warnings=" + std::to_string(warnings));
+            }
+            for (int i : { 1, 2, 3, 4 }) {
+                expect(std::memcmp(out[i].data(), out[0].data(), out[0].size() * sizeof(float)) == 0,
+                       std::string("FLAGOS_SPACEMIT_F16_ROUTE K=2048 ") + names[i] + ": not the bytes of unset");
+            }
+            expect(std::memcmp(out[5].data(), out[0].data(), out[0].size() * sizeof(float)) != 0,
+                   "FLAGOS_SPACEMIT_F16_ROUTE K=2048 plain: the bytes of unset (" + std::to_string(apart) +
+                       " outputs pinned apart)");
         }
-        for (int i = 1; i < 4; i++) {
-            expect(std::memcmp(out[i].data(), out[0].data(), out[0].size() * sizeof(float)) == 0,
-                   std::string("FLAGOS_SPACEMIT_F16_ROUTE ") + names[i] + ": not the bytes of unset");
+        // H2: K = 512 N = 96 by 64 rows -> auto/unset/empty/x/direct take mul_mat.f16.direct, pairs/plain take split-K.
+        {
+            const std::vector<uint8_t> q = quantize_weights(GGML_TYPE_Q4_0, 512, 96, seed++);
+            mm_weight                  w;
+            REQUIRE(w.init_with(dev, GGML_TYPE_Q4_0, 512, 96, q));
+            mm_run run;
+            REQUIRE(run.init(dev, w, 64, seed++));
+            std::vector<float> out[7];
+            for (int i = 0; i < 7; i++) {
+                log_capture         log;
+                env_override        rt(route, settings[i]);
+                const spacemit_op * op = spacemit_find_op(ops, run.y, buft);
+                ggml_backend_t      be = ggml_backend_dev_init(dev, nullptr);
+                REQUIRE(be != nullptr);
+                const bool ran = ggml_backend_graph_compute(be, run.g_dev) == GGML_STATUS_SUCCESS;
+                ggml_backend_free(be);
+                out[i].assign((size_t) (96 * 64), NAN);
+                if (ran) {
+                    ggml_backend_tensor_get(run.y, out[i].data(), 0, ggml_nbytes(run.y));
+                }
+                const int  warnings = count_lines_with(log.take(), "FLAGOS_SPACEMIT_F16_ROUTE=");
+                const bool want_dir = i != 4 && i != 5;
+                expect(ran && (want_dir ? is_f16_direct(op) : is_f16_splitk(op)) && warnings == (i == 3 ? 1 : 0),
+                       std::string("FLAGOS_SPACEMIT_F16_ROUTE K=512 ") + names[i] + ": " +
+                           (ran ? "ran" : "failed") + ", op=" + by(op) + ", warnings=" + std::to_string(warnings));
+            }
+            for (int i : { 1, 2, 3, 6 }) {
+                expect(std::memcmp(out[i].data(), out[0].data(), out[0].size() * sizeof(float)) == 0,
+                       std::string("FLAGOS_SPACEMIT_F16_ROUTE K=512 ") + names[i] + ": not the bytes of unset");
+            }
         }
-        expect(std::memcmp(out[4].data(), out[0].data(), out[0].size() * sizeof(float)) != 0,
-               "FLAGOS_SPACEMIT_F16_ROUTE plain: the bytes of unset (" + std::to_string(apart) +
-                   " outputs pinned apart)");
+    }
+
+    // I. Direct-FP32 split-N (M <= 256) and split-MN (M > 256) FP16 matmul (mul_mat.f16.direct): accuracy vs CPU,
+    // resident-A vs streaming-M vs split-MN paths, TCM/no-TCM & thread-count determinism, Q4_0 + Q4_1, and overflow.
+    {
+        struct dir_case {
+            ggml_type    type;
+            int64_t      k, n, m;
+            const char * rt_val;
+            const char * tcm_val;
+        };
+        const dir_case dir_cases[] = {
+            { GGML_TYPE_Q4_0,  256,  32,  16, "auto",   "393216" },  // split-N resident-A, 1 N tile, M = threshold
+            { GGML_TYPE_Q4_0,  256,  96,  31, "auto",   "393216" },  // partial M tile (31)
+            { GGML_TYPE_Q4_0,  512,  96,  64, "auto",   "0"      },  // no TCM (workspace stage)
+            { GGML_TYPE_Q4_0, 1024,  64, 256, "auto",   "32768"  },  // small TCM -> split-N streaming-M (Fast path 2)
+            { GGML_TYPE_Q4_0,  512,  96, 300, "auto",   "65536"  },  // M > 256 -> split-MN with n_parts = 1 & 2
+            { GGML_TYPE_Q4_0, 1024, 128, 320, "auto",   "393216" },  // M > 256 -> split-MN with full TCM
+            { GGML_TYPE_Q4_0, 2048,  64,  48, "direct", "393216" },  // forced direct at K = 2048
+            { GGML_TYPE_Q4_1,  256,  64,  16, "auto",   "393216" },  // Q4_1 direct split-N
+            { GGML_TYPE_Q4_1,  512,  96, 300, "auto",   "393216" },  // Q4_1 direct split-MN
+        };
+        for (const dir_case & c : dir_cases) {
+            env_override sw0(dense, "f16");
+            env_override sw1("FLAGOS_SPACEMIT_DENSE_Q4_1", "f16");
+            env_override rt(route, c.rt_val);
+            env_override tcm_ov("FLAGOS_SPACEMIT_TEST_TCM", c.tcm_val);
+            mm_weight    w;
+            REQUIRE(w.init(dev, c.k, c.n, seed++, c.type, false));
+            mm_run run;
+            REQUIRE(run.init(dev, w, c.m, seed++));
+            const spacemit_op * op = spacemit_find_op(ops, run.y, buft);
+            ggml_backend_t      be = ggml_backend_dev_init(dev, nullptr);
+            REQUIRE(be != nullptr);
+            const double e = run.compare(dev, be, cpu);
+            std::vector<float> out_mt((size_t) (c.n * c.m));
+            ggml_backend_tensor_get(run.y, out_mt.data(), 0, ggml_nbytes(run.y));
+            ggml_backend_free(be);
+            // Determinism vs single-threaded execution (and no-TCM vs TCM)
+            env_override   thr0("FLAGOS_SPACEMIT_TEST_THREADS", "0");
+            ggml_backend_t be0 = ggml_backend_dev_init(dev, nullptr);
+            REQUIRE(be0 != nullptr);
+            const bool ran0 = ggml_backend_graph_compute(be0, run.g_dev) == GGML_STATUS_SUCCESS;
+            std::vector<float> out_st((size_t) (c.n * c.m), NAN);
+            if (ran0) {
+                ggml_backend_tensor_get(run.y, out_st.data(), 0, ggml_nbytes(run.y));
+            }
+            ggml_backend_free(be0);
+            const bool same = ran0 && std::memcmp(out_mt.data(), out_st.data(), out_mt.size() * sizeof(float)) == 0;
+            expect(is_f16_direct(op) && e >= 0.0 && e <= k_mul_mat_max_nmse && same,
+                   std::string("direct ") + ggml_type_name(c.type) + " [" + std::to_string(c.k) + ", " +
+                       std::to_string(c.n) + "] m=" + std::to_string(c.m) + " tcm=" + c.tcm_val + ": op=" + by(op) +
+                       " NMSE=" + std::to_string(e) + (same ? "" : " (mt != st)"));
+        }
+        // Direct activation overflow & Q4_1 weight overflow
+        {
+            env_override sw0(dense, "f16");
+            env_override rt(route, "auto");
+            mm_weight    w;
+            REQUIRE(w.init(dev, 512, 64, seed++));
+            mm_run run;
+            REQUIRE(run.init(dev, w, 32, seed++));
+            std::vector<float> x = random_values(512 * 32, seed++, 1.0f);
+            x[3 * 512 + 7]       = 1e5f;
+            ggml_backend_tensor_set(run.x, x.data(), 0, ggml_nbytes(run.x));
+            ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+            REQUIRE(be != nullptr);
+            log_capture       log;
+            const ggml_status st   = ggml_backend_graph_compute(be, run.g_dev);
+            const std::string text = log.take();
+            ggml_backend_free(be);
+            expect(st == GGML_STATUS_FAILED && count_lines_with(text, "mul_mat.f16: overflow") >= 1,
+                   "direct Q4_0 activation overflow: status=" + std::to_string((int) st));
+        }
+        {
+            env_override         sw1("FLAGOS_SPACEMIT_DENSE_Q4_1", "f16");
+            env_override         rt(route, "auto");
+            std::vector<uint8_t> q_ovf  = quantize_weights(GGML_TYPE_Q4_1, 256, 32, seed++);
+            const ggml_fp16_t    big_d  = GGML_FP32_TO_FP16(5000.0f);
+            const ggml_fp16_t    zero_m = GGML_FP32_TO_FP16(0.0f);
+            std::memcpy(q_ovf.data(), &big_d, 2);
+            std::memcpy(q_ovf.data() + 2, &zero_m, 2);
+            q_ovf[4] = 0xFF;
+            mm_weight w;
+            REQUIRE(w.init_with(dev, GGML_TYPE_Q4_1, 256, 32, q_ovf, false));
+            mm_run run;
+            REQUIRE(run.init(dev, w, 32, seed++));
+            ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+            REQUIRE(be != nullptr);
+            log_capture       log;
+            const ggml_status st   = ggml_backend_graph_compute(be, run.g_dev);
+            const std::string text = log.take();
+            ggml_backend_free(be);
+            expect(st == GGML_STATUS_FAILED && count_lines_with(text, "mul_mat.f16: overflow") >= 1,
+                   "direct Q4_1 weight overflow: status=" + std::to_string((int) st));
+        }
     }
 
     // F. FLAGOS_SPACEMIT_F16_STATS: appended when a backend that took f16 matmuls is freed; unset, nothing. The largest
@@ -8517,8 +8665,8 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
     ggml_backend_free(cpu);
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-    std::printf("f16mm    %s: FLAGOS_SPACEMIT_DENSE_Q4_0 (unset, empty, int8, f16, f16:16, f16:128, x, f16:0, f16:abc, "
-                "f16:5000): Q4_0 [512, 64] taken by mul_mat.f16.products and .sum from the threshold (32 the default: "
+    std::printf("f16mm    %s: FLAGOS_SPACEMIT_DENSE_Q4_0 (unset, empty, int8, f16, f16:32, f16:128, x, f16:0, f16:abc, "
+                "f16:5000): Q4_0 [512, 64] taken by mul_mat.f16.{direct,products+sum} from the threshold (16 the default: "
                 "unset, empty, f16 or a bad value; 16, 128), else and under int8 quantize and gemm; bad values warned "
                 "once; never a Q8_0 or 3-D weight, over 2^24 or K 33024. %d staged weight tiles fp16 of ggml's "
                 "dequantization bit for bit. On the plain route K 2048 N 96 at 16-501 rows, K 4096 N 64 at 64 and "
@@ -15021,10 +15169,19 @@ static int check_abi_v4(ggml_backend_dev_t dev, bool host) {
         uint32_t                       base_n = 0;
         const spacemit_plugin_kernel * base_k = table->kernels(&base_n);
         std::vector<spacemit_plugin_kernel> syn;
+        size_t base_priority = 0;
+        size_t base_fallback = 0;
         for (uint32_t i = 0; i < base_n; i++) {
             // Omit an optional fusion pass kernel ("rms_norm_mul.f32") to verify graceful degradation
             if (base_k[i].name != nullptr && std::strcmp(base_k[i].name, "rms_norm_mul.f32") == 0) {
                 continue;
+            }
+            if ((base_k[i].flags & SPACEMIT_KERNEL_FLAG_PRIMARY_OP) != 0) {
+                if ((base_k[i].flags & SPACEMIT_KERNEL_FLAG_PRIORITY) != 0) {
+                    base_priority++;
+                } else {
+                    base_fallback++;
+                }
             }
             syn.push_back(base_k[i]);
         }
@@ -15042,8 +15199,8 @@ static int check_abi_v4(ggml_backend_dev_t dev, bool host) {
         std::string  detail;
         REQUIRE(spacemit_ops_bind(&syn_table, &syn_ops, &detail));
         CHECK(syn_ops.rms_norm_mul.n_steps == 0);
-        CHECK(syn_ops.plugin_priority_ops.size() == 1);
-        CHECK(syn_ops.plugin_fallback_ops.size() == 1);
+        CHECK(syn_ops.plugin_priority_ops.size() == base_priority + 1);
+        CHECK(syn_ops.plugin_fallback_ops.size() == base_fallback + 1);
 
         ggml_backend_buffer_type_t buft   = ggml_backend_dev_buffer_type(dev);
         ggml_init_params           params = { ggml_tensor_overhead() * 16, nullptr, true };

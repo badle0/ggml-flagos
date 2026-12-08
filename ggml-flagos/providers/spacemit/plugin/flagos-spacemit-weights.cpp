@@ -202,24 +202,72 @@ spacemit_layout spacemit_weight_layout(const ggml_tensor * t) {
     return spacemit_layout::plain;
 }
 
-// the layouts quantized or requantized to Q8_0 at load: reads give the nearest weight of the tensor's type (the F32
-// router: the stored values), writes must be whole
+// Table-driven layout registry: every non-plain weight layout registers one descriptor row and automatically inherits
+// alloc_size, lossy/partial-write guards, 8-way X100 / std::thread parallel repacking, and transparent readback.
+struct spacemit_layout_desc {
+    spacemit_layout id;
+    const char *    name;
+    bool            lossy;
+    size_t (*alloc_size)(const ggml_tensor * t);
+    size_t (*dst_row_bytes)(const ggml_tensor * t);
+    int    (*repack)(ggml_tensor * t, const void * data, size_t size);
+    void   (*unpack)(const ggml_tensor * t, void * data);
+};
+
+static size_t layout_alloc_nbytes(const ggml_tensor * t) {
+    return ggml_nbytes(t);
+}
+
+static size_t layout_alloc_q8_0(const ggml_tensor * t) {
+    return (size_t) ggml_nrows(t) * spacemit_ime::q8_0_weight_row_bytes((size_t) t->ne[0]);
+}
+
+static size_t layout_dst_row_src(const ggml_tensor * t) {
+    return ggml_row_size(t->type, t->ne[0]);
+}
+
+static size_t layout_dst_row_q8_0(const ggml_tensor * t) {
+    return spacemit_ime::q8_0_weight_row_bytes((size_t) t->ne[0]);
+}
+
+static const spacemit_layout_desc k_layout_descs[] = {
+    { spacemit_layout::q4_0_32x256, "q4_0_32x256", false, layout_alloc_nbytes, layout_dst_row_src,
+      spacemit_ime::repack_q4_0, spacemit_ime::unpack_q4_0 },
+    { spacemit_layout::q4_1_q8_0_32x32, "q4_1_q8_0_32x32", true, layout_alloc_q8_0, layout_dst_row_q8_0,
+      spacemit_ime::repack_q4_1_q8_0, spacemit_ime::unpack_q4_1_q8_0 },
+    { spacemit_layout::q8_0_32x32, "q8_0_32x32", false, layout_alloc_nbytes, layout_dst_row_q8_0,
+      spacemit_ime::repack_q8_0, spacemit_ime::unpack_q8_0 },
+    { spacemit_layout::q6_k_q8_0_32x32, "q6_k_q8_0_32x32", true, layout_alloc_q8_0, layout_dst_row_q8_0,
+      spacemit_ime::repack_q6_k, spacemit_ime::unpack_q6_k },
+    { spacemit_layout::q5_0_q8_0_32x32, "q5_0_q8_0_32x32", false, layout_alloc_q8_0, layout_dst_row_q8_0,
+      spacemit_ime::repack_q5_0_q8_0, spacemit_ime::unpack_q5_0_q8_0 },
+    { spacemit_layout::q4_1_min_32x256, "q4_1_min_32x256", false, layout_alloc_nbytes, layout_dst_row_src,
+      spacemit_ime::repack_q4_1_min, spacemit_ime::unpack_q4_1_min },
+    { spacemit_layout::q4_0s_32x256, "q4_0s_32x256", false, layout_alloc_nbytes, layout_dst_row_src,
+      spacemit_ime::repack_q4_0s, spacemit_ime::unpack_q4_0s },
+    { spacemit_layout::f32_q8_0_32x32, "f32_q8_0_32x32", true, layout_alloc_nbytes, layout_dst_row_q8_0,
+      spacemit_ime::repack_f32_q8_0, spacemit_ime::unpack_f32_q8_0 },
+};
+
+static const spacemit_layout_desc * find_layout_desc(spacemit_layout layout) {
+    for (const spacemit_layout_desc & d : k_layout_descs) {
+        if (d.id == layout) {
+            return &d;
+        }
+    }
+    return nullptr;
+}
+
 static bool spacemit_requantized(spacemit_layout layout) {
-    return layout == spacemit_layout::q4_1_q8_0_32x32 || layout == spacemit_layout::q6_k_q8_0_32x32 ||
-           layout == spacemit_layout::f32_q8_0_32x32;
+    const spacemit_layout_desc * d = find_layout_desc(layout);
+    return d != nullptr && d->lossy;
 }
 
 static_assert(spacemit_ime::q4_1_min_weight_row_bytes(256) == 256 / 32 * 20, "the q4_1 min layout is Q4_1's size");
 
 size_t spacemit_weight_alloc_size(const ggml_tensor * t) {
-    const spacemit_layout layout = spacemit_weight_layout(t);
-    if (layout == spacemit_layout::f32_q8_0_32x32) {  // F32 is larger than its Q8_0; the size ignores the switch
-        return ggml_nbytes(t);
-    }
-    if (spacemit_requantized(layout) || layout == spacemit_layout::q5_0_q8_0_32x32) {
-        return (size_t) ggml_nrows(t) * spacemit_ime::q8_0_weight_row_bytes((size_t) t->ne[0]);
-    }
-    return ggml_nbytes(t);
+    const spacemit_layout_desc * d = find_layout_desc(spacemit_weight_layout(t));
+    return d != nullptr ? d->alloc_size(t) : ggml_nbytes(t);
 }
 
 // the tensor that owns t's bytes, and t's byte offset inside it
@@ -252,42 +300,22 @@ std::atomic<uint64_t> g_repack_threaded{ 0 }, g_repack_max_ranges{ 0 };
 // fell back to the calling thread, and the ranges run again on the calling thread
 std::atomic<uint64_t> g_repack_x100_through{ 0 }, g_repack_x100_not_through{ 0 }, g_repack_x100_reran{ 0 };
 
-int spacemit_repack(spacemit_layout layout, ggml_tensor * t, const void * data, size_t size) {
-    switch (layout) {
-        case spacemit_layout::q4_0_32x256:
-            return spacemit_ime::repack_q4_0(t, data, size);
-        case spacemit_layout::q4_1_q8_0_32x32:
-            return spacemit_ime::repack_q4_1_q8_0(t, data, size);
-        case spacemit_layout::q8_0_32x32:
-            return spacemit_ime::repack_q8_0(t, data, size);
-        case spacemit_layout::q6_k_q8_0_32x32:
-            return spacemit_ime::repack_q6_k(t, data, size);
-        case spacemit_layout::q5_0_q8_0_32x32:
-            return spacemit_ime::repack_q5_0_q8_0(t, data, size);
-        case spacemit_layout::q4_1_min_32x256:
-            return spacemit_ime::repack_q4_1_min(t, data, size);
-        case spacemit_layout::q4_0s_32x256:
-            return spacemit_ime::repack_q4_0s(t, data, size);
-        case spacemit_layout::f32_q8_0_32x32:
-            return spacemit_ime::repack_f32_q8_0(t, data, size);
-        case spacemit_layout::plain:
-            break;
-    }
-    return -1;
+int spacemit_repack(const spacemit_layout_desc * desc, ggml_tensor * t, const void * data, size_t size) {
+    return desc != nullptr ? desc->repack(t, data, size) : -1;
 }
 
 // the ranges of one split weight, for spacemit_x100_run
 struct pack_ranges {
-    spacemit_layout      layout;
-    ggml_tensor *        parts;
-    const char * const * srcs;
-    const size_t *       sizes;
-    int *                rcs;
+    const spacemit_layout_desc * desc;
+    ggml_tensor *                parts;
+    const char * const *         srcs;
+    const size_t *               sizes;
+    int *                        rcs;
 };
 
 void pack_range(void * arg, uint32_t i) {
     const pack_ranges & r = *static_cast<const pack_ranges *>(arg);
-    r.rcs[i]              = spacemit_repack(r.layout, &r.parts[i], r.srcs[i], r.sizes[i]);
+    r.rcs[i]              = spacemit_repack(r.desc, &r.parts[i], r.srcs[i], r.sizes[i]);
 }
 
 }  // namespace
@@ -310,13 +338,15 @@ void spacemit_repack_x100_take(uint64_t * through_stream, uint64_t * not_through
 // calling thread. With spine-runtime the other ranges are tiles on the X100 backend, at most its cores + 1 ranges,
 // and no thread is started
 static void spacemit_pack(ggml_tensor * t, const void * data) {
-    const spacemit_layout layout = spacemit_weight_layout(t);
-    const size_t          size   = ggml_nbytes(t);
-    const int64_t         nrows  = ggml_nrows(t);
-    const int64_t         groups = nrows / (int64_t) spacemit_ime::row_tile;
-    const bool            split  = !(layout == spacemit_layout::plain || size < repack_min_bytes || groups <= 1);
-    int64_t               n      = split ? std::min<int64_t>(repack_threads, groups) : 1;
-    const bool            x100   = n > 1 && repack_on_x100;
+    const spacemit_layout        layout = spacemit_weight_layout(t);
+    const spacemit_layout_desc * desc   = find_layout_desc(layout);
+    GGML_ASSERT(desc != nullptr && "tensor has no IME layout");
+    const size_t  size   = ggml_nbytes(t);
+    const int64_t nrows  = ggml_nrows(t);
+    const int64_t groups = nrows / (int64_t) spacemit_ime::row_tile;
+    const bool    split  = !(size < repack_min_bytes || groups <= 1);
+    int64_t       n      = split ? std::min<int64_t>(repack_threads, groups) : 1;
+    const bool    x100   = n > 1 && repack_on_x100;
     if (x100) {  // the backend starts (workers, /dev/tcm) at the first such weight
         const uint32_t cores = spacemit_x100_cores();
         if (cores == 0) {
@@ -332,18 +362,13 @@ static void spacemit_pack(ggml_tensor * t, const void * data) {
         }
     }
     if (n == 1) {
-        GGML_ASSERT(spacemit_repack(layout, t, data, size) == 0 && "tensor does not fit its IME layout");
+        GGML_ASSERT(spacemit_repack(desc, t, data, size) == 0 && "tensor does not fit its IME layout");
         return;
     }
 
     // a weight layout has ne[1] % 32 == 0, ne[3] == 1 and no view; each range's stand-in is a 2-D tensor of its rows.
-    // The Q8_0 layouts (the F32 router's too) store 34 bytes per 32 weights, Q4_0's (both) and the q4_1 min layout
-    // their own row size
-    const size_t src_row = ggml_row_size(t->type, t->ne[0]);
-    const size_t dst_row = layout == spacemit_layout::q4_0_32x256 || layout == spacemit_layout::q4_0s_32x256 ||
-                                   layout == spacemit_layout::q4_1_min_32x256 ?
-                               src_row :
-                               spacemit_ime::q8_0_weight_row_bytes((size_t) t->ne[0]);
+    const size_t              src_row = ggml_row_size(t->type, t->ne[0]);
+    const size_t              dst_row = desc->dst_row_bytes(t);
     std::vector<ggml_tensor>  parts((size_t) n);
     std::vector<const char *> srcs((size_t) n);
     std::vector<size_t>       sizes((size_t) n);
@@ -366,7 +391,7 @@ static void spacemit_pack(ggml_tensor * t, const void * data) {
     GGML_ASSERT(row0 == nrows);
 
     if (x100) {
-        pack_ranges ranges = { layout, parts.data(), srcs.data(), sizes.data(), rcs.data() };
+        pack_ranges ranges = { desc, parts.data(), srcs.data(), sizes.data(), rcs.data() };
         uint32_t    reran  = 0;
         const bool  ran    = spacemit_x100_run((uint32_t) n, pack_range, &ranges, &reran);
         (ran ? g_repack_x100_through : g_repack_x100_not_through).fetch_add(1, std::memory_order_relaxed);
@@ -376,12 +401,12 @@ static void spacemit_pack(ggml_tensor * t, const void * data) {
         workers.reserve((size_t) n - 1);
         for (int64_t i = 1; i < n; i++) {
             try {
-                workers.emplace_back([&, i] { rcs[i] = spacemit_repack(layout, &parts[i], srcs[i], sizes[i]); });
+                workers.emplace_back([&, i] { rcs[i] = spacemit_repack(desc, &parts[i], srcs[i], sizes[i]); });
             } catch (const std::system_error &) {
-                rcs[i] = spacemit_repack(layout, &parts[i], srcs[i], sizes[i]);  // no thread: this range here
+                rcs[i] = spacemit_repack(desc, &parts[i], srcs[i], sizes[i]);  // no thread: this range here
             }
         }
-        rcs[0] = spacemit_repack(layout, &parts[0], srcs[0], sizes[0]);
+        rcs[0] = spacemit_repack(desc, &parts[0], srcs[0], sizes[0]);
         for (std::thread & w : workers) {
             w.join();
         }
@@ -397,33 +422,10 @@ static void spacemit_pack(ggml_tensor * t, const void * data) {
 }
 
 static void spacemit_unpack(const ggml_tensor * t, void * data) {
-    switch (spacemit_weight_layout(t)) {
-        case spacemit_layout::q4_0_32x256:
-            spacemit_ime::unpack_q4_0(t, data);
-            return;
-        case spacemit_layout::q4_1_q8_0_32x32:
-            spacemit_ime::unpack_q4_1_q8_0(t, data);
-            return;
-        case spacemit_layout::q8_0_32x32:
-            spacemit_ime::unpack_q8_0(t, data);
-            return;
-        case spacemit_layout::q6_k_q8_0_32x32:
-            spacemit_ime::unpack_q6_k(t, data);
-            return;
-        case spacemit_layout::q5_0_q8_0_32x32:
-            spacemit_ime::unpack_q5_0_q8_0(t, data);
-            return;
-        case spacemit_layout::q4_1_min_32x256:
-            spacemit_ime::unpack_q4_1_min(t, data);
-            return;
-        case spacemit_layout::q4_0s_32x256:
-            spacemit_ime::unpack_q4_0s(t, data);
-            return;
-        case spacemit_layout::f32_q8_0_32x32:
-            spacemit_ime::unpack_f32_q8_0(t, data);
-            return;
-        case spacemit_layout::plain:
-            break;
+    const spacemit_layout_desc * desc = find_layout_desc(spacemit_weight_layout(t));
+    if (desc != nullptr) {
+        desc->unpack(t, data);
+        return;
     }
     GGML_ABORT("tensor has no IME layout");
 }

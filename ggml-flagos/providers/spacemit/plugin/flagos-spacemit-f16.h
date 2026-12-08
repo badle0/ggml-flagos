@@ -19,15 +19,21 @@ size_t spacemit_mul_mat_f16_workspace(const ggml_tensor * node, uint32_t n_tiles
 bool   spacemit_mul_mat_f16_products(spacemit_tile * tile, ggml_tensor * node);
 bool   spacemit_mul_mat_f16_sum(spacemit_tile * tile, ggml_tensor * node);
 
-// FLAGOS_SPACEMIT_DENSE_Q4_0 as parsed: 0 off (int8), else the row threshold (unset, empty, f16 or a bad value: 32,
+// 1-step direct-FP32 FP16 matmul route for small K (K < 2048 under default auto route, or FLAGOS_SPACEMIT_F16_ROUTE=direct):
+// splits N (M <= 256) or M/N (M > 256) across tiles and accumulates directly in FP32 via vfwmadot (zero partials buffer,
+// zero sum step, zero barriers). Registered via ABI v4 PRIMARY_OP | PRIORITY.
+bool   spacemit_mul_mat_f16_direct_supported(const ggml_tensor * op);
+size_t spacemit_mul_mat_f16_direct_workspace(const ggml_tensor * node, uint32_t n_tiles);
+bool   spacemit_mul_mat_f16_direct(spacemit_tile * tile, ggml_tensor * node);
+
+// FLAGOS_SPACEMIT_DENSE_Q4_0 as parsed: 0 off (int8), else the row threshold (unset, empty, f16 or a bad value: 16,
 // the default; f16:<rows>: 1 to 4096). Test-only: FLAGOS_SPACEMIT_F16_STATS (1 when set). Both read at registration
 // too, so a bad value's warning shows
 uint32_t spacemit_dense_q4_0_threshold();
 uint32_t spacemit_f16_stats_on();
 
-// FLAGOS_SPACEMIT_F16_ROUTE (test-only) as parsed: 1 the pairs route where the shape, 8 tiles and the stage admit it
-// (the .cpp's route_of; unset, empty, pairs or a bad value, the default), 0 the plain route (plain). Read at
-// registration too
+// FLAGOS_SPACEMIT_F16_ROUTE as parsed: 2 auto (default: direct split-N/MN for K < 2048, pairs/plain split-K for K >= 2048),
+// 1 pairs (split-K pairs/plain), 0 plain (split-K plain), 3 direct (force direct split-N/MN). Read at registration too.
 uint32_t spacemit_f16_route_pairs();
 
 // test-only (FLAGOS_SPACEMIT_F16_STATS=<path>): appends what the products steps recorded since the last flush to the
