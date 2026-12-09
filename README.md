@@ -36,9 +36,9 @@ coupling the shared core to vendor toolchains.
 | --- | --- |
 | **Drop-in for stock `llama.cpp`** | Builds out-of-tree against unmodified `llama.cpp` (`b12828`) and loads into stock binaries via `GGML_BACKEND_PATH`. No forked runtime or custom model loader. |
 | **Zero vendor SDKs in the core** | `libggml-flagos.so` contains the FlagOS registry, shared L0 backend/plan/diagnostics/loader layer, and thin vendor adapters. Vendor libraries (`libspert`, CoreX `libcuda`) link only into sibling `dlopen` plugins. |
-| **Native & FlagGems AOT execution** | **SpacemiT K3** executes RVV 1.0 + IME2 kernels on A100 AI cores via `spine-runtime`. **Iluvatar BI-V150** dispatches unmodified [FlagGems](https://github.com/flagos-ai/FlagGems) (`_iluvatar`) kernels compiled via [FlagTree](https://github.com/flagos-ai/FlagTree) `triton.compile(ASTSource)` with autotuning and CoreX graph capture. |
+| **Native & FlagGems AOT execution** | **SpacemiT K3** executes RVV 1.0 + IME2 kernels (plugin ABI v4, whole-graph single-launch) on A100 AI cores via `spine-runtime`. **Iluvatar BI-V150** dispatches [FlagGems](https://github.com/flagos-ai/FlagGems) (`_iluvatar`) and `FlagGems-vllm` kernels compiled offline via [FlagTree](https://github.com/flagos-ai/FlagTree) `triton.compile(ASTSource)` with autotuning and CoreX graph capture. |
 | **Host-testable without hardware** | Both providers ship host test devices — a multi-tile K3 simulator and a below-plugin `PROT_NONE` mock CoreX driver that catches any accidental host dereference of device memory — so core, loader, and op-dispatch tests run on any Linux or macOS machine. |
-| **Reproducible acceptance harnesses** | Provider scripts (`spacemit_check.py`, `spacemit_ttft.py`, `spacemit_head2head.py`, `iluvatar_check.py`) verify link/symbol hygiene, `test-backend-ops`, CPU perplexity/KLD parity, multi-slot `llama-server` runs, and throughput. |
+| **Reproducible acceptance harnesses** | Provider scripts (`spacemit_check.py`, `spacemit_ttft.py`, `iluvatar_check.py`) verify link/symbol hygiene, `test-backend-ops`, CPU perplexity/KLD parity, multi-slot `llama-server` runs, and throughput. |
 
 <p align="center">
   <picture>
@@ -129,21 +129,35 @@ GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
   ./build-spacemit/bin/llama-completion -m /path/to/model.gguf -ngl 999 -p "Hello" -n 64
 ```
 
-**K3 Highlights (Plugin ABI v4 & Head-to-Head):**
-- **Whole-graph single-launch ABI v4:** Supports `tile->sync()` intra-step barriers, `n_tiles`-aware workspace sizing, and plugin-registered `PRIMARY_OP` dispatch so new kernels and weight layouts live strictly inside `providers/spacemit/plugin/` with zero `core/` changes while keeping `graph splits = 1`.
-- **Head-to-head vs. `spacemit-com/llama.cpp@v0.2.6` (`SPACEMIT0`):** `1.35x` geometric mean across 146 cold-DRAM ops (`89` wins, `55` parity, `2` regressions), **0 E2E regressions** and **0 `llama-server` TTFT/ITL regressions**, with lower CPU PPL/KLD divergence on both tested models — see [`docs/spacemit-h2h-report-20261209.md`](docs/spacemit-h2h-report-20261209.md):
-  - `Qwen3-0.6B-Q4_0`: `pp128` `1238.8 t/s` (`1.03x`), `tg128` `60.50 t/s` (`1.18x`), `tg32@d4096` `20.81 t/s` (`1.81x`), model load `1.73x` faster
-  - `Qwen3-4B-Q4_0`: `pp128` `255.0 t/s` (`1.04x`), `pp512` `267.3 t/s` (`1.05x`), `tg128` `11.65 t/s` (`1.14x`), `tg32@d4096` `7.99 t/s` (`1.48x`), model load `2.15x` faster (193 MiB less RAM)
-- **Full `Q4_K_M` & MoE support:** `Qwen3-4B-Q4_K_M` passes 64/64 acceptance (`37/37` layers offloaded, `graph splits = 1`, `pp128` `189.7 t/s` = `10.75x` CPU, `tg128` `9.92 t/s` = `2.40x` CPU, `tg32@d4096` `7.13 t/s` = `5.40x` CPU); `Qwen3.6-35B-A3B-Q4_0` runs at `pp512` `128.0 t/s` and `tg128` `10.77 t/s` (`10.26 t/s` at `d4096`).
+**K3 Performance vs. Stock `llama.cpp` CPU Mode (`-t 8`):**
 
-> For our empirical evaluation comparing FlagGems AOT (`spine-triton`) against native RVV 1.0 + IME2 kernels on K3 (and why native RVV/IME2 remains the default for this release), see [`docs/spacemit-flaggems-aot-investigation.md`](docs/spacemit-flaggems-aot-investigation.md). For the full pre-/post-v4 K3 benchmark data, see [`docs/spacemit-h2h-report-20261208.md`](docs/spacemit-h2h-report-20261208.md) and [`docs/spacemit-h2h-report-20261209.md`](docs/spacemit-h2h-report-20261209.md).
+All metrics below are measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, 100% layer offload, `graph splits = 1`) and reported as percentage throughput gains over stock `llama.cpp` (`b12828`) CPU execution (`-t 8`) on the same board:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/spacemit-k3-perf-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/spacemit-k3-perf-light.svg">
+    <img alt="SpacemiT K3 Throughput Percentage Gain vs. Stock llama.cpp CPU Mode (-t 8)" src="docs/assets/spacemit-k3-perf-light.svg" width="100%">
+  </picture>
+</p>
+
+| Model | `pp128` | `pp512 @ d4096` | `tg128` | `tg32 @ d1024` | `tg32 @ d4096` | PPL Δ vs. CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3-0.6B-Q4_0` | **+721%** | **+294%** | **+127%** | **+141%** | **+457%** | `-0.06%` |
+| `Qwen3-4B-Q4_0` | **+1,105%** | **+470%** | **+130%** | **+158%** | **+491%** | `-0.39%` |
+| `Qwen3-4B-Q4_K_M` | **+975%** | **+493%** | **+140%** | **+136%** | **+440%** | `+2.94%` |
+
+- **Plugin ABI v4:** Whole-graph single-launch execution with intra-step `tile->sync()`, `n_tiles`-aware workspace sizing, and plugin-registered `PRIMARY_OP` dispatch so new kernels and weight layouts (`Q4_K`, compact `Q6_K` LM-head, direct FP16, `D=256` pipelined FlashAttention) live strictly inside `providers/spacemit/plugin/` with zero `core/` changes.
+- **Broad model offload:** All three dense models above pass `64/64` acceptance (`graph splits = 1`, peak SoC ≤ 56 °C), alongside Hybrid GDN (`Qwen3.5`) and 35B MoE (`Qwen3.6-35B-A3B-Q4_0`) validation.
+
+> For our empirical evaluation comparing FlagGems AOT (`spine-triton`) against native RVV 1.0 + IME2 kernels on K3 (and why native RVV/IME2 remains the default for this release), see [`docs/spacemit-flaggems-aot-investigation.md`](docs/spacemit-flaggems-aot-investigation.md).
 
 ### Iluvatar BI-V150 (`ivcore11`)
 
 **Requirements:**
 - Iluvatar CoreX SDK (default `/usr/local/corex`, tested against `4.5.0`; override with
   `-DFLAGOS_ILUVATAR_COREX_DIR=/path/to/corex`) — the plugin links only `libcuda.so` (zero `libcublas`, zero `libcudart`)
-- [FlagTree](https://github.com/flagos-ai/FlagTree) + [FlagGems](https://github.com/flagos-ai/FlagGems) (`_iluvatar` backend) + PyTorch in a Python environment on the
+- [FlagTree](https://github.com/flagos-ai/FlagTree) + [FlagGems](https://github.com/flagos-ai/FlagGems) (`_iluvatar` backend; optionally `FlagGems-vllm` `release/mr100-w4a16-r2` for `GATED_DELTA_NET` and MoE routing) + PyTorch in a Python environment on the
   CoreX host (matching the [FlagOS `iluvatar-corex4.5.0` runtime](https://flagos-ai.github.io/release-info/runtime/iluvatar-corex4.5.0/): `torch==2.10.0+corex.4.5.0`, `flag_gems==5.4.0`, `flagtree==0.7.1a1+iluvatar3.6` / `triton==3.6.0`, or upstream `FlagGems` `master`) to compile & autotune the offline AOT `.cubin` kernel bundle via `triton.compile`
 
 **1. Compile & autotune the FlagGems (`_iluvatar`) AOT kernel bundle:**
@@ -300,7 +314,7 @@ cmake --install build-spacemit --prefix /path/to/prefix
 | [`CMakeLists.txt`](CMakeLists.txt) | Out-of-tree superbuild integrating the `llama.cpp/` submodule and `ggml-flagos/` |
 | [`ggml-flagos/`](ggml-flagos/) | Public FlagOS registry, provider/target descriptors, and shared unit tests |
 | [`ggml-flagos/core/`](ggml-flagos/core/) | Provider-neutral L0 runtime layer (backend vtables, plan cache, diagnostics, `dlopen` loader) — see [`core/README.md`](ggml-flagos/core/README.md) |
-| [`ggml-flagos/providers/spacemit/`](ggml-flagos/providers/spacemit/) | SpacemiT K3 thin adapter, `spine-runtime` + RVV/IME2 plugin (ABI v4), unit checks, and K3 acceptance/TTFT/head-to-head tools |
+| [`ggml-flagos/providers/spacemit/`](ggml-flagos/providers/spacemit/) | SpacemiT K3 thin adapter, `spine-runtime` + RVV/IME2 plugin (ABI v4), unit checks, and K3 acceptance/TTFT/op-bench tools |
 | [`ggml-flagos/providers/iluvatar/`](ggml-flagos/providers/iluvatar/) | Iluvatar BI-V150 thin adapter, CoreX Driver (`libcuda`) plugin, FlagGems AOT kernel compiler (`triton.compile` + autotune), `PROT_NONE` mock driver, and acceptance harness |
 | [`ggml-flagos/tests/`](ggml-flagos/tests/) | Provider-neutral tests (`flagos-check-{provider,target,registry,core}`) |
 | `llama.cpp/` | Unmodified upstream `llama.cpp` git submodule pinned to release tag `b12828` |
