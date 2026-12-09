@@ -37,8 +37,8 @@ coupling the shared core to vendor toolchains.
 | **Drop-in for stock `llama.cpp`** | Builds out-of-tree against unmodified `llama.cpp` (`b12828`) and loads into stock binaries via `GGML_BACKEND_PATH`. No forked runtime or custom model loader. |
 | **Zero vendor SDKs in the core** | `libggml-flagos.so` contains the FlagOS registry, shared L0 backend/plan/diagnostics/loader layer, and thin vendor adapters. Vendor libraries (`libspert`, CoreX `libcuda`) link only into sibling `dlopen` plugins. |
 | **Native & FlagGems AOT execution** | **SpacemiT K3** executes RVV 1.0 + IME2 kernels on A100 AI cores via `spine-runtime`. **Iluvatar BI-V150** dispatches unmodified [FlagGems](https://github.com/flagos-ai/FlagGems) (`_iluvatar`) kernels compiled via [FlagTree](https://github.com/flagos-ai/FlagTree) `triton.compile(ASTSource)` with autotuning and CoreX graph capture. |
-| **Host-testable without hardware** | Both providers ship host test devices — a serial K3 simulator and a below-plugin `PROT_NONE` mock CoreX driver that catches any accidental host dereference of device memory — so core, loader, and op-dispatch tests run on any Linux or macOS machine. |
-| **Reproducible acceptance harnesses** | Provider scripts (`spacemit_check.py`, `spacemit_ttft.py`, `iluvatar_check.py`) verify link/symbol hygiene, `test-backend-ops`, CPU perplexity/KLD parity, multi-slot `llama-server` runs, and throughput. |
+| **Host-testable without hardware** | Both providers ship host test devices — a multi-tile K3 simulator and a below-plugin `PROT_NONE` mock CoreX driver that catches any accidental host dereference of device memory — so core, loader, and op-dispatch tests run on any Linux or macOS machine. |
+| **Reproducible acceptance harnesses** | Provider scripts (`spacemit_check.py`, `spacemit_ttft.py`, `spacemit_head2head.py`, `iluvatar_check.py`) verify link/symbol hygiene, `test-backend-ops`, CPU perplexity/KLD parity, multi-slot `llama-server` runs, and throughput. |
 
 <p align="center">
   <picture>
@@ -129,7 +129,14 @@ GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
   ./build-spacemit/bin/llama-completion -m /path/to/model.gguf -ngl 999 -p "Hello" -n 64
 ```
 
-> For our empirical evaluation comparing FlagGems AOT (`spine-triton`) against native RVV 1.0 + IME2 kernels on K3 (and why native RVV/IME2 remains the default for this release), see [`docs/spacemit-flaggems-aot-investigation.md`](docs/spacemit-flaggems-aot-investigation.md).
+**K3 Highlights (Plugin ABI v4 & Head-to-Head):**
+- **Whole-graph single-launch ABI v4:** Supports `tile->sync()` intra-step barriers, `n_tiles`-aware workspace sizing, and plugin-registered `PRIMARY_OP` dispatch so new kernels and weight layouts live strictly inside `providers/spacemit/plugin/` with zero `core/` changes while keeping `graph splits = 1`.
+- **Head-to-head vs. `spacemit-com/llama.cpp@v0.2.6` (`SPACEMIT0`):** `1.35x` geometric mean across 146 cold-DRAM ops (`89` wins, `55` parity, `2` regressions), **0 E2E regressions** and **0 `llama-server` TTFT/ITL regressions**, with lower CPU PPL/KLD divergence on both tested models — see [`docs/spacemit-h2h-report-20261209.md`](docs/spacemit-h2h-report-20261209.md):
+  - `Qwen3-0.6B-Q4_0`: `pp128` `1238.8 t/s` (`1.03x`), `tg128` `60.50 t/s` (`1.18x`), `tg32@d4096` `20.81 t/s` (`1.81x`), model load `1.73x` faster
+  - `Qwen3-4B-Q4_0`: `pp128` `255.0 t/s` (`1.04x`), `pp512` `267.3 t/s` (`1.05x`), `tg128` `11.65 t/s` (`1.14x`), `tg32@d4096` `7.99 t/s` (`1.48x`), model load `2.15x` faster (193 MiB less RAM)
+- **Full `Q4_K_M` & MoE support:** `Qwen3-4B-Q4_K_M` passes 64/64 acceptance (`37/37` layers offloaded, `graph splits = 1`, `pp128` `189.7 t/s` = `10.75x` CPU, `tg128` `9.92 t/s` = `2.40x` CPU, `tg32@d4096` `7.13 t/s` = `5.40x` CPU); `Qwen3.6-35B-A3B-Q4_0` runs at `pp512` `128.0 t/s` and `tg128` `10.77 t/s` (`10.26 t/s` at `d4096`).
+
+> For our empirical evaluation comparing FlagGems AOT (`spine-triton`) against native RVV 1.0 + IME2 kernels on K3 (and why native RVV/IME2 remains the default for this release), see [`docs/spacemit-flaggems-aot-investigation.md`](docs/spacemit-flaggems-aot-investigation.md). For the full pre-/post-v4 K3 benchmark data, see [`docs/spacemit-h2h-report-20261208.md`](docs/spacemit-h2h-report-20261208.md) and [`docs/spacemit-h2h-report-20261209.md`](docs/spacemit-h2h-report-20261209.md).
 
 ### Iluvatar BI-V150 (`ivcore11`)
 
@@ -188,7 +195,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 
 | Provider | Device name | Execution stack | `MUL_MAT` weight types | Validated model classes |
 | --- | --- | --- | --- | --- |
-| **SpacemiT K3** (A100 AI cores) | `FlagOS:SpacemiT:0` | `spine-runtime` (`libspert`) + RVV 1.0 / IME2 (INT8/INT4 + FP16 dense Q4_0) | `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q6_K`, `F32` (plus 3-D expert `MUL_MAT_ID` for MoE) | Dense (Llama / Qwen3), Hybrid GDN (Qwen3.5), MoE (Qwen3.6-35B-A3B) |
+| **SpacemiT K3** (A100 AI cores) | `FlagOS:SpacemiT:0` | `spine-runtime` (`libspert`) + RVV 1.0 / IME2 (INT8/INT4 + FP16 dense `Q4_0`/`Q4_1`/`Q4_K` + compact `Q6_K` LM-head, ABI v4) | `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q8_0`, `Q6_K`, `F32` (plus 3-D expert `MUL_MAT_ID` for MoE) | Dense `Q4_0` / `Q4_K_M` (Llama / Qwen3), Hybrid GDN (Qwen3.5), MoE (Qwen3.6-35B-A3B) |
 | **Iluvatar BI-V150** (`ivcore11`) | `FlagOS:Iluvatar:0` | CoreX Driver API (`libcuda.so` only) + FlagGems (`_iluvatar`) AOT `.cubin` (`triton.compile` + autotune) + CoreX graph capture | `F32`, `F16`, `BF16` (`linear_kernel`, `mv_kernel`, `bmm_kernel`) | Dense FP16/BF16/F32 (`Qwen3-0.6B-F16.gguf`, `Qwen3-4B-f16.gguf`, Llama, GPT-2) |
 
 ### Operator coverage
@@ -196,8 +203,8 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | Category | SpacemiT K3 (`FlagOS:SpacemiT:0`) | Iluvatar BI-V150 (`FlagOS:Iluvatar:0`, FlagGems `_iluvatar`) |
 | --- | --- | --- |
 | **Elementwise & activations** | `ADD`, `MUL`, `SCALE`, `FILL`, `CLAMP`, `DIV`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS` | `ADD`, `MUL`, `SCALE`, `FILL`, `SWIGLU`, `SILU`, `SIGMOID`, `GELU`, `GELU_ERF`, `RELU` |
-| **Normalization & softmax** | `RMS_NORM`, `L2_NORM`, `SOFT_MAX`, `SUM_ROWS` | `RMS_NORM`, `NORM` (LayerNorm), `SOFT_MAX` |
-| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256, IME2 `vfwmadot` tiled prefill + `D=256` KV prepack) | `ROPE` (`NORMAL` & `NEOX`), `FLASH_ATTN_EXT` (`F16`/`F32` K/V `d=64, 128, 256`; `BF16` K/V `d=64, 128`; prefill on `5.4.0` + unmasked Split-K decode on `master`) |
+| **Normalization & softmax** | `RMS_NORM` (+ fused `RMS_NORM+MUL`), `L2_NORM`, `SOFT_MAX`, `SUM_ROWS` | `RMS_NORM`, `NORM` (LayerNorm), `SOFT_MAX` |
+| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256, IME2 `vfwmadot` tiled prefill + `D=256` KV prepack & pipelined decode) | `ROPE` (`NORMAL` & `NEOX`), `FLASH_ATTN_EXT` (`F16`/`F32` K/V `d=64, 128, 256`; `BF16` K/V `d=64, 128`; prefill on `5.4.0` + unmasked Split-K decode on `master`) |
 | **Recurrent / state-space** | `SSM_CONV`, `GATED_DELTA_NET` | CPU fallback (not in FlagGems) |
 | **Projections & MoE** | `MUL_MAT`, `MUL_MAT_ID`, `ARGSORT` | `MUL_MAT` (100% FlagGems Triton: `linear_kernel`, `mv_kernel`, `bmm_kernel`) |
 | **Tensor & indexing** | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP` (+ `CONCAT` on FlagGems `master`) |
@@ -227,6 +234,9 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | --- | --- | --- |
 | `FLAGOS_SPACEMIT_DISABLE` | SpacemiT | Set to `1` to disable the SpacemiT provider at probe time. |
 | `GGML_FLAGOS_SPACEMIT_PROVIDER_PATH` | SpacemiT | Override the SpacemiT plugin `.so`/`.dylib` path directly (takes precedence over `GGML_FLAGOS_PROVIDER_PATH`). |
+| `FLAGOS_SPACEMIT_DENSE_Q4_K` | SpacemiT | `Q4_K` execution route (`Q41Block<32, 32, 2>`): `f16` (default, FP16 prefill from 16 rows), `f16:<rows>`, `int8`, or `off`. |
+| `FLAGOS_SPACEMIT_Q6_COMPACT` | SpacemiT | Lossless compact `Q6_K` LM-head layout: `auto` (default, `N >= 32768` or output/embedding weights), `all`, or `off`. |
+| `FLAGOS_SPACEMIT_F16_ROUTE` | SpacemiT | Dense FP16 matmul route: `auto` (default, 1-step direct FP32 for `K < 2048`), `pairs`, `plain`, or `direct`. |
 | `FLAGOS_ILUVATAR_DISABLE` | Iluvatar | Set to `1` to disable the Iluvatar provider at probe time. |
 | `GGML_FLAGOS_ILUVATAR_PROVIDER_PATH` | Iluvatar | Override the Iluvatar plugin `.so`/`.dylib` path directly (takes precedence over `GGML_FLAGOS_PROVIDER_PATH`). |
 | `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | Directory containing `manifest.json` (`schema_version: 2`, directly or under `iluvatar/<arch>/`). |
@@ -289,7 +299,7 @@ cmake --install build-spacemit --prefix /path/to/prefix
 | [`CMakeLists.txt`](CMakeLists.txt) | Out-of-tree superbuild integrating the `llama.cpp/` submodule and `ggml-flagos/` |
 | [`ggml-flagos/`](ggml-flagos/) | Public FlagOS registry, provider/target descriptors, and shared unit tests |
 | [`ggml-flagos/core/`](ggml-flagos/core/) | Provider-neutral L0 runtime layer (backend vtables, plan cache, diagnostics, `dlopen` loader) — see [`core/README.md`](ggml-flagos/core/README.md) |
-| [`ggml-flagos/providers/spacemit/`](ggml-flagos/providers/spacemit/) | SpacemiT K3 thin adapter, `spine-runtime` + RVV/IME2 plugin, unit checks, and K3 acceptance/TTFT tools |
+| [`ggml-flagos/providers/spacemit/`](ggml-flagos/providers/spacemit/) | SpacemiT K3 thin adapter, `spine-runtime` + RVV/IME2 plugin (ABI v4), unit checks, and K3 acceptance/TTFT/head-to-head tools |
 | [`ggml-flagos/providers/iluvatar/`](ggml-flagos/providers/iluvatar/) | Iluvatar BI-V150 thin adapter, CoreX Driver (`libcuda`) plugin, FlagGems AOT kernel compiler (`triton.compile` + autotune), `PROT_NONE` mock driver, and acceptance harness |
 | [`ggml-flagos/tests/`](ggml-flagos/tests/) | Provider-neutral tests (`flagos-check-{provider,target,registry,core}`) |
 | `llama.cpp/` | Unmodified upstream `llama.cpp` git submodule pinned to release tag `b12828` |

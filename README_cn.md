@@ -30,8 +30,8 @@
 | **原版 `llama.cpp` 即插即用** | 基于未修改的 `llama.cpp`（`b12828`）树外构建，通过 `GGML_BACKEND_PATH` 加载进原版二进制，无需维护 fork 运行时或自定义模型加载器。 |
 | **核心零厂商 SDK 依赖** | `libggml-flagos.so` 仅包含 FlagOS 注册表、共享 L0 后端/计划缓存/诊断/加载层及轻量级厂商适配层；厂商库（`libspert`、CoreX `libcuda`）只链接进同级 `dlopen` 插件。 |
 | **原生指令与 FlagGems AOT 双路线** | **SpacemiT K3** 通过 `spine-runtime` 在 A100 AI 核上执行 RVV 1.0 + IME2 算子（含 `vfwmadot` 分块 FlashAttention）。**Iluvatar BI-V150** 调度未修改的 [FlagGems](https://github.com/flagos-ai/FlagGems)（`_iluvatar`）算子，经 [FlagTree](https://github.com/flagos-ai/FlagTree) `triton.compile(ASTSource)` 离线编译与自动调优生成 `.cubin` 算子包，并结合 CoreX Graph 捕获执行。 |
-| **无硬件即可在主机侧完整测试** | 两个 provider 均内置主机测试设备 —— 串行 K3 模拟器与插件下层 `PROT_NONE` mock CoreX 驱动（可即时捕获对设备内存的非法主机解引用），任意 Linux 或 macOS 均可运行核心、加载器与算子调度测试。 |
-| **可复现的真机验收套件** | 各 provider 自带零外部依赖（Python 标准库）的验收脚本（`spacemit_check.py`、`spacemit_ttft.py`、`iluvatar_check.py`），覆盖链接/符号卫生、`test-backend-ops`、相对 CPU 的困惑度与 KLD 一致性、多 slot `llama-server` 并发及吞吐评测。 |
+| **无硬件即可在主机侧完整测试** | 两个 provider 均内置主机测试设备 —— 多 tile K3 模拟器与插件下层 `PROT_NONE` mock CoreX 驱动（可即时捕获对设备内存的非法主机解引用），任意 Linux 或 macOS 均可运行核心、加载器与算子调度测试。 |
+| **可复现的真机验收套件** | 各 provider 自带零外部依赖（Python 标准库）的验收脚本（`spacemit_check.py`、`spacemit_ttft.py`、`spacemit_head2head.py`、`iluvatar_check.py`），覆盖链接/符号卫生、`test-backend-ops`、相对 CPU 的困惑度与 KLD 一致性、多 slot `llama-server` 并发及吞吐评测。 |
 
 <p align="center">
   <picture>
@@ -115,7 +115,14 @@ GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
   ./build-spacemit/bin/llama-completion -m /path/to/model.gguf -ngl 999 -p "Hello" -n 64
 ```
 
-> 关于 SpacemiT K3 上 FlagGems AOT（`spine-triton`）与原生 RVV 1.0 + IME2 算子的实测对比（以及当前版本保留原生 RVV/IME2 作为默认实现的原因），详见 [`docs/spacemit-flaggems-aot-investigation.md`](docs/spacemit-flaggems-aot-investigation.md)。
+**K3 亮点（插件 ABI v4 与实机 Head-to-Head）：**
+- **整图单次调度 ABI v4：** 支持步内核间同步 `tile->sync()`、按核数动态申请 workspace 以及插件动态注册 `PRIMARY_OP` 调度，新增算子与权重布局可完全收敛在 `providers/spacemit/plugin/` 内（零修改 `core/`），同时完整保留 `graph splits = 1` 整图单次调度。
+- **对比 `spacemit-com/llama.cpp@v0.2.6`（`SPACEMIT0`）实机对测：** 146 个冷 DRAM 算子用例几何平均领先 **1.35×**（89 胜 / 55 持平 / 仅 2 项回归），**端到端 16 项零回归**、**`llama-server` TTFT/ITL 26 项零回归**，且两个模型相对 CPU 的 PPL 与 KLD 均优于 `SPACEMIT0` —— 详见 [`docs/spacemit-h2h-report-20261209.md`](docs/spacemit-h2h-report-20261209.md)：
+  - `Qwen3-0.6B-Q4_0`：`pp128` `1238.8 t/s`（`1.03×`）、`tg128` `60.50 t/s`（`1.18×`）、`tg32@d4096` `20.81 t/s`（`1.81×`），模型加载快 `1.73×`
+  - `Qwen3-4B-Q4_0`：`pp128` `255.0 t/s`（`1.04×`）、`pp512` `267.3 t/s`（`1.05×`）、`tg128` `11.65 t/s`（`1.14×`）、`tg32@d4096` `7.99 t/s`（`1.48×`），模型加载快 `2.15×` 且少占 193 MiB 内存
+- **完整 `Q4_K_M` 与 MoE 验证：** `Qwen3-4B-Q4_K_M` 通过 64/64 全项验收（37/37 层全部 offload 到 AI 核、`graph splits = 1`，`pp128` `189.7 t/s` 达 CPU `10.75×`，`tg128` `9.92 t/s` 达 CPU `2.40×`，`tg32@d4096` `7.13 t/s` 达 CPU `5.40×`）；`Qwen3.6-35B-A3B-Q4_0` 实测 `pp512` `128.0 t/s`、`tg128` `10.77 t/s`（4K 上下文保持 `10.26 t/s`）。
+
+> 关于 SpacemiT K3 上 FlagGems AOT（`spine-triton`）与原生 RVV 1.0 + IME2 算子的实测对比（以及当前版本保留原生 RVV/IME2 作为默认实现的原因），详见 [`docs/spacemit-flaggems-aot-investigation.md`](docs/spacemit-flaggems-aot-investigation.md)。v4 升级前后的完整 K3 对测数据见 [`docs/spacemit-h2h-report-20261208.md`](docs/spacemit-h2h-report-20261208.md) 与 [`docs/spacemit-h2h-report-20261209.md`](docs/spacemit-h2h-report-20261209.md)。
 
 ### Iluvatar BI-V150 (`ivcore11`)
 
@@ -170,7 +177,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 
 | Provider | 设备名 | 执行栈 | `MUL_MAT` 权重类型 | 已验证模型家族 |
 | --- | --- | --- | --- | --- |
-| **SpacemiT K3**（A100 AI 核） | `FlagOS:SpacemiT:0` | `spine-runtime`（`libspert`）+ RVV 1.0 / IME2（INT8/INT4 + FP16 稠密 Q4_0） | `Q4_0`、`Q4_1`、`Q5_0`、`Q8_0`、`Q6_K`、`F32`（含 MoE 3-D 专家 `MUL_MAT_ID`） | 稠密模型（Llama / Qwen3）、混合 GDN（Qwen3.5）、MoE（Qwen3.6-35B-A3B） |
+| **SpacemiT K3**（A100 AI 核） | `FlagOS:SpacemiT:0` | `spine-runtime`（`libspert`）+ RVV 1.0 / IME2（INT8/INT4 + FP16 稠密 `Q4_0`/`Q4_1`/`Q4_K` + 紧凑 `Q6_K` LM-head，ABI v4） | `Q4_0`、`Q4_1`、`Q4_K`、`Q5_0`、`Q8_0`、`Q6_K`、`F32`（含 MoE 3-D 专家 `MUL_MAT_ID`） | 稠密 `Q4_0` / `Q4_K_M`（Llama / Qwen3）、混合 GDN（Qwen3.5）、MoE（Qwen3.6-35B-A3B） |
 | **Iluvatar BI-V150**（`ivcore11`） | `FlagOS:Iluvatar:0` | CoreX Driver API（仅 `libcuda.so`）+ FlagGems（`_iluvatar`）AOT `.cubin`（`triton.compile` + Autotune）+ CoreX Graph 捕获 | `F32`、`F16`、`BF16`（`linear_kernel`、`mv_kernel`、`bmm_kernel`） | FlagGems 覆盖的稠密 FP16/BF16/F32 模型（`Qwen3-0.6B-F16.gguf`、`Qwen3-4B-f16.gguf`、Llama、GPT-2） |
 
 ### 算子覆盖
@@ -178,8 +185,8 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | 类别 | SpacemiT K3 (`FlagOS:SpacemiT:0`) | Iluvatar BI-V150 (`FlagOS:Iluvatar:0`, FlagGems `_iluvatar`) |
 | --- | --- | --- |
 | **逐元素与激活** | `ADD`、`MUL`、`SCALE`、`FILL`、`CLAMP`、`DIV`、`SWIGLU`、`SILU`、`SIGMOID`、`SOFTPLUS` | `ADD`、`MUL`、`SCALE`、`FILL`、`SWIGLU`、`SILU`、`SIGMOID`、`GELU`、`GELU_ERF`、`RELU` |
-| **归一化与 Softmax** | `RMS_NORM`、`L2_NORM`、`SOFT_MAX`、`SUM_ROWS` | `RMS_NORM`、`NORM`（LayerNorm）、`SOFT_MAX` |
-| **位置编码与注意力** | `ROPE`、`FLASH_ATTN_EXT`（`F16` K/V，head dim 最高 256，IME2 `vfwmadot` 分块 prefill + `D=256` KV 预打包） | `ROPE`（`NORMAL` 与 `NEOX`）、`FLASH_ATTN_EXT`（`F16`/`F32` K/V `d=64, 128, 256`，`BF16` K/V `d=64, 128`；`5.4.0` 为 prefill，`master` 另含无掩码 Split-K decode） |
+| **归一化与 Softmax** | `RMS_NORM`（含 `RMS_NORM+MUL` 融合）、`L2_NORM`、`SOFT_MAX`、`SUM_ROWS` | `RMS_NORM`、`NORM`（LayerNorm）、`SOFT_MAX` |
+| **位置编码与注意力** | `ROPE`、`FLASH_ATTN_EXT`（`F16` K/V，head dim 最高 256，IME2 `vfwmadot` 分块 prefill + `D=256` KV 预打包与流水线 decode） | `ROPE`（`NORMAL` 与 `NEOX`）、`FLASH_ATTN_EXT`（`F16`/`F32` K/V `d=64, 128, 256`，`BF16` K/V `d=64, 128`；`5.4.0` 为 prefill，`master` 另含无掩码 Split-K decode） |
 | **线性注意力 / 状态空间** | `SSM_CONV`、`GATED_DELTA_NET` | 回退至 CPU（FlagGems 未覆盖） |
 | **矩阵乘与 MoE** | `MUL_MAT`、`MUL_MAT_ID`、`ARGSORT` | `MUL_MAT`（100% FlagGems Triton：`linear_kernel`、`mv_kernel`、`bmm_kernel`） |
 | **张量与索引** | `GET_ROWS`、`SET_ROWS`、`CPY`、`CONT`、`DUP`、`CONCAT` | `GET_ROWS`、`SET_ROWS`、`CPY`、`CONT`、`DUP`（FlagGems `master` 另含 `CONCAT`） |
@@ -209,6 +216,9 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | --- | --- | --- |
 | `FLAGOS_SPACEMIT_DISABLE` | SpacemiT | 设为 `1` 可在探测阶段禁用 SpacemiT provider。 |
 | `GGML_FLAGOS_SPACEMIT_PROVIDER_PATH` | SpacemiT | 直接覆盖 SpacemiT 插件 `.so`/`.dylib` 路径（优先级高于 `GGML_FLAGOS_PROVIDER_PATH`）。 |
+| `FLAGOS_SPACEMIT_DENSE_Q4_K` | SpacemiT | `Q4_K` 执行路径（`Q41Block<32, 32, 2>`）：`f16`（默认，≥16 行走 FP16 prefill）、`f16:<rows>`、`int8` 或 `off`。 |
+| `FLAGOS_SPACEMIT_Q6_COMPACT` | SpacemiT | 无损紧凑 `Q6_K` LM-head 布局：`auto`（默认，`N >= 32768` 或输出/词表权重）、`all` 或 `off`。 |
+| `FLAGOS_SPACEMIT_F16_ROUTE` | SpacemiT | 稠密 FP16 矩阵乘路径：`auto`（默认，`K < 2048` 走单步 FP32 直算）、`pairs`、`plain` 或 `direct`。 |
 | `FLAGOS_ILUVATAR_DISABLE` | Iluvatar | 设为 `1` 可在探测阶段禁用 Iluvatar provider。 |
 | `GGML_FLAGOS_ILUVATAR_PROVIDER_PATH` | Iluvatar | 直接覆盖 Iluvatar 插件 `.so`/`.dylib` 路径（优先级高于 `GGML_FLAGOS_PROVIDER_PATH`）。 |
 | `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | 包含 `manifest.json`（`schema_version: 2`）的目录（可直接指向或位于 `iluvatar/<arch>/` 下）。 |
@@ -263,7 +273,7 @@ cmake --install build-spacemit --prefix /path/to/prefix
 | [`CMakeLists.txt`](CMakeLists.txt) | 树外总控构建文件，集成 `llama.cpp/` 子模块与 `ggml-flagos/` |
 | [`ggml-flagos/`](ggml-flagos/) | FlagOS 公开注册表、provider/target 描述符及共享单元测试 |
 | [`ggml-flagos/core/`](ggml-flagos/core/) | 硬件无关 L0 运行时核心（后端虚表、计划缓存、诊断、`dlopen` 加载器）—— 详见 [`core/README.md`](ggml-flagos/core/README.md) |
-| [`ggml-flagos/providers/spacemit/`](ggml-flagos/providers/spacemit/) | SpacemiT K3 轻量适配层、`spine-runtime` + RVV/IME2 插件、单元测试及 K3 验收/TTFT 工具 |
+| [`ggml-flagos/providers/spacemit/`](ggml-flagos/providers/spacemit/) | SpacemiT K3 轻量适配层、`spine-runtime` + RVV/IME2 插件（ABI v4）、单元测试及 K3 验收/TTFT/Head-to-Head 工具 |
 | [`ggml-flagos/providers/iluvatar/`](ggml-flagos/providers/iluvatar/) | Iluvatar BI-V150 轻量适配层、CoreX Driver（仅 `libcuda`）插件、FlagGems AOT 算子编译器（`triton.compile` + Autotune）、`PROT_NONE` mock 驱动及验收脚本 |
 | [`ggml-flagos/tests/`](ggml-flagos/tests/) | 硬件无关核心测试（`flagos-check-{provider,target,registry,core}`） |
 | `llama.cpp/` | 未修改的上游 `llama.cpp` git 子模块（固定于标签 `b12828`） |
