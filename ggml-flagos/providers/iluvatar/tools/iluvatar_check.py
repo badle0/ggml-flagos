@@ -44,13 +44,48 @@ DEVICE = "FlagOS:Iluvatar:0"
 UI_VERSION = "b12828"
 
 FLAGGEMS_OPS = [
-    "ADD", "MUL", "RMS_NORM", "NORM", "SWIGLU", "SCALE", "FILL", "CPY", "CONT", "DUP",
-    "GET_ROWS", "SET_ROWS", "ROPE", "SOFT_MAX", "MUL_MAT", "FLASH_ATTN_EXT",
-    "SILU", "SIGMOID", "GELU", "RELU", "CONCAT",
+    "ADD", "MUL", "DIV", "CLAMP", "RMS_NORM", "NORM", "L2_NORM",
+    "SWIGLU", "SCALE", "FILL", "CPY", "CONT", "DUP",
+    "GET_ROWS", "SET_ROWS", "ROPE", "SOFT_MAX", "SUM_ROWS", "ARGSORT",
+    "MUL_MAT", "MUL_MAT_ID", "FLASH_ATTN_EXT",
+    "GATED_DELTA_NET", "SSM_CONV",
+    "SILU", "SIGMOID", "SOFTPLUS", "GELU", "RELU", "CONCAT",
 ]
 FLAGGEMS_GRAPHS = [
     "RMS_NORM_MUL_ADD", "ADD_RMS_NORM", "RMS_NORM_MUL_ROPE", "ROPE_SET_ROWS",
 ]
+
+# Recommended BI-V150 test checkpoints hosted on ModelScope (unsloth GGUF mirrors).
+MODELSCOPE_CHECKPOINTS = {
+    "qwen3_4b_q4_0": {
+        "repo": "unsloth/Qwen3-4B-GGUF",
+        "filename": "Qwen3-4B-Q4_0.gguf",
+        "fallback_fp_filename": "Qwen3-4B-BF16.gguf",
+        "quant_type": "Q4_0",
+        "role": "model_q4",
+    },
+    "qwen3_30b_a3b_q4_0": {
+        "repo": "unsloth/Qwen3-30B-A3B-GGUF",
+        "filename": "Qwen3-30B-A3B-Q4_0.gguf",
+        "fallback_fp_filename": "Qwen3-30B-A3B-Q8_0.gguf",
+        "quant_type": "Q4_0",
+        "role": "model_moe",
+    },
+    "qwen35_0.8b_f16": {
+        "repo": "unsloth/Qwen3.5-0.8B-GGUF",
+        "filename": "Qwen3.5-0.8B-F16.gguf",
+        "fallback_fp_filename": "Qwen3.5-0.8B-BF16.gguf",
+        "quant_type": "",
+        "role": "model_qwen35",
+    },
+    "qwen35_0.8b_q4_0": {
+        "repo": "unsloth/Qwen3.5-0.8B-GGUF",
+        "filename": "Qwen3.5-0.8B-Q4_0.gguf",
+        "fallback_fp_filename": "Qwen3.5-0.8B-F16.gguf",
+        "quant_type": "Q4_0",
+        "role": "model_qwen35",
+    },
+}
 
 results = []
 summary = None
@@ -139,6 +174,7 @@ def build_project(bdir, logs, llama_cpp_dir, corex_dir):
         "flagos-check-provider", "flagos-check-target",
         "flagos-check-registry", "flagos-check-core", "flagos-check-iluvatar",
         "test-backend-ops", "llama-completion", "llama-bench", "llama-perplexity", "llama-server",
+        "llama-quantize",
     ]
     rc, out, err = run(["cmake", "--build", str(bdir), "-j", "--target", *targets], logs / "build", timeout=3600)
     errs = [ln for ln in (out + err).splitlines() if "error:" in ln or "FAILED" in ln]
@@ -146,7 +182,8 @@ def build_project(bdir, logs, llama_cpp_dir, corex_dir):
     return rc == 0
 
 
-def compile_kernels(kernel_dir, logs, venv_python, flagtree_path, flaggems_src, autotune_mode, autotune_top_k):
+def compile_kernels(kernel_dir, logs, venv_python, flagtree_path, flaggems_src, flaggems_ext_src,
+                    autotune_mode, autotune_top_k, no_runtime_dim_shim=False):
     script = REPO / "ggml-flagos" / "providers" / "iluvatar" / "tools" / "compile_kernels.py"
     cmd = [
         venv_python, str(script),
@@ -157,11 +194,83 @@ def compile_kernels(kernel_dir, logs, venv_python, flagtree_path, flaggems_src, 
     ]
     if flaggems_src:
         cmd.extend(["--flaggems-src", flaggems_src])
+    if flaggems_ext_src:
+        cmd.extend(["--flaggems-ext-src", flaggems_ext_src])
+    if no_runtime_dim_shim:
+        cmd.append("--no-runtime-dim-shim")
     env_extra = {"PYTHONPATH": flagtree_path} if flagtree_path else {}
     rc, out, err = run(cmd, logs / "compile-kernels", env_extra=env_extra, timeout=3600)
     report(f"compile_kernels ({autotune_mode}) --verify", rc == 0,
            last_line(out) if rc == 0 else f"rc={rc}: {last_line(err or out)}")
     return rc == 0
+
+
+def _modelscope_fetch_file(repo_id, filename, dest_dir, logs, venv_python, tag):
+    """Download a single GGUF file from ModelScope via CLI or Python SDK."""
+    target_path = Path(dest_dir) / filename
+    if target_path.is_file() and target_path.stat().st_size > 0:
+        info(f"modelscope {tag}", f"already exists: {target_path}")
+        return target_path
+
+    Path(dest_dir).mkdir(parents=True, exist_ok=True)
+    ms_cli = shutil.which("modelscope")
+    if ms_cli:
+        cmd = [ms_cli, "download", "--model", repo_id, filename, "--local_dir", str(dest_dir)]
+    else:
+        py_code = (
+            "from modelscope import snapshot_download; "
+            f"snapshot_download({repo_id!r}, allow_patterns=[{filename!r}], local_dir={str(dest_dir)!r})"
+        )
+        cmd = [venv_python, "-c", py_code]
+    rc, out, err = run(cmd, logs / f"download-{tag}", timeout=7200)
+    if rc == 0 and target_path.is_file() and target_path.stat().st_size > 0:
+        return target_path
+    # Some ModelScope versions place the file in a nested subdir under local_dir; search for it.
+    for found in Path(dest_dir).rglob(filename):
+        if found.is_file() and found.stat().st_size > 0:
+            return found
+    info(f"modelscope {tag}", f"file {filename} unavailable directly in {repo_id} (rc={rc}: {last_line(err or out)})")
+    return None
+
+
+def download_modelscope_models(dest_dir, selection, bdir, logs, venv_python):
+    """Download requested ModelScope GGUFs (with optional llama-quantize Q4_0 fallback)."""
+    keys = list(MODELSCOPE_CHECKPOINTS.keys()) if selection == "all" else [
+        k.strip() for k in selection.split(",") if k.strip()
+    ]
+    resolved = {}
+    qbin = bdir / "bin" / "llama-quantize"
+    if not qbin.is_file():
+        qbin_path = shutil.which("llama-quantize")
+        qbin = Path(qbin_path) if qbin_path else None
+
+    for key in keys:
+        if key not in MODELSCOPE_CHECKPOINTS:
+            report(f"download {key}", False, f"unknown checkpoint key (valid: {', '.join(MODELSCOPE_CHECKPOINTS)})")
+            continue
+        meta = MODELSCOPE_CHECKPOINTS[key]
+        path = _modelscope_fetch_file(meta["repo"], meta["filename"], dest_dir, logs, venv_python, key)
+        if path is None and meta.get("fallback_fp_filename"):
+            fb_name = meta["fallback_fp_filename"]
+            fb_path = _modelscope_fetch_file(meta["repo"], fb_name, dest_dir, logs, venv_python, f"{key}-fallback")
+            if fb_path is not None:
+                if meta.get("quant_type") and qbin is not None:
+                    out_q = Path(dest_dir) / meta["filename"]
+                    rc_q, out_txt, err_txt = run(
+                        [str(qbin), str(fb_path), str(out_q), meta["quant_type"]],
+                        logs / f"quantize-{key}", timeout=3600,
+                    )
+                    if rc_q == 0 and out_q.is_file():
+                        path = out_q
+                    else:
+                        report(f"quantize {key}", False, f"rc={rc_q}: {last_line(err_txt or out_txt)}")
+                elif not meta.get("quant_type"):
+                    path = fb_path
+        ok = path is not None and path.is_file()
+        report(f"modelscope {key}", ok, str(path) if ok else f"failed to obtain {meta['filename']} from {meta['repo']}")
+        if ok:
+            resolved[key] = str(path)
+    return resolved
 
 
 def check_link_hygiene(bdir, logs):
@@ -223,7 +332,7 @@ def check_backend_ops(bdir, logs, kernel_env):
            f"{passed}/{total} passed" if m else f"rc={rc}: {last_line(err or out)}")
 
 
-def check_model_completion(bdir, logs, model, kernel_env):
+def check_model_completion(bdir, logs, model, kernel_env, max_expected_splits=2):
     comp = bdir / "bin" / "llama-completion"
     prompt = "The capital of France is"
     common = ["-m", model, "-p", prompt, "-n", "32", "--temp", "0", "--seed", "42", "-no-cnv", "-ngl", "999", "-lv", "4"]
@@ -243,9 +352,9 @@ def check_model_completion(bdir, logs, model, kernel_env):
         on_dev = DEVICE in err
         kv_on_dev = bool(re.search(r"KV buffer size.*" + re.escape(DEVICE), err)) or (DEVICE in err)
         # Discrete GPU: llama.cpp keeps token_embd.weight on CPU by default (dev_input = cpu_dev),
-        # so an unbroken GPU forward pass has splits == 2 (1 CPU GET_ROWS + 1 GPU split for all layers),
-        # or 1 if token_embd is overridden onto the GPU.
-        one_gpu_split = bool(splits) and max(splits) <= 2
+        # so an unbroken GPU forward pass has splits <= 2 (CPU GET_ROWS + 1 GPU body), or <= 3 for
+        # quantized models whose tied token_embd / Q6_K output LM head stays on CPU.
+        one_gpu_split = bool(splits) and max(splits) <= max_expected_splits
         ok = rc == 0 and on_dev and kv_on_dev and one_gpu_split
         report(
             f"completion -fa {fa_mode}",
@@ -462,6 +571,15 @@ def main():
     ap.add_argument("--corex-dir", default="", help="Optional CoreX SDK directory (default /usr/local/corex)")
     ap.add_argument("--compile-kernels", action="store_true", help="Compile FlagGems _iluvatar AOT kernels via compile_kernels.py --verify")
     ap.add_argument("--flaggems-src", default="", help="Path to FlagGems repo or FlagGems/src (optional if installed in venv)")
+    ap.add_argument(
+        "--flaggems-ext-src",
+        "--flaggems-vllm-src",
+        dest="flaggems_ext_src",
+        default="",
+        help="Path to FlagGems extension repo (e.g. FlagGems-vllm or its src/) for GDN / MoE align kernels",
+    )
+    ap.add_argument("--no-runtime-dim-shim", action="store_true",
+                    help="Disable Option 1A trial runtime-dim AST shim in compile_kernels.py")
     ap.add_argument("--autotune-mode", choices=("offline", "multi-config", "off"), default="offline",
                     help="Autotune mode for compile_kernels.py (default: offline)")
     ap.add_argument("--autotune-top-k", type=int, default=3,
@@ -470,7 +588,15 @@ def main():
     ap.add_argument("--venv-python", default=sys.executable,
                     help="Python executable in the FlagTree/CoreX environment (default: current interpreter)")
     ap.add_argument("--flagtree-path", default="", help="Optional PYTHONPATH directory for FlagTree")
-    ap.add_argument("--model", default="", help="FlagGems-covered dense GGUF model path (e.g. Qwen3-0.6B-F16.gguf)")
+    ap.add_argument("--download-models-dir", default="",
+                    help="Download recommended BI-V150 GGUFs from ModelScope into this directory before running checks")
+    ap.add_argument("--download-models", default="all",
+                    help="Comma-separated ModelScope checkpoint keys or 'all' (qwen3_4b_q4_0,qwen3_30b_a3b_q4_0,qwen35_0.8b_f16,qwen35_0.8b_q4_0)")
+    ap.add_argument("--model", default="", help="FlagGems-covered dense FP16/BF16/F32 GGUF model path (e.g. Qwen3-0.6B-F16.gguf)")
+    ap.add_argument("--model-q4", default="", help="Quantized Q4_0 dense GGUF model path (e.g. Qwen3-4B-Q4_0.gguf)")
+    ap.add_argument("--model-q8", default="", help="Quantized Q8_0 dense GGUF model path (e.g. Qwen3-4B-Q8_0.gguf)")
+    ap.add_argument("--model-moe", default="", help="MoE GGUF model path (e.g. Qwen3-30B-A3B-Q4_0.gguf)")
+    ap.add_argument("--model-qwen35", default="", help="Qwen3.5 hybrid GGUF model path (e.g. Qwen3.5-0.8B-F16.gguf or Q4_0.gguf)")
     ap.add_argument("--ppl-text", default="", help="Perplexity corpus path (e.g. wikitext-2.raw)")
     ap.add_argument("--chunks", type=int, default=8, help="Perplexity/KLD chunk count (default 8)")
     ap.add_argument("--depth", action="store_true", help="Run depth-sweep llama-bench (d=0,1024,4096)")
@@ -480,7 +606,8 @@ def main():
     args = ap.parse_args()
 
     bdir = Path(args.build_dir).resolve()
-    tag = Path(args.model).stem if args.model else "unit"
+    first_model = args.model or args.model_q4 or args.model_q8 or args.model_moe or args.model_qwen35
+    tag = Path(first_model).stem if first_model else "unit"
     logs = bdir / f"logs-iluvatar-{tag}"
     logs.mkdir(parents=True, exist_ok=True)
     global summary
@@ -491,9 +618,21 @@ def main():
         if not build_project(bdir, logs, args.llama_cpp_dir, args.corex_dir):
             sys.exit(1)
 
+    if args.download_models_dir:
+        downloaded = download_modelscope_models(
+            args.download_models_dir, args.download_models, bdir, logs, args.venv_python
+        )
+        if not args.model_q4 and "qwen3_4b_q4_0" in downloaded:
+            args.model_q4 = downloaded["qwen3_4b_q4_0"]
+        if not args.model_moe and "qwen3_30b_a3b_q4_0" in downloaded:
+            args.model_moe = downloaded["qwen3_30b_a3b_q4_0"]
+        if not args.model_qwen35:
+            args.model_qwen35 = downloaded.get("qwen35_0.8b_f16") or downloaded.get("qwen35_0.8b_q4_0", "")
+
     if args.compile_kernels:
         if not compile_kernels(args.kernel_dir, logs, args.venv_python, args.flagtree_path,
-                               args.flaggems_src, args.autotune_mode, args.autotune_top_k):
+                               args.flaggems_src, args.flaggems_ext_src,
+                               args.autotune_mode, args.autotune_top_k, args.no_runtime_dim_shim):
             sys.exit(1)
 
     module = bdir / "bin" / "libggml-flagos.so"
@@ -508,18 +647,31 @@ def main():
     if not args.skip_ops:
         check_backend_ops(bdir, logs, kernel_env)
 
-    if args.model:
-        if not Path(args.model).is_file():
-            report("model file", False, f"not found: {args.model}")
-        else:
-            greedy = check_model_completion(bdir, logs, args.model, kernel_env)
-            if args.ppl_text and Path(args.ppl_text).is_file():
-                check_perplexity_and_kld(bdir, logs, args.model, args.ppl_text, kernel_env, args.chunks)
-            elif args.ppl_text:
-                report("ppl-text file", False, f"not found: {args.ppl_text}")
-            check_bench(bdir, logs, args.model, kernel_env, args.depth, args.compare_graph_capture)
-            if not args.skip_server:
-                check_server(bdir, logs, args.model, kernel_env, greedy)
+    model_runs = [
+        ("dense", args.model),
+        ("q4", args.model_q4),
+        ("q8", args.model_q8),
+        ("moe", args.model_moe),
+        ("qwen35", args.model_qwen35),
+    ]
+    for label, model_path in model_runs:
+        if not model_path:
+            continue
+        if not Path(model_path).is_file():
+            report(f"model file ({label})", False, f"not found: {model_path}")
+            continue
+        mlogs = logs / label
+        mlogs.mkdir(parents=True, exist_ok=True)
+        info(f"model ({label})", model_path)
+        max_splits = 2 if label == "dense" else 3
+        greedy = check_model_completion(bdir, mlogs, model_path, kernel_env, max_expected_splits=max_splits)
+        if args.ppl_text and Path(args.ppl_text).is_file():
+            check_perplexity_and_kld(bdir, mlogs, model_path, args.ppl_text, kernel_env, args.chunks)
+        elif args.ppl_text:
+            report(f"ppl-text file ({label})", False, f"not found: {args.ppl_text}")
+        check_bench(bdir, mlogs, model_path, kernel_env, args.depth, args.compare_graph_capture)
+        if not args.skip_server and label in ("dense", "q4", "qwen35"):
+            check_server(bdir, mlogs, model_path, kernel_env, greedy)
 
     n_pass = sum(1 for r in results if r)
     n_total = len(results)

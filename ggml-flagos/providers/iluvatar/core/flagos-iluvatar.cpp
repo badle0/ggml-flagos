@@ -8,6 +8,7 @@
 #include "flagos-iluvatar-manifest.h"
 #include "flagos-iluvatar-ops.h"
 #include "flagos-iluvatar-plugin.h"
+#include "flagos-iluvatar-weights.h"
 
 #include "core/flagos-core-backend.h"
 #include "ggml-impl.h"
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -80,19 +82,26 @@ struct iluvatar_plan_payload {
     bool                                 capture_failed     = false;
 };
 
+struct iluvatar_alloc_record {
+    iluvatar_plugin_buffer * buf  = nullptr;
+    size_t                   size = 0;
+};
+
 struct iluvatar_adapter_context {
-    iluvatar_plugin *                  plugin   = nullptr;
-    const iluvatar_plugin_v1 *         table    = nullptr;
-    const iluvatar_profile_v1 *        profile  = nullptr;
-    const iluvatar_graph_v1 *          graph    = nullptr;
-    iluvatar_plugin_device *           dev      = nullptr;
-    iluvatar_device_info               dev_info = {};
-    std::string                        runtime;
-    std::string                        arch;
-    std::string                        target;
-    std::vector<iluvatar_bound_kernel> kernels;
-    iluvatar_runtime_resources         resources;
-    flagos_core_device_context         core_dev;
+    iluvatar_plugin *                         plugin   = nullptr;
+    const iluvatar_plugin_v1 *                table    = nullptr;
+    const iluvatar_profile_v1 *               profile  = nullptr;
+    const iluvatar_graph_v1 *                 graph    = nullptr;
+    iluvatar_plugin_device *                  dev      = nullptr;
+    iluvatar_device_info                      dev_info = {};
+    std::string                               runtime;
+    std::string                               arch;
+    std::string                               target;
+    std::vector<iluvatar_bound_kernel>        kernels;
+    iluvatar_runtime_resources                resources;
+    flagos_core_device_context                core_dev;
+    std::mutex                                alloc_mu;
+    std::map<uintptr_t, iluvatar_alloc_record> allocs;
 };
 
 std::mutex               g_mutex;
@@ -148,16 +157,182 @@ enum flagos_core_status rt_device_memory(void * p, void * dev, size_t * free_mem
 }
 
 enum flagos_core_status rt_buffer_alloc(void * p, void * dev, size_t size, void ** out) {
-    auto *                   d   = static_cast<iluvatar_adapter_context *>(p);
-    iluvatar_plugin_buffer * buf = nullptr;
-    const enum iluvatar_status s = d->table->buffer_alloc(static_cast<iluvatar_plugin_device *>(dev), size, &buf);
-    *out                         = buf;
+    auto *                     d   = static_cast<iluvatar_adapter_context *>(p);
+    iluvatar_plugin_buffer *   buf = nullptr;
+    const enum iluvatar_status s   = d->table->buffer_alloc(static_cast<iluvatar_plugin_device *>(dev), size, &buf);
+    if (s == ILUVATAR_STATUS_SUCCESS && buf != nullptr && size > 0) {
+        void * base = d->table->buffer_base(buf);
+        if (base != nullptr) {
+            std::lock_guard<std::mutex> lock(d->alloc_mu);
+            d->allocs[reinterpret_cast<uintptr_t>(base)] = { buf, size };
+        }
+    }
+    *out = buf;
     return to_core_status(s);
 }
 
 void rt_buffer_free(void * p, void * buf) {
+    auto * d    = static_cast<iluvatar_adapter_context *>(p);
+    auto * pbuf = static_cast<iluvatar_plugin_buffer *>(buf);
+    if (pbuf != nullptr) {
+        void * base = d->table->buffer_base(pbuf);
+        if (base != nullptr) {
+            std::lock_guard<std::mutex> lock(d->alloc_mu);
+            d->allocs.erase(reinterpret_cast<uintptr_t>(base));
+        }
+    }
+    d->table->buffer_free(pbuf);
+}
+
+bool resolve_device_alloc(iluvatar_adapter_context * d, const void * ptr, size_t len,
+                          iluvatar_plugin_buffer ** out_buf, size_t * out_off) {
+    if (d == nullptr || ptr == nullptr || out_buf == nullptr || out_off == nullptr) {
+        return false;
+    }
+    const uintptr_t             addr = reinterpret_cast<uintptr_t>(ptr);
+    std::lock_guard<std::mutex> lock(d->alloc_mu);
+    auto                        it = d->allocs.upper_bound(addr);
+    if (it == d->allocs.begin()) {
+        return false;
+    }
+    --it;
+    const uintptr_t               base = it->first;
+    const iluvatar_alloc_record & rec  = it->second;
+    if (addr < base) {
+        return false;
+    }
+    const size_t off = static_cast<size_t>(addr - base);
+    if (off > rec.size || len > rec.size - off) {
+        return false;
+    }
+    *out_buf = rec.buf;
+    *out_off = off;
+    return true;
+}
+
+uint32_t rt_tensor_layout(void *, const ggml_tensor * t) {
+    return static_cast<uint32_t>(iluvatar_tensor_layout(t));
+}
+
+size_t rt_tensor_alloc_size(void *, const ggml_tensor * t) {
+    return iluvatar_tensor_alloc_size(t);
+}
+
+enum flagos_core_status rt_tensor_set(void * p, ggml_tensor * storage, const void * data, size_t soff, size_t sz) {
     auto * d = static_cast<iluvatar_adapter_context *>(p);
-    d->table->buffer_free(static_cast<iluvatar_plugin_buffer *>(buf));
+    if (d == nullptr || storage == nullptr || storage->data == nullptr || data == nullptr) {
+        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+    }
+    if (sz == 0) {
+        return FLAGOS_CORE_STATUS_SUCCESS;
+    }
+    iluvatar_weight_geometry geom;
+    if (!iluvatar_tensor_weight_geometry(storage, &geom)) {
+        iluvatar_plugin_buffer * buf     = nullptr;
+        size_t                   buf_off = 0;
+        if (!resolve_device_alloc(d, storage->data, soff + sz, &buf, &buf_off)) {
+            return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+        }
+        return to_core_status(d->table->mem_write(buf, buf_off + soff, data, sz));
+    }
+    const size_t logical_bytes = ggml_nbytes(storage);
+    if (soff > logical_bytes || sz > logical_bytes - soff) {
+        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+    }
+    iluvatar_plugin_buffer * buf     = nullptr;
+    size_t                   buf_off = 0;
+    if (!resolve_device_alloc(d, storage->data, geom.alloc_bytes, &buf, &buf_off)) {
+        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+    }
+    std::vector<uint8_t> packed(geom.alloc_bytes);
+    if (soff == 0 && sz == logical_bytes) {
+        if (!iluvatar_weight_pack(geom, data, packed.data())) {
+            return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+        }
+        return to_core_status(d->table->mem_write(buf, buf_off, packed.data(), packed.size()));
+    }
+    // Partial update: read current packed storage, unpack, patch logical slice, repack, and write back.
+    const enum iluvatar_status rd = d->table->mem_read(buf, buf_off, packed.data(), packed.size());
+    if (rd != ILUVATAR_STATUS_SUCCESS) {
+        return to_core_status(rd);
+    }
+    std::vector<uint8_t> whole(logical_bytes);
+    if (!iluvatar_weight_unpack(geom, packed.data(), whole.data())) {
+        return FLAGOS_CORE_STATUS_FAILED;
+    }
+    std::memcpy(whole.data() + soff, data, sz);
+    if (!iluvatar_weight_pack(geom, whole.data(), packed.data())) {
+        return FLAGOS_CORE_STATUS_FAILED;
+    }
+    return to_core_status(d->table->mem_write(buf, buf_off, packed.data(), packed.size()));
+}
+
+enum flagos_core_status rt_tensor_get(void * p, const ggml_tensor * storage, void * data, size_t soff, size_t sz) {
+    auto * d = static_cast<iluvatar_adapter_context *>(p);
+    if (d == nullptr || storage == nullptr || storage->data == nullptr || data == nullptr) {
+        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+    }
+    if (sz == 0) {
+        return FLAGOS_CORE_STATUS_SUCCESS;
+    }
+    iluvatar_weight_geometry geom;
+    if (!iluvatar_tensor_weight_geometry(storage, &geom)) {
+        iluvatar_plugin_buffer * buf     = nullptr;
+        size_t                   buf_off = 0;
+        if (!resolve_device_alloc(d, storage->data, soff + sz, &buf, &buf_off)) {
+            return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+        }
+        return to_core_status(d->table->mem_read(buf, buf_off + soff, data, sz));
+    }
+    const size_t logical_bytes = ggml_nbytes(storage);
+    if (soff > logical_bytes || sz > logical_bytes - soff) {
+        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+    }
+    iluvatar_plugin_buffer * buf     = nullptr;
+    size_t                   buf_off = 0;
+    if (!resolve_device_alloc(d, storage->data, geom.alloc_bytes, &buf, &buf_off)) {
+        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+    }
+    std::vector<uint8_t>       packed(geom.alloc_bytes);
+    const enum iluvatar_status rd = d->table->mem_read(buf, buf_off, packed.data(), packed.size());
+    if (rd != ILUVATAR_STATUS_SUCCESS) {
+        return to_core_status(rd);
+    }
+    if (soff == 0 && sz == logical_bytes) {
+        return iluvatar_weight_unpack(geom, packed.data(), data) ? FLAGOS_CORE_STATUS_SUCCESS
+                                                                 : FLAGOS_CORE_STATUS_FAILED;
+    }
+    std::vector<uint8_t> whole(logical_bytes);
+    if (!iluvatar_weight_unpack(geom, packed.data(), whole.data())) {
+        return FLAGOS_CORE_STATUS_FAILED;
+    }
+    std::memcpy(data, whole.data() + soff, sz);
+    return FLAGOS_CORE_STATUS_SUCCESS;
+}
+
+enum flagos_core_status rt_tensor_fill(void * p, ggml_tensor * storage, uint8_t val, size_t soff, size_t sz) {
+    auto * d = static_cast<iluvatar_adapter_context *>(p);
+    if (d == nullptr || storage == nullptr || storage->data == nullptr) {
+        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+    }
+    if (sz == 0) {
+        return FLAGOS_CORE_STATUS_SUCCESS;
+    }
+    iluvatar_weight_geometry geom;
+    if (!iluvatar_tensor_weight_geometry(storage, &geom)) {
+        iluvatar_plugin_buffer * buf     = nullptr;
+        size_t                   buf_off = 0;
+        if (!resolve_device_alloc(d, storage->data, soff + sz, &buf, &buf_off)) {
+            return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+        }
+        return to_core_status(d->table->mem_fill(buf, buf_off + soff, val, sz));
+    }
+    const size_t logical_bytes = ggml_nbytes(storage);
+    if (soff > logical_bytes || sz > logical_bytes - soff) {
+        return FLAGOS_CORE_STATUS_INVALID_ARGUMENT;
+    }
+    std::vector<uint8_t> fill_bytes(sz, val);
+    return rt_tensor_set(p, storage, fill_bytes.data(), soff, sz);
 }
 
 void * rt_buffer_base(void * p, void * buf) {
@@ -796,14 +971,52 @@ bool iluvatar_probe_impl(ggml_backend_reg_t owner_reg) {
         }
     }
 
-    // Allocate persistent 16-byte device zero constant (for FlagGems 4D addcmul-based MUL).
-    iluvatar_plugin_buffer * zero_buf = nullptr;
+    // Allocate persistent 16-byte device zero constant (for FlagGems 4D addcmul-based MUL)
+    // and static dense-WNA16 identity routing buffers (for Q4_0/Q8_0 dense MUL_MAT).
+    iluvatar_plugin_buffer * zero_buf             = nullptr;
+    iluvatar_plugin_buffer * dense_sorted_ids_buf = nullptr;
+    iluvatar_plugin_buffer * dense_expert_ids_buf = nullptr;
+    iluvatar_plugin_buffer * dense_num_padded_buf = nullptr;
+    constexpr int32_t        k_dense_max_tokens   = 65536;
+    constexpr int32_t        k_dense_max_blocks   = k_dense_max_tokens / 16;  // BLOCK_SIZE_M >= 16
+
+    auto cleanup_probe_bufs = [&]() {
+        if (dense_num_padded_buf != nullptr) { table->buffer_free(dense_num_padded_buf); }
+        if (dense_expert_ids_buf != nullptr) { table->buffer_free(dense_expert_ids_buf); }
+        if (dense_sorted_ids_buf != nullptr) { table->buffer_free(dense_sorted_ids_buf); }
+        if (zero_buf != nullptr)             { table->buffer_free(zero_buf); }
+    };
+
     if (table->buffer_alloc(pdev, 16, &zero_buf) != ILUVATAR_STATUS_SUCCESS || zero_buf == nullptr ||
         table->buffer_clear(zero_buf, 0, 16) != ILUVATAR_STATUS_SUCCESS) {
         GGML_LOG_WARN("FlagOS Iluvatar: failed to allocate persistent device zero constant\n");
-        if (zero_buf != nullptr) {
-            table->buffer_free(zero_buf);
-        }
+        cleanup_probe_bufs();
+        unload_bound_kernels(table, bound);
+        table->device_close(pdev);
+        iluvatar_plugin_unload(plugin);
+        return false;
+    }
+
+    std::vector<int32_t> h_sorted_ids(static_cast<size_t>(k_dense_max_tokens));
+    for (int32_t i = 0; i < k_dense_max_tokens; ++i) {
+        h_sorted_ids[static_cast<size_t>(i)] = i;
+    }
+    const int32_t h_num_padded = k_dense_max_tokens;
+    if (table->buffer_alloc(pdev, h_sorted_ids.size() * sizeof(int32_t), &dense_sorted_ids_buf) !=
+            ILUVATAR_STATUS_SUCCESS ||
+        dense_sorted_ids_buf == nullptr ||
+        table->mem_write(dense_sorted_ids_buf, 0, h_sorted_ids.data(), h_sorted_ids.size() * sizeof(int32_t)) !=
+            ILUVATAR_STATUS_SUCCESS ||
+        table->buffer_alloc(pdev, static_cast<size_t>(k_dense_max_blocks) * sizeof(int32_t), &dense_expert_ids_buf) !=
+            ILUVATAR_STATUS_SUCCESS ||
+        dense_expert_ids_buf == nullptr ||
+        table->buffer_clear(dense_expert_ids_buf, 0, static_cast<size_t>(k_dense_max_blocks) * sizeof(int32_t)) !=
+            ILUVATAR_STATUS_SUCCESS ||
+        table->buffer_alloc(pdev, sizeof(int32_t), &dense_num_padded_buf) != ILUVATAR_STATUS_SUCCESS ||
+        dense_num_padded_buf == nullptr ||
+        table->mem_write(dense_num_padded_buf, 0, &h_num_padded, sizeof(h_num_padded)) != ILUVATAR_STATUS_SUCCESS) {
+        GGML_LOG_WARN("FlagOS Iluvatar: failed to allocate persistent dense-WNA16 helper buffers\n");
+        cleanup_probe_bufs();
         unload_bound_kernels(table, bound);
         table->device_close(pdev);
         iluvatar_plugin_unload(plugin);
@@ -813,20 +1026,27 @@ bool iluvatar_probe_impl(ggml_backend_reg_t owner_reg) {
     size_t free_mem = 0, total_mem = 0;
     table->device_memory(pdev, &free_mem, &total_mem);
 
-    g_device.plugin                    = plugin;
-    g_device.table                     = table;
-    g_device.profile                   = profile_tbl;
-    g_device.graph                     = graph_tbl;
-    g_device.dev                       = pdev;
-    g_device.dev_info                  = info;
-    g_device.runtime                   = info.runtime[0] != '\0' ? std::string(info.runtime) : std::string("corex");
-    g_device.arch                      = info.arch;
-    g_device.target                    = info.arch;
-    g_device.kernels                   = std::move(bound);
-    g_device.resources.table           = table;
-    g_device.resources.dev             = pdev;
-    g_device.resources.zero_buf        = zero_buf;
-    g_device.resources.zero_addr       = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(table->buffer_base(zero_buf)));
+    g_device.plugin                          = plugin;
+    g_device.table                           = table;
+    g_device.profile                         = profile_tbl;
+    g_device.graph                           = graph_tbl;
+    g_device.dev                             = pdev;
+    g_device.dev_info                        = info;
+    g_device.runtime                         = info.runtime[0] != '\0' ? std::string(info.runtime) : std::string("corex");
+    g_device.arch                            = info.arch;
+    g_device.target                          = info.arch;
+    g_device.kernels                         = std::move(bound);
+    g_device.resources.table                 = table;
+    g_device.resources.dev                   = pdev;
+    g_device.resources.zero_buf              = zero_buf;
+    g_device.resources.zero_addr             = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(table->buffer_base(zero_buf)));
+    g_device.resources.dense_sorted_ids_buf  = dense_sorted_ids_buf;
+    g_device.resources.dense_sorted_ids_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(table->buffer_base(dense_sorted_ids_buf)));
+    g_device.resources.dense_expert_ids_buf  = dense_expert_ids_buf;
+    g_device.resources.dense_expert_ids_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(table->buffer_base(dense_expert_ids_buf)));
+    g_device.resources.dense_num_padded_buf  = dense_num_padded_buf;
+    g_device.resources.dense_num_padded_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(table->buffer_base(dense_num_padded_buf)));
+    g_device.resources.dense_max_tokens      = k_dense_max_tokens;
     const bool is_mock_dev = std::strstr(info.name, "mock") != nullptr;
     g_device.resources.default_max_pos = (!is_mock_dev && total_mem >= (4ULL << 30)) ? 65536 : 16384;
     iluvatar_runtime_resources_load_cache(&g_device.resources);
@@ -873,6 +1093,11 @@ bool iluvatar_probe_impl(ggml_backend_reg_t owner_reg) {
     rt.mem_read                  = rt_mem_read;
     rt.mem_fill                  = rt_mem_fill;
     rt.mem_copy_d2d              = rt_mem_copy_d2d;
+    rt.tensor_set                = rt_tensor_set;
+    rt.tensor_get                = rt_tensor_get;
+    rt.tensor_fill               = rt_tensor_fill;
+    rt.tensor_layout             = rt_tensor_layout;
+    rt.tensor_alloc_size         = rt_tensor_alloc_size;
     rt.stream_create             = rt_stream_create;
     rt.stream_destroy            = rt_stream_destroy;
     rt.stream_synchronize        = rt_stream_synchronize;

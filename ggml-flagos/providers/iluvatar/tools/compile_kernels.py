@@ -30,6 +30,7 @@ Usage on BI-V150 host (inside the FlagTree / CoreX + FlagGems Python venv):
 """
 
 import argparse
+import ast
 import hashlib
 import importlib
 import importlib.metadata as md
@@ -42,6 +43,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -57,6 +59,7 @@ GGML_TO_TRITON_PTR = {
     "bf16": "*bf16",
     "i32": "*i32",
     "i64": "*i64",
+    "u8": "*u8",
 }
 
 GGML_TO_TORCH_DTYPE_NAME = {
@@ -65,6 +68,7 @@ GGML_TO_TORCH_DTYPE_NAME = {
     "bf16": "bfloat16",
     "i32": "int32",
     "i64": "int64",
+    "u8": "uint8",
 }
 
 # Canonical shape buckets tuned for FlagGems-covered dense LLMs (e.g. Qwen3-0.6B-F16).
@@ -234,6 +238,361 @@ def load_flaggems_iluvatar(flaggems_src: Optional[str]):
     # Import _iluvatar ops package so backend-specific registrations settle cleanly.
     importlib.import_module("flag_gems.runtime.backend._iluvatar.ops")
     return flag_gems
+
+
+def load_flaggems_ext(ext_src: Optional[str]) -> bool:
+    """Optionally add FlagGems-vllm extension package (--flaggems-ext-src) to sys.path."""
+    if ext_src:
+        src_path = os.path.abspath(ext_src)
+        if os.path.isdir(os.path.join(src_path, "src", "flaggems_vllm")):
+            src_path = os.path.join(src_path, "src")
+        if src_path not in sys.path:
+            sys.path.insert(0, src_path)
+    return importlib.util.find_spec("flaggems_vllm") is not None
+
+
+def detect_ext_commit(ext_src: Optional[str]) -> str:
+    candidates = []
+    if ext_src:
+        p = os.path.abspath(ext_src)
+        candidates.extend([p, os.path.dirname(p)])
+    try:
+        spec = importlib.util.find_spec("flaggems_vllm")
+        if spec and spec.origin:
+            pkg_dir = os.path.dirname(os.path.abspath(spec.origin))
+            candidates.extend([pkg_dir, os.path.dirname(pkg_dir), os.path.dirname(os.path.dirname(pkg_dir))])
+    except Exception:
+        pass
+
+    for repo_dir in candidates:
+        if not os.path.isdir(repo_dir):
+            continue
+        r = subprocess.run(
+            ["git", "-C", repo_dir, "rev-parse", "--short=12", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+
+    try:
+        return f"pkg-{md.version('flaggems_vllm')}"
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# Option 1A (TRIAL): Runtime-Dim AST Adapter for Upstream Triton Kernels
+# ---------------------------------------------------------------------------
+# TRIAL NOTE:
+#   Several upstream FlagGems / FlagGems-vllm kernels annotate non-tile scalar
+#   shape or stride arguments as ``tl.constexpr`` (e.g. N, K, num_experts,
+#   T, H, HV, K, V, tuple strides QS..SS, conv shapes/strides, M-RoPE shapes).
+#   FlagOS Iluvatar compiles kernels strictly AOT into fixed .cubin bundles
+#   (zero runtime Python/Triton JIT). As a trial (Option 1A), this helper
+#   transforms the upstream Triton kernel's Python AST at AOT compile time:
+#     1. Strips ``: tl.constexpr`` from ONLY non-tile runtime scalar parameters.
+#     2. Expands tuple-stride constexpr parameters (e.g. QS[0..3] -> qs0..qs3).
+#     3. Rewrites ``tl.full(shape, runtime_scalar, dtype=...)`` into
+#        ``tl.zeros(shape, dtype=...) + runtime_scalar`` when the fill scalar
+#        is promoted from constexpr to runtime i32 (e.g. singleton MoE align).
+#     4. Recursively adapts helper @triton.jit functions (e.g. _axis_for_pair).
+#   All tile sizes and feature flags stay tl.constexpr. Manifest records
+#   ``flaggems.runtime_dim_shim = "ast_strip_non_tile_constexpr_v1_trial"``.
+#   Pass ``--no-runtime-dim-shim`` to disable. If BI-V150 CoreX Triton exposes
+#   any issue with this trial, switch to Option 1B (explicit adapted wrappers).
+
+RUNTIME_DIM_SHIM_TAG = "ast_strip_non_tile_constexpr_v1_trial"
+_ADAPTED_JIT_CACHE: Dict[str, Any] = {}
+_SOFTPLUS_STABLE_JIT_CACHE: Dict[int, Any] = {}
+
+
+def adapt_jit_source_runtime_dims(
+    src: str,
+    *,
+    strip_constexpr_params: Sequence[str] = (),
+    expand_tuple_params: Optional[Dict[str, Sequence[str]]] = None,
+    rewrite_tl_full_for_runtime: bool = True,
+    guard_negative_moe_ids: bool = False,
+) -> str:
+    """Pure-Python AST transformation for Option 1A (trial) runtime-dim adaptation."""
+    strip_set = set(strip_constexpr_params)
+    expand_map = dict(expand_tuple_params or {})
+
+    # Strip decorator lines above `def ` if present (e.g. @triton.jit / @libentry).
+    lines = textwrap.dedent(src).splitlines()
+    def_idx = 0
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s*def\s+[A-Za-z_][A-Za-z0-9_]*\s*\(", line):
+            def_idx = idx
+            break
+    clean_src = "\n".join(lines[def_idx:]) + "\n"
+    tree = ast.parse(clean_src)
+
+    fn_def = next((n for n in tree.body if isinstance(n, ast.FunctionDef)), None)
+    if fn_def is None:
+        raise ValueError("adapt_jit_source_runtime_dims: no top-level FunctionDef found")
+
+    new_args: List[ast.arg] = []
+    seen_strip = set()
+    seen_expand = set()
+    for arg in fn_def.args.args:
+        if arg.arg in expand_map:
+            seen_expand.add(arg.arg)
+            for scalar_name in expand_map[arg.arg]:
+                new_args.append(ast.arg(arg=scalar_name, annotation=None))
+        elif arg.arg in strip_set:
+            seen_strip.add(arg.arg)
+            arg.annotation = None
+            new_args.append(arg)
+        else:
+            new_args.append(arg)
+
+    missing_strip = strip_set - seen_strip
+    missing_expand = set(expand_map.keys()) - seen_expand
+    if missing_strip or missing_expand:
+        raise ValueError(
+            f"adapt_jit_source_runtime_dims({fn_def.name}): missing params "
+            f"strip={sorted(missing_strip)} expand={sorted(missing_expand)}"
+        )
+    fn_def.args.args = new_args
+
+    class _BodyTransformer(ast.NodeTransformer):
+        def visit_Subscript(self, node: ast.Subscript):
+            self.generic_visit(node)
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id in expand_map
+                and isinstance(node.slice, ast.Constant)
+                and isinstance(node.slice.value, int)
+            ):
+                names = expand_map[node.value.id]
+                idx = node.slice.value
+                if 0 <= idx < len(names):
+                    return ast.copy_location(ast.Name(id=names[idx], ctx=ast.Load()), node)
+            return node
+
+        def visit_Call(self, node: ast.Call):
+            self.generic_visit(node)
+            if (
+                rewrite_tl_full_for_runtime
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "full"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "tl"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Name)
+                and node.args[1].id in strip_set
+            ):
+                shape_arg = node.args[0]
+                val_arg = node.args[1]
+                dtype_kw = [kw for kw in node.keywords if kw.arg == "dtype"]
+                if not dtype_kw and len(node.args) >= 3:
+                    dtype_kw = [ast.keyword(arg="dtype", value=node.args[2])]
+                zeros_call = ast.Call(
+                    func=ast.Attribute(value=ast.Name(id="tl", ctx=ast.Load()), attr="zeros", ctx=ast.Load()),
+                    args=[shape_arg],
+                    keywords=dtype_kw,
+                )
+                return ast.copy_location(
+                    ast.BinOp(left=zeros_call, op=ast.Add(), right=val_arg),
+                    node,
+                )
+            return node
+
+    tree = _BodyTransformer().visit(tree)
+
+    if guard_negative_moe_ids:
+        # Guard GGML MUL_MAT_ID skipped expert slots (expert_id < 0, e.g. -1):
+        # upstream FlagGems moe_align_block_size assumes 0 <= expert_id < num_experts.
+        if fn_def.name == "_moe_align_block_size_singleton_kernel":
+            patched = False
+            new_body: List[ast.stmt] = []
+            for stmt in fn_def.body:
+                unparsed = ast.unparse(stmt)
+                if "tl.store(expert_ids_ptr + route_idx, tl.load(topk_ids_ptr + route_idx))" in unparsed:
+                    new_body.extend(ast.parse(
+                        "_eid = tl.load(topk_ids_ptr + route_idx)\n"
+                        "tl.store(expert_ids_ptr + route_idx, tl.where(_eid < 0, -1, _eid))\n"
+                    ).body)
+                    patched = True
+                else:
+                    new_body.append(stmt)
+            if not patched:
+                raise ValueError(f"guard_negative_moe_ids: unexpected AST in {fn_def.name}")
+            fn_def.body = new_body
+        elif fn_def.name == "moe_align_block_size_stage1":
+            patched_load = False
+            patched_atomic = False
+            new_body = []
+            for stmt in fn_def.body:
+                unparsed = ast.unparse(stmt)
+                if unparsed.startswith("expert_id = tl.load(topk_ids_ptr +"):
+                    new_body.extend(ast.parse(
+                        "expert_id = tl.load(topk_ids_ptr + offsets, mask=mask, other=-1)\n"
+                        "_valid_eid = mask & (expert_id >= 0) & (expert_id < num_experts)\n"
+                        "expert_id = tl.where(_valid_eid, expert_id, 0)\n"
+                    ).body)
+                    patched_load = True
+                elif "tl.atomic_add(tokens_cnts_ptr + off_c + expert_id" in unparsed:
+                    new_body.extend(ast.parse(
+                        "tl.atomic_add(tokens_cnts_ptr + off_c + expert_id, 1, mask=_valid_eid)\n"
+                    ).body)
+                    patched_atomic = True
+                else:
+                    new_body.append(stmt)
+            if not (patched_load and patched_atomic):
+                raise ValueError(f"guard_negative_moe_ids: unexpected AST in {fn_def.name}")
+            fn_def.body = new_body
+        elif fn_def.name == "moe_align_block_size_stage4":
+            patched = 0
+            new_body = []
+            for stmt in fn_def.body:
+                unparsed = ast.unparse(stmt)
+                if unparsed.startswith("expert_id = tl.load(topk_ids_ptr +"):
+                    new_body.extend(ast.parse(
+                        "expert_id = tl.load(topk_ids_ptr + offset, mask=mask, other=-1)\n"
+                        "_valid_eid = mask & (expert_id >= 0) & (expert_id < num_experts)\n"
+                        "expert_id = tl.where(_valid_eid, expert_id, 0)\n"
+                    ).body)
+                    patched += 1
+                elif unparsed.startswith("token_idx_in_expert = tl.atomic_add("):
+                    new_body.extend(ast.parse(
+                        "token_idx_in_expert = tl.atomic_add(tokens_cnts_ptr + off_t + expert_id, 1, mask=_valid_eid)\n"
+                    ).body)
+                    patched += 1
+                elif unparsed.startswith("rank_post_pad = token_idx_in_expert + tl.load(cumsum_ptr + expert_id"):
+                    new_body.extend(ast.parse(
+                        "rank_post_pad = token_idx_in_expert + tl.load(cumsum_ptr + expert_id, mask=_valid_eid, other=0)\n"
+                    ).body)
+                    patched += 1
+                elif unparsed.startswith("tl.store(sorted_token_ids_ptr + rank_post_pad"):
+                    new_body.extend(ast.parse(
+                        "tl.store(sorted_token_ids_ptr + rank_post_pad, offset, mask=_valid_eid)\n"
+                    ).body)
+                    patched += 1
+                else:
+                    new_body.append(stmt)
+            if patched != 4:
+                raise ValueError(f"guard_negative_moe_ids: unexpected AST in {fn_def.name} (patched={patched})")
+            fn_def.body = new_body
+        else:
+            raise ValueError(f"guard_negative_moe_ids: unsupported kernel {fn_def.name}")
+
+    ast.fix_missing_locations(tree)
+    return ast.unparse(tree) + "\n"
+
+
+def _aot_cache_dir() -> str:
+    try:
+        from flag_gems.utils.code_cache import code_cache_dir
+
+        d = str(code_cache_dir())
+        os.makedirs(d, exist_ok=True)
+        return d
+    except Exception:
+        d = os.path.join(tempfile.gettempdir(), "flagos_iluvatar_aot_cache")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+
+def adapt_jit_runtime_dims(
+    raw_obj: Any,
+    *,
+    strip_constexpr_params: Sequence[str] = (),
+    expand_tuple_params: Optional[Dict[str, Sequence[str]]] = None,
+    helper_adapters: Optional[Dict[str, Callable[[Any], Any]]] = None,
+    guard_negative_moe_ids: bool = False,
+):
+    """Option 1A (trial): materialize an adapted @triton.jit function backed by a cache .py file."""
+    import triton
+
+    jit_fn = unwrap_jit(raw_obj)
+    py_fn = getattr(jit_fn, "fn", jit_fn)
+    cache_key = json.dumps(
+        {
+            "mod": getattr(py_fn, "__module__", ""),
+            "name": getattr(py_fn, "__name__", ""),
+            "strip": list(strip_constexpr_params),
+            "expand": {k: list(v) for k, v in (expand_tuple_params or {}).items()},
+            "helpers": sorted((helper_adapters or {}).keys()),
+            "guard_neg_moe": bool(guard_negative_moe_ids),
+        },
+        sort_keys=True,
+    )
+    if cache_key in _ADAPTED_JIT_CACHE:
+        return _ADAPTED_JIT_CACHE[cache_key]
+
+    src = getattr(jit_fn, "src", None)
+    if not src:
+        src = inspect.getsource(py_fn)
+
+    adapted_src = adapt_jit_source_runtime_dims(
+        src,
+        strip_constexpr_params=strip_constexpr_params,
+        expand_tuple_params=expand_tuple_params,
+        guard_negative_moe_ids=guard_negative_moe_ids,
+    )
+    digest = hashlib.sha256((cache_key + "\n" + adapted_src).encode("utf-8")).hexdigest()[:16]
+    fn_name = getattr(py_fn, "__name__", "adapted_kernel")
+    file_path = os.path.join(_aot_cache_dir(), f"aot_rdim_trial_{fn_name}_{digest}.py")
+
+    full_src = (
+        f"# Auto-generated by compile_kernels.py ({RUNTIME_DIM_SHIM_TAG})\n"
+        "import triton\n"
+        "import triton.language as tl\n\n"
+        "@triton.jit\n"
+        + adapted_src
+    )
+    with open(file_path, "w", encoding="utf-8") as f:
+        f.write(full_src)
+
+    spec = importlib.util.spec_from_file_location(f"_aot_rdim_{fn_name}_{digest}", file_path)
+    mod = importlib.util.module_from_spec(spec)
+    # Seed module globals from upstream module so Triton helper functions/constants resolve.
+    orig_globals = getattr(py_fn, "__globals__", {})
+    for k, v in orig_globals.items():
+        if not k.startswith("__"):
+            mod.__dict__.setdefault(k, v)
+    if helper_adapters:
+        for hname, hadapt in helper_adapters.items():
+            if hname in orig_globals:
+                mod.__dict__[hname] = hadapt(orig_globals[hname])
+    spec.loader.exec_module(mod)
+    adapted_jit = unwrap_jit(getattr(mod, fn_name))
+    _ADAPTED_JIT_CACHE[cache_key] = adapted_jit
+    return adapted_jit
+
+
+def instantiate_softplus_stable_jit(ndim: int):
+    """Trial log1p-stable softplus instantiated via FlagGems _iluvatar pointwise_dynamic."""
+    if ndim in _SOFTPLUS_STABLE_JIT_CACHE:
+        return _SOFTPLUS_STABLE_JIT_CACHE[ndim]
+
+    file_path = os.path.join(_aot_cache_dir(), f"aot_softplus_stable_trial_r{ndim}.py")
+    src = (
+        f"# Auto-generated by compile_kernels.py ({RUNTIME_DIM_SHIM_TAG})\n"
+        "import triton\n"
+        "import triton.language as tl\n"
+        "from flag_gems.utils import pointwise_dynamic\n\n"
+        '@pointwise_dynamic(is_tensor=[True, False, False], promotion_methods=[(0, "DEFAULT")])\n'
+        "@triton.jit\n"
+        "def softplus_forward(x, beta, threshold):\n"
+        "    x_fp = x.to(tl.float32)\n"
+        "    z = x_fp * beta\n"
+        "    soft_z = tl.where(z > threshold, z, tl.where(z < -16.0, tl.exp(z), tl.log(1.0 + tl.exp(z))))\n"
+        "    out = (soft_z / beta).to(x.dtype)\n"
+        "    return out\n"
+    )
+    with open(file_path, "w", encoding="utf-8") as f:
+        f.write(src)
+    spec = importlib.util.spec_from_file_location(f"_aot_softplus_stable_r{ndim}", file_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    jit_fn = instantiate_pointwise_jit(mod.softplus_forward, ndim)
+    _SOFTPLUS_STABLE_JIT_CACHE[ndim] = jit_fn
+    return jit_fn
 
 
 def unwrap_jit(obj):
@@ -770,7 +1129,11 @@ def build_pointwise_sig_and_roles(
 # ---------------------------------------------------------------------------
 
 
-def build_all_kernel_specs(fg_loaded: bool = True) -> List[KernelSpec]:
+def build_all_kernel_specs(
+    fg_loaded: bool = True,
+    ext_loaded: bool = False,
+    use_runtime_dim_shim: bool = True,
+) -> List[KernelSpec]:
     specs: List[KernelSpec] = []
 
     def torch_dt(dt_s: str):
@@ -809,6 +1172,8 @@ def build_all_kernel_specs(fg_loaded: bool = True) -> List[KernelSpec]:
             for idx, dt_s in enumerate(in_dtypes):
                 if is_zero_in0 and idx == 0:
                     in_tensors.append(torch.zeros((1,), dtype=torch_dt(dt_s), device="cuda"))
+                elif dt_s in ("i32", "i64", "u8"):
+                    in_tensors.append(torch.zeros(shape, dtype=torch_dt(dt_s), device="cuda"))
                 else:
                     in_tensors.append(torch.randn(shape, dtype=torch_dt(dt_s), device="cuda"))
             out_t = torch.empty(shape, dtype=torch_dt(out_dtype), device="cuda")
@@ -1019,16 +1384,18 @@ def build_all_kernel_specs(fg_loaded: bool = True) -> List[KernelSpec]:
                                    [("scalar", 0), ("tensor", 0), ("scalar", 1)], 262144),
         ))
 
-    # 4. FILL: flag_gems.ops.fill::fill_scalar_func (rank4)
-    for dt in ("f32", "f16"):
+    # 4. FILL: flag_gems.ops.fill::fill_scalar_func (rank4, f32/f16/i32)
+    for dt in ("f32", "f16", "i32"):
+        fill_vspec = [("i32", 0)] if dt == "i32" else [("fp32", 0.0)]
+        fill_vrole = ["op_param_i32_0"] if dt == "i32" else ["op_param_f32_0"]
         sig_fill, roles_fill = build_pointwise_sig_and_roles(
             in_dtypes=[dt],
-            val_specs=[("fp32", 0.0)],
+            val_specs=fill_vspec,
             out_dtype=dt,
             ndim=4,
             input_sequence=[("tensor", 0), ("scalar", 0)],
             in_roles=["src0"],
-            val_roles=["op_param_f32_0"],
+            val_roles=fill_vrole,
         )
         specs.append(KernelSpec(
             base_id=f"fill_{dt}_rank4",
@@ -1045,10 +1412,10 @@ def build_all_kernel_specs(fg_loaded: bool = True) -> List[KernelSpec]:
             },
             tune_group=f"fill_{dt}_rank4",
             candidates=pw_cands,
-            bench_fn=make_pw_bench([dt], [("fp32", 0.0)], dt, 4, [("tensor", 0), ("scalar", 0)], 262144),
+            bench_fn=make_pw_bench([dt], fill_vspec, dt, 4, [("tensor", 0), ("scalar", 0)], 262144),
         ))
 
-    # 5. CPY / CONT / DUP: _flat_copy_kernel (when present in FlagGems) + _copy_kernel (rank4 all pairs)
+    # 5. CPY / CONT / DUP: _flat_copy_kernel (when present in FlagGems) + _copy_kernel (rank4 all float pairs + i32)
     flat_copy_cands = [
         TuneCandidate("bs1024_w4", {"BLOCK_SIZE": 1024, "NEED_MASK": True}, 4, 1, 1, 1, 1, 1024),
         TuneCandidate("bs2048_w4", {"BLOCK_SIZE": 2048, "NEED_MASK": True}, 4, 1, 1, 1, 1, 2048),
@@ -1056,12 +1423,15 @@ def build_all_kernel_specs(fg_loaded: bool = True) -> List[KernelSpec]:
         TuneCandidate("bs4096_w8", {"BLOCK_SIZE": 4096, "NEED_MASK": True}, 8, 1, 1, 1, 1, 4096),
     ]
     if (not fg_loaded) or has_module_attr("flag_gems.ops.copy", "_flat_copy_kernel"):
-        for dt in ("f32", "f16", "bf16"):
+        for dt in ("f32", "f16", "bf16", "i32"):
             def _make_fc_bench(dt_s=dt):
                 def _bench(compiled, cand):
                     import torch
                     ne = 524288
-                    a = torch.randn(ne, dtype=torch_dt(dt_s), device="cuda")
+                    if dt_s == "i32":
+                        a = torch.zeros(ne, dtype=torch.int32, device="cuda")
+                    else:
+                        a = torch.randn(ne, dtype=torch_dt(dt_s), device="cuda")
                     o = torch.empty(ne, dtype=torch_dt(dt_s), device="cuda")
                     gx = (ne + cand.block_elems - 1) // cand.block_elems
                     return float(do_bench_ns(lambda: compiled[(gx, 1, 1)](a, o, ne)))
@@ -1093,31 +1463,31 @@ def build_all_kernel_specs(fg_loaded: bool = True) -> List[KernelSpec]:
                 bench_fn=_make_fc_bench(),
             ))
 
-    for src_dt in ("f32", "f16", "bf16"):
-        for dst_dt in ("f32", "f16", "bf16"):
-            sig_cp, roles_cp = build_pointwise_sig_and_roles(
-                in_dtypes=[src_dt], val_specs=[], out_dtype=dst_dt, ndim=4,
-                input_sequence=[("tensor", 0)], in_roles=["src0"], val_roles=[],
-            )
-            specs.append(KernelSpec(
-                base_id=f"cpy_{src_dt}_to_{dst_dt}_rank4",
-                op="CPY",
-                kernel_source="flag_gems.ops.copy::_copy_kernel",
-                loader=lambda: instantiate_pointwise_jit(importlib.import_module("flag_gems.ops.copy")._copy_kernel, 4),
-                signature_builder=(lambda _c, s=sig_cp: dict(s)),
-                constexpr_builder=(lambda c: dict(c.constexprs)),
-                role_map=roles_cp,
-                grid_mode="tiles_1d",
-                contract={
-                    "dtype_dst": dst_dt, "dtype_src": [src_dt],
-                    "contiguous": False, "same_shape": False, "max_ne": 2147483647, "variant": "rank4",
-                },
-                tune_group=f"cpy_{src_dt}_to_{dst_dt}_rank4",
-                candidates=pw_cands,
-                bench_fn=make_pw_bench([src_dt], [], dst_dt, 4, [("tensor", 0)], 262144),
-            ))
+    copy_pairs = [(s, d) for s in ("f32", "f16", "bf16") for d in ("f32", "f16", "bf16")] + [("i32", "i32")]
+    for src_dt, dst_dt in copy_pairs:
+        sig_cp, roles_cp = build_pointwise_sig_and_roles(
+            in_dtypes=[src_dt], val_specs=[], out_dtype=dst_dt, ndim=4,
+            input_sequence=[("tensor", 0)], in_roles=["src0"], val_roles=[],
+        )
+        specs.append(KernelSpec(
+            base_id=f"cpy_{src_dt}_to_{dst_dt}_rank4",
+            op="CPY",
+            kernel_source="flag_gems.ops.copy::_copy_kernel",
+            loader=lambda: instantiate_pointwise_jit(importlib.import_module("flag_gems.ops.copy")._copy_kernel, 4),
+            signature_builder=(lambda _c, s=sig_cp: dict(s)),
+            constexpr_builder=(lambda c: dict(c.constexprs)),
+            role_map=roles_cp,
+            grid_mode="tiles_1d",
+            contract={
+                "dtype_dst": dst_dt, "dtype_src": [src_dt],
+                "contiguous": False, "same_shape": False, "max_ne": 2147483647, "variant": "rank4",
+            },
+            tune_group=f"cpy_{src_dt}_to_{dst_dt}_rank4",
+            candidates=pw_cands,
+            bench_fn=make_pw_bench([src_dt], [], dst_dt, 4, [("tensor", 0)], 262144),
+        ))
 
-    # 6. UNARY: silu, sigmoid, softplus, gelu (tanh), gelu_erf (none), relu
+    # 6. UNARY: silu, sigmoid, softplus (log1p-stable trial), gelu (tanh), gelu_erf (none), relu
     unary_entries = [
         ("SILU", "flag_gems.ops.silu", "silu_forward", [], []),
         ("SIGMOID", "flag_gems.ops.sigmoid", "sigmoid_forward", [], []),
@@ -1132,11 +1502,17 @@ def build_all_kernel_specs(fg_loaded: bool = True) -> List[KernelSpec]:
             in_dtypes=["f32"], val_specs=vspecs, out_dtype="f32", ndim=4,
             input_sequence=in_seq, in_roles=["src0"], val_roles=vroles,
         )
+        if uop_name == "SOFTPLUS" and use_runtime_dim_shim:
+            u_loader = lambda: instantiate_softplus_stable_jit(4)
+            u_source = f"{mod_name}::{attr_name} (trial: log1p-stable)"
+        else:
+            u_loader = (lambda mn=mod_name, an=attr_name: instantiate_pointwise_jit(getattr(importlib.import_module(mn), an), 4))
+            u_source = f"{mod_name}::{attr_name}"
         specs.append(KernelSpec(
             base_id=f"unary_{uop_name.lower()}_f32_rank4",
             op="UNARY",
-            kernel_source=f"{mod_name}::{attr_name}",
-            loader=(lambda mn=mod_name, an=attr_name: instantiate_pointwise_jit(getattr(importlib.import_module(mn), an), 4)),
+            kernel_source=u_source,
+            loader=u_loader,
             signature_builder=(lambda _c, s=sig_u: dict(s)),
             constexpr_builder=(lambda c: dict(c.constexprs)),
             role_map=roles_u,
@@ -2188,6 +2564,828 @@ def build_all_kernel_specs(fg_loaded: bool = True) -> List[KernelSpec]:
                         ),
                     ))
 
+    # 20. DIV: flag_gems.runtime.backend._iluvatar.ops.div::true_div_func (rank4 broadcast)
+    div_mod = "flag_gems.runtime.backend._iluvatar.ops.div"
+    if fg_loaded:
+        resolved_div = resolve_module_attr(
+            ("flag_gems.runtime.backend._iluvatar.ops.div", "flag_gems.ops.div"),
+            "true_div_func",
+        )
+        if resolved_div is not None:
+            div_mod = resolved_div[0]
+    sig_div, roles_div = build_pointwise_sig_and_roles(
+        in_dtypes=["f32", "f32"], val_specs=[], out_dtype="f32", ndim=4,
+        input_sequence=[("tensor", 0), ("tensor", 1)], in_roles=["src0", "src1"], val_roles=[],
+    )
+    specs.append(KernelSpec(
+        base_id="div_f32_rank4",
+        op="DIV",
+        kernel_source=f"{div_mod}::true_div_func",
+        loader=(lambda m=div_mod: instantiate_pointwise_jit(importlib.import_module(m).true_div_func, 4)),
+        signature_builder=(lambda _c, s=sig_div: dict(s)),
+        constexpr_builder=(lambda c: dict(c.constexprs)),
+        role_map=roles_div,
+        grid_mode="tiles_1d",
+        contract={
+            "dtype_dst": "f32", "dtype_src": ["f32", "f32"],
+            "contiguous": False, "same_shape": False, "max_ne": 2147483647, "variant": "rank4",
+        },
+        tune_group="div_f32_rank4",
+        candidates=pw_cands,
+        bench_fn=make_pw_bench(["f32", "f32"], [], "f32", 4, [("tensor", 0), ("tensor", 1)], 262144),
+    ))
+
+    # 21. CLAMP: flag_gems.ops.clamp::clamp_func (rank4)
+    sig_cl, roles_cl = build_pointwise_sig_and_roles(
+        in_dtypes=["f32"], val_specs=[("fp32", -1.0), ("fp32", 1.0)], out_dtype="f32", ndim=4,
+        input_sequence=[("tensor", 0), ("scalar", 0), ("scalar", 1)],
+        in_roles=["src0"], val_roles=["op_param_f32_0", "op_param_f32_1"],
+    )
+    specs.append(KernelSpec(
+        base_id="clamp_f32_rank4",
+        op="CLAMP",
+        kernel_source="flag_gems.ops.clamp::clamp_func",
+        loader=lambda: instantiate_pointwise_jit(importlib.import_module("flag_gems.ops.clamp").clamp_func, 4),
+        signature_builder=(lambda _c, s=sig_cl: dict(s)),
+        constexpr_builder=(lambda c: dict(c.constexprs)),
+        role_map=roles_cl,
+        grid_mode="tiles_1d",
+        contract={
+            "dtype_dst": "f32", "dtype_src": ["f32"],
+            "contiguous": False, "same_shape": True, "max_ne": 2147483647, "variant": "rank4",
+        },
+        tune_group="clamp_f32_rank4",
+        candidates=pw_cands,
+        bench_fn=make_pw_bench(["f32"], [("fp32", -1.0), ("fp32", 1.0)], "f32", 4,
+                               [("tensor", 0), ("scalar", 0), ("scalar", 1)], 262144),
+    ))
+
+    # 22. SUM_ROWS: flag_gems.ops.sum::sum_dim_kernel_inner (one_tile <=64 + multi_tile arbitrary N)
+    sum_rows_specs = [
+        ("one_tile", 64, True, {"min_k": 1, "max_k": 64}),
+        ("multi_tile", 1024, False, {}),
+    ]
+    for variant_tag, tile_n, one_tile, sbucket in sum_rows_specs:
+        cands = [
+            TuneCandidate(f"tn{tile_n}_w4", {"TILE_N": tile_n, "ONE_TILE_PER_CTA": one_tile}, 4, 1, 1, tile_n, 1, tile_n),
+            TuneCandidate(f"tn{tile_n}_w8", {"TILE_N": tile_n, "ONE_TILE_PER_CTA": one_tile}, 8, 1, 1, tile_n, 1, tile_n),
+        ]
+
+        def _make_sr_bench(n_cols=(8 if one_tile else 2048)):
+            def _bench(compiled, cand):
+                import torch
+                rows = 512
+                x = torch.randn((rows, n_cols), dtype=torch.float32, device="cuda")
+                y = torch.empty((rows,), dtype=torch.float32, device="cuda")
+                return float(do_bench_ns(lambda: compiled[(rows, 1, 1)](y, x, rows, n_cols)))
+            return _bench
+
+        specs.append(KernelSpec(
+            base_id=f"sum_rows_f32_{variant_tag}",
+            op="SUM_ROWS",
+            kernel_source="flag_gems.ops.sum::sum_dim_kernel_inner",
+            loader=lambda: unwrap_jit(importlib.import_module("flag_gems.ops.sum").sum_dim_kernel_inner),
+            signature_builder=lambda _c: {
+                "output_ptr": "*fp32", "input_ptr": "*fp32", "M": "i64", "N": "i64",
+            },
+            constexpr_builder=lambda c: dict(c.constexprs),
+            role_map={
+                "output_ptr": ("dst", ("ptr",)),
+                "input_ptr": ("src0", ("ptr",)),
+                "M": ("nrows", ("i64", "i32")),
+                "N": ("ne0", ("i64", "i32")),
+            },
+            grid_mode="rows_1d",
+            contract={
+                "dtype_dst": "f32", "dtype_src": ["f32"],
+                "contiguous": True, "same_shape": False, "max_ne": 2147483647,
+                "variant": variant_tag, "shape_bucket": sbucket,
+            },
+            tune_group=f"sum_rows_f32_{variant_tag}",
+            candidates=cands,
+            bench_fn=_make_sr_bench(),
+        ))
+
+    # 23. ARGSORT: flag_gems.ops.sort::sort_kernel (Option 1A trial: strip N: tl.constexpr)
+    if use_runtime_dim_shim and ((not fg_loaded) or has_module_attr("flag_gems.ops.sort", "sort_kernel")):
+        for bs in (16, 64, 128, 256):
+            for desc in (0, 1):
+                dtag = "desc" if desc else "asc"
+                specs.append(KernelSpec(
+                    base_id=f"argsort_f32_{dtag}_bs{bs}",
+                    op="ARGSORT",
+                    kernel_source="flag_gems.ops.sort::sort_kernel (trial: runtime N)",
+                    loader=lambda: adapt_jit_runtime_dims(
+                        importlib.import_module("flag_gems.ops.sort").sort_kernel,
+                        strip_constexpr_params=("N",),
+                    ),
+                    signature_builder=lambda _c: {
+                        "in_ptr": "*fp32", "out_ptr": "*fp32", "out_index_ptr": "*i32", "N": "i64",
+                    },
+                    constexpr_builder=(lambda _c, b=bs, d=bool(desc): {
+                        "BLOCK_SIZE": b, "DESCENDING": d, "IS_FLOAT": True,
+                    }),
+                    role_map={
+                        "in_ptr": ("src0", ("ptr",)),
+                        "out_ptr": ("ws_ptr", ("ptr",)),
+                        "out_index_ptr": ("dst", ("ptr",)),
+                        "N": ("ne0", ("i64", "i32")),
+                    },
+                    grid_mode="rows_1d",
+                    contract={
+                        "dtype_dst": "i32", "dtype_src": ["f32"],
+                        "contiguous": True, "same_shape": True, "max_ne": 2147483647,
+                        "descending": desc,
+                    },
+                    tune_group=f"argsort_f32_{dtag}_bs{bs}",
+                    candidates=[TuneCandidate(f"bs{bs}_w4", {}, 4, 1, 1, bs, 1, bs)],
+                ))
+
+    # 24. MUL_MAT_ID (MoE token-expert alignment: singleton decode + 4-stage prefill)
+    align_mod = "flaggems_vllm.ops.moe_align_block_size"
+    has_align = not fg_loaded
+    if fg_loaded:
+        resolved_align = resolve_module_attr(
+            ("flaggems_vllm.ops.moe_align_block_size", "flag_gems.fused.moe_align_block_size"),
+            "moe_align_block_size_stage1",
+        )
+        if resolved_align is not None:
+            align_mod = resolved_align[0]
+            has_align = True
+
+    if use_runtime_dim_shim and has_align:
+        # 24a. Singleton decode fast path (_moe_align_block_size_singleton_kernel)
+        if (not fg_loaded) or has_module_attr(align_mod, "_moe_align_block_size_singleton_kernel"):
+            for bm in (16, 32, 64):
+                specs.append(KernelSpec(
+                    base_id=f"moe_align_singleton_bm{bm}",
+                    op="MUL_MAT_ID",
+                    kernel_source=f"{align_mod}::_moe_align_block_size_singleton_kernel (trial: runtime num_routes)",
+                    loader=(lambda m=align_mod: adapt_jit_runtime_dims(
+                        importlib.import_module(m)._moe_align_block_size_singleton_kernel,
+                        strip_constexpr_params=("num_routes",),
+                        guard_negative_moe_ids=True,
+                    )),
+                    signature_builder=lambda _c: {
+                        "topk_ids_ptr": "*i32",
+                        "sorted_token_ids_ptr": "*i32",
+                        "expert_ids_ptr": "*i32",
+                        "num_tokens_post_pad_ptr": "*i32",
+                        "num_routes": "i32",
+                    },
+                    constexpr_builder=(lambda _c, b=bm: {"BLOCK_SIZE_M": b}),
+                    role_map={
+                        "topk_ids_ptr": ("src2", ("ptr",)),
+                        "sorted_token_ids_ptr": ("moe_sorted_ids_ptr", ("ptr",)),
+                        "expert_ids_ptr": ("moe_expert_ids_ptr", ("ptr",)),
+                        "num_tokens_post_pad_ptr": ("moe_num_padded_ptr", ("ptr",)),
+                        "num_routes": ("moe_num_valid_tokens", ("i32", "i64")),
+                    },
+                    grid_mode="moe_align_routes_1d",
+                    contract={
+                        "dtype_dst": "i32", "dtype_src": ["i32"],
+                        "contiguous": True, "same_shape": False, "max_ne": 2147483647,
+                        "variant": "align_singleton",
+                    },
+                    tune_group=f"moe_align_singleton_bm{bm}",
+                    candidates=[TuneCandidate(f"bm{bm}_w2", {}, 2, 1, bm, 1, 1, bm)],
+                ))
+
+        # 24b. 4-stage prefill alignment (stage1..4)
+        stage1_buckets = [
+            (32, 64, 32),
+            (128, 256, 64),
+            (512, 1024, 256),
+            (2048, 4096, 1024),
+        ]
+        for tpt, bss, bse in stage1_buckets:
+            specs.append(KernelSpec(
+                base_id=f"moe_align_stage1_tpt{tpt}",
+                op="MUL_MAT_ID",
+                kernel_source=f"{align_mod}::moe_align_block_size_stage1 (trial: runtime dims)",
+                loader=(lambda m=align_mod: adapt_jit_runtime_dims(
+                    importlib.import_module(m).moe_align_block_size_stage1,
+                    strip_constexpr_params=("num_experts", "numel_sorted_token_ids", "numel_expert_ids"),
+                    guard_negative_moe_ids=True,
+                )),
+                signature_builder=lambda _c: {
+                    "topk_ids_ptr": "*i32",
+                    "tokens_cnts_ptr": "*i32",
+                    "num_experts": "i32",
+                    "numel": "i32",
+                    "sorted_token_ids_ptr": "*i32",
+                    "expert_ids_ptr": "*i32",
+                    "numel_sorted_token_ids": "i32",
+                    "numel_expert_ids": "i32",
+                },
+                constexpr_builder=(lambda _c, t=tpt, s=bss, e=bse: {
+                    "tokens_per_thread": t, "block_size_sorted": s, "block_size_expert": e,
+                }),
+                role_map={
+                    "topk_ids_ptr": ("src2", ("ptr",)),
+                    "tokens_cnts_ptr": ("moe_tokens_cnts_ptr", ("ptr",)),
+                    "num_experts": ("moe_num_experts", ("i32", "i64")),
+                    "numel": ("moe_num_valid_tokens", ("i32", "i64")),
+                    "sorted_token_ids_ptr": ("moe_sorted_ids_ptr", ("ptr",)),
+                    "expert_ids_ptr": ("moe_expert_ids_ptr", ("ptr",)),
+                    "numel_sorted_token_ids": ("moe_numel_sorted", ("i32", "i64")),
+                    "numel_expert_ids": ("moe_numel_experts", ("i32", "i64")),
+                },
+                grid_mode="moe_align_experts_1d",
+                contract={
+                    "dtype_dst": "i32", "dtype_src": ["i32"],
+                    "contiguous": True, "same_shape": False, "max_ne": 2147483647,
+                    "variant": "align_stage1",
+                },
+                tune_group=f"moe_align_stage1_tpt{tpt}",
+                candidates=[TuneCandidate(f"tpt{tpt}_w4", {}, 4, 1, bss, bse, 1, tpt)],
+            ))
+
+        specs.append(KernelSpec(
+            base_id="moe_align_stage2",
+            op="MUL_MAT_ID",
+            kernel_source=f"{align_mod}::moe_align_block_size_stage2 (trial: runtime num_experts)",
+            loader=(lambda m=align_mod: adapt_jit_runtime_dims(
+                importlib.import_module(m).moe_align_block_size_stage2,
+                strip_constexpr_params=("num_experts",),
+            )),
+            signature_builder=lambda _c: {
+                "tokens_cnts_ptr": "*i32",
+                "num_experts": "i32",
+            },
+            constexpr_builder=lambda _c: {},
+            role_map={
+                "tokens_cnts_ptr": ("moe_tokens_cnts_ptr", ("ptr",)),
+                "num_experts": ("moe_num_experts", ("i32", "i64")),
+            },
+            grid_mode="moe_align_experts_1d",
+            contract={
+                "dtype_dst": "i32", "dtype_src": ["i32"],
+                "contiguous": True, "same_shape": False, "max_ne": 2147483647,
+                "variant": "align_stage2",
+            },
+            tune_group="moe_align_stage2",
+            candidates=[TuneCandidate("w2", {}, 2, 1, 1, 1, 1, 1)],
+        ))
+
+        for np2 in (16, 64, 128, 256):
+            for bm in (16, 32, 64):
+                specs.append(KernelSpec(
+                    base_id=f"moe_align_stage3_np{np2}_bm{bm}",
+                    op="MUL_MAT_ID",
+                    kernel_source=f"{align_mod}::moe_align_block_size_stage3 (trial: runtime num_experts)",
+                    loader=(lambda m=align_mod: adapt_jit_runtime_dims(
+                        importlib.import_module(m).moe_align_block_size_stage3,
+                        strip_constexpr_params=("num_experts",),
+                    )),
+                    signature_builder=lambda _c: {
+                        "total_tokens_post_pad_ptr": "*i32",
+                        "tokens_cnts_ptr": "*i32",
+                        "cumsum_ptr": "*i32",
+                        "num_experts": "i32",
+                    },
+                    constexpr_builder=(lambda _c, n=np2, b=bm: {
+                        "num_experts_next_power_of_2": n, "block_size": b,
+                    }),
+                    role_map={
+                        "total_tokens_post_pad_ptr": ("moe_num_padded_ptr", ("ptr",)),
+                        "tokens_cnts_ptr": ("moe_tokens_cnts_ptr", ("ptr",)),
+                        "cumsum_ptr": ("moe_cumsum_ptr", ("ptr",)),
+                        "num_experts": ("moe_num_experts", ("i32", "i64")),
+                    },
+                    grid_mode="single_cta_1d",
+                    contract={
+                        "dtype_dst": "i32", "dtype_src": ["i32"],
+                        "contiguous": True, "same_shape": False, "max_ne": 2147483647,
+                        "variant": "align_stage3",
+                    },
+                    tune_group=f"moe_align_stage3_np{np2}_bm{bm}",
+                    candidates=[TuneCandidate(f"np{np2}_bm{bm}_w4", {}, 4, 1, bm, 1, 1, np2)],
+                ))
+
+        for tpt in (32, 128, 512, 2048):
+            for bm in (16, 32, 64):
+                specs.append(KernelSpec(
+                    base_id=f"moe_align_stage4_tpt{tpt}_bm{bm}",
+                    op="MUL_MAT_ID",
+                    kernel_source=f"{align_mod}::moe_align_block_size_stage4 (trial: runtime num_experts)",
+                    loader=(lambda m=align_mod: adapt_jit_runtime_dims(
+                        importlib.import_module(m).moe_align_block_size_stage4,
+                        strip_constexpr_params=("num_experts",),
+                        guard_negative_moe_ids=True,
+                    )),
+                    signature_builder=lambda _c: {
+                        "topk_ids_ptr": "*i32",
+                        "sorted_token_ids_ptr": "*i32",
+                        "expert_ids_ptr": "*i32",
+                        "tokens_cnts_ptr": "*i32",
+                        "cumsum_ptr": "*i32",
+                        "num_experts": "i32",
+                        "numel": "i32",
+                    },
+                    constexpr_builder=(lambda _c, b=bm, t=tpt: {
+                        "block_size": b, "tokens_per_thread": t,
+                    }),
+                    role_map={
+                        "topk_ids_ptr": ("src2", ("ptr",)),
+                        "sorted_token_ids_ptr": ("moe_sorted_ids_ptr", ("ptr",)),
+                        "expert_ids_ptr": ("moe_expert_ids_ptr", ("ptr",)),
+                        "tokens_cnts_ptr": ("moe_tokens_cnts_ptr", ("ptr",)),
+                        "cumsum_ptr": ("moe_cumsum_ptr", ("ptr",)),
+                        "num_experts": ("moe_num_experts", ("i32", "i64")),
+                        "numel": ("moe_num_valid_tokens", ("i32", "i64")),
+                    },
+                    grid_mode="moe_align_experts_1d",
+                    contract={
+                        "dtype_dst": "i32", "dtype_src": ["i32"],
+                        "contiguous": True, "same_shape": False, "max_ne": 2147483647,
+                        "variant": "align_stage4",
+                    },
+                    tune_group=f"moe_align_stage4_tpt{tpt}_bm{bm}",
+                    candidates=[TuneCandidate(f"tpt{tpt}_bm{bm}_w4", {}, 4, 1, bm, 1, 1, tpt)],
+                ))
+
+    # 25. MUL_MAT_ID (W4A16 Q4_0 & W8A16 Q8_0 — also serves dense quantized MUL_MAT at top_k=1)
+    if use_runtime_dim_shim and ((not fg_loaded) or has_module_attr("flag_gems.fused.fused_moe", "fused_moe_kernel_gptq_awq")):
+        for qdt, qbits in (("q4_0", 4), ("q8_0", 8)):
+            for tk in (1, 2, 4, 6, 8, 10):
+                bm_buckets = (
+                    [
+                        ("m_dec", 16, {"min_m": 1, "max_m": 16}, 1),
+                        ("m_mid", 32, {"min_m": 17, "max_m": 128}, 64),
+                        ("m_big", 64, {"min_m": 129, "max_m": 2147483647}, 256),
+                    ]
+                    if tk in (1, 8)
+                    else [("m_all", 16, {"min_m": 1, "max_m": 2147483647}, 16)]
+                )
+                for bname, bm, sbucket, bench_m in bm_buckets:
+                    wna_cands = [
+                        TuneCandidate(f"bm{bm}_bn64_bk32_w4_s2", {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32}, 4, 2, bm, 64, 32, bm),
+                        TuneCandidate(f"bm{bm}_bn32_bk32_w4_s2", {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32}, 4, 2, bm, 32, 32, bm),
+                        TuneCandidate(f"bm{bm}_bn128_bk32_w4_s2", {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32}, 4, 2, bm, 128, 32, bm),
+                        TuneCandidate(f"bm{bm}_bn64_bk32_w8_s2", {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32}, 8, 2, bm, 64, 32, bm),
+                    ]
+
+                    def _make_wna_ce(c, qb=qbits, topk=tk):
+                        import triton.language as tl
+
+                        return {
+                            **c.constexprs,
+                            "b_zp_ptr": None,
+                            "topk_weights_ptr": None,
+                            "stride_bze": 0,
+                            "stride_bzk": 0,
+                            "stride_bzn": 0,
+                            "block_k_diviable": True,
+                            "group_size": 32,
+                            "GROUP_SIZE_M": 8,
+                            "SPLIT_K": 1,
+                            "MUL_ROUTED_WEIGHT": False,
+                            "top_k": topk,
+                            "compute_type": tl.float16,
+                            "has_zp": False,
+                            "use_int4_w4a16": (qb == 4),
+                            "use_int8_w8a16": (qb == 8),
+                        }
+
+                    def _make_wna_bench(qb=qbits, topk=tk, bm_v=bm, m_tok=bench_m):
+                        def _bench(compiled, cand):
+                            import torch
+                            N, K = 2048, 2048
+                            k_pack = K // 2 if qb == 4 else K
+                            k_grp = K // 32
+                            num_routes = m_tok * topk
+                            em = ((num_routes + bm_v - 1) // bm_v) * bm_v
+                            a = torch.randn((m_tok, K), dtype=torch.float16, device="cuda")
+                            b = torch.randint(0, 255, (1, k_pack, N), dtype=torch.uint8, device="cuda")
+                            c = torch.empty((num_routes, N), dtype=torch.float16, device="cuda")
+                            bs = torch.ones((1, k_grp, N), dtype=torch.float16, device="cuda")
+                            sids = torch.arange(em, dtype=torch.int32, device="cuda")
+                            eids = torch.zeros((em // bm_v,), dtype=torch.int32, device="cuda")
+                            npad = torch.tensor([em], dtype=torch.int32, device="cuda")
+                            gx = ((em + cand.tile_m - 1) // cand.tile_m) * ((N + cand.tile_n - 1) // cand.tile_n)
+                            return float(do_bench_ns(lambda: compiled[(gx, 1, 1)](
+                                a, b, c, bs, sids, eids, npad,
+                                N, K, em, num_routes,
+                                K, 1, k_pack * N, N, 1, N, 1, k_grp * N, N, 1,
+                            )))
+                        return _bench
+
+                    specs.append(KernelSpec(
+                        base_id=f"moe_wna16_{qdt}_tk{tk}_{bname}",
+                        op="MUL_MAT_ID",
+                        kernel_source="flag_gems.fused.fused_moe::fused_moe_kernel_gptq_awq (trial: runtime N,K)",
+                        loader=lambda: adapt_jit_runtime_dims(
+                            importlib.import_module("flag_gems.fused.fused_moe").fused_moe_kernel_gptq_awq,
+                            strip_constexpr_params=("N", "K"),
+                        ),
+                        signature_builder=lambda _c: {
+                            "a_ptr": "*fp16",
+                            "b_ptr": "*u8",
+                            "c_ptr": "*fp16",
+                            "b_scale_ptr": "*fp16",
+                            "sorted_token_ids_ptr": "*i32",
+                            "expert_ids_ptr": "*i32",
+                            "num_tokens_post_padded_ptr": "*i32",
+                            "N": "i32", "K": "i32", "EM": "i32", "num_valid_tokens": "i32",
+                            "stride_am": "i64", "stride_ak": "i64",
+                            "stride_be": "i64", "stride_bk": "i64", "stride_bn": "i64",
+                            "stride_cm": "i64", "stride_cn": "i64",
+                            "stride_bse": "i64", "stride_bsk": "i64", "stride_bsn": "i64",
+                        },
+                        constexpr_builder=(lambda c, qb=qbits, topk=tk: _make_wna_ce(c, qb, topk)),
+                        role_map={
+                            "a_ptr": ("src1", ("ptr",)),
+                            "b_ptr": ("src0", ("ptr",)),
+                            "c_ptr": ("dst", ("ptr",)),
+                            "b_scale_ptr": ("moe_b_scale_ptr", ("ptr",)),
+                            "sorted_token_ids_ptr": ("moe_sorted_ids_ptr", ("ptr",)),
+                            "expert_ids_ptr": ("moe_expert_ids_ptr", ("ptr",)),
+                            "num_tokens_post_padded_ptr": ("moe_num_padded_ptr", ("ptr",)),
+                            "N": ("mm_n", ("i32", "i64")),
+                            "K": ("mm_k", ("i32", "i64")),
+                            "EM": ("moe_em", ("i32", "i64")),
+                            "num_valid_tokens": ("moe_num_valid_tokens", ("i32", "i64")),
+                            "stride_am": ("src1_s1", ("i64", "i32")),
+                            "stride_ak": ("src1_s0", ("i64", "i32")),
+                            "stride_be": ("src0_s2", ("i64", "i32")),
+                            "stride_bk": ("src0_s0", ("i64", "i32")),
+                            "stride_bn": ("src0_s1", ("i64", "i32")),
+                            "stride_cm": ("dst_s1", ("i64", "i32")),
+                            "stride_cn": ("dst_s0", ("i64", "i32")),
+                            "stride_bse": ("moe_b_scale_se", ("i64", "i32")),
+                            "stride_bsk": ("moe_b_scale_sk", ("i64", "i32")),
+                            "stride_bsn": ("moe_b_scale_sn", ("i64", "i32")),
+                        },
+                        grid_mode="moe_gemm_1d",
+                        contract={
+                            "dtype_dst": "f16", "dtype_src": [qdt, "f16"],
+                            "contiguous": False, "same_shape": False, "max_ne": 2147483647,
+                            "variant": "wna16", "top_k": tk, "quant_bits": qbits, "group_size": 32,
+                            "shape_bucket": sbucket,
+                        },
+                        tune_group=f"moe_wna16_{qdt}_tk{tk}_{bname}",
+                        candidates=wna_cands,
+                        bench_fn=_make_wna_bench() if tk in (1, 8) else None,
+                    ))
+
+    # 26. MUL_MAT_ID (Dense FP16/BF16/F32 MoE via unmodified flag_gems.fused.fused_moe::fused_moe_kernel)
+    if (not fg_loaded) or has_module_attr("flag_gems.fused.fused_moe", "fused_moe_kernel"):
+        for dt in ("f16", "bf16", "f32"):
+            for tk in (1, 2, 4, 8):
+                bm_buckets = (
+                    [
+                        ("m_dec", 16, {"min_m": 1, "max_m": 32}),
+                        ("m_pre", 32, {"min_m": 33, "max_m": 2147483647}),
+                    ]
+                    if (dt == "f16" and tk in (1, 8))
+                    else [("m_all", 16, {"min_m": 1, "max_m": 2147483647})]
+                )
+                for bname, bm, sbucket in bm_buckets:
+                    dense_moe_cands = [
+                        TuneCandidate(f"bm{bm}_bn64_bk32_w4_s2", {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32}, 4, 2, bm, 64, 32, bm),
+                        TuneCandidate(f"bm{bm}_bn32_bk32_w4_s2", {"BLOCK_SIZE_M": bm, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 32}, 4, 2, bm, 32, 32, bm),
+                    ]
+
+                    def _make_dmoe_ce(c, topk=tk):
+                        import triton.language as tl
+
+                        return {
+                            **c.constexprs,
+                            "b_bias_ptr": None,
+                            "a_scale_ptr": None,
+                            "b_scale_ptr": None,
+                            "topk_weights_ptr": None,
+                            "stride_asm": 0, "stride_ask": 0,
+                            "stride_bse": 0, "stride_bsk": 0, "stride_bsn": 0,
+                            "stride_bbe": 0, "stride_bbn": 0,
+                            "group_n": 0, "group_k": 0,
+                            "naive_block_assignment": False,
+                            "GROUP_SIZE_M": 8,
+                            "SPLIT_K": 1,
+                            "MUL_ROUTED_WEIGHT": False,
+                            "top_k": topk,
+                            "compute_type": tl.float32,
+                            "use_fp8_w8a8": False,
+                            "use_int8_w8a8": False,
+                            "use_int8_w8a16": False,
+                            "per_channel_quant": False,
+                            "HAS_BIAS": False,
+                            "SWAP_AB": False,
+                            "K_DIVISIBLE_BY_BLOCK_K": False,
+                            "N_DIVISIBLE_BY_BLOCK_N": False,
+                            "PAIR_GATE_UP_DOT": False,
+                            "DIRECT_SUM": False,
+                            "OUT_TOP_K": 1,
+                            "FUSE_SILU": False,
+                        }
+
+                    specs.append(KernelSpec(
+                        base_id=f"moe_dense_{dt}_tk{tk}_{bname}",
+                        op="MUL_MAT_ID",
+                        kernel_source="flag_gems.fused.fused_moe::fused_moe_kernel",
+                        loader=lambda: unwrap_jit(importlib.import_module("flag_gems.fused.fused_moe").fused_moe_kernel),
+                        signature_builder=(lambda _c, d=dt: {
+                            "a_ptr": GGML_TO_TRITON_PTR[d],
+                            "b_ptr": GGML_TO_TRITON_PTR[d],
+                            "c_ptr": "*fp32",
+                            "sorted_token_ids_ptr": "*i32",
+                            "expert_ids_ptr": "*i32",
+                            "num_tokens_post_padded_ptr": "*i32",
+                            "N": "i32", "K": "i32", "EM": "i32", "num_valid_tokens": "i32",
+                            "stride_am": "i64", "stride_ak": "i64",
+                            "stride_be": "i64", "stride_bk": "i64", "stride_bn": "i64",
+                            "stride_cm": "i64", "stride_cn": "i64",
+                        }),
+                        constexpr_builder=(lambda c, topk=tk: _make_dmoe_ce(c, topk)),
+                        role_map={
+                            "a_ptr": ("src1", ("ptr",)),
+                            "b_ptr": ("src0", ("ptr",)),
+                            "c_ptr": ("dst", ("ptr",)),
+                            "sorted_token_ids_ptr": ("moe_sorted_ids_ptr", ("ptr",)),
+                            "expert_ids_ptr": ("moe_expert_ids_ptr", ("ptr",)),
+                            "num_tokens_post_padded_ptr": ("moe_num_padded_ptr", ("ptr",)),
+                            "N": ("mm_n", ("i32", "i64")),
+                            "K": ("mm_k", ("i32", "i64")),
+                            "EM": ("moe_em", ("i32", "i64")),
+                            "num_valid_tokens": ("moe_num_valid_tokens", ("i32", "i64")),
+                            "stride_am": ("src1_s1", ("i64", "i32")),
+                            "stride_ak": ("src1_s0", ("i64", "i32")),
+                            "stride_be": ("src0_s2", ("i64", "i32")),
+                            "stride_bk": ("src0_s0", ("i64", "i32")),
+                            "stride_bn": ("src0_s1", ("i64", "i32")),
+                            "stride_cm": ("dst_s1", ("i64", "i32")),
+                            "stride_cn": ("dst_s0", ("i64", "i32")),
+                        },
+                        grid_mode="moe_gemm_1d",
+                        contract={
+                            "dtype_dst": "f32", "dtype_src": [dt, dt],
+                            "contiguous": False, "same_shape": False, "max_ne": 2147483647,
+                            "variant": "dense", "top_k": tk, "shape_bucket": sbucket,
+                        },
+                        tune_group=f"moe_dense_{dt}_tk{tk}_{bname}",
+                        candidates=dense_moe_cands,
+                    ))
+
+    # 27. GATED_DELTA_NET: flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule::_recurrent_gdn_kernel
+    has_gdn = (not fg_loaded) or (
+        ext_loaded and has_module_attr("flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule", "_recurrent_gdn_kernel")
+    )
+    if use_runtime_dim_shim and has_gdn:
+        gdn_expand = {
+            "QS": ("qs0", "qs1", "qs2", "qs3"),
+            "KS": ("ks0", "ks1", "ks2", "ks3"),
+            "VS": ("vs0", "vs1", "vs2", "vs3"),
+            "GS": ("gs0", "gs1", "gs2"),
+            "BS": ("bs0", "bs1", "bs2", "bs3"),
+            "SS": ("ss0", "ss1", "ss2", "ss3"),
+        }
+        gdn_sig = {
+            "Q": "*fp32", "Kp": "*fp32", "Vp": "*fp32", "G": "*fp32",
+            "Beta": "*fp32", "State": "*fp32", "Out": "*fp32", "Final": "*fp32",
+            "scale": "fp32",
+            "T": "i32", "H": "i32", "HV": "i32", "K": "i32", "V": "i32",
+            "qs0": "i64", "qs1": "i64", "qs2": "i64", "qs3": "i64",
+            "ks0": "i64", "ks1": "i64", "ks2": "i64", "ks3": "i64",
+            "vs0": "i64", "vs1": "i64", "vs2": "i64", "vs3": "i64",
+            "gs0": "i64", "gs1": "i64", "gs2": "i64",
+            "bs0": "i64", "bs1": "i64", "bs2": "i64",
+            "ss0": "i64", "ss1": "i64", "ss2": "i64", "ss3": "i64",
+        }
+        gdn_roles = {
+            "Q": ("src0", ("ptr",)),
+            "Kp": ("src1", ("ptr",)),
+            "Vp": ("src2", ("ptr",)),
+            "G": ("src3", ("ptr",)),
+            "Beta": ("gdn_beta_ptr", ("ptr",)),
+            "State": ("gdn_state_ptr", ("ptr",)),
+            "Out": ("dst", ("ptr",)),
+            "Final": ("gdn_final_state_ptr", ("ptr",)),
+            "scale": ("gdn_scale", ("f32",)),
+            "T": ("gdn_t", ("i32", "i64")),
+            "H": ("gdn_h", ("i32", "i64")),
+            "HV": ("gdn_hv", ("i32", "i64")),
+            "K": ("gdn_k", ("i32", "i64")),
+            "V": ("gdn_v", ("i32", "i64")),
+            "qs0": ("src0_s3", ("i64", "i32")), "qs1": ("src0_s2", ("i64", "i32")),
+            "qs2": ("src0_s1", ("i64", "i32")), "qs3": ("src0_s0", ("i64", "i32")),
+            "ks0": ("src1_s3", ("i64", "i32")), "ks1": ("src1_s2", ("i64", "i32")),
+            "ks2": ("src1_s1", ("i64", "i32")), "ks3": ("src1_s0", ("i64", "i32")),
+            "vs0": ("src2_s3", ("i64", "i32")), "vs1": ("src2_s2", ("i64", "i32")),
+            "vs2": ("src2_s1", ("i64", "i32")), "vs3": ("src2_s0", ("i64", "i32")),
+            "gs0": ("src3_s3", ("i64", "i32")), "gs1": ("src3_s2", ("i64", "i32")),
+            "gs2": ("src3_s1", ("i64", "i32")),
+            "bs0": ("gdn_bs3", ("i64", "i32")), "bs1": ("gdn_bs2", ("i64", "i32")),
+            "bs2": ("gdn_bs1", ("i64", "i32")),
+            "ss0": ("gdn_ss3", ("i64", "i32")), "ss1": ("gdn_ss2", ("i64", "i32")),
+            "ss2": ("gdn_ss1", ("i64", "i32")), "ss3": ("gdn_ss0", ("i64", "i32")),
+        }
+        for bk in (64, 128, 256):
+            gdn_cands = [
+                TuneCandidate(f"bk{bk}_bv16_w1", {"BK": bk, "BV": 16}, 1, 1, 1, 16, bk, bk),
+                TuneCandidate(f"bk{bk}_bv16_w2", {"BK": bk, "BV": 16}, 2, 1, 1, 16, bk, bk),
+                TuneCandidate(f"bk{bk}_bv32_w2", {"BK": bk, "BV": 32}, 2, 1, 1, 32, bk, bk),
+            ]
+            specs.append(KernelSpec(
+                base_id=f"gdn_recurrent_f32_bk{bk}",
+                op="GATED_DELTA_NET",
+                kernel_source="flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule::_recurrent_gdn_kernel (trial: runtime dims/strides)",
+                loader=(lambda exp=gdn_expand: adapt_jit_runtime_dims(
+                    importlib.import_module("flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule")._recurrent_gdn_kernel,
+                    strip_constexpr_params=("T", "H", "HV", "K", "V"),
+                    expand_tuple_params=exp,
+                )),
+                signature_builder=(lambda _c, s=gdn_sig: dict(s)),
+                constexpr_builder=lambda c: {
+                    **c.constexprs,
+                    "Cu": None, "Indices": None, "Accepted": None,
+                    "POOL": 0, "bs3": 0, "IX": (0, 0), "WIDTH": 1,
+                    "VARLEN": False, "INDEXED": False, "TABLE": False, "SPEC": False,
+                    "INITIAL": True, "INPLACE": True, "VECTOR_BETA": False,
+                    "NORMALIZE": False, "HAS_G": True, "HAS_BETA": True,
+                },
+                role_map=gdn_roles,
+                grid_mode="gdn_recurrent_1d",
+                contract={
+                    "dtype_dst": "f32", "dtype_src": ["f32"],
+                    "contiguous": False, "same_shape": False, "max_ne": 2147483647,
+                    "head_dim": bk, "variant": "recurrent",
+                },
+                tune_group=f"gdn_recurrent_f32_bk{bk}",
+                candidates=gdn_cands,
+            ))
+
+    # 28. SSM_CONV (Option 3A): _iluvatar/ops/conv_depthwise2d.py::conv_depthwise2d_forward_kernel
+    if use_runtime_dim_shim and ((not fg_loaded) or has_module_attr("flag_gems.runtime.backend._iluvatar.ops.conv_depthwise2d", "conv_depthwise2d_forward_kernel")):
+        conv_strip = (
+            "in_n", "input_width", "out_c", "out_width",
+            "input_n_stride", "input_c_stride", "input_width_stride",
+            "weight_n_stride", "weight_width_stride",
+            "output_n_stride", "output_c_stride", "output_width_stride",
+        )
+        conv_sig = {
+            "input_pointer": "*fp32", "weight_pointer": "*fp32", "output_pointer": "*fp32",
+            "in_n": "i32", "input_width": "i32", "out_c": "i32", "out_width": "i32",
+            "input_n_stride": "i64", "input_c_stride": "i64", "input_width_stride": "i64",
+            "weight_n_stride": "i64", "weight_width_stride": "i64",
+            "output_n_stride": "i64", "output_c_stride": "i64", "output_width_stride": "i64",
+        }
+        conv_roles = {
+            "input_pointer": ("src0", ("ptr",)),
+            "weight_pointer": ("src1", ("ptr",)),
+            "output_pointer": ("dst", ("ptr",)),
+            "in_n": ("conv_n", ("i32", "i64")),
+            "input_width": ("conv_in_w", ("i32", "i64")),
+            "out_c": ("conv_c", ("i32", "i64")),
+            "out_width": ("conv_out_w", ("i32", "i64")),
+            "input_n_stride": ("src0_s2", ("i64", "i32")),
+            "input_c_stride": ("src0_s1", ("i64", "i32")),
+            "input_width_stride": ("src0_s0", ("i64", "i32")),
+            "weight_n_stride": ("src1_s1", ("i64", "i32")),
+            "weight_width_stride": ("src1_s0", ("i64", "i32")),
+            "output_n_stride": ("dst_s2", ("i64", "i32")),
+            "output_c_stride": ("dst_s0", ("i64", "i32")),
+            "output_width_stride": ("dst_s1", ("i64", "i32")),
+        }
+        for cw in (2, 3, 4):
+            conv_buckets = [
+                ("dec", {"min_m": 1, "max_m": 1}, [
+                    TuneCandidate("bm1_oc64_w4", {"BLOCK_M": 1, "BLOCK_OC": 64}, 4, 1, 1, 64, cw, 64),
+                    TuneCandidate("bm1_oc128_w4", {"BLOCK_M": 1, "BLOCK_OC": 128}, 4, 1, 1, 128, cw, 128),
+                ]),
+                ("pre", {"min_m": 2, "max_m": 2147483647}, [
+                    TuneCandidate("bm16_oc64_w4", {"BLOCK_M": 16, "BLOCK_OC": 64}, 4, 1, 16, 64, cw, 64),
+                    TuneCandidate("bm32_oc64_w4", {"BLOCK_M": 32, "BLOCK_OC": 64}, 4, 1, 32, 64, cw, 64),
+                    TuneCandidate("bm16_oc128_w8", {"BLOCK_M": 16, "BLOCK_OC": 128}, 8, 1, 16, 128, cw, 128),
+                ]),
+            ]
+            for btag, sbucket, cands in conv_buckets:
+                specs.append(KernelSpec(
+                    base_id=f"ssm_conv_f32_w{cw}_{btag}",
+                    op="SSM_CONV",
+                    kernel_source="flag_gems.runtime.backend._iluvatar.ops.conv_depthwise2d::conv_depthwise2d_forward_kernel (trial: runtime dims/strides)",
+                    loader=(lambda st=conv_strip: adapt_jit_runtime_dims(
+                        importlib.import_module("flag_gems.runtime.backend._iluvatar.ops.conv_depthwise2d").conv_depthwise2d_forward_kernel,
+                        strip_constexpr_params=st,
+                    )),
+                    signature_builder=(lambda _c, s=conv_sig: dict(s)),
+                    constexpr_builder=(lambda c, w=cw: {
+                        **c.constexprs,
+                        "bias_pointer": None,
+                        "input_height": 1, "out_height": 1,
+                        "input_height_stride": 0, "weight_height_stride": 0, "output_height_stride": 0,
+                        "channel_multiplier": 1, "weight_height": 1, "weight_width": w,
+                        "stride_height": 1, "stride_width": 1,
+                        "padding_height": 0, "padding_width": 0,
+                        "dilation_height": 1, "dilation_width": 1,
+                        "HAS_BIAS": False,
+                    }),
+                    role_map=conv_roles,
+                    grid_mode="ssm_conv_2d",
+                    contract={
+                        "dtype_dst": "f32", "dtype_src": ["f32", "f32"],
+                        "contiguous": False, "same_shape": False, "max_ne": 2147483647,
+                        "conv_width": cw, "variant": "depthwise2d", "shape_bucket": sbucket,
+                    },
+                    tune_group=f"ssm_conv_f32_w{cw}_{btag}",
+                    candidates=cands,
+                ))
+
+    # 29. ROPE (M-RoPE & IMRoPE): flag_gems.fused.mrope::_mrope_key_tail_kernel (Option 1A trial)
+    if use_runtime_dim_shim and ((not fg_loaded) or has_module_attr("flag_gems.fused.mrope", "_mrope_key_tail_kernel")):
+        for dt in ("f32", "f16"):
+            for hd in (32, 64, 128, 256):
+                for inter in (0, 1):
+                    itag = "imrope" if inter else "mrope"
+                    specs.append(KernelSpec(
+                        base_id=f"rope_{itag}_{dt}_d{hd}",
+                        op="ROPE",
+                        kernel_source="flag_gems.fused.mrope::_mrope_key_tail_kernel (trial: runtime dims/sections)",
+                        loader=lambda: adapt_jit_runtime_dims(
+                            importlib.import_module("flag_gems.fused.mrope")._mrope_key_tail_kernel,
+                            strip_constexpr_params=("n_tokens", "k_heads", "head_size", "st", "sh", "sw"),
+                            helper_adapters={
+                                "_axis_for_pair": lambda fn: adapt_jit_runtime_dims(
+                                    fn, strip_constexpr_params=("st", "sh", "sw"),
+                                ),
+                            },
+                        ),
+                        signature_builder=(lambda _c, d=dt: {
+                            "k": GGML_TO_TRITON_PTR[d],
+                            "cache": "*fp32",
+                            "pos": "*i32",
+                            "n_tokens": "i32",
+                            "k_heads": "i32",
+                            "head_size": "i32",
+                            "st": "i32",
+                            "sh": "i32",
+                            "sw": "i32",
+                        }),
+                        constexpr_builder=(lambda _c, rdim=hd, iv=bool(inter): {
+                            "axis_map": None,
+                            "rotary_dim": rdim,
+                            "interleaved": iv,
+                            "glm": False,
+                            "neox": True,
+                            "q_heads_done": 0,
+                            "BLOCK": rdim // 2,
+                        }),
+                        role_map={
+                            "k": ("dst", ("ptr",)),
+                            "cache": ("rope_cos_ptr", ("ptr",)),
+                            "pos": ("src1", ("ptr",)),
+                            "n_tokens": ("rope_seq_len", ("i32", "i64")),
+                            "k_heads": ("mrope_n_heads", ("i32", "i64")),
+                            "head_size": ("mrope_head_size", ("i32", "i64")),
+                            "st": ("mrope_st", ("i32", "i64")),
+                            "sh": ("mrope_sh", ("i32", "i64")),
+                            "sw": ("mrope_sw", ("i32", "i64")),
+                        },
+                        grid_mode="mrope_2d",
+                        contract={
+                            "dtype_dst": dt, "dtype_src": [dt, "i32"],
+                            "contiguous": True, "same_shape": True, "max_ne": 2147483647,
+                            "head_dim": hd, "mrope_interleaved": inter, "variant": "mrope",
+                        },
+                        tune_group=f"rope_{itag}_{dt}_d{hd}",
+                        candidates=[
+                            TuneCandidate("w2", {}, 2, 1, 1, hd, 1, hd // 2),
+                            TuneCandidate("w4", {}, 4, 1, 1, hd, 1, hd // 2),
+                        ],
+                    ))
+
+    # 30. L2_NORM (norm stage): flag_gems.ops.vector_norm::l2_norm_kernel (composed with CLAMP + DIV)
+    if (not fg_loaded) or has_module_attr("flag_gems.ops.vector_norm", "l2_norm_kernel"):
+        l2_cands = [
+            TuneCandidate("bm4_bn128_w4", {"BLOCK_M": 4, "BLOCK_N": 128}, 4, 1, 4, 128, 1, 128),
+            TuneCandidate("bm4_bn256_w4", {"BLOCK_M": 4, "BLOCK_N": 256}, 4, 1, 4, 256, 1, 256),
+            TuneCandidate("bm8_bn128_w4", {"BLOCK_M": 8, "BLOCK_N": 128}, 4, 1, 8, 128, 1, 128),
+        ]
+        specs.append(KernelSpec(
+            base_id="l2_norm_f32_norm",
+            op="L2_NORM",
+            kernel_source="flag_gems.ops.vector_norm::l2_norm_kernel",
+            loader=lambda: unwrap_jit(importlib.import_module("flag_gems.ops.vector_norm").l2_norm_kernel),
+            signature_builder=lambda _c: {
+                "X": "*fp32", "Out": "*fp32", "M": "i64", "N": "i64",
+            },
+            constexpr_builder=lambda c: dict(c.constexprs),
+            role_map={
+                "X": ("src0", ("ptr",)),
+                "Out": ("ws_ptr", ("ptr",)),
+                "M": ("nrows", ("i64", "i32")),
+                "N": ("ne0", ("i64", "i32")),
+            },
+            grid_mode="l2_norm_1d",
+            contract={
+                "dtype_dst": "f32", "dtype_src": ["f32"],
+                "contiguous": True, "same_shape": False, "max_ne": 2147483647,
+                "variant": "norm",
+            },
+            tune_group="l2_norm_f32_norm",
+            candidates=l2_cands,
+        ))
+
     return specs
 
 
@@ -2489,11 +3687,17 @@ def verify_flaggems_gpu_parity():
             "scaled_dot_product_attention",
         )
         assert resolved_sdpa is not None, "scaled_dot_product_attention not found in FlagGems"
-        fg_sdpa = resolved_sdpa[1]
+        sdpa_mod, fg_sdpa = resolved_sdpa
         qa = torch.randn((1, 16, 64, 128), dtype=torch.float16, device="cuda")
         ka = torch.randn((1, 8, 128, 128), dtype=torch.float16, device="cuda")
         va = torch.randn((1, 8, 128, 128), dtype=torch.float16, device="cuda")
-        oa = fg_sdpa(qa, ka, va, enable_gqa=True)
+        # CoreX BI-V150 LLVM mis-folds exp2(-inf - m_ij) -> 1.0 in generic flag_gems.ops.attention::_attn_fwd
+        # when HAS_ATTN_MASK=False (leaving l_i = 1.0 + sum(p)); pass an all-zero mask to match our C++ dispatch.
+        if sdpa_mod == "flag_gems.ops.attention":
+            zero_mask = torch.zeros((1, 1, 64, 128), dtype=torch.float16, device="cuda")
+            oa = fg_sdpa(qa, ka, va, attn_mask=zero_mask, enable_gqa=True)
+        else:
+            oa = fg_sdpa(qa, ka, va, enable_gqa=True)
         kr = ka.float().repeat_interleave(2, dim=1)
         vr = va.float().repeat_interleave(2, dim=1)
         sc = torch.matmul(qa.float(), kr.transpose(-2, -1)) / math.sqrt(128.0)
@@ -2511,6 +3715,18 @@ def main():
     ap.add_argument("--flat", action="store_true", help="Write directly into --out-dir without iluvatar/<arch>/ nesting")
     ap.add_argument("--flaggems-src", default=None, help="Path to FlagGems repo or FlagGems/src (optional if installed)")
     ap.add_argument(
+        "--flaggems-ext-src",
+        "--flaggems-vllm-src",
+        dest="flaggems_ext_src",
+        default=None,
+        help="Path to FlagGems extension repo (e.g. FlagGems-vllm or its src/) for GDN / MoE align kernels",
+    )
+    ap.add_argument(
+        "--no-runtime-dim-shim",
+        action="store_true",
+        help="Disable Option 1A trial runtime-dim AST adaptation (skip kernels requiring dynamic non-tile dims)",
+    )
+    ap.add_argument(
         "--autotune-mode",
         choices=("offline", "multi-config", "off"),
         default="offline",
@@ -2523,20 +3739,24 @@ def main():
         help="Number of top configs to emit per tune.group when --autotune-mode=multi-config (default: 3)",
     )
     ap.add_argument("--arch", default=None, help="Override target arch (e.g. 71 or ivcore11) for GPU-less cross-compile")
-    ap.add_argument("--only", default=None, help="Comma-separated op filter (e.g. ADD,MUL_MAT,FLASH_ATTN_EXT)")
+    ap.add_argument("--only", default=None, help="Comma-separated op filter (e.g. ADD,MUL_MAT,MUL_MAT_ID,GATED_DELTA_NET)")
     ap.add_argument("--dry-run-specs", action="store_true", help="Print the FlagGems kernel catalog and exit without compiling")
     ap.add_argument("--verify", action="store_true", help="Run live FlagGems _iluvatar GPU parity checks after compile")
     args = ap.parse_args()
 
+    use_rdim = not args.no_runtime_dim_shim
     if args.dry_run_specs:
-        specs = build_all_kernel_specs(fg_loaded=False)
+        specs = build_all_kernel_specs(fg_loaded=False, ext_loaded=True, use_runtime_dim_shim=use_rdim)
         if args.only:
             want = {s.strip().upper() for s in args.only.split(",") if s.strip()}
             specs = [s for s in specs if s.op in want]
         ops = sorted({s.op for s in specs})
-        print(f"FlagGems _iluvatar AOT catalog: {len(specs)} kernel specs across {len(ops)} ops: {', '.join(ops)}")
+        print(
+            f"FlagGems _iluvatar AOT catalog: {len(specs)} kernel specs across {len(ops)} ops "
+            f"[runtime_dim_shim={'on (trial)' if use_rdim else 'off'}]: {', '.join(ops)}"
+        )
         for s in specs:
-            print(f"  - {s.base_id:48s} op={s.op:14s} grid={s.grid_mode:15s} cands={len(s.candidates):2d} src={s.kernel_source}")
+            print(f"  - {s.base_id:48s} op={s.op:15s} grid={s.grid_mode:20s} cands={len(s.candidates):2d} src={s.kernel_source}")
         return
 
     if not args.out_dir:
@@ -2546,7 +3766,9 @@ def main():
     import triton
 
     load_flaggems_iluvatar(args.flaggems_src)
+    ext_loaded = load_flaggems_ext(args.flaggems_ext_src)
     fg_commit = detect_flaggems_commit(args.flaggems_src)
+    ext_commit = detect_ext_commit(args.flaggems_ext_src) if ext_loaded else ""
     has_gpu = bool(torch.cuda.is_available())
 
     if has_gpu and args.arch is None:
@@ -2581,7 +3803,7 @@ def main():
     except md.PackageNotFoundError:
         flagtree_ver = "unknown"
 
-    specs = build_all_kernel_specs(fg_loaded=True)
+    specs = build_all_kernel_specs(fg_loaded=True, ext_loaded=ext_loaded, use_runtime_dim_shim=use_rdim)
     if args.only:
         want = {s.strip().upper() for s in args.only.split(",") if s.strip()}
         specs = [s for s in specs if s.op in want]
@@ -2590,7 +3812,8 @@ def main():
 
     eff_autotune = args.autotune_mode if has_gpu else "off"
     print(
-        f"Compiling {len(specs)} FlagGems (_iluvatar, commit={fg_commit}) kernel specs via triton.compile "
+        f"Compiling {len(specs)} FlagGems (_iluvatar, commit={fg_commit}, ext={ext_commit or 'none'}, "
+        f"rdim_shim={RUNTIME_DIM_SHIM_TAG if use_rdim else 'off'}) kernel specs via triton.compile "
         f"[autotune={eff_autotune}, top_k={args.autotune_top_k}, target={target!r}] -> {bundle_dir}",
         flush=True,
     )
@@ -2618,6 +3841,16 @@ def main():
             flush=True,
         )
 
+    flaggems_meta: Dict[str, Any] = {
+        "backend": "_iluvatar",
+        "commit": fg_commit,
+        "autotune_mode": eff_autotune,
+    }
+    if ext_commit:
+        flaggems_meta["ext_commit"] = ext_commit
+    if use_rdim:
+        flaggems_meta["runtime_dim_shim"] = RUNTIME_DIM_SHIM_TAG
+
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "target": {
@@ -2633,11 +3866,7 @@ def main():
             "triton_version": getattr(triton, "__version__", "unknown"),
             "api": "triton.compile",
         },
-        "flaggems": {
-            "backend": "_iluvatar",
-            "commit": fg_commit,
-            "autotune_mode": eff_autotune,
-        },
+        "flaggems": flaggems_meta,
         "kernels": kernels,
     }
 

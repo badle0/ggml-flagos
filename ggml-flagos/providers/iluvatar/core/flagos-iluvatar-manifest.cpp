@@ -405,48 +405,72 @@ bool parse_dtype(const std::string & s, enum ggml_type * out) {
         *out = GGML_TYPE_I64;
         return true;
     }
+    if (s == "q4_0") {
+        *out = GGML_TYPE_Q4_0;
+        return true;
+    }
+    if (s == "q8_0") {
+        *out = GGML_TYPE_Q8_0;
+        return true;
+    }
     return false;
 }
 
 bool parse_op(const std::string & s, enum ggml_op * out) {
-    if (s == "ADD")            { *out = GGML_OP_ADD;            return true; }
-    if (s == "MUL")            { *out = GGML_OP_MUL;            return true; }
-    if (s == "RMS_NORM")       { *out = GGML_OP_RMS_NORM;       return true; }
-    if (s == "NORM")           { *out = GGML_OP_NORM;           return true; }
-    if (s == "GLU")            { *out = GGML_OP_GLU;            return true; }
-    if (s == "SCALE")          { *out = GGML_OP_SCALE;          return true; }
-    if (s == "FILL")           { *out = GGML_OP_FILL;           return true; }
-    if (s == "CPY")            { *out = GGML_OP_CPY;            return true; }
-    if (s == "CONT")           { *out = GGML_OP_CONT;           return true; }
-    if (s == "DUP")            { *out = GGML_OP_DUP;            return true; }
-    if (s == "GET_ROWS")       { *out = GGML_OP_GET_ROWS;       return true; }
-    if (s == "SET_ROWS")       { *out = GGML_OP_SET_ROWS;       return true; }
-    if (s == "ROPE")           { *out = GGML_OP_ROPE;           return true; }
-    if (s == "SOFT_MAX")       { *out = GGML_OP_SOFT_MAX;       return true; }
-    if (s == "MUL_MAT")        { *out = GGML_OP_MUL_MAT;        return true; }
-    if (s == "FLASH_ATTN_EXT") { *out = GGML_OP_FLASH_ATTN_EXT; return true; }
-    if (s == "UNARY")          { *out = GGML_OP_UNARY;          return true; }
-    if (s == "CONCAT")         { *out = GGML_OP_CONCAT;         return true; }
+    if (s == "ADD")             { *out = GGML_OP_ADD;             return true; }
+    if (s == "MUL")             { *out = GGML_OP_MUL;             return true; }
+    if (s == "DIV")             { *out = GGML_OP_DIV;             return true; }
+    if (s == "CLAMP")           { *out = GGML_OP_CLAMP;           return true; }
+    if (s == "RMS_NORM")        { *out = GGML_OP_RMS_NORM;        return true; }
+    if (s == "L2_NORM")         { *out = GGML_OP_L2_NORM;         return true; }
+    if (s == "NORM")            { *out = GGML_OP_NORM;            return true; }
+    if (s == "GLU")             { *out = GGML_OP_GLU;             return true; }
+    if (s == "SCALE")           { *out = GGML_OP_SCALE;           return true; }
+    if (s == "FILL")            { *out = GGML_OP_FILL;            return true; }
+    if (s == "CPY")             { *out = GGML_OP_CPY;             return true; }
+    if (s == "CONT")            { *out = GGML_OP_CONT;            return true; }
+    if (s == "DUP")             { *out = GGML_OP_DUP;             return true; }
+    if (s == "GET_ROWS")        { *out = GGML_OP_GET_ROWS;        return true; }
+    if (s == "SET_ROWS")        { *out = GGML_OP_SET_ROWS;        return true; }
+    if (s == "ROPE")            { *out = GGML_OP_ROPE;            return true; }
+    if (s == "SOFT_MAX")        { *out = GGML_OP_SOFT_MAX;        return true; }
+    if (s == "SUM_ROWS")        { *out = GGML_OP_SUM_ROWS;        return true; }
+    if (s == "ARGSORT")         { *out = GGML_OP_ARGSORT;         return true; }
+    if (s == "MUL_MAT")         { *out = GGML_OP_MUL_MAT;         return true; }
+    if (s == "MUL_MAT_ID")      { *out = GGML_OP_MUL_MAT_ID;      return true; }
+    if (s == "FLASH_ATTN_EXT")  { *out = GGML_OP_FLASH_ATTN_EXT;  return true; }
+    if (s == "UNARY")           { *out = GGML_OP_UNARY;           return true; }
+    if (s == "CONCAT")          { *out = GGML_OP_CONCAT;          return true; }
+    if (s == "SSM_CONV")        { *out = GGML_OP_SSM_CONV;        return true; }
+    if (s == "GATED_DELTA_NET") { *out = GGML_OP_GATED_DELTA_NET; return true; }
     return false;
 }
 
 bool parse_grid_mode(const std::string & s, iluvatar_grid_mode * out) {
-    if (s == "flat_1d")         { *out = iluvatar_grid_mode::flat_1d;         return true; }
-    if (s == "tiles_1d")        { *out = iluvatar_grid_mode::tiles_1d;        return true; }
-    if (s == "rows_1d")         { *out = iluvatar_grid_mode::rows_1d;         return true; }
-    if (s == "swiglu_2d")       { *out = iluvatar_grid_mode::swiglu_2d;       return true; }
-    if (s == "linear_2d")       { *out = iluvatar_grid_mode::linear_2d;       return true; }
-    if (s == "mv_1d")           { *out = iluvatar_grid_mode::mv_1d;           return true; }
-    if (s == "bmm_3d")          { *out = iluvatar_grid_mode::bmm_3d;          return true; }
-    if (s == "attn_prefill_2d") { *out = iluvatar_grid_mode::attn_prefill_2d; return true; }
-    if (s == "attn_fwd_2d")     { *out = iluvatar_grid_mode::attn_fwd_2d;     return true; }
-    if (s == "attn_decode_2d")  { *out = iluvatar_grid_mode::attn_decode_2d;  return true; }
-    if (s == "attn_reduce_1d")  { *out = iluvatar_grid_mode::attn_reduce_1d;  return true; }
-    if (s == "index_2d")        { *out = iluvatar_grid_mode::index_2d;        return true; }
-    if (s == "index_copy_3d")   { *out = iluvatar_grid_mode::index_copy_3d;   return true; }
-    if (s == "cat_copy_1d")     { *out = iluvatar_grid_mode::cat_copy_1d;     return true; }
-    if (s == "cat_general_1d")  { *out = iluvatar_grid_mode::cat_general_1d;  return true; }
-    if (s == "rope_1d")         { *out = iluvatar_grid_mode::rope_1d;         return true; }
+    if (s == "flat_1d")              { *out = iluvatar_grid_mode::flat_1d;              return true; }
+    if (s == "tiles_1d")             { *out = iluvatar_grid_mode::tiles_1d;             return true; }
+    if (s == "rows_1d")              { *out = iluvatar_grid_mode::rows_1d;              return true; }
+    if (s == "swiglu_2d")            { *out = iluvatar_grid_mode::swiglu_2d;            return true; }
+    if (s == "linear_2d")            { *out = iluvatar_grid_mode::linear_2d;            return true; }
+    if (s == "mv_1d")                { *out = iluvatar_grid_mode::mv_1d;                return true; }
+    if (s == "bmm_3d")               { *out = iluvatar_grid_mode::bmm_3d;               return true; }
+    if (s == "attn_prefill_2d")      { *out = iluvatar_grid_mode::attn_prefill_2d;      return true; }
+    if (s == "attn_fwd_2d")          { *out = iluvatar_grid_mode::attn_fwd_2d;          return true; }
+    if (s == "attn_decode_2d")       { *out = iluvatar_grid_mode::attn_decode_2d;       return true; }
+    if (s == "attn_reduce_1d")       { *out = iluvatar_grid_mode::attn_reduce_1d;       return true; }
+    if (s == "index_2d")             { *out = iluvatar_grid_mode::index_2d;             return true; }
+    if (s == "index_copy_3d")        { *out = iluvatar_grid_mode::index_copy_3d;        return true; }
+    if (s == "cat_copy_1d")          { *out = iluvatar_grid_mode::cat_copy_1d;          return true; }
+    if (s == "cat_general_1d")       { *out = iluvatar_grid_mode::cat_general_1d;       return true; }
+    if (s == "rope_1d")              { *out = iluvatar_grid_mode::rope_1d;              return true; }
+    if (s == "moe_gemm_1d")          { *out = iluvatar_grid_mode::moe_gemm_1d;          return true; }
+    if (s == "moe_align_experts_1d") { *out = iluvatar_grid_mode::moe_align_experts_1d; return true; }
+    if (s == "moe_align_routes_1d")  { *out = iluvatar_grid_mode::moe_align_routes_1d;  return true; }
+    if (s == "single_cta_1d")        { *out = iluvatar_grid_mode::single_cta_1d;        return true; }
+    if (s == "gdn_recurrent_1d")     { *out = iluvatar_grid_mode::gdn_recurrent_1d;     return true; }
+    if (s == "ssm_conv_2d")          { *out = iluvatar_grid_mode::ssm_conv_2d;          return true; }
+    if (s == "mrope_2d")             { *out = iluvatar_grid_mode::mrope_2d;             return true; }
+    if (s == "l2_norm_1d")           { *out = iluvatar_grid_mode::l2_norm_1d;           return true; }
     return false;
 }
 
@@ -614,6 +638,55 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "cat_k5",               iluvatar_arg_role::cat_k5               },
         { "cat_k6",               iluvatar_arg_role::cat_k6               },
         { "cat_k7",               iluvatar_arg_role::cat_k7               },
+
+        // Phase 1: MoE & W4A16/W8A16
+        { "moe_b_scale_ptr",      iluvatar_arg_role::moe_b_scale_ptr      },
+        { "moe_sorted_ids_ptr",   iluvatar_arg_role::moe_sorted_ids_ptr   },
+        { "moe_expert_ids_ptr",   iluvatar_arg_role::moe_expert_ids_ptr   },
+        { "moe_num_padded_ptr",   iluvatar_arg_role::moe_num_padded_ptr   },
+        { "moe_tokens_cnts_ptr",  iluvatar_arg_role::moe_tokens_cnts_ptr  },
+        { "moe_cumsum_ptr",       iluvatar_arg_role::moe_cumsum_ptr       },
+        { "moe_em",               iluvatar_arg_role::moe_em               },
+        { "moe_num_valid_tokens", iluvatar_arg_role::moe_num_valid_tokens },
+        { "moe_num_experts",      iluvatar_arg_role::moe_num_experts      },
+        { "moe_numel_sorted",     iluvatar_arg_role::moe_numel_sorted     },
+        { "moe_numel_experts",    iluvatar_arg_role::moe_numel_experts    },
+        { "moe_b_scale_se",       iluvatar_arg_role::moe_b_scale_se       },
+        { "moe_b_scale_sk",       iluvatar_arg_role::moe_b_scale_sk       },
+        { "moe_b_scale_sn",       iluvatar_arg_role::moe_b_scale_sn       },
+
+        // Phase 2: Gated Delta Net
+        { "gdn_beta_ptr",         iluvatar_arg_role::gdn_beta_ptr         },
+        { "gdn_state_ptr",        iluvatar_arg_role::gdn_state_ptr        },
+        { "gdn_final_state_ptr",  iluvatar_arg_role::gdn_final_state_ptr  },
+        { "gdn_scale",            iluvatar_arg_role::gdn_scale            },
+        { "gdn_t",                iluvatar_arg_role::gdn_t                },
+        { "gdn_h",                iluvatar_arg_role::gdn_h                },
+        { "gdn_hv",               iluvatar_arg_role::gdn_hv               },
+        { "gdn_k",                iluvatar_arg_role::gdn_k                },
+        { "gdn_v",                iluvatar_arg_role::gdn_v                },
+        { "gdn_pool",             iluvatar_arg_role::gdn_pool             },
+        { "gdn_bs0",              iluvatar_arg_role::gdn_bs0              },
+        { "gdn_bs1",              iluvatar_arg_role::gdn_bs1              },
+        { "gdn_bs2",              iluvatar_arg_role::gdn_bs2              },
+        { "gdn_bs3",              iluvatar_arg_role::gdn_bs3              },
+        { "gdn_ss0",              iluvatar_arg_role::gdn_ss0              },
+        { "gdn_ss1",              iluvatar_arg_role::gdn_ss1              },
+        { "gdn_ss2",              iluvatar_arg_role::gdn_ss2              },
+        { "gdn_ss3",              iluvatar_arg_role::gdn_ss3              },
+
+        // Phase 2: SSM_CONV
+        { "conv_n",               iluvatar_arg_role::conv_n               },
+        { "conv_in_w",            iluvatar_arg_role::conv_in_w            },
+        { "conv_c",               iluvatar_arg_role::conv_c               },
+        { "conv_out_w",           iluvatar_arg_role::conv_out_w           },
+
+        // Phase 2: M-RoPE / IMRoPE
+        { "mrope_n_heads",        iluvatar_arg_role::mrope_n_heads        },
+        { "mrope_head_size",      iluvatar_arg_role::mrope_head_size      },
+        { "mrope_st",             iluvatar_arg_role::mrope_st             },
+        { "mrope_sh",             iluvatar_arg_role::mrope_sh             },
+        { "mrope_sw",             iluvatar_arg_role::mrope_sw             },
     };
     for (const role_entry & e : k_roles) {
         if (s == e.name) {
@@ -840,6 +913,12 @@ bool iluvatar_manifest_load(const std::string & manifest_path, const char * expe
         if (const json_value * c = fg->get("commit"); c != nullptr && c->kind == json_value::kind_t::string_v) {
             out->flaggems_commit = c->sval;
         }
+        if (const json_value * ec = fg->get("ext_commit"); ec != nullptr && ec->kind == json_value::kind_t::string_v) {
+            out->flaggems_ext_commit = ec->sval;
+        }
+        if (const json_value * rs = fg->get("runtime_dim_shim"); rs != nullptr && rs->kind == json_value::kind_t::string_v) {
+            out->runtime_dim_shim = rs->sval;
+        }
         if (const json_value * m = fg->get("autotune_mode"); m != nullptr && m->kind == json_value::kind_t::string_v) {
             out->autotune_mode = m->sval;
         }
@@ -959,8 +1038,34 @@ bool iluvatar_manifest_load(const std::string & manifest_path, const char * expe
         }
         if (!read_opt_tristate(*cobj, "rotary_interleaved", &k.contract.rotary_interleaved, detail) ||
             !read_opt_tristate(*cobj, "has_mask", &k.contract.has_mask, detail) ||
-            !read_opt_tristate(*cobj, "even_k", &k.contract.even_k, detail)) {
+            !read_opt_tristate(*cobj, "even_k", &k.contract.even_k, detail) ||
+            !read_opt_tristate(*cobj, "descending", &k.contract.descending, detail) ||
+            !read_opt_tristate(*cobj, "mrope_interleaved", &k.contract.mrope_interleaved, detail)) {
             return false;
+        }
+        if (const json_value * tk = cobj->get("top_k"); tk != nullptr) {
+            if (tk->kind != json_value::kind_t::int_v || tk->ival <= 0 || tk->ival > INT32_MAX) {
+                return set_error(detail, "kernel '" + k.id + "' has invalid contract.top_k");
+            }
+            k.contract.top_k = static_cast<int32_t>(tk->ival);
+        }
+        if (const json_value * qb = cobj->get("quant_bits"); qb != nullptr) {
+            if (qb->kind != json_value::kind_t::int_v || qb->ival < 0 || qb->ival > INT32_MAX) {
+                return set_error(detail, "kernel '" + k.id + "' has invalid contract.quant_bits");
+            }
+            k.contract.quant_bits = static_cast<int32_t>(qb->ival);
+        }
+        if (const json_value * gs = cobj->get("group_size"); gs != nullptr) {
+            if (gs->kind != json_value::kind_t::int_v || gs->ival < 0 || gs->ival > INT32_MAX) {
+                return set_error(detail, "kernel '" + k.id + "' has invalid contract.group_size");
+            }
+            k.contract.group_size = static_cast<int32_t>(gs->ival);
+        }
+        if (const json_value * cw = cobj->get("conv_width"); cw != nullptr) {
+            if (cw->kind != json_value::kind_t::int_v || cw->ival <= 0 || cw->ival > INT32_MAX) {
+                return set_error(detail, "kernel '" + k.id + "' has invalid contract.conv_width");
+            }
+            k.contract.conv_width = static_cast<int32_t>(cw->ival);
         }
         if (const json_value * vr = cobj->get("variant"); vr != nullptr) {
             if (vr->kind != json_value::kind_t::string_v) {

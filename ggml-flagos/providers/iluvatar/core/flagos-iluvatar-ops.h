@@ -59,21 +59,32 @@ struct iluvatar_rope_table_key_hash {
 };
 
 struct iluvatar_rope_table_entry {
-    iluvatar_plugin_buffer * cos_buf  = nullptr;
-    iluvatar_plugin_buffer * sin_buf  = nullptr;
-    uint64_t                 cos_addr = 0;
-    uint64_t                 sin_addr = 0;
-    int32_t                  max_pos  = 0;
-    int32_t                  half_dim = 0;
+    iluvatar_plugin_buffer * cos_buf      = nullptr;
+    iluvatar_plugin_buffer * sin_buf      = nullptr;
+    iluvatar_plugin_buffer * cos_sin_buf  = nullptr;  // packed [max_pos, n_dims] for M-RoPE / IMRoPE
+    uint64_t                 cos_addr     = 0;
+    uint64_t                 sin_addr     = 0;
+    uint64_t                 cos_sin_addr = 0;
+    int32_t                  max_pos      = 0;
+    int32_t                  half_dim     = 0;
 };
 
 // Device-owned helper buffers and runtime autotune winner cache.
 struct iluvatar_runtime_resources {
-    const iluvatar_plugin_v1 * table           = nullptr;
-    iluvatar_plugin_device *   dev             = nullptr;
-    iluvatar_plugin_buffer *   zero_buf        = nullptr;
-    uint64_t                   zero_addr       = 0;
-    int32_t                    default_max_pos = 40960;
+    const iluvatar_plugin_v1 * table                  = nullptr;
+    iluvatar_plugin_device *   dev                    = nullptr;
+    iluvatar_plugin_buffer *   zero_buf               = nullptr;
+    uint64_t                   zero_addr              = 0;
+    // Static identity metadata buffers for dense W4A16/W8A16 MUL_MAT via fused_moe_kernel_gptq_awq
+    // (zero per-launch alignment overhead and 100% CoreX graph-capture compatible).
+    iluvatar_plugin_buffer *   dense_sorted_ids_buf   = nullptr;
+    uint64_t                   dense_sorted_ids_addr  = 0;
+    iluvatar_plugin_buffer *   dense_expert_ids_buf   = nullptr;
+    uint64_t                   dense_expert_ids_addr  = 0;
+    iluvatar_plugin_buffer *   dense_num_padded_buf   = nullptr;
+    uint64_t                   dense_num_padded_addr  = 0;
+    int32_t                    dense_max_tokens       = 0;
+    int32_t                    default_max_pos        = 40960;
 
     std::mutex                                                                             mu;
     std::unordered_map<iluvatar_rope_table_key, iluvatar_rope_table_entry, iluvatar_rope_table_key_hash> rope_tables;
@@ -94,6 +105,10 @@ iluvatar_autotune_mode iluvatar_get_autotune_mode();
 bool iluvatar_get_or_create_rope_table(iluvatar_runtime_resources * res, const ggml_tensor * node,
                                        uint64_t * out_cos_addr, uint64_t * out_sin_addr, int64_t * out_stride_s);
 
+// Ensures a cached packed [max_pos, n_dims] ([cos, sin]) table exists for M-RoPE / IMRoPE.
+bool iluvatar_get_or_create_mrope_cache(iluvatar_runtime_resources * res, const ggml_tensor * node,
+                                        uint64_t * out_cos_sin_addr);
+
 void iluvatar_runtime_resources_load_cache(iluvatar_runtime_resources * res);
 void iluvatar_runtime_resources_save_winner(iluvatar_runtime_resources * res, const std::string & cache_key,
                                             const std::string & kernel_id);
@@ -108,7 +123,7 @@ struct iluvatar_ws_patch {
     size_t  ws_off  = 0;
 };
 
-static constexpr size_t ILUVATAR_MAX_WS_PATCHES = 6;
+static constexpr size_t ILUVATAR_MAX_WS_PATCHES = 12;
 
 struct iluvatar_plan_step_meta {
     const ggml_tensor *           node                = nullptr;

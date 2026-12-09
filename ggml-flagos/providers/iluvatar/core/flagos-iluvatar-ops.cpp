@@ -1,4 +1,5 @@
 #include "flagos-iluvatar-ops.h"
+#include "flagos-iluvatar-weights.h"
 
 #include "ggml-impl.h"
 
@@ -58,6 +59,27 @@ bool is_dense_float_type(enum ggml_type t) {
 
 bool is_index_type(enum ggml_type t) {
     return t == GGML_TYPE_I32 || t == GGML_TYPE_I64;
+}
+
+bool is_quant_wna16_type(enum ggml_type t) {
+    return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0;
+}
+
+bool node_layouts_ok(const ggml_tensor * op) {
+    if (iluvatar_tensor_layout(op) != iluvatar_weight_layout::plain) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] == nullptr) {
+            continue;
+        }
+        const bool allow_repacked =
+            (i == 0 && (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID));
+        if (!allow_repacked && iluvatar_tensor_layout(op->src[i]) != iluvatar_weight_layout::plain) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool elem_strides_valid(const ggml_tensor * t) {
@@ -194,6 +216,12 @@ struct kernel_query {
     int32_t                      rotary_interleaved = -1;
     int32_t                      has_mask           = -1;
     int32_t                      even_k             = -1;
+    int32_t                      top_k              = 0;
+    int32_t                      quant_bits         = 0;
+    int32_t                      group_size         = 0;
+    int32_t                      descending         = -1;
+    int32_t                      conv_width         = 0;
+    int32_t                      mrope_interleaved  = -1;
     bool                         require_zero_bias_ok = true;
     int64_t                      m                  = 0;
     int64_t                      n                  = 0;
@@ -238,6 +266,24 @@ bool matches_query(const iluvatar_bound_kernel & bk, const kernel_query & q) {
         return false;
     }
     if (q.even_k >= 0 && c.even_k != q.even_k) {
+        return false;
+    }
+    if (q.top_k > 0 && c.top_k != q.top_k) {
+        return false;
+    }
+    if (q.quant_bits > 0 && c.quant_bits != q.quant_bits) {
+        return false;
+    }
+    if (q.group_size > 0 && c.group_size != q.group_size) {
+        return false;
+    }
+    if (q.descending >= 0 && c.descending != q.descending) {
+        return false;
+    }
+    if (q.conv_width > 0 && c.conv_width != q.conv_width) {
+        return false;
+    }
+    if (q.mrope_interleaved >= 0 && c.mrope_interleaved != q.mrope_interleaved) {
         return false;
     }
     if (c.require_zero_bias && !q.require_zero_bias_ok) {
@@ -399,6 +445,49 @@ struct iluvatar_step_ctx {
     int64_t cat_outer          = 1;
     int64_t cat_s[8]           = { 1, 1, 1, 1, 1, 1, 1, 1 };
     int64_t cat_k[8]           = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    // Phase 1: MoE & W4A16/W8A16
+    uint64_t moe_b_scale_ptr     = 0; bool moe_b_scale_is_ws     = false;
+    uint64_t moe_sorted_ids_ptr  = 0; bool moe_sorted_ids_is_ws  = false;
+    uint64_t moe_expert_ids_ptr  = 0; bool moe_expert_ids_is_ws  = false;
+    uint64_t moe_num_padded_ptr  = 0; bool moe_num_padded_is_ws  = false;
+    uint64_t moe_tokens_cnts_ptr = 0; bool moe_tokens_cnts_is_ws = false;
+    uint64_t moe_cumsum_ptr      = 0; bool moe_cumsum_is_ws      = false;
+    int64_t  moe_em               = 0;
+    int64_t  moe_num_valid_tokens = 0;
+    int64_t  moe_num_experts      = 0;
+    int64_t  moe_numel_sorted     = 0;
+    int64_t  moe_numel_experts    = 0;
+    int64_t  moe_b_scale_se       = 0;
+    int64_t  moe_b_scale_sk       = 0;
+    int64_t  moe_b_scale_sn       = 1;
+
+    // Phase 2: Gated Delta Net
+    uint64_t gdn_beta_ptr        = 0; bool gdn_beta_is_ws        = false;
+    uint64_t gdn_state_ptr       = 0; bool gdn_state_is_ws       = false;
+    uint64_t gdn_final_state_ptr = 0; bool gdn_final_state_is_ws = false;
+    float    gdn_scale           = 1.0f;
+    int64_t  gdn_t               = 1;
+    int64_t  gdn_h               = 1;
+    int64_t  gdn_hv              = 1;
+    int64_t  gdn_k               = 1;
+    int64_t  gdn_v               = 1;
+    int64_t  gdn_pool            = 1;
+    int64_t  gdn_bs[4]           = { 0, 0, 0, 0 };
+    int64_t  gdn_ss[4]           = { 0, 0, 0, 1 };
+
+    // Phase 2: SSM_CONV
+    int64_t conv_n     = 1;
+    int64_t conv_in_w  = 1;
+    int64_t conv_c     = 1;
+    int64_t conv_out_w = 1;
+
+    // Phase 2: M-RoPE / IMRoPE
+    int64_t mrope_n_heads   = 1;
+    int64_t mrope_head_size = 0;
+    int64_t mrope_st        = 0;
+    int64_t mrope_sh        = 0;
+    int64_t mrope_sw        = 0;
 };
 
 bool compute_launch_grid(const iluvatar_manifest_kernel & spec, const iluvatar_step_ctx & ctx,
@@ -475,6 +564,37 @@ bool compute_launch_grid(const iluvatar_manifest_kernel & spec, const iluvatar_s
             break;
         case iluvatar_grid_mode::rope_1d:
             *gx = ctx.rope_seq_len > 0 ? static_cast<uint32_t>(ctx.rope_seq_len) : 0;
+            break;
+        case iluvatar_grid_mode::moe_gemm_1d: {
+            const uint32_t gm = cdiv_u32(ctx.moe_em, l.tile_m);
+            const uint32_t gn = cdiv_u32(ctx.mm_n, l.tile_n);
+            *gx               = gm * gn;
+            break;
+        }
+        case iluvatar_grid_mode::moe_align_experts_1d:
+            *gx = ctx.moe_num_experts > 0 ? static_cast<uint32_t>(ctx.moe_num_experts) : 0;
+            break;
+        case iluvatar_grid_mode::moe_align_routes_1d:
+            *gx = ctx.moe_num_valid_tokens > 0 ? static_cast<uint32_t>(ctx.moe_num_valid_tokens) : 0;
+            break;
+        case iluvatar_grid_mode::single_cta_1d:
+            *gx = 1;
+            break;
+        case iluvatar_grid_mode::gdn_recurrent_1d: {
+            const uint32_t nv = cdiv_u32(ctx.gdn_v, l.tile_n);
+            *gx               = static_cast<uint32_t>(ctx.gdn_pool * ctx.gdn_hv) * nv;
+            break;
+        }
+        case iluvatar_grid_mode::ssm_conv_2d:
+            *gx = cdiv_u32(ctx.conv_n * ctx.conv_out_w, l.tile_m);
+            *gy = cdiv_u32(ctx.conv_c, l.tile_n);
+            break;
+        case iluvatar_grid_mode::mrope_2d:
+            *gx = ctx.rope_seq_len > 0 ? static_cast<uint32_t>(ctx.rope_seq_len) : 0;
+            *gy = ctx.mrope_n_heads > 0 ? static_cast<uint32_t>(ctx.mrope_n_heads) : 0;
+            break;
+        case iluvatar_grid_mode::l2_norm_1d:
+            *gx = cdiv_u32(ctx.nrows, l.tile_m);
             break;
     }
     return *gx > 0 && *gy > 0 && *gz > 0;
@@ -671,6 +791,55 @@ bool build_candidate_plan(const iluvatar_bound_kernel * bk, const iluvatar_step_
             case iluvatar_arg_role::cat_k5:             ok = set_scalar_arg(&arg, ma.kind, ctx.cat_k[5], 0.0f); break;
             case iluvatar_arg_role::cat_k6:             ok = set_scalar_arg(&arg, ma.kind, ctx.cat_k[6], 0.0f); break;
             case iluvatar_arg_role::cat_k7:             ok = set_scalar_arg(&arg, ma.kind, ctx.cat_k[7], 0.0f); break;
+
+            // Phase 1: MoE & W4A16/W8A16
+            case iluvatar_arg_role::moe_b_scale_ptr:      ok = bind_ptr(idx, ctx.moe_b_scale_ptr, ctx.moe_b_scale_is_ws, &arg); break;
+            case iluvatar_arg_role::moe_sorted_ids_ptr:   ok = bind_ptr(idx, ctx.moe_sorted_ids_ptr, ctx.moe_sorted_ids_is_ws, &arg); break;
+            case iluvatar_arg_role::moe_expert_ids_ptr:   ok = bind_ptr(idx, ctx.moe_expert_ids_ptr, ctx.moe_expert_ids_is_ws, &arg); break;
+            case iluvatar_arg_role::moe_num_padded_ptr:   ok = bind_ptr(idx, ctx.moe_num_padded_ptr, ctx.moe_num_padded_is_ws, &arg); break;
+            case iluvatar_arg_role::moe_tokens_cnts_ptr:  ok = bind_ptr(idx, ctx.moe_tokens_cnts_ptr, ctx.moe_tokens_cnts_is_ws, &arg); break;
+            case iluvatar_arg_role::moe_cumsum_ptr:       ok = bind_ptr(idx, ctx.moe_cumsum_ptr, ctx.moe_cumsum_is_ws, &arg); break;
+            case iluvatar_arg_role::moe_em:               ok = set_scalar_arg(&arg, ma.kind, ctx.moe_em, 0.0f); break;
+            case iluvatar_arg_role::moe_num_valid_tokens: ok = set_scalar_arg(&arg, ma.kind, ctx.moe_num_valid_tokens, 0.0f); break;
+            case iluvatar_arg_role::moe_num_experts:      ok = set_scalar_arg(&arg, ma.kind, ctx.moe_num_experts, 0.0f); break;
+            case iluvatar_arg_role::moe_numel_sorted:     ok = set_scalar_arg(&arg, ma.kind, ctx.moe_numel_sorted, 0.0f); break;
+            case iluvatar_arg_role::moe_numel_experts:    ok = set_scalar_arg(&arg, ma.kind, ctx.moe_numel_experts, 0.0f); break;
+            case iluvatar_arg_role::moe_b_scale_se:       ok = set_scalar_arg(&arg, ma.kind, ctx.moe_b_scale_se, 0.0f); break;
+            case iluvatar_arg_role::moe_b_scale_sk:       ok = set_scalar_arg(&arg, ma.kind, ctx.moe_b_scale_sk, 0.0f); break;
+            case iluvatar_arg_role::moe_b_scale_sn:       ok = set_scalar_arg(&arg, ma.kind, ctx.moe_b_scale_sn, 0.0f); break;
+
+            // Phase 2: Gated Delta Net
+            case iluvatar_arg_role::gdn_beta_ptr:         ok = bind_ptr(idx, ctx.gdn_beta_ptr, ctx.gdn_beta_is_ws, &arg); break;
+            case iluvatar_arg_role::gdn_state_ptr:        ok = bind_ptr(idx, ctx.gdn_state_ptr, ctx.gdn_state_is_ws, &arg); break;
+            case iluvatar_arg_role::gdn_final_state_ptr:  ok = bind_ptr(idx, ctx.gdn_final_state_ptr, ctx.gdn_final_state_is_ws, &arg); break;
+            case iluvatar_arg_role::gdn_scale:            ok = set_scalar_arg(&arg, ma.kind, 0, ctx.gdn_scale); break;
+            case iluvatar_arg_role::gdn_t:                ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_t, 0.0f); break;
+            case iluvatar_arg_role::gdn_h:                ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_h, 0.0f); break;
+            case iluvatar_arg_role::gdn_hv:               ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_hv, 0.0f); break;
+            case iluvatar_arg_role::gdn_k:                ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_k, 0.0f); break;
+            case iluvatar_arg_role::gdn_v:                ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_v, 0.0f); break;
+            case iluvatar_arg_role::gdn_pool:             ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_pool, 0.0f); break;
+            case iluvatar_arg_role::gdn_bs0:              ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_bs[0], 0.0f); break;
+            case iluvatar_arg_role::gdn_bs1:              ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_bs[1], 0.0f); break;
+            case iluvatar_arg_role::gdn_bs2:              ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_bs[2], 0.0f); break;
+            case iluvatar_arg_role::gdn_bs3:              ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_bs[3], 0.0f); break;
+            case iluvatar_arg_role::gdn_ss0:              ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_ss[0], 0.0f); break;
+            case iluvatar_arg_role::gdn_ss1:              ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_ss[1], 0.0f); break;
+            case iluvatar_arg_role::gdn_ss2:              ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_ss[2], 0.0f); break;
+            case iluvatar_arg_role::gdn_ss3:              ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_ss[3], 0.0f); break;
+
+            // Phase 2: SSM_CONV
+            case iluvatar_arg_role::conv_n:               ok = set_scalar_arg(&arg, ma.kind, ctx.conv_n, 0.0f); break;
+            case iluvatar_arg_role::conv_in_w:            ok = set_scalar_arg(&arg, ma.kind, ctx.conv_in_w, 0.0f); break;
+            case iluvatar_arg_role::conv_c:               ok = set_scalar_arg(&arg, ma.kind, ctx.conv_c, 0.0f); break;
+            case iluvatar_arg_role::conv_out_w:           ok = set_scalar_arg(&arg, ma.kind, ctx.conv_out_w, 0.0f); break;
+
+            // Phase 2: M-RoPE / IMRoPE
+            case iluvatar_arg_role::mrope_n_heads:        ok = set_scalar_arg(&arg, ma.kind, ctx.mrope_n_heads, 0.0f); break;
+            case iluvatar_arg_role::mrope_head_size:      ok = set_scalar_arg(&arg, ma.kind, ctx.mrope_head_size, 0.0f); break;
+            case iluvatar_arg_role::mrope_st:             ok = set_scalar_arg(&arg, ma.kind, ctx.mrope_st, 0.0f); break;
+            case iluvatar_arg_role::mrope_sh:             ok = set_scalar_arg(&arg, ma.kind, ctx.mrope_sh, 0.0f); break;
+            case iluvatar_arg_role::mrope_sw:             ok = set_scalar_arg(&arg, ma.kind, ctx.mrope_sw, 0.0f); break;
         }
         if (!ok) {
             return false;
@@ -961,8 +1130,19 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels, con
     bool                          is_log2e  = false;
     if (p_bk == nullptr) {
         qp.variant = "prefill_log2e";
-        p_bk       = find_any_kernel(kernels, qp);
-        is_log2e   = (p_bk != nullptr);
+        if (mask == nullptr) {
+            // Work around CoreX BI-V150 LLVM mis-folding exp2(-inf - m_ij) -> 1.0 in FlagGems
+            // ops.attention::_attn_fwd when HAS_ATTN_MASK=False (leaving l_i = 1.0 + sum(p)):
+            // prefer the HAS_ATTN_MASK=True (mf16) kernel with a zero-stride broadcast of zero_addr.
+            kernel_query qm = qp;
+            qm.has_mask     = 1;
+            qm.dtype_src    = { k->type, k->type, k->type, GGML_TYPE_F16 };
+            p_bk            = find_any_kernel(kernels, qm);
+        }
+        if (p_bk == nullptr) {
+            p_bk = find_any_kernel(kernels, qp);
+        }
+        is_log2e = (p_bk != nullptr);
     }
     if (p_bk == nullptr) {
         return false;
@@ -1005,13 +1185,325 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels, con
     return true;
 }
 
+// Helper: select WNA16/dense MoE GEMM kernels whose tile_k divides K (required for unmasked
+// weight loads in fused_moe_kernel_gptq_awq when block_k_diviable=True).
+kernel_selection select_moe_gemm_kernels(const std::vector<iluvatar_bound_kernel> & kernels,
+                                         iluvatar_runtime_resources * res, const kernel_query & q,
+                                         bool require_k_div_tile_k) {
+    kernel_selection                           sel;
+    std::vector<const iluvatar_bound_kernel *> matched;
+    for (const iluvatar_bound_kernel & bk : kernels) {
+        if (!matches_query(bk, q)) {
+            continue;
+        }
+        if (require_k_div_tile_k && (q.k % static_cast<int64_t>(bk.spec.launch.tile_k) != 0)) {
+            continue;
+        }
+        matched.push_back(&bk);
+    }
+    if (matched.empty()) {
+        return sel;
+    }
+    auto rank_less = [](const iluvatar_bound_kernel * a, const iluvatar_bound_kernel * b) {
+        if (a->spec.tune.is_default != b->spec.tune.is_default) {
+            return a->spec.tune.is_default && !b->spec.tune.is_default;
+        }
+        const int64_t an = a->spec.tune.bench_ns >= 0 ? a->spec.tune.bench_ns : INT64_MAX;
+        const int64_t bn = b->spec.tune.bench_ns >= 0 ? b->spec.tune.bench_ns : INT64_MAX;
+        if (an != bn) {
+            return an < bn;
+        }
+        return a->id_num < b->id_num;
+    };
+    std::sort(matched.begin(), matched.end(), rank_less);
+    sel.chosen = matched[0];
+    const std::string & group = sel.chosen->spec.tune.group;
+    if (!group.empty()) {
+        for (const iluvatar_bound_kernel * bk : matched) {
+            if (bk->spec.tune.group == group && bk->spec.launch.tile_m == sel.chosen->spec.launch.tile_m) {
+                sel.siblings.push_back(bk);
+            }
+        }
+        if (sel.siblings.size() > 1) {
+            sel.cache_key = group + "|" + make_shape_key(q.m, q.n, q.k, q.ne);
+            if (res != nullptr) {
+                std::lock_guard<std::mutex> lock(res->mu);
+                auto                        it = res->autotune_cache.find(sel.cache_key);
+                if (it != res->autotune_cache.end()) {
+                    for (const iluvatar_bound_kernel * bk : sel.siblings) {
+                        if (bk->spec.id == it->second) {
+                            sel.chosen     = bk;
+                            sel.from_cache = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (sel.siblings.empty()) {
+        sel.siblings.push_back(sel.chosen);
+    }
+    return sel;
+}
+
+const iluvatar_bound_kernel * find_align_stage1(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                int64_t num_experts, int64_t num_routes, int64_t em,
+                                                int64_t numel_experts) {
+    const iluvatar_bound_kernel * best = nullptr;
+    for (const iluvatar_bound_kernel & bk : kernels) {
+        if (bk.spec.op != GGML_OP_MUL_MAT_ID || bk.spec.contract.variant != "align_stage1") {
+            continue;
+        }
+        const int64_t tpt = static_cast<int64_t>(bk.spec.launch.block_elems);
+        const int64_t bss = static_cast<int64_t>(bk.spec.launch.tile_m);
+        const int64_t bse = static_cast<int64_t>(bk.spec.launch.tile_n);
+        if (num_experts * tpt < num_routes || num_experts * bss < em || num_experts * bse < numel_experts) {
+            continue;
+        }
+        if (best == nullptr || bk.spec.launch.block_elems < best->spec.launch.block_elems) {
+            best = &bk;
+        }
+    }
+    return best;
+}
+
+const iluvatar_bound_kernel * find_align_stage2(const std::vector<iluvatar_bound_kernel> & kernels) {
+    for (const iluvatar_bound_kernel & bk : kernels) {
+        if (bk.spec.op == GGML_OP_MUL_MAT_ID && bk.spec.contract.variant == "align_stage2") {
+            return &bk;
+        }
+    }
+    return nullptr;
+}
+
+const iluvatar_bound_kernel * find_align_stage3(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                int64_t num_experts, uint32_t block_m) {
+    const iluvatar_bound_kernel * best = nullptr;
+    for (const iluvatar_bound_kernel & bk : kernels) {
+        if (bk.spec.op != GGML_OP_MUL_MAT_ID || bk.spec.contract.variant != "align_stage3") {
+            continue;
+        }
+        if (bk.spec.launch.tile_m != block_m || static_cast<int64_t>(bk.spec.launch.block_elems) < num_experts) {
+            continue;
+        }
+        if (best == nullptr || bk.spec.launch.block_elems < best->spec.launch.block_elems) {
+            best = &bk;
+        }
+    }
+    return best;
+}
+
+const iluvatar_bound_kernel * find_align_stage4(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                uint32_t tokens_per_thread, uint32_t block_m) {
+    for (const iluvatar_bound_kernel & bk : kernels) {
+        if (bk.spec.op == GGML_OP_MUL_MAT_ID && bk.spec.contract.variant == "align_stage4" &&
+            bk.spec.launch.tile_m == block_m && bk.spec.launch.block_elems == tokens_per_thread) {
+            return &bk;
+        }
+    }
+    return nullptr;
+}
+
+const iluvatar_bound_kernel * find_align_singleton(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                   uint32_t block_m) {
+    for (const iluvatar_bound_kernel & bk : kernels) {
+        if (bk.spec.op == GGML_OP_MUL_MAT_ID && bk.spec.contract.variant == "align_singleton" &&
+            bk.spec.launch.tile_m == block_m) {
+            return &bk;
+        }
+    }
+    return nullptr;
+}
+
+const iluvatar_bound_kernel * find_argsort_kernel(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                  int64_t ne0, int32_t descending, int64_t ne) {
+    const iluvatar_bound_kernel * best = nullptr;
+    for (const iluvatar_bound_kernel & bk : kernels) {
+        if (bk.spec.op != GGML_OP_ARGSORT || bk.spec.contract.dtype_dst != GGML_TYPE_I32 ||
+            bk.spec.contract.dtype_src != std::vector<enum ggml_type>{ GGML_TYPE_F32 } ||
+            bk.spec.contract.descending != descending || ne > bk.spec.contract.max_ne) {
+            continue;
+        }
+        if (static_cast<int64_t>(bk.spec.launch.block_elems) < ne0) {
+            continue;
+        }
+        if (best == nullptr || bk.spec.launch.block_elems < best->spec.launch.block_elems) {
+            best = &bk;
+        }
+    }
+    return best;
+}
+
+bool supports_mul_mat_id(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
+    const ggml_tensor * w   = op->src[0];
+    const ggml_tensor * x   = op->src[1];
+    const ggml_tensor * ids = op->src[2];
+    if (w == nullptr || x == nullptr || ids == nullptr || op->src[3] != nullptr || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (w->view_src != nullptr || w->ne[3] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        op->ne[3] != 1) {
+        return false;
+    }
+    if (!is_dense_float_type(x->type) || ids->type != GGML_TYPE_I32 || !elem_strides_valid(x) ||
+        !elem_strides_valid(ids) || !elem_strides_valid(op) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    if (x->nb[0] != ggml_type_size(x->type) || ids->nb[0] != sizeof(int32_t) || op->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    const int64_t K          = w->ne[0];
+    const int64_t N          = w->ne[1];
+    const int64_t E          = w->ne[2];
+    const int64_t top_k      = ids->ne[0];
+    const int64_t n_tokens   = ids->ne[1];
+    const int64_t n_in_slots = x->ne[1];
+    if (K <= 0 || N <= 0 || E <= 0 || top_k <= 0 || n_tokens <= 0) {
+        return false;
+    }
+    if (x->ne[0] != K || x->ne[2] != n_tokens || (n_in_slots != 1 && n_in_slots != top_k) ||
+        op->ne[0] != N || op->ne[1] != top_k || op->ne[2] != n_tokens) {
+        return false;
+    }
+
+    const bool is_quant = is_quant_wna16_type(w->type);
+    if (is_quant) {
+        if (iluvatar_tensor_layout(w) == iluvatar_weight_layout::plain || (K % 32) != 0) {
+            return false;
+        }
+    } else if (is_dense_float_type(w->type)) {
+        if (iluvatar_tensor_layout(w) != iluvatar_weight_layout::plain || !ggml_is_contiguous(w)) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    const int32_t top_k_eff  = static_cast<int32_t>(n_in_slots == 1 ? top_k : 1);
+    const int64_t num_routes = top_k * n_tokens;
+    const int64_t ne         = ggml_nelements(op);
+    const enum ggml_type act_dt = is_quant ? GGML_TYPE_F16 : w->type;
+
+    if (!ggml_is_contiguous(ids) && !has_copy_kernel(kernels, GGML_TYPE_I32, GGML_TYPE_I32, num_routes)) {
+        return false;
+    }
+    if ((x->type != act_dt || !ggml_is_contiguous(x)) &&
+        !has_copy_kernel(kernels, x->type, act_dt, ggml_nelements(x))) {
+        return false;
+    }
+
+    // Prefer F32-out GEMM if bound, else act_dt-out GEMM + cast to F32.
+    const iluvatar_bound_kernel * gemm_bk = nullptr;
+    for (enum ggml_type out_dt : { GGML_TYPE_F32, act_dt }) {
+        if (out_dt != GGML_TYPE_F32 && !has_copy_kernel(kernels, out_dt, GGML_TYPE_F32, ne)) {
+            continue;
+        }
+        kernel_query q;
+        q.op         = GGML_OP_MUL_MAT_ID;
+        q.dtype_dst  = out_dt;
+        q.dtype_src  = { w->type, act_dt };
+        q.variant    = is_quant ? "wna16" : "dense";
+        q.top_k      = top_k_eff;
+        q.quant_bits = is_quant ? (w->type == GGML_TYPE_Q4_0 ? 4 : 8) : 0;
+        q.group_size = is_quant ? 32 : 0;
+        q.m          = num_routes;
+        q.n          = N;
+        q.k          = K;
+        q.ne         = ne;
+        kernel_selection sel = select_moe_gemm_kernels(kernels, nullptr, q, /*require_k_div_tile_k=*/is_quant);
+        if (sel.chosen != nullptr) {
+            gemm_bk = sel.chosen;
+            break;
+        }
+    }
+    if (gemm_bk == nullptr) {
+        return false;
+    }
+
+    const uint32_t block_m = gemm_bk->spec.launch.tile_m;
+    if (n_tokens == 1) {
+        return find_align_singleton(kernels, block_m) != nullptr;
+    }
+
+    const int64_t em            = static_cast<int64_t>(align_up(static_cast<size_t>(num_routes + E * (block_m - 1)), block_m));
+    const int64_t numel_experts = em / static_cast<int64_t>(block_m);
+    const iluvatar_bound_kernel * s1 = find_align_stage1(kernels, E, num_routes, em, numel_experts);
+    if (s1 == nullptr || find_align_stage2(kernels) == nullptr ||
+        find_align_stage3(kernels, E, block_m) == nullptr ||
+        find_align_stage4(kernels, s1->spec.launch.block_elems, block_m) == nullptr) {
+        return false;
+    }
+    kernel_query qf;
+    qf.op        = GGML_OP_FILL;
+    qf.dtype_dst = GGML_TYPE_I32;
+    qf.dtype_src = { GGML_TYPE_I32 };
+    qf.variant   = "rank4";
+    qf.ne        = (E + 1) * E;
+    if (find_any_kernel(kernels, qf) == nullptr) {
+        return false;
+    }
+    // Pre-zero output buffer for n_tokens > 1 so skipped expert slots (id == -1) yield 0.0f.
+    kernel_query qz;
+    qz.op        = GGML_OP_FILL;
+    qz.dtype_dst = gemm_bk->spec.contract.dtype_dst;
+    qz.dtype_src = { gemm_bk->spec.contract.dtype_dst };
+    qz.variant   = "rank4";
+    qz.ne        = ne;
+    return find_any_kernel(kernels, qz) != nullptr;
+}
+
 bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
     if (w == nullptr || x == nullptr || op->src[2] != nullptr || op->src[3] != nullptr || op->type != GGML_TYPE_F32) {
         return false;
     }
-    if (!is_dense_float_type(w->type) || !is_dense_float_type(x->type)) {
+    if (is_quant_wna16_type(w->type)) {
+        if (w->view_src != nullptr || iluvatar_tensor_layout(w) == iluvatar_weight_layout::plain) {
+            return false;
+        }
+        if (w->ne[2] != 1 || w->ne[3] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || op->ne[2] != 1 || op->ne[3] != 1) {
+            return false;
+        }
+        if (!is_dense_float_type(x->type) || !elem_strides_valid(x) || !elem_strides_valid(op) ||
+            x->nb[0] != ggml_type_size(x->type) || op->nb[0] != sizeof(float)) {
+            return false;
+        }
+        if (w->ne[0] != x->ne[0] || w->ne[1] != op->ne[0] || x->ne[1] != op->ne[1] ||
+            (w->ne[0] % 32) != 0 || x->ne[1] <= 0 || x->ne[1] > 65536) {
+            return false;
+        }
+        if ((x->type != GGML_TYPE_F16 || !ggml_is_contiguous(x)) &&
+            !has_copy_kernel(kernels, x->type, GGML_TYPE_F16, ggml_nelements(x))) {
+            return false;
+        }
+        const int64_t ne = ggml_nelements(op);
+        for (enum ggml_type out_dt : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            if (out_dt != GGML_TYPE_F32 && !has_copy_kernel(kernels, out_dt, GGML_TYPE_F32, ne)) {
+                continue;
+            }
+            kernel_query q;
+            q.op         = GGML_OP_MUL_MAT_ID;
+            q.dtype_dst  = out_dt;
+            q.dtype_src  = { w->type, GGML_TYPE_F16 };
+            q.variant    = "wna16";
+            q.top_k      = 1;
+            q.quant_bits = w->type == GGML_TYPE_Q4_0 ? 4 : 8;
+            q.group_size = 32;
+            q.m          = x->ne[1];
+            q.n          = w->ne[1];
+            q.k          = w->ne[0];
+            q.ne         = ne;
+            if (select_moe_gemm_kernels(kernels, nullptr, q, /*require_k_div_tile_k=*/true).chosen != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (!is_dense_float_type(w->type) || !is_dense_float_type(x->type) ||
+        iluvatar_tensor_layout(w) != iluvatar_weight_layout::plain) {
         return false;
     }
     if (!elem_strides_valid(w) || !elem_strides_valid(x) || !elem_strides_valid(op)) {
@@ -1101,6 +1593,164 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels, const 
     return find_any_kernel(kernels, qb) != nullptr;
 }
 
+const iluvatar_bound_kernel * find_gdn_kernel(const std::vector<iluvatar_bound_kernel> & kernels,
+                                              int64_t head_dim, int64_t ne) {
+    const iluvatar_bound_kernel * best = nullptr;
+    for (const iluvatar_bound_kernel & bk : kernels) {
+        if (bk.spec.op != GGML_OP_GATED_DELTA_NET || bk.spec.contract.dtype_dst != GGML_TYPE_F32 ||
+            bk.spec.contract.dtype_src != std::vector<enum ggml_type>{ GGML_TYPE_F32 } ||
+            ne > bk.spec.contract.max_ne) {
+            continue;
+        }
+        if (static_cast<int64_t>(bk.spec.launch.tile_k) < head_dim) {
+            continue;
+        }
+        if (best == nullptr || bk.spec.launch.tile_k < best->spec.launch.tile_k ||
+            (bk.spec.launch.tile_k == best->spec.launch.tile_k && bk.spec.tune.is_default && !best->spec.tune.is_default)) {
+            best = &bk;
+        }
+    }
+    return best;
+}
+
+bool supports_gated_delta_net(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
+    const ggml_tensor * q     = op->src[0];
+    const ggml_tensor * k     = op->src[1];
+    const ggml_tensor * v     = op->src[2];
+    const ggml_tensor * g     = op->src[3];
+    const ggml_tensor * beta  = op->src[4];
+    const ggml_tensor * state = op->src[5];
+    if (q == nullptr || k == nullptr || v == nullptr || g == nullptr || beta == nullptr || state == nullptr) {
+        return false;
+    }
+    if (op->src[6] != nullptr) {
+        return false;  // Fail-closed on rs_replay pending token replay in v1
+    }
+    if (op->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 ||
+        v->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32 ||
+        state->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(q) || !ggml_is_contiguous_rows(k) || !ggml_is_contiguous_rows(v) ||
+        !ggml_is_contiguous(g) || !ggml_is_contiguous(beta) || !ggml_is_contiguous(state) ||
+        !ggml_is_contiguous(op)) {
+        return false;
+    }
+    const int32_t K_snaps = op->op_params[0];
+    if (K_snaps != 1) {
+        return false;  // Single final state snapshot only
+    }
+    const int64_t S_v      = v->ne[0];
+    const int64_t H_v      = v->ne[1];
+    const int64_t n_tokens = v->ne[2];
+    const int64_t n_seqs   = v->ne[3];
+    const int64_t H_k      = q->ne[1];
+    if (S_v <= 0 || S_v > 256 || H_v <= 0 || H_k <= 0 || n_tokens <= 0 || n_seqs <= 0) {
+        return false;
+    }
+    if (q->ne[0] != S_v || k->ne[0] != S_v || k->ne[1] != H_k ||
+        q->ne[2] != n_tokens || k->ne[2] != n_tokens || (H_v % H_k) != 0) {
+        return false;
+    }
+    if (q->ne[3] <= 0 || k->ne[3] <= 0 || (n_seqs % q->ne[3]) != 0 || (n_seqs % k->ne[3]) != 0) {
+        return false;
+    }
+    if (g->ne[0] != 1 || g->ne[1] != H_v || g->ne[2] != n_tokens || g->ne[3] != n_seqs) {
+        return false;  // Scalar gate decay only (fail-closed on vector KDA)
+    }
+    if (beta->ne[0] != 1 || beta->ne[1] != H_v || beta->ne[2] != n_tokens || beta->ne[3] != n_seqs) {
+        return false;
+    }
+    if (state->ne[0] != S_v || state->ne[1] != S_v || state->ne[2] != H_v || state->ne[3] != n_seqs) {
+        return false;
+    }
+    const int64_t expected_out_ne = S_v * H_v * n_tokens * n_seqs + S_v * S_v * H_v * n_seqs;
+    if (ggml_nelements(op) != expected_out_ne) {
+        return false;
+    }
+    if ((H_v != H_k || q->ne[3] != n_seqs || k->ne[3] != n_seqs) &&
+        !has_copy_kernel(kernels, GGML_TYPE_F32, GGML_TYPE_F32, S_v * H_v * n_tokens * n_seqs)) {
+        return false;
+    }
+    return find_gdn_kernel(kernels, S_v, ggml_nelements(op)) != nullptr;
+}
+
+bool supports_ssm_conv(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
+    const ggml_tensor * s0 = op->src[0];
+    const ggml_tensor * s1 = op->src[1];
+    if (s0 == nullptr || s1 == nullptr || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 ||
+        s1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!elem_strides_valid(s0) || !elem_strides_valid(s1) || !elem_strides_valid(op)) {
+        return false;
+    }
+    if (s0->nb[0] != sizeof(float) || s1->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (s0->ne[3] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+    const int64_t d_conv  = s1->ne[0];
+    const int64_t d_inner = s1->ne[1];
+    const int64_t n_t     = op->ne[1];
+    const int64_t n_s     = op->ne[2];
+    if (d_conv <= 0 || d_inner <= 0 || n_t <= 0 || n_s <= 0) {
+        return false;
+    }
+    if (s0->ne[0] != d_conv - 1 + n_t || s0->ne[1] != d_inner || s0->ne[2] != n_s || op->ne[0] != d_inner) {
+        return false;
+    }
+    kernel_query q;
+    q.op         = GGML_OP_SSM_CONV;
+    q.dtype_dst  = GGML_TYPE_F32;
+    q.dtype_src  = { GGML_TYPE_F32, GGML_TYPE_F32 };
+    q.conv_width = static_cast<int32_t>(d_conv);
+    q.m          = n_s * n_t;
+    q.n          = d_inner;
+    q.k          = d_conv;
+    q.ne         = ggml_nelements(op);
+    return find_any_kernel(kernels, q) != nullptr;
+}
+
+bool supports_l2_norm(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
+    const ggml_tensor * s0 = op->src[0];
+    if (s0 == nullptr || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(s0, op) || !elem_strides_valid(s0) || !elem_strides_valid(op)) {
+        return false;
+    }
+    const int64_t ne = ggml_nelements(op);
+    if (!ggml_is_contiguous(s0) && !has_copy_kernel(kernels, GGML_TYPE_F32, GGML_TYPE_F32, ne)) {
+        return false;
+    }
+    kernel_query qn;
+    qn.op        = GGML_OP_L2_NORM;
+    qn.dtype_dst = GGML_TYPE_F32;
+    qn.dtype_src = { GGML_TYPE_F32 };
+    qn.variant   = "norm";
+    qn.k         = op->ne[0];
+    qn.ne        = ne;
+    if (find_any_kernel(kernels, qn) == nullptr) {
+        return false;
+    }
+    kernel_query qc;
+    qc.op        = GGML_OP_CLAMP;
+    qc.dtype_dst = GGML_TYPE_F32;
+    qc.dtype_src = { GGML_TYPE_F32 };
+    qc.variant   = "rank4";
+    qc.ne        = ggml_nrows(op);
+    if (find_any_kernel(kernels, qc) == nullptr) {
+        return false;
+    }
+    kernel_query qd;
+    qd.op        = GGML_OP_DIV;
+    qd.dtype_dst = GGML_TYPE_F32;
+    qd.dtype_src = { GGML_TYPE_F32, GGML_TYPE_F32 };
+    qd.variant   = "rank4";
+    qd.ne        = ne;
+    return find_any_kernel(kernels, qd) != nullptr;
+}
+
 bool supports_rope(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * pos  = op->src[1];
@@ -1118,13 +1768,51 @@ bool supports_rope(const std::vector<iluvatar_bound_kernel> & kernels, const ggm
     const int32_t n_dims = op->op_params[1];
     const int32_t mode   = op->op_params[2];
     const int32_t n_offs = op->op_params[15];
-    if ((mode & ~(GGML_ROPE_TYPE_NEOX)) != 0 || n_offs != 0) {
-        return false;  // Fail-closed for MROPE / IMROPE / VISION / non-zero dim offset
-    }
-    if (n_dims <= 0 || n_dims > op->ne[0] || (n_dims & 1) != 0) {
+    if (n_offs != 0 || n_dims <= 0 || n_dims > op->ne[0] || (n_dims & 1) != 0) {
         return false;
     }
-    if (n_dims < op->ne[0] && !has_copy_kernel(kernels, src0->type, op->type, ggml_nelements(op))) {
+
+    // M-RoPE / Interleaved M-RoPE (Qwen3.5 / Qwen2-VL / Qwen3-VL)
+    if (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) {
+        if (!ggml_is_contiguous(pos) || pos->ne[0] < 3 * op->ne[2]) {
+            return false;
+        }
+        const int32_t half = n_dims / 2;
+        const int32_t st   = op->op_params[11];
+        const int32_t sh   = op->op_params[12];
+        const int32_t sw   = op->op_params[13];
+        const int32_t se   = op->op_params[14];
+        if (se != 0 || st < 0 || sh < 0 || sw < 0 || (st + sh + sw) < half || (st + sh + sw) > op->ne[0]) {
+            return false;
+        }
+        if (mode == GGML_ROPE_TYPE_IMROPE) {
+            // Ensure no pair in [0, half) falls through to the 4th (extra) axis p_e,
+            // which FlagGems mrope.py does not load.
+            if (st < (half + 2) / 3 || sh < (half + 1) / 3 || sw < half / 3) {
+                return false;
+            }
+        }
+        if (!has_copy_kernel(kernels, src0->type, op->type, ggml_nelements(op))) {
+            return false;
+        }
+        kernel_query q;
+        q.op                = GGML_OP_ROPE;
+        q.dtype_dst         = op->type;
+        q.dtype_src         = { op->type, GGML_TYPE_I32 };
+        q.variant           = "mrope";
+        q.head_dim          = n_dims;
+        q.mrope_interleaved = (mode == GGML_ROPE_TYPE_IMROPE) ? 1 : 0;
+        q.ne                = ggml_nelements(op);
+        return find_any_kernel(kernels, q) != nullptr;
+    }
+
+    if ((mode & ~(GGML_ROPE_TYPE_NEOX)) != 0) {
+        return false;  // Fail-closed for VISION or unknown modes
+    }
+    // Needs copy kernel for partial RoPE trailing dims and for staging in-place RoPE inputs
+    // out-of-place (upstream apply_rotary_pos_emb_kernel has no cross-warp barrier between
+    // rotated_q load and output store when oq_ptr aliases q_ptr).
+    if (!has_copy_kernel(kernels, src0->type, op->type, ggml_nelements(op))) {
         return false;
     }
 
@@ -1302,15 +1990,34 @@ void iluvatar_runtime_resources_destroy(iluvatar_runtime_resources * res) {
             if (kv.second.sin_buf != nullptr) {
                 res->table->buffer_free(kv.second.sin_buf);
             }
+            if (kv.second.cos_sin_buf != nullptr) {
+                res->table->buffer_free(kv.second.cos_sin_buf);
+            }
         }
         if (res->zero_buf != nullptr) {
             res->table->buffer_free(res->zero_buf);
         }
+        if (res->dense_sorted_ids_buf != nullptr) {
+            res->table->buffer_free(res->dense_sorted_ids_buf);
+        }
+        if (res->dense_expert_ids_buf != nullptr) {
+            res->table->buffer_free(res->dense_expert_ids_buf);
+        }
+        if (res->dense_num_padded_buf != nullptr) {
+            res->table->buffer_free(res->dense_num_padded_buf);
+        }
     }
     res->rope_tables.clear();
     res->autotune_cache.clear();
-    res->zero_buf  = nullptr;
-    res->zero_addr = 0;
+    res->zero_buf              = nullptr;
+    res->zero_addr             = 0;
+    res->dense_sorted_ids_buf  = nullptr;
+    res->dense_sorted_ids_addr = 0;
+    res->dense_expert_ids_buf  = nullptr;
+    res->dense_expert_ids_addr = 0;
+    res->dense_num_padded_buf  = nullptr;
+    res->dense_num_padded_addr = 0;
+    res->dense_max_tokens      = 0;
 }
 
 bool iluvatar_get_or_create_rope_table(iluvatar_runtime_resources * res, const ggml_tensor * node,
@@ -1425,6 +2132,91 @@ bool iluvatar_get_or_create_rope_table(iluvatar_runtime_resources * res, const g
     return true;
 }
 
+bool iluvatar_get_or_create_mrope_cache(iluvatar_runtime_resources * res, const ggml_tensor * node,
+                                        uint64_t * out_cos_sin_addr) {
+    uint64_t cos_addr = 0, sin_addr = 0;
+    int64_t  stride_s = 0;
+    if (!iluvatar_get_or_create_rope_table(res, node, &cos_addr, &sin_addr, &stride_s)) {
+        return false;
+    }
+
+    const int32_t n_dims      = node->op_params[1];
+    const bool    truncate    = (node->op_params[3] == 0);
+    const int32_t n_ctx_orig  = node->op_params[4];
+    const float   freq_base   = op_param_f32(node, 5);
+    const float   freq_scale  = op_param_f32(node, 6);
+    const float   ext_factor  = op_param_f32(node, 7);
+    const float   attn_factor = op_param_f32(node, 8);
+    const float   beta_fast   = op_param_f32(node, 9);
+    const float   beta_slow   = op_param_f32(node, 10);
+
+    iluvatar_rope_table_key key;
+    key.n_dims        = n_dims;
+    key.freq_base_b   = float_bits(freq_base);
+    key.freq_scale_b  = float_bits(freq_scale);
+    key.ext_factor_b  = float_bits(ext_factor);
+    key.attn_factor_b = float_bits(attn_factor);
+    key.beta_fast_b   = float_bits(beta_fast);
+    key.beta_slow_b   = float_bits(beta_slow);
+    key.n_ctx_orig    = n_ctx_orig;
+    key.truncate      = truncate ? 1 : 0;
+
+    std::lock_guard<std::mutex> lock(res->mu);
+    auto                        it = res->rope_tables.find(key);
+    if (it == res->rope_tables.end()) {
+        return false;
+    }
+    if (it->second.cos_sin_buf != nullptr) {
+        *out_cos_sin_addr = it->second.cos_sin_addr;
+        return true;
+    }
+
+    const int32_t max_pos  = it->second.max_pos;
+    const int32_t half_dim = it->second.half_dim;
+    const size_t  n_elems  = static_cast<size_t>(max_pos) * static_cast<size_t>(n_dims);
+    const size_t  n_bytes  = n_elems * sizeof(float);
+
+    std::vector<float> host_cos_sin(n_elems);
+    float              corr_dims[2] = { 0.0f, 0.0f };
+    if (ext_factor != 0.0f) {
+        rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, truncate, corr_dims);
+    }
+    float mscale = attn_factor;
+    if (ext_factor != 0.0f) {
+        mscale *= 1.0f + 0.1f * std::log(1.0f / freq_scale);
+    }
+    const float theta_scale = std::pow(freq_base, -2.0f / static_cast<float>(n_dims));
+
+    for (int32_t p = 0; p < max_pos; ++p) {
+        float   theta = static_cast<float>(p);
+        float * row   = host_cos_sin.data() + static_cast<size_t>(p) * static_cast<size_t>(n_dims);
+        for (int32_t i = 0; i < half_dim; ++i) {
+            const float theta_interp = freq_scale * theta;
+            float       angle        = theta_interp;
+            if (ext_factor != 0.0f) {
+                const float ramp_mix = rope_yarn_ramp(corr_dims[0], corr_dims[1], 2 * i) * ext_factor;
+                angle                = theta_interp * (1.0f - ramp_mix) + theta * ramp_mix;
+            }
+            row[i]            = std::cos(angle) * mscale;
+            row[half_dim + i] = std::sin(angle) * mscale;
+            theta *= theta_scale;
+        }
+    }
+
+    iluvatar_plugin_buffer * cs_buf = nullptr;
+    if (res->table->buffer_alloc(res->dev, n_bytes, &cs_buf) != ILUVATAR_STATUS_SUCCESS || cs_buf == nullptr) {
+        return false;
+    }
+    if (res->table->mem_write(cs_buf, 0, host_cos_sin.data(), n_bytes) != ILUVATAR_STATUS_SUCCESS) {
+        res->table->buffer_free(cs_buf);
+        return false;
+    }
+    it->second.cos_sin_buf  = cs_buf;
+    it->second.cos_sin_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res->table->buffer_base(cs_buf)));
+    *out_cos_sin_addr       = it->second.cos_sin_addr;
+    return true;
+}
+
 //
 // Public iluvatar_supports_op (fail-closed)
 //
@@ -1440,7 +2232,7 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
     if (is_op_disabled_by_env(op->op)) {
         return false;
     }
-    if (!node_buffers_ok(own_buft, op)) {
+    if (!node_buffers_ok(own_buft, op) || !node_layouts_ok(op)) {
         return false;
     }
 
@@ -1499,8 +2291,90 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             return find_any_kernel(kernels, q) != nullptr;
         }
 
+        case GGML_OP_DIV: {
+            const ggml_tensor * s0 = op->src[0];
+            const ggml_tensor * s1 = op->src[1];
+            if (s0 == nullptr || s1 == nullptr || op->type != GGML_TYPE_F32 ||
+                s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (!ggml_are_same_shape(s0, op) || !is_py_broadcastable(s1, op) ||
+                !elem_strides_valid(s0) || !elem_strides_valid(s1) || !elem_strides_valid(op)) {
+                return false;
+            }
+            kernel_query q;
+            q.op        = GGML_OP_DIV;
+            q.dtype_dst = GGML_TYPE_F32;
+            q.dtype_src = { GGML_TYPE_F32, GGML_TYPE_F32 };
+            q.variant   = "rank4";
+            q.ne        = ne;
+            return find_any_kernel(kernels, q) != nullptr;
+        }
+
+        case GGML_OP_CLAMP: {
+            const ggml_tensor * s0 = op->src[0];
+            if (s0 == nullptr || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 ||
+                !ggml_are_same_shape(s0, op) || !elem_strides_valid(s0) || !elem_strides_valid(op)) {
+                return false;
+            }
+            kernel_query q;
+            q.op        = GGML_OP_CLAMP;
+            q.dtype_dst = GGML_TYPE_F32;
+            q.dtype_src = { GGML_TYPE_F32 };
+            q.variant   = "rank4";
+            q.ne        = ne;
+            return find_any_kernel(kernels, q) != nullptr;
+        }
+
+        case GGML_OP_SUM_ROWS: {
+            const ggml_tensor * s0 = op->src[0];
+            if (s0 == nullptr || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 ||
+                op->ne[0] != 1 || op->ne[1] != s0->ne[1] || op->ne[2] != s0->ne[2] || op->ne[3] != s0->ne[3] ||
+                !elem_strides_valid(s0) || !elem_strides_valid(op)) {
+                return false;
+            }
+            const bool need_stage_in  = !ggml_is_contiguous(s0);
+            const bool need_stage_out = !ggml_is_contiguous(op);
+            if ((need_stage_in && !has_copy_kernel(kernels, GGML_TYPE_F32, GGML_TYPE_F32, ggml_nelements(s0))) ||
+                (need_stage_out && !has_copy_kernel(kernels, GGML_TYPE_F32, GGML_TYPE_F32, ne))) {
+                return false;
+            }
+            kernel_query q;
+            q.op        = GGML_OP_SUM_ROWS;
+            q.dtype_dst = GGML_TYPE_F32;
+            q.dtype_src = { GGML_TYPE_F32 };
+            q.k         = s0->ne[0];
+            q.ne        = ggml_nelements(s0);
+            if (s0->ne[0] <= 64) {
+                q.variant = "one_tile";
+                if (find_any_kernel(kernels, q) != nullptr) {
+                    return true;
+                }
+            }
+            q.variant = "multi_tile";
+            return find_any_kernel(kernels, q) != nullptr;
+        }
+
+        case GGML_OP_ARGSORT: {
+            const ggml_tensor * s0 = op->src[0];
+            if (s0 == nullptr || s0->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32 ||
+                !ggml_are_same_shape(s0, op) || !elem_strides_valid(s0) || !elem_strides_valid(op)) {
+                return false;
+            }
+            const int32_t order = op->op_params[0];
+            if (order != GGML_SORT_ORDER_ASC && order != GGML_SORT_ORDER_DESC) {
+                return false;
+            }
+            if ((!ggml_is_contiguous(s0) && !has_copy_kernel(kernels, GGML_TYPE_F32, GGML_TYPE_F32, ne)) ||
+                (!ggml_is_contiguous(op) && !has_copy_kernel(kernels, GGML_TYPE_I32, GGML_TYPE_I32, ne))) {
+                return false;
+            }
+            return find_argsort_kernel(kernels, op->ne[0], order == GGML_SORT_ORDER_DESC ? 1 : 0, ne) != nullptr;
+        }
+
         case GGML_OP_FILL: {
-            if ((op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) || !elem_strides_valid(op)) {
+            if ((op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_I32) ||
+                !elem_strides_valid(op)) {
                 return false;
             }
             kernel_query q;
@@ -1516,8 +2390,12 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
         case GGML_OP_CONT:
         case GGML_OP_DUP: {
             const ggml_tensor * s0 = op->src[0];
-            if (s0 == nullptr || !is_dense_float_type(s0->type) || !is_dense_float_type(op->type) ||
-                ggml_nelements(s0) != ne || !elem_strides_valid(s0) || !elem_strides_valid(op)) {
+            if (s0 == nullptr || ggml_nelements(s0) != ne || !elem_strides_valid(s0) || !elem_strides_valid(op)) {
+                return false;
+            }
+            const bool both_float = is_dense_float_type(s0->type) && is_dense_float_type(op->type);
+            const bool both_i32   = (s0->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32);
+            if (!both_float && !both_i32) {
                 return false;
             }
             if (!has_copy_kernel(kernels, s0->type, op->type, ne)) {
@@ -1533,12 +2411,6 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
         case GGML_OP_UNARY: {
             const ggml_tensor * s0  = op->src[0];
             const ggml_unary_op uop = ggml_get_unary_op(op);
-            // Upstream unmodified flag_gems/ops/softplus.py computes tl.log(1 + tl.exp(z)) rather
-            // than log1p(exp(z)), losing mantissa precision for x <= -16 vs ggml's op_softplus.
-            // Fail-closed SOFTPLUS to CPU so every supported op has 100% test-backend-ops parity.
-            if (uop == GGML_UNARY_OP_SOFTPLUS) {
-                return false;
-            }
             if (s0 == nullptr || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 ||
                 !ggml_are_same_shape(s0, op) || !elem_strides_valid(s0) || !elem_strides_valid(op)) {
                 return false;
@@ -1699,15 +2571,22 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
                 q.dtype_src = { op->type, op->type };
                 q.variant   = ggml_is_contiguous(p) ? "copy" : "general";
                 q.ne        = ne;
-                return find_any_kernel(kernels, q) != nullptr;
+                if (find_any_kernel(kernels, q) != nullptr) {
+                    return true;
+                }
+                return has_copy_kernel(kernels, p->type, op->type, ggml_nelements(p));
             };
             return check_part(s0) && check_part(s1);
         }
 
-        case GGML_OP_ROPE:           return supports_rope(kernels, op);
-        case GGML_OP_SOFT_MAX:       return supports_soft_max(kernels, op);
-        case GGML_OP_MUL_MAT:        return supports_mul_mat(kernels, op);
-        case GGML_OP_FLASH_ATTN_EXT: return supports_flash_attn(kernels, op);
+        case GGML_OP_ROPE:            return supports_rope(kernels, op);
+        case GGML_OP_SOFT_MAX:        return supports_soft_max(kernels, op);
+        case GGML_OP_MUL_MAT:         return supports_mul_mat(kernels, op);
+        case GGML_OP_MUL_MAT_ID:      return supports_mul_mat_id(kernels, op);
+        case GGML_OP_FLASH_ATTN_EXT:  return supports_flash_attn(kernels, op);
+        case GGML_OP_GATED_DELTA_NET: return supports_gated_delta_net(kernels, op);
+        case GGML_OP_SSM_CONV:        return supports_ssm_conv(kernels, op);
+        case GGML_OP_L2_NORM:         return supports_l2_norm(kernels, op);
 
         default:
             return false;
@@ -1832,6 +2711,214 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             return true;
         }
 
+        case GGML_OP_DIV: {
+            const ggml_tensor * s0 = node->src[0];
+            const ggml_tensor * s1 = node->src[1];
+            kernel_query        q;
+            q.op        = GGML_OP_DIV;
+            q.dtype_dst = GGML_TYPE_F32;
+            q.dtype_src = { GGML_TYPE_F32, GGML_TYPE_F32 };
+            q.variant   = "rank4";
+            q.ne        = ne;
+            kernel_selection sel = select_kernels(kernels, res, q);
+            if (sel.chosen == nullptr) {
+                return false;
+            }
+            iluvatar_step_ctx ctx;
+            ctx.src0      = tensor_addr(s0);
+            ctx.src1      = tensor_addr(s1);
+            ctx.dst       = tensor_addr(node);
+            ctx.nelements = ne;
+            for (int k = 0; k < 4; ++k) {
+                ctx.ne[k] = node->ne[k];
+            }
+            get_elem_strides(s0, ctx.src0_s);
+            get_broadcast_strides(s1, node, ctx.src1_s);
+            get_elem_strides(node, ctx.dst_s);
+            if (!emit_step_from_selection(sel, ctx, node, can_tune_op, &ws, buffer_alignment,
+                                          out_steps, out_args, out_meta, out_pending_tunes)) {
+                return false;
+            }
+            *out_node_ws = ws;
+            return true;
+        }
+
+        case GGML_OP_CLAMP: {
+            const ggml_tensor * s0 = node->src[0];
+            kernel_query        q;
+            q.op        = GGML_OP_CLAMP;
+            q.dtype_dst = GGML_TYPE_F32;
+            q.dtype_src = { GGML_TYPE_F32 };
+            q.variant   = "rank4";
+            q.ne        = ne;
+            kernel_selection sel = select_kernels(kernels, res, q);
+            if (sel.chosen == nullptr) {
+                return false;
+            }
+            iluvatar_step_ctx ctx;
+            ctx.src0      = tensor_addr(s0);
+            ctx.dst       = tensor_addr(node);
+            ctx.nelements = ne;
+            ctx.op_f32_0  = op_param_f32(node, 0);
+            ctx.op_f32_1  = op_param_f32(node, 1);
+            for (int k = 0; k < 4; ++k) {
+                ctx.ne[k] = node->ne[k];
+            }
+            get_elem_strides(s0, ctx.src0_s);
+            get_elem_strides(node, ctx.dst_s);
+            if (!emit_step_from_selection(sel, ctx, node, can_tune_op, &ws, buffer_alignment,
+                                          out_steps, out_args, out_meta, out_pending_tunes)) {
+                return false;
+            }
+            *out_node_ws = ws;
+            return true;
+        }
+
+        case GGML_OP_SUM_ROWS: {
+            const ggml_tensor * s0    = node->src[0];
+            const int64_t       nrows = ggml_nrows(s0);
+            const int64_t       row_n = s0->ne[0];
+
+            kernel_query q;
+            q.op        = GGML_OP_SUM_ROWS;
+            q.dtype_dst = GGML_TYPE_F32;
+            q.dtype_src = { GGML_TYPE_F32 };
+            q.k         = row_n;
+            q.ne        = ggml_nelements(s0);
+            q.variant   = row_n <= 64 ? "one_tile" : "multi_tile";
+            kernel_selection sel = select_kernels(kernels, res, q);
+            if (sel.chosen == nullptr && row_n <= 64) {
+                q.variant = "multi_tile";
+                sel       = select_kernels(kernels, res, q);
+            }
+            if (sel.chosen == nullptr) {
+                return false;
+            }
+
+            const bool stage_in  = !ggml_is_contiguous(s0);
+            const bool stage_out = !ggml_is_contiguous(node);
+
+            uint64_t in_addr = tensor_addr(s0);
+            bool     in_ws   = false;
+            if (stage_in) {
+                const size_t off = ws;
+                ws = align_up(ws + static_cast<size_t>(ggml_nelements(s0)) * sizeof(float), buffer_alignment);
+                int64_t s0_s[4], cs[4];
+                get_elem_strides(s0, s0_s);
+                make_contig_strides(s0->ne, cs);
+                if (!emit_copy_step(kernels, res, node, GGML_TYPE_F32, tensor_addr(s0), false, s0_s,
+                                    GGML_TYPE_F32, off, true, cs, s0->ne, false,
+                                    &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+                in_addr = off;
+                in_ws   = true;
+            }
+
+            uint64_t out_addr = tensor_addr(node);
+            bool     out_ws   = false;
+            if (stage_out) {
+                out_addr = ws;
+                out_ws   = true;
+                ws       = align_up(ws + static_cast<size_t>(ne) * sizeof(float), buffer_alignment);
+            }
+
+            iluvatar_step_ctx ctx;
+            ctx.src0       = in_addr;
+            ctx.src0_is_ws = in_ws;
+            ctx.dst        = out_addr;
+            ctx.dst_is_ws  = out_ws;
+            ctx.nrows      = nrows;
+            ctx.ne[0]      = row_n;
+            if (!emit_step_from_selection(sel, ctx, node, can_tune_op && !stage_in && !stage_out, &ws, buffer_alignment,
+                                          out_steps, out_args, out_meta, out_pending_tunes)) {
+                return false;
+            }
+
+            if (stage_out) {
+                int64_t cs[4], ds[4];
+                make_contig_strides(node->ne, cs);
+                get_elem_strides(node, ds);
+                if (!emit_copy_step(kernels, res, node, GGML_TYPE_F32, out_addr, true, cs,
+                                    GGML_TYPE_F32, tensor_addr(node), false, ds, node->ne, false,
+                                    &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+            }
+            *out_node_ws = ws;
+            return true;
+        }
+
+        case GGML_OP_ARGSORT: {
+            const ggml_tensor * s0         = node->src[0];
+            const int32_t       descending = node->op_params[0] == GGML_SORT_ORDER_DESC ? 1 : 0;
+            const iluvatar_bound_kernel * bk = find_argsort_kernel(kernels, node->ne[0], descending, ne);
+            if (bk == nullptr) {
+                return false;
+            }
+            kernel_selection sel;
+            sel.chosen = bk;
+            sel.siblings.push_back(bk);
+
+            const bool stage_in  = !ggml_is_contiguous(s0);
+            const bool stage_out = !ggml_is_contiguous(node);
+
+            uint64_t in_addr = tensor_addr(s0);
+            bool     in_ws   = false;
+            if (stage_in) {
+                const size_t off = ws;
+                ws = align_up(ws + static_cast<size_t>(ne) * sizeof(float), buffer_alignment);
+                int64_t s0_s[4], cs[4];
+                get_elem_strides(s0, s0_s);
+                make_contig_strides(s0->ne, cs);
+                if (!emit_copy_step(kernels, res, node, GGML_TYPE_F32, tensor_addr(s0), false, s0_s,
+                                    GGML_TYPE_F32, off, true, cs, s0->ne, false,
+                                    &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+                in_addr = off;
+                in_ws   = true;
+            }
+
+            uint64_t out_addr = tensor_addr(node);
+            bool     out_ws   = false;
+            if (stage_out) {
+                out_addr = ws;
+                out_ws   = true;
+                ws       = align_up(ws + static_cast<size_t>(ne) * sizeof(int32_t), buffer_alignment);
+            }
+
+            const size_t vals_off = ws;
+            ws = align_up(ws + static_cast<size_t>(ne) * sizeof(float), buffer_alignment);
+
+            iluvatar_step_ctx ctx;
+            ctx.src0         = in_addr;
+            ctx.src0_is_ws   = in_ws;
+            ctx.ws_ptr       = vals_off;
+            ctx.ws_ptr_is_ws = true;
+            ctx.dst          = out_addr;
+            ctx.dst_is_ws    = out_ws;
+            ctx.nrows        = ggml_nrows(node);
+            ctx.ne[0]        = node->ne[0];
+            if (!emit_step_from_selection(sel, ctx, node, /*allow_runtime_tune=*/false, &ws, buffer_alignment,
+                                          out_steps, out_args, out_meta, out_pending_tunes)) {
+                return false;
+            }
+
+            if (stage_out) {
+                int64_t cs[4], ds[4];
+                make_contig_strides(node->ne, cs);
+                get_elem_strides(node, ds);
+                if (!emit_copy_step(kernels, res, node, GGML_TYPE_I32, out_addr, true, cs,
+                                    GGML_TYPE_I32, tensor_addr(node), false, ds, node->ne, false,
+                                    &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+            }
+            *out_node_ws = ws;
+            return true;
+        }
+
         case GGML_OP_FILL: {
             kernel_query q;
             q.op        = GGML_OP_FILL;
@@ -1849,6 +2936,7 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             ctx.dst       = tensor_addr(node);
             ctx.nelements = ne;
             ctx.op_f32_0  = op_param_f32(node, 0);
+            ctx.op_i32_0  = node->op_params[0];
             for (int k = 0; k < 4; ++k) {
                 ctx.ne[k] = node->ne[k];
             }
@@ -2508,7 +3596,17 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                 q.ne        = ne;
                 kernel_selection sel = select_kernels(kernels, res, q);
                 if (sel.chosen == nullptr) {
-                    return false;
+                    // Fallback when _iluvatar concatenate kernels are absent (e.g. FlagGems release/mr100-w4a16-r2):
+                    // copy each input tensor directly into its slice of dst via FlagGems _copy_kernel.
+                    int64_t ps[4], ds[4];
+                    get_elem_strides(part, ps);
+                    get_elem_strides(node, ds);
+                    const uint64_t dst_slice =
+                        tensor_addr(node) + static_cast<uint64_t>(out_base) * ggml_type_size(node->type);
+                    const bool both_contig = (dim == 3) && contig;
+                    return emit_copy_step(kernels, res, node, part->type, tensor_addr(part), false, ps,
+                                          node->type, dst_slice, false, ds, part->ne, both_contig,
+                                          &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes);
                 }
 
                 iluvatar_step_ctx ctx;
@@ -2545,23 +3643,93 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             const int32_t       mode        = node->op_params[2];
             const int32_t       interleaved = (mode & GGML_ROPE_TYPE_NEOX) != 0 ? 0 : 1;
 
+            // Phase 2: M-RoPE / Interleaved M-RoPE via FlagGems fused/mrope.py::_mrope_key_tail_kernel
+            if (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) {
+                uint64_t cos_sin_addr = 0;
+                if (res == nullptr || res->zero_addr == 0 ||
+                    !iluvatar_get_or_create_mrope_cache(res, node, &cos_sin_addr)) {
+                    return false;
+                }
+                kernel_query q;
+                q.op                = GGML_OP_ROPE;
+                q.dtype_dst         = node->type;
+                q.dtype_src         = { node->type, GGML_TYPE_I32 };
+                q.variant           = "mrope";
+                q.head_dim          = n_dims;
+                q.mrope_interleaved = (mode == GGML_ROPE_TYPE_IMROPE) ? 1 : 0;
+                q.ne                = ne;
+                kernel_selection sel = select_kernels(kernels, res, q);
+                if (sel.chosen == nullptr) {
+                    return false;
+                }
+
+                const bool   stage_out = !ggml_is_contiguous(node);
+                const size_t es        = ggml_type_size(node->type);
+                uint64_t     work_addr = tensor_addr(node);
+                bool         work_ws   = false;
+                int64_t      cs[4], s0_s[4], d_s[4];
+                make_contig_strides(node->ne, cs);
+                get_elem_strides(s0, s0_s);
+                get_elem_strides(node, d_s);
+
+                if (stage_out) {
+                    work_addr = ws;
+                    work_ws   = true;
+                    ws        = align_up(ws + static_cast<size_t>(ne) * es, buffer_alignment);
+                    if (!emit_copy_step(kernels, res, node, s0->type, tensor_addr(s0), false, s0_s,
+                                        node->type, work_addr, true, cs, node->ne, ggml_is_contiguous(s0),
+                                        &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                } else if (tensor_addr(s0) != tensor_addr(node)) {
+                    if (!emit_copy_step(kernels, res, node, s0->type, tensor_addr(s0), false, s0_s,
+                                        node->type, tensor_addr(node), false, d_s, node->ne,
+                                        ggml_is_contiguous(s0) && ggml_is_contiguous(node),
+                                        &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                }
+
+                const int32_t st = node->op_params[11];
+                const int32_t sh = node->op_params[12];
+                const int32_t sw = node->op_params[13];
+                const uint64_t slice_bytes =
+                    static_cast<uint64_t>(node->ne[0] * node->ne[1] * node->ne[2]) * es;
+
+                for (int64_t i3 = 0; i3 < node->ne[3]; ++i3) {
+                    iluvatar_step_ctx ctx;
+                    ctx.dst             = work_addr + static_cast<uint64_t>(i3) * slice_bytes;
+                    ctx.dst_is_ws       = work_ws;
+                    ctx.rope_cos_ptr    = cos_sin_addr;
+                    ctx.src1            = tensor_addr(pos);
+                    ctx.zero_ptr        = res->zero_addr;
+                    ctx.rope_seq_len    = node->ne[2];
+                    ctx.mrope_n_heads   = node->ne[1];
+                    ctx.mrope_head_size = node->ne[0];
+                    ctx.mrope_st        = st;
+                    ctx.mrope_sh        = sh;
+                    ctx.mrope_sw        = sw;
+                    if (!emit_step_from_selection(sel, ctx, node, /*allow_runtime_tune=*/false, &ws, buffer_alignment,
+                                                  out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                }
+
+                if (stage_out) {
+                    if (!emit_copy_step(kernels, res, node, node->type, work_addr, true, cs,
+                                        node->type, tensor_addr(node), false, d_s, node->ne, false,
+                                        &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                }
+                *out_node_ws = ws;
+                return true;
+            }
+
             uint64_t cos_addr = 0, sin_addr = 0;
             int64_t  cos_s = 0;
             if (!iluvatar_get_or_create_rope_table(res, node, &cos_addr, &sin_addr, &cos_s)) {
                 return false;
-            }
-
-            // Partial RoPE: copy unrotated trailing dimensions first.
-            if (n_dims < node->ne[0] && tensor_addr(s0) != tensor_addr(node)) {
-                int64_t s0_s[4], d_s[4];
-                get_elem_strides(s0, s0_s);
-                get_elem_strides(node, d_s);
-                if (!emit_copy_step(kernels, res, node, s0->type, tensor_addr(s0), false, s0_s,
-                                    node->type, tensor_addr(node), false, d_s, node->ne,
-                                    ggml_is_contiguous(s0) && ggml_is_contiguous(node),
-                                    &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
-                    return false;
-                }
             }
 
             int64_t s0_s[4], d_s[4], p_s[4];
@@ -2569,6 +3737,55 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             get_elem_strides(node, d_s);
             get_elem_strides(pos, p_s);
 
+            auto tensor_byte_span = [](const ggml_tensor * t) -> uint64_t {
+                uint64_t span = static_cast<uint64_t>(ggml_type_size(t->type));
+                for (int ax = 0; ax < 4; ++ax) {
+                    if (t->ne[ax] > 1) {
+                        span += static_cast<uint64_t>(t->ne[ax] - 1) * static_cast<uint64_t>(t->nb[ax]);
+                    }
+                }
+                return std::max(span, static_cast<uint64_t>(ggml_nbytes(t)));
+            };
+            const uint64_t s0_base      = tensor_addr(s0);
+            const uint64_t dst_base     = tensor_addr(node);
+            const uint64_t s0_span      = tensor_byte_span(s0);
+            const uint64_t dst_span     = tensor_byte_span(node);
+            const bool     overlaps_dst = (s0_base < dst_base + dst_span) && (dst_base < s0_base + s0_span);
+
+            // Upstream FlagGems apply_rotary_pos_emb_kernel assigns 1 thread per element across
+            // multiple warps without a barrier between loading rotated_q and storing y. When
+            // ggml_rope_ext_inplace aliases src0 and dst, warps race on q[0..D/2-1] vs q[D/2..D-1].
+            // Stage src0 into workspace so the kernel always executes strictly out-of-place.
+            uint64_t src_base  = s0_base;
+            bool     src_is_ws = false;
+            if (overlaps_dst) {
+                const size_t ws_in = ws;
+                ws = align_up(ws + static_cast<size_t>(ne) * ggml_type_size(s0->type), buffer_alignment);
+                int64_t cs[4];
+                make_contig_strides(s0->ne, cs);
+                if (!emit_copy_step(kernels, res, node, s0->type, s0_base, false, s0_s,
+                                    s0->type, ws_in, true, cs, s0->ne, ggml_is_contiguous(s0),
+                                    &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+                src_base  = ws_in;
+                src_is_ws = true;
+                for (int ax = 0; ax < 4; ++ax) {
+                    s0_s[ax] = cs[ax];
+                }
+            }
+
+            // Partial RoPE: copy unrotated trailing dimensions first when dst doesn't already hold src0.
+            if (n_dims < node->ne[0] && s0_base != dst_base) {
+                if (!emit_copy_step(kernels, res, node, s0->type, src_base, src_is_ws, s0_s,
+                                    node->type, dst_base, false, d_s, node->ne,
+                                    (src_is_ws || ggml_is_contiguous(s0)) && ggml_is_contiguous(node),
+                                    &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+            }
+
+            const size_t es = ggml_type_size(s0->type);
             static constexpr int32_t k_head_chunks[] = { 32, 16, 8, 4, 2, 1 };
             for (int64_t i3 = 0; i3 < node->ne[3]; ++i3) {
                 int64_t h_off = 0;
@@ -2600,13 +3817,16 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                         return false;
                     }
 
-                    const uint64_t q_off  = static_cast<uint64_t>(i3) * s0->nb[3] + static_cast<uint64_t>(h_off) * s0->nb[1];
+                    const uint64_t q_off =
+                        (static_cast<uint64_t>(i3) * static_cast<uint64_t>(s0_s[3]) +
+                         static_cast<uint64_t>(h_off) * static_cast<uint64_t>(s0_s[1])) * es;
                     const uint64_t oq_off = static_cast<uint64_t>(i3) * node->nb[3] + static_cast<uint64_t>(h_off) * node->nb[1];
 
                     iluvatar_step_ctx ctx;
-                    ctx.src0         = tensor_addr(s0) + q_off;
+                    ctx.src0         = src_base + q_off;
+                    ctx.src0_is_ws   = src_is_ws;
                     ctx.src1         = tensor_addr(pos);
-                    ctx.dst          = tensor_addr(node) + oq_off;
+                    ctx.dst          = dst_base + oq_off;
                     ctx.rope_cos_ptr = cos_addr;
                     ctx.rope_sin_ptr = sin_addr;
                     ctx.rope_cos_s   = cos_s;
@@ -2639,6 +3859,125 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             const int64_t       N_x = x->ne[1];
             const int64_t       b2  = x->ne[2];
             const int64_t       b3  = x->ne[3];
+
+            // Quantized dense Q4_0 / Q8_0 via FlagGems fused_moe_kernel_gptq_awq (static identity routing)
+            if (is_quant_wna16_type(w->type)) {
+                iluvatar_weight_geometry geom;
+                if (res == nullptr || res->dense_sorted_ids_addr == 0 || res->dense_expert_ids_addr == 0 ||
+                    res->dense_num_padded_addr == 0 || N_x > res->dense_max_tokens ||
+                    !iluvatar_tensor_weight_geometry(w, &geom)) {
+                    return false;
+                }
+
+                kernel_selection sel;
+                enum ggml_type   out_dt = GGML_TYPE_F32;
+                for (enum ggml_type cand_dt : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+                    if (cand_dt != GGML_TYPE_F32 && !has_copy_kernel(kernels, cand_dt, GGML_TYPE_F32, ne)) {
+                        continue;
+                    }
+                    kernel_query q;
+                    q.op         = GGML_OP_MUL_MAT_ID;
+                    q.dtype_dst  = cand_dt;
+                    q.dtype_src  = { w->type, GGML_TYPE_F16 };
+                    q.variant    = "wna16";
+                    q.top_k      = 1;
+                    q.quant_bits = w->type == GGML_TYPE_Q4_0 ? 4 : 8;
+                    q.group_size = 32;
+                    q.m          = N_x;
+                    q.n          = M_w;
+                    q.k          = K;
+                    q.ne         = ne;
+                    sel          = select_moe_gemm_kernels(kernels, res, q, /*require_k_div_tile_k=*/true);
+                    if (sel.chosen != nullptr) {
+                        out_dt = cand_dt;
+                        break;
+                    }
+                }
+                if (sel.chosen == nullptr) {
+                    return false;
+                }
+
+                uint64_t x_addr  = tensor_addr(x);
+                bool     x_is_ws = false;
+                int64_t  x_s[4];
+                get_elem_strides(x, x_s);
+                if (x->type != GGML_TYPE_F16 || !ggml_is_contiguous(x)) {
+                    const size_t x_off = ws;
+                    ws = align_up(ws + static_cast<size_t>(ggml_nelements(x)) * sizeof(uint16_t), buffer_alignment);
+                    int64_t cs[4];
+                    make_contig_strides(x->ne, cs);
+                    if (!emit_copy_step(kernels, res, node, x->type, tensor_addr(x), false, x_s,
+                                        GGML_TYPE_F16, x_off, true, cs, x->ne, ggml_is_contiguous(x),
+                                        &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                    x_addr  = x_off;
+                    x_is_ws = true;
+                    for (int ax = 0; ax < 4; ++ax) {
+                        x_s[ax] = cs[ax];
+                    }
+                }
+
+                const bool need_out_cast = (out_dt != GGML_TYPE_F32);
+                uint64_t   out_addr      = tensor_addr(node);
+                bool       out_is_ws     = false;
+                int64_t    out_s[4];
+                get_elem_strides(node, out_s);
+                if (need_out_cast) {
+                    out_addr  = ws;
+                    out_is_ws = true;
+                    ws        = align_up(ws + static_cast<size_t>(ne) * ggml_type_size(out_dt), buffer_alignment);
+                    make_contig_strides(node->ne, out_s);
+                }
+
+                const uint32_t tile_m = sel.chosen->spec.launch.tile_m;
+                const int64_t  em     = static_cast<int64_t>(align_up(static_cast<size_t>(N_x), tile_m));
+
+                iluvatar_step_ctx ctx;
+                ctx.src0                 = tensor_addr(w);
+                ctx.src1                 = x_addr;
+                ctx.src1_is_ws           = x_is_ws;
+                ctx.dst                  = out_addr;
+                ctx.dst_is_ws            = out_is_ws;
+                ctx.zero_ptr             = res->zero_addr;
+                ctx.moe_b_scale_ptr      = tensor_addr(w) + geom.scales_offset;
+                ctx.moe_sorted_ids_ptr   = res->dense_sorted_ids_addr;
+                ctx.moe_expert_ids_ptr   = res->dense_expert_ids_addr;
+                ctx.moe_num_padded_ptr   = res->dense_num_padded_addr;
+                ctx.mm_n                 = M_w;
+                ctx.mm_k                 = K;
+                ctx.moe_em               = em;
+                ctx.moe_num_valid_tokens = N_x;
+                ctx.src1_s[0]            = x_s[0];
+                ctx.src1_s[1]            = x_s[1];
+                // Repacked W layout [E=1, K_pack, N]: stride_be = K_pack*N, stride_bk = N, stride_bn = 1
+                ctx.src0_s[2]            = geom.k_pack * M_w;
+                ctx.src0_s[0]            = M_w;
+                ctx.src0_s[1]            = 1;
+                // Repacked Scales layout [E=1, K/32, N]: stride_bse = (K/32)*N, stride_bsk = N, stride_bsn = 1
+                ctx.moe_b_scale_se       = geom.k_groups * M_w;
+                ctx.moe_b_scale_sk       = M_w;
+                ctx.moe_b_scale_sn       = 1;
+                ctx.dst_s[0]             = out_s[0];
+                ctx.dst_s[1]             = out_s[1];
+
+                if (!emit_step_from_selection(sel, ctx, node, can_tune_op, &ws, buffer_alignment,
+                                              out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+                if (need_out_cast) {
+                    int64_t d_real_s[4];
+                    get_elem_strides(node, d_real_s);
+                    if (!emit_copy_step(kernels, res, node, out_dt, out_addr, true, out_s,
+                                        GGML_TYPE_F32, tensor_addr(node), false, d_real_s, node->ne,
+                                        ggml_is_contiguous(node), &ws, buffer_alignment,
+                                        out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                }
+                *out_node_ws = ws;
+                return true;
+            }
 
             int64_t w_s[4], x_s[4], d_s[4];
             get_elem_strides(w, w_s);
@@ -2862,6 +4201,297 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             return true;
         }
 
+        case GGML_OP_MUL_MAT_ID: {
+            const ggml_tensor * w          = node->src[0];
+            const ggml_tensor * x          = node->src[1];
+            const ggml_tensor * ids        = node->src[2];
+            const int64_t       K          = w->ne[0];
+            const int64_t       N          = w->ne[1];
+            const int64_t       E          = w->ne[2];
+            const int64_t       top_k      = ids->ne[0];
+            const int64_t       n_tokens   = ids->ne[1];
+            const int64_t       n_in_slots = x->ne[1];
+            const int32_t       top_k_eff  = static_cast<int32_t>(n_in_slots == 1 ? top_k : 1);
+            const int64_t       num_routes = top_k * n_tokens;
+            const bool          is_quant   = is_quant_wna16_type(w->type);
+            const enum ggml_type act_dt    = is_quant ? GGML_TYPE_F16 : w->type;
+
+            iluvatar_weight_geometry geom;
+            if (is_quant && !iluvatar_tensor_weight_geometry(w, &geom)) {
+                return false;
+            }
+            if (res == nullptr || res->zero_addr == 0) {
+                return false;
+            }
+
+            // 1. Select MoE GEMM kernel (prefer F32 output, else act_dt + cast).
+            kernel_selection gemm_sel;
+            enum ggml_type   out_dt = GGML_TYPE_F32;
+            for (enum ggml_type cand_dt : { GGML_TYPE_F32, act_dt }) {
+                if (cand_dt != GGML_TYPE_F32 && !has_copy_kernel(kernels, cand_dt, GGML_TYPE_F32, ne)) {
+                    continue;
+                }
+                kernel_query q;
+                q.op         = GGML_OP_MUL_MAT_ID;
+                q.dtype_dst  = cand_dt;
+                q.dtype_src  = { w->type, act_dt };
+                q.variant    = is_quant ? "wna16" : "dense";
+                q.top_k      = top_k_eff;
+                q.quant_bits = is_quant ? (w->type == GGML_TYPE_Q4_0 ? 4 : 8) : 0;
+                q.group_size = is_quant ? 32 : 0;
+                q.m          = num_routes;
+                q.n          = N;
+                q.k          = K;
+                q.ne         = ne;
+                gemm_sel     = select_moe_gemm_kernels(kernels, res, q, /*require_k_div_tile_k=*/is_quant);
+                if (gemm_sel.chosen != nullptr) {
+                    out_dt = cand_dt;
+                    break;
+                }
+            }
+            if (gemm_sel.chosen == nullptr) {
+                return false;
+            }
+
+            const uint32_t block_m = gemm_sel.chosen->spec.launch.tile_m;
+
+            // 2. Stage non-contiguous ids (e.g. ggml_argsort_top_k view) into contiguous workspace.
+            uint64_t ids_addr  = tensor_addr(ids);
+            bool     ids_is_ws = false;
+            if (!ggml_is_contiguous(ids)) {
+                const size_t ids_off = ws;
+                ws = align_up(ws + static_cast<size_t>(num_routes) * sizeof(int32_t), buffer_alignment);
+                int64_t ids_s[4], cs[4];
+                get_elem_strides(ids, ids_s);
+                make_contig_strides(ids->ne, cs);
+                if (!emit_copy_step(kernels, res, node, GGML_TYPE_I32, tensor_addr(ids), false, ids_s,
+                                    GGML_TYPE_I32, ids_off, true, cs, ids->ne, false,
+                                    &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+                ids_addr  = ids_off;
+                ids_is_ws = true;
+            }
+
+            // 3. Stage activations x to contiguous [K, n_in_slots * n_tokens] of act_dt.
+            uint64_t x_addr  = tensor_addr(x);
+            bool     x_is_ws = false;
+            if (x->type != act_dt || !ggml_is_contiguous(x)) {
+                const size_t x_off = ws;
+                ws = align_up(ws + static_cast<size_t>(ggml_nelements(x)) * ggml_type_size(act_dt), buffer_alignment);
+                int64_t x_s[4], cs[4];
+                get_elem_strides(x, x_s);
+                make_contig_strides(x->ne, cs);
+                if (!emit_copy_step(kernels, res, node, x->type, tensor_addr(x), false, x_s,
+                                    act_dt, x_off, true, cs, x->ne, ggml_is_contiguous(x),
+                                    &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+                x_addr  = x_off;
+                x_is_ws = true;
+            }
+
+            // 4. Emit moe_align_block_size (singleton decode fast path vs 4-stage prefill pipeline).
+            const int64_t em = n_tokens == 1
+                                   ? num_routes * static_cast<int64_t>(block_m)
+                                   : static_cast<int64_t>(align_up(static_cast<size_t>(num_routes + E * (block_m - 1)), block_m));
+            const int64_t numel_experts = em / static_cast<int64_t>(block_m);
+
+            const size_t off_sorted_ids = ws;
+            ws = align_up(ws + static_cast<size_t>(em) * sizeof(int32_t), buffer_alignment);
+            const size_t off_expert_ids = ws;
+            ws = align_up(ws + static_cast<size_t>(numel_experts) * sizeof(int32_t), buffer_alignment);
+            const size_t off_num_padded = ws;
+            ws = align_up(ws + sizeof(int32_t), buffer_alignment);
+
+            if (n_tokens == 1) {
+                const iluvatar_bound_kernel * sing_bk = find_align_singleton(kernels, block_m);
+                if (sing_bk == nullptr) {
+                    return false;
+                }
+                kernel_selection sing_sel;
+                sing_sel.chosen = sing_bk;
+                sing_sel.siblings.push_back(sing_bk);
+
+                iluvatar_step_ctx actx;
+                actx.src2                  = ids_addr;
+                actx.src2_is_ws            = ids_is_ws;
+                actx.moe_sorted_ids_ptr    = off_sorted_ids; actx.moe_sorted_ids_is_ws = true;
+                actx.moe_expert_ids_ptr    = off_expert_ids; actx.moe_expert_ids_is_ws = true;
+                actx.moe_num_padded_ptr    = off_num_padded; actx.moe_num_padded_is_ws = true;
+                actx.moe_num_valid_tokens  = num_routes;
+                if (!emit_step_from_selection(sing_sel, actx, node, false, &ws, buffer_alignment,
+                                              out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+            } else {
+                const iluvatar_bound_kernel * s1 = find_align_stage1(kernels, E, num_routes, em, numel_experts);
+                const iluvatar_bound_kernel * s2 = find_align_stage2(kernels);
+                const iluvatar_bound_kernel * s3 = find_align_stage3(kernels, E, block_m);
+                const iluvatar_bound_kernel * s4 =
+                    s1 != nullptr ? find_align_stage4(kernels, s1->spec.launch.block_elems, block_m) : nullptr;
+                if (s1 == nullptr || s2 == nullptr || s3 == nullptr || s4 == nullptr) {
+                    return false;
+                }
+
+                const int64_t cumsum_elems = E + 1;
+                const int64_t cnts_elems   = (E + 1) * E;
+                const size_t  off_cumsum   = ws;
+                ws = align_up(ws + static_cast<size_t>(cumsum_elems) * sizeof(int32_t), buffer_alignment);
+                const size_t  off_cnts     = ws;
+                ws = align_up(ws + static_cast<size_t>(cnts_elems) * sizeof(int32_t), buffer_alignment);
+
+                // Zero-initialize cumsum and tokens_cnts via FlagGems FILL (i32, rank4).
+                auto emit_zero_i32 = [&](size_t ws_off, int64_t count) -> bool {
+                    kernel_query qf;
+                    qf.op        = GGML_OP_FILL;
+                    qf.dtype_dst = GGML_TYPE_I32;
+                    qf.dtype_src = { GGML_TYPE_I32 };
+                    qf.variant   = "rank4";
+                    qf.ne        = count;
+                    kernel_selection fsel = select_kernels(kernels, res, qf);
+                    if (fsel.chosen == nullptr) {
+                        return false;
+                    }
+                    const int64_t shape[4] = { count, 1, 1, 1 };
+                    int64_t       cs[4];
+                    make_contig_strides(shape, cs);
+                    iluvatar_step_ctx fctx;
+                    fctx.src0       = ws_off; fctx.src0_is_ws = true;
+                    fctx.dst        = ws_off; fctx.dst_is_ws  = true;
+                    fctx.nelements  = count;
+                    fctx.op_i32_0   = 0;
+                    for (int ax = 0; ax < 4; ++ax) {
+                        fctx.ne[ax]     = shape[ax];
+                        fctx.src0_s[ax] = cs[ax];
+                        fctx.dst_s[ax]  = cs[ax];
+                    }
+                    return emit_step_from_selection(fsel, fctx, node, false, &ws, buffer_alignment,
+                                                    out_steps, out_args, out_meta, out_pending_tunes);
+                };
+
+                if (!emit_zero_i32(off_cumsum, cumsum_elems) || !emit_zero_i32(off_cnts, cnts_elems)) {
+                    return false;
+                }
+
+                iluvatar_step_ctx actx;
+                actx.src2                  = ids_addr;        actx.src2_is_ws            = ids_is_ws;
+                actx.moe_sorted_ids_ptr    = off_sorted_ids;  actx.moe_sorted_ids_is_ws  = true;
+                actx.moe_expert_ids_ptr    = off_expert_ids;  actx.moe_expert_ids_is_ws  = true;
+                actx.moe_num_padded_ptr    = off_num_padded;  actx.moe_num_padded_is_ws  = true;
+                actx.moe_tokens_cnts_ptr   = off_cnts;        actx.moe_tokens_cnts_is_ws = true;
+                actx.moe_cumsum_ptr        = off_cumsum;      actx.moe_cumsum_is_ws      = true;
+                actx.moe_num_experts       = E;
+                actx.moe_num_valid_tokens  = num_routes;
+                actx.moe_numel_sorted      = em;
+                actx.moe_numel_experts     = numel_experts;
+
+                auto emit_single = [&](const iluvatar_bound_kernel * bk) -> bool {
+                    kernel_selection ksel;
+                    ksel.chosen = bk;
+                    ksel.siblings.push_back(bk);
+                    return emit_step_from_selection(ksel, actx, node, false, &ws, buffer_alignment,
+                                                    out_steps, out_args, out_meta, out_pending_tunes);
+                };
+                if (!emit_single(s1) || !emit_single(s2) || !emit_single(s3) || !emit_single(s4)) {
+                    return false;
+                }
+            }
+
+            // 5. Emit expert GEMM (fused_moe_kernel_gptq_awq or fused_moe_kernel).
+            const bool need_out_cast = (out_dt != GGML_TYPE_F32);
+            uint64_t   out_addr      = tensor_addr(node);
+            bool       out_is_ws     = false;
+            if (need_out_cast) {
+                out_addr  = ws;
+                out_is_ws = true;
+                ws        = align_up(ws + static_cast<size_t>(ne) * ggml_type_size(out_dt), buffer_alignment);
+            }
+
+            // For n_tokens > 1, skipped expert slots (ids == -1) are omitted by stage1/stage4,
+            // so pre-zero the GEMM output buffer to match GGML MUL_MAT_ID zero-fill semantics.
+            if (n_tokens > 1) {
+                kernel_query qz;
+                qz.op        = GGML_OP_FILL;
+                qz.dtype_dst = out_dt;
+                qz.dtype_src = { out_dt };
+                qz.variant   = "rank4";
+                qz.ne        = ne;
+                kernel_selection zsel = select_kernels(kernels, res, qz);
+                if (zsel.chosen == nullptr) {
+                    return false;
+                }
+                const int64_t zshape[4] = { ne, 1, 1, 1 };
+                int64_t       zcs[4];
+                make_contig_strides(zshape, zcs);
+                iluvatar_step_ctx zctx;
+                zctx.src0       = out_addr; zctx.src0_is_ws = out_is_ws;
+                zctx.dst        = out_addr; zctx.dst_is_ws  = out_is_ws;
+                zctx.nelements  = ne;
+                zctx.op_f32_0   = 0.0f;
+                for (int ax = 0; ax < 4; ++ax) {
+                    zctx.ne[ax]     = zshape[ax];
+                    zctx.src0_s[ax] = zcs[ax];
+                    zctx.dst_s[ax]  = zcs[ax];
+                }
+                if (!emit_step_from_selection(zsel, zctx, node, false, &ws, buffer_alignment,
+                                              out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+            }
+
+            iluvatar_step_ctx gctx;
+            gctx.src0                 = tensor_addr(w);
+            gctx.src1                 = x_addr;          gctx.src1_is_ws           = x_is_ws;
+            gctx.dst                  = out_addr;        gctx.dst_is_ws            = out_is_ws;
+            gctx.zero_ptr             = res->zero_addr;
+            gctx.moe_sorted_ids_ptr   = off_sorted_ids;  gctx.moe_sorted_ids_is_ws = true;
+            gctx.moe_expert_ids_ptr   = off_expert_ids;  gctx.moe_expert_ids_is_ws = true;
+            gctx.moe_num_padded_ptr   = off_num_padded;  gctx.moe_num_padded_is_ws = true;
+            gctx.mm_n                 = N;
+            gctx.mm_k                 = K;
+            gctx.moe_em               = em;
+            gctx.moe_num_valid_tokens = num_routes;
+            // Contiguous activations [K, n_in_slots * n_tokens]: stride_am = K, stride_ak = 1
+            gctx.src1_s[1]            = K;
+            gctx.src1_s[0]            = 1;
+            // Output [N, top_k, n_tokens] flattened to [num_routes, N]: stride_cm = N, stride_cn = 1
+            gctx.dst_s[1]             = N;
+            gctx.dst_s[0]             = 1;
+
+            if (is_quant) {
+                gctx.moe_b_scale_ptr = tensor_addr(w) + geom.scales_offset;
+                gctx.src0_s[2]       = geom.k_pack * N;  // stride_be
+                gctx.src0_s[0]       = N;                // stride_bk
+                gctx.src0_s[1]       = 1;                // stride_bn
+                gctx.moe_b_scale_se  = geom.k_groups * N;
+                gctx.moe_b_scale_sk  = N;
+                gctx.moe_b_scale_sn  = 1;
+            } else {
+                // GGML dense [K, N, E] contiguous: stride_be = K*N, stride_bk = 1, stride_bn = K
+                gctx.src0_s[2] = K * N;
+                gctx.src0_s[0] = 1;
+                gctx.src0_s[1] = K;
+            }
+
+            if (!emit_step_from_selection(gemm_sel, gctx, node, can_tune_op, &ws, buffer_alignment,
+                                          out_steps, out_args, out_meta, out_pending_tunes)) {
+                return false;
+            }
+            if (need_out_cast) {
+                int64_t cs[4], ds[4];
+                make_contig_strides(node->ne, cs);
+                get_elem_strides(node, ds);
+                if (!emit_copy_step(kernels, res, node, out_dt, out_addr, true, cs,
+                                    GGML_TYPE_F32, tensor_addr(node), false, ds, node->ne, true,
+                                    &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+            }
+            *out_node_ws = ws;
+            return true;
+        }
+
         case GGML_OP_FLASH_ATTN_EXT: {
             const ggml_tensor * q    = node->src[0];
             const ggml_tensor * k    = node->src[1];
@@ -2975,12 +4605,26 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             qp.variant    = "prefill";
             qp.k          = n_kv;
             qp.ne         = ne;
-            kernel_selection p_sel = select_kernels(kernels, res, qp);
-            bool             is_log2e = false;
+            kernel_selection p_sel             = select_kernels(kernels, res, qp);
+            bool             is_log2e          = false;
+            bool             use_zero_f16_mask = false;
             if (p_sel.chosen == nullptr) {
                 qp.variant = "prefill_log2e";
-                p_sel      = select_kernels(kernels, res, qp);
-                is_log2e   = (p_sel.chosen != nullptr);
+                if (mask == nullptr && res != nullptr && res->zero_addr != 0) {
+                    // Work around CoreX BI-V150 exp2(-inf - m_ij) -> 1.0 bug in HAS_ATTN_MASK=False
+                    // ops.attention::_attn_fwd (l_i = 1.0 + sum(p)) by broadcasting a zero FP16 mask.
+                    kernel_query qm = qp;
+                    qm.has_mask     = 1;
+                    qm.dtype_src    = { k->type, k->type, k->type, GGML_TYPE_F16 };
+                    p_sel           = select_kernels(kernels, res, qm);
+                    if (p_sel.chosen != nullptr) {
+                        use_zero_f16_mask = true;
+                    }
+                }
+                if (p_sel.chosen == nullptr) {
+                    p_sel = select_kernels(kernels, res, qp);
+                }
+                is_log2e = (p_sel.chosen != nullptr);
             }
             if (p_sel.chosen == nullptr) {
                 return false;
@@ -3043,8 +4687,8 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             // Upstream _attn_fwd_inner mask OOB guard:
             //   - Q_CTX == 1: set stride_attn_mask_q_seqlen = 0 (zero copy, zero OOB)
             //   - Q_CTX > 1 && Q_CTX % max_tile_m != 0: pad mask rows to align_up(Q_CTX, max_tile_m) in workspace
-            uint64_t mask_addr  = q_addr;
-            bool     mask_is_ws = q_is_ws;
+            uint64_t mask_addr  = use_zero_f16_mask ? res->zero_addr : q_addr;
+            bool     mask_is_ws = use_zero_f16_mask ? false : q_is_ws;
             int64_t  mask_s[4]  = { 0, 0, 0, 0 };
             if (mask != nullptr) {
                 get_elem_strides(mask, mask_s);
@@ -3194,6 +4838,322 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                                           &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
                 return false;
             }
+            *out_node_ws = ws;
+            return true;
+        }
+
+        case GGML_OP_GATED_DELTA_NET: {
+            const ggml_tensor * q     = node->src[0];
+            const ggml_tensor * k     = node->src[1];
+            const ggml_tensor * v     = node->src[2];
+            const ggml_tensor * g     = node->src[3];
+            const ggml_tensor * beta  = node->src[4];
+            const ggml_tensor * state = node->src[5];
+
+            const int64_t S_v      = v->ne[0];
+            const int64_t H_v      = v->ne[1];
+            const int64_t n_tokens = v->ne[2];
+            const int64_t n_seqs   = v->ne[3];
+            const int64_t H_k      = q->ne[1];
+
+            if (res == nullptr || res->zero_addr == 0) {
+                return false;
+            }
+            const iluvatar_bound_kernel * gdn_bk = find_gdn_kernel(kernels, S_v, ne);
+            if (gdn_bk == nullptr) {
+                return false;
+            }
+            kernel_selection gdn_sel;
+            gdn_sel.chosen = gdn_bk;
+            for (const iluvatar_bound_kernel & cand : kernels) {
+                if (!gdn_bk->spec.tune.group.empty() && cand.spec.tune.group == gdn_bk->spec.tune.group &&
+                    cand.spec.launch.tile_k == gdn_bk->spec.launch.tile_k) {
+                    gdn_sel.siblings.push_back(&cand);
+                }
+            }
+            if (gdn_sel.siblings.empty()) {
+                gdn_sel.siblings.push_back(gdn_bk);
+            } else if (gdn_sel.siblings.size() > 1) {
+                gdn_sel.cache_key = gdn_bk->spec.tune.group + "|" + make_shape_key(n_tokens, H_v, S_v, ne);
+            }
+
+            // Stage Q and K with cyclic head repeat (iq1 = iv1 % H_k, matching ggml-cpu & ggml-cuda)
+            // when H_v != H_k or sequence batch broadcast is active.
+            auto stage_qk = [&](const ggml_tensor * src, uint64_t * out_addr, bool * out_is_ws,
+                                int64_t out_s[4]) -> bool {
+                if (src->ne[1] == H_v && src->ne[3] == n_seqs) {
+                    *out_addr  = tensor_addr(src);
+                    *out_is_ws = false;
+                    get_elem_strides(src, out_s);
+                    return true;
+                }
+                const int64_t full_shape[4] = { S_v, H_v, n_tokens, n_seqs };
+                const size_t  full_elems    = static_cast<size_t>(S_v * H_v * n_tokens * n_seqs);
+                const size_t  ws_off        = ws;
+                ws = align_up(ws + full_elems * sizeof(float), buffer_alignment);
+                make_contig_strides(full_shape, out_s);
+
+                int64_t src_s[4];
+                get_elem_strides(src, src_s);
+                const int64_t n_rep_h = H_v / H_k;
+                const int64_t rq3     = n_seqs / src->ne[3];
+                if (rq3 == 1 || src->ne[3] == 1) {
+                    int64_t eff_src_s[4] = { src_s[0], src_s[1], src_s[2], src->ne[3] == 1 ? 0 : src_s[3] };
+                    const int64_t copy_shape[4] = { S_v, H_k, n_tokens, n_seqs };
+                    for (int64_t r = 0; r < n_rep_h; ++r) {
+                        const uint64_t dst_off = ws_off + static_cast<uint64_t>(r * H_k * S_v) * sizeof(float);
+                        if (!emit_copy_step(kernels, res, node, GGML_TYPE_F32, tensor_addr(src), false, eff_src_s,
+                                            GGML_TYPE_F32, dst_off, true, out_s, copy_shape, false,
+                                            &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                            return false;
+                        }
+                    }
+                } else {
+                    const int64_t copy_shape[4] = { S_v, H_k, n_tokens, 1 };
+                    for (int64_t s = 0; s < n_seqs; ++s) {
+                        const int64_t  src_s3  = s / rq3;
+                        const uint64_t src_ptr = tensor_addr(src) + static_cast<uint64_t>(src_s3) * src->nb[3];
+                        for (int64_t r = 0; r < n_rep_h; ++r) {
+                            const uint64_t dst_off =
+                                ws_off + static_cast<uint64_t>((s * n_tokens * H_v + r * H_k) * S_v) * sizeof(float);
+                            if (!emit_copy_step(kernels, res, node, GGML_TYPE_F32, src_ptr, false, src_s,
+                                                GGML_TYPE_F32, dst_off, true, out_s, copy_shape, false,
+                                                &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                *out_addr  = ws_off;
+                *out_is_ws = true;
+                return true;
+            };
+
+            uint64_t q_addr = 0, k_addr = 0;
+            bool     q_ws   = false, k_ws = false;
+            int64_t  qs[4], ks[4], vs[4], gs[4], bs[4], ss[4];
+            if (!stage_qk(q, &q_addr, &q_ws, qs) || !stage_qk(k, &k_addr, &k_ws, ks)) {
+                return false;
+            }
+            get_elem_strides(v, vs);
+            get_elem_strides(g, gs);
+            get_elem_strides(beta, bs);
+            get_elem_strides(state, ss);
+
+            const uint64_t attn_score_bytes =
+                static_cast<uint64_t>(S_v * H_v * n_tokens * n_seqs) * sizeof(float);
+
+            iluvatar_step_ctx ctx;
+            ctx.src0                = q_addr;  ctx.src0_is_ws = q_ws;
+            ctx.src1                = k_addr;  ctx.src1_is_ws = k_ws;
+            ctx.src2                = tensor_addr(v);
+            ctx.src3                = tensor_addr(g);
+            ctx.gdn_beta_ptr        = tensor_addr(beta);
+            ctx.gdn_state_ptr       = tensor_addr(state);
+            ctx.dst                 = tensor_addr(node);
+            ctx.gdn_final_state_ptr = tensor_addr(node) + attn_score_bytes;
+            ctx.zero_ptr            = res->zero_addr;
+            ctx.gdn_scale           = 1.0f / std::sqrt(static_cast<float>(S_v));
+            ctx.gdn_t               = n_tokens;
+            ctx.gdn_h               = H_v;  // Q/K staged to HV heads when H_k != H_v
+            ctx.gdn_hv              = H_v;
+            ctx.gdn_k               = S_v;
+            ctx.gdn_v               = S_v;
+            ctx.gdn_pool            = n_seqs;
+            for (int ax = 0; ax < 4; ++ax) {
+                ctx.src0_s[ax] = qs[ax];
+                ctx.src1_s[ax] = ks[ax];
+                ctx.src2_s[ax] = vs[ax];
+                ctx.src3_s[ax] = gs[ax];
+                ctx.gdn_bs[ax] = bs[ax];
+                ctx.gdn_ss[ax] = ss[ax];
+            }
+            // Scalar beta has vector stride 0
+            ctx.gdn_bs[0] = 0;
+
+            if (!emit_step_from_selection(gdn_sel, ctx, node, can_tune_op, &ws, buffer_alignment,
+                                          out_steps, out_args, out_meta, out_pending_tunes)) {
+                return false;
+            }
+            *out_node_ws = ws;
+            return true;
+        }
+
+        case GGML_OP_SSM_CONV: {
+            const ggml_tensor * s0      = node->src[0];
+            const ggml_tensor * s1      = node->src[1];
+            const int64_t       d_conv  = s1->ne[0];
+            const int64_t       d_inner = s1->ne[1];
+            const int64_t       n_t     = node->ne[1];
+            const int64_t       n_s     = node->ne[2];
+            if (res == nullptr || res->zero_addr == 0) {
+                return false;
+            }
+
+            kernel_query q;
+            q.op         = GGML_OP_SSM_CONV;
+            q.dtype_dst  = GGML_TYPE_F32;
+            q.dtype_src  = { GGML_TYPE_F32, GGML_TYPE_F32 };
+            q.conv_width = static_cast<int32_t>(d_conv);
+            q.m          = n_s * n_t;
+            q.n          = d_inner;
+            q.k          = d_conv;
+            q.ne         = ne;
+            kernel_selection sel = select_kernels(kernels, res, q);
+            if (sel.chosen == nullptr) {
+                return false;
+            }
+
+            int64_t s0_s[4], s1_s[4], d_s[4];
+            get_elem_strides(s0, s0_s);
+            get_elem_strides(s1, s1_s);
+            get_elem_strides(node, d_s);
+
+            iluvatar_step_ctx ctx;
+            ctx.src0       = tensor_addr(s0);
+            ctx.src1       = tensor_addr(s1);
+            ctx.dst        = tensor_addr(node);
+            ctx.zero_ptr   = res->zero_addr;
+            ctx.conv_n     = n_s;
+            ctx.conv_in_w  = s0->ne[0];
+            ctx.conv_c     = d_inner;
+            ctx.conv_out_w = n_t;
+            for (int ax = 0; ax < 4; ++ax) {
+                ctx.src0_s[ax] = s0_s[ax];
+                ctx.src1_s[ax] = s1_s[ax];
+                ctx.dst_s[ax]  = d_s[ax];
+            }
+            if (!emit_step_from_selection(sel, ctx, node, can_tune_op, &ws, buffer_alignment,
+                                          out_steps, out_args, out_meta, out_pending_tunes)) {
+                return false;
+            }
+            *out_node_ws = ws;
+            return true;
+        }
+
+        case GGML_OP_L2_NORM: {
+            const ggml_tensor * s0    = node->src[0];
+            const int64_t       nrows = ggml_nrows(node);
+            const float         eps   = op_param_f32(node, 0);
+
+            kernel_query qn;
+            qn.op        = GGML_OP_L2_NORM;
+            qn.dtype_dst = GGML_TYPE_F32;
+            qn.dtype_src = { GGML_TYPE_F32 };
+            qn.variant   = "norm";
+            qn.k         = node->ne[0];
+            qn.ne        = ne;
+            kernel_selection norm_sel = select_kernels(kernels, res, qn);
+            if (norm_sel.chosen == nullptr) {
+                return false;
+            }
+
+            uint64_t in_addr = tensor_addr(s0);
+            bool     in_ws   = false;
+            int64_t  in_s[4];
+            get_elem_strides(s0, in_s);
+            if (!ggml_is_contiguous(s0)) {
+                const size_t off = ws;
+                ws               = align_up(ws + static_cast<size_t>(ne) * sizeof(float), buffer_alignment);
+                int64_t cs[4];
+                make_contig_strides(s0->ne, cs);
+                if (!emit_copy_step(kernels, res, node, GGML_TYPE_F32, tensor_addr(s0), false, in_s,
+                                    GGML_TYPE_F32, off, true, cs, s0->ne, false,
+                                    &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+                in_addr = off;
+                in_ws   = true;
+                for (int ax = 0; ax < 4; ++ax) {
+                    in_s[ax] = cs[ax];
+                }
+            }
+
+            // Step 1: norm[nrows] = sqrt(sum(x^2))
+            const size_t ws_norm = ws;
+            ws = align_up(ws + static_cast<size_t>(nrows) * sizeof(float), buffer_alignment);
+            {
+                iluvatar_step_ctx nctx;
+                nctx.src0         = in_addr;
+                nctx.src0_is_ws   = in_ws;
+                nctx.ws_ptr       = ws_norm;
+                nctx.ws_ptr_is_ws = true;
+                nctx.nrows        = nrows;
+                nctx.ne[0]        = node->ne[0];
+                if (!emit_step_from_selection(norm_sel, nctx, node, false, &ws, buffer_alignment,
+                                              out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+            }
+
+            // Step 2: denom[nrows] = clamp(norm, eps, +INFINITY)
+            const size_t ws_denom = ws;
+            ws = align_up(ws + static_cast<size_t>(nrows) * sizeof(float), buffer_alignment);
+            {
+                kernel_query qc;
+                qc.op        = GGML_OP_CLAMP;
+                qc.dtype_dst = GGML_TYPE_F32;
+                qc.dtype_src = { GGML_TYPE_F32 };
+                qc.variant   = "rank4";
+                qc.ne        = nrows;
+                kernel_selection csel = select_kernels(kernels, res, qc);
+                if (csel.chosen == nullptr) {
+                    return false;
+                }
+                const int64_t nshape[4] = { 1, node->ne[1], node->ne[2], node->ne[3] };
+                int64_t       ncs[4];
+                make_contig_strides(nshape, ncs);
+                iluvatar_step_ctx cctx;
+                cctx.src0       = ws_norm;  cctx.src0_is_ws = true;
+                cctx.dst        = ws_denom; cctx.dst_is_ws  = true;
+                cctx.nelements  = nrows;
+                cctx.op_f32_0   = eps;
+                cctx.op_f32_1   = INFINITY;
+                for (int ax = 0; ax < 4; ++ax) {
+                    cctx.ne[ax]     = nshape[ax];
+                    cctx.src0_s[ax] = ncs[ax];
+                    cctx.dst_s[ax]  = ncs[ax];
+                }
+                if (!emit_step_from_selection(csel, cctx, node, false, &ws, buffer_alignment,
+                                              out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+            }
+
+            // Step 3: dst = src0 / broadcast(denom)
+            {
+                kernel_query qd;
+                qd.op        = GGML_OP_DIV;
+                qd.dtype_dst = GGML_TYPE_F32;
+                qd.dtype_src = { GGML_TYPE_F32, GGML_TYPE_F32 };
+                qd.variant   = "rank4";
+                qd.ne        = ne;
+                kernel_selection dsel = select_kernels(kernels, res, qd);
+                if (dsel.chosen == nullptr) {
+                    return false;
+                }
+                const int64_t nshape[4] = { 1, node->ne[1], node->ne[2], node->ne[3] };
+                int64_t       ncs[4];
+                make_contig_strides(nshape, ncs);
+                // Broadcast dim 0 (stride 0 across ne[0])
+                const int64_t bcast_s[4] = { 0, ncs[1], ncs[2], ncs[3] };
+                iluvatar_step_ctx dctx;
+                dctx.src0       = in_addr;  dctx.src0_is_ws = in_ws;
+                dctx.src1       = ws_denom; dctx.src1_is_ws = true;
+                dctx.dst        = tensor_addr(node);
+                dctx.nelements  = ne;
+                for (int ax = 0; ax < 4; ++ax) {
+                    dctx.ne[ax]     = node->ne[ax];
+                    dctx.src0_s[ax] = in_s[ax];
+                    dctx.src1_s[ax] = bcast_s[ax];
+                }
+                get_elem_strides(node, dctx.dst_s);
+                if (!emit_step_from_selection(dsel, dctx, node, false, &ws, buffer_alignment,
+                                              out_steps, out_args, out_meta, out_pending_tunes)) {
+                    return false;
+                }
+            }
+
             *out_node_ws = ws;
             return true;
         }

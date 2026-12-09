@@ -23,9 +23,19 @@ enum class iluvatar_grid_mode {
     attn_reduce_1d,  // (Z * q_head_num, 1, 1)
     index_2d,        // (ceil(M / tile_m), ceil(N / tile_n), 1)
     index_copy_3d,   // (ceil(inner / tile_n), ceil(L / tile_m), outer)
-    cat_copy_1d,     // (outer * ceil(L / block_elems), 1, 1)
-    cat_general_1d,  // (ceil(outer / tile_m) * ceil(L / tile_n), 1, 1)
-    rope_1d,         // (seq_len, 1, 1)
+    cat_copy_1d,         // (outer * ceil(L / block_elems), 1, 1)
+    cat_general_1d,      // (ceil(outer / tile_m) * ceil(L / tile_n), 1, 1)
+    rope_1d,             // (seq_len, 1, 1)
+    // Phase 1: MoE & quantized WNA16
+    moe_gemm_1d,         // (ceil(EM / tile_m) * ceil(N / tile_n), 1, 1)
+    moe_align_experts_1d,// (num_experts, 1, 1)
+    moe_align_routes_1d, // (num_valid_tokens, 1, 1)
+    single_cta_1d,       // (1, 1, 1)
+    // Phase 2: Qwen3.5 hybrid (GDN, SSM_CONV, M-RoPE/IMRoPE, L2_NORM)
+    gdn_recurrent_1d,    // (n_seqs * HV * ceil(V / tile_n), 1, 1)
+    ssm_conv_2d,         // (ceil(n_s * n_t / tile_m), ceil(d_inner / tile_n), 1)
+    mrope_2d,            // (n_tokens, n_heads, 1)
+    l2_norm_1d,          // (ceil(nrows / tile_m), 1, 1)
 };
 
 enum class iluvatar_arg_role {
@@ -151,6 +161,55 @@ enum class iluvatar_arg_role {
     cat_k5,
     cat_k6,
     cat_k7,
+
+    // Phase 1: MoE & W4A16/W8A16 (fused_moe_kernel_gptq_awq, fused_moe_kernel, moe_align_block_size)
+    moe_b_scale_ptr,
+    moe_sorted_ids_ptr,
+    moe_expert_ids_ptr,
+    moe_num_padded_ptr,
+    moe_tokens_cnts_ptr,
+    moe_cumsum_ptr,
+    moe_em,
+    moe_num_valid_tokens,
+    moe_num_experts,
+    moe_numel_sorted,
+    moe_numel_experts,
+    moe_b_scale_se,
+    moe_b_scale_sk,
+    moe_b_scale_sn,
+
+    // Phase 2: Gated Delta Net (FLA _recurrent_gdn_kernel)
+    gdn_beta_ptr,
+    gdn_state_ptr,
+    gdn_final_state_ptr,
+    gdn_scale,
+    gdn_t,
+    gdn_h,
+    gdn_hv,
+    gdn_k,
+    gdn_v,
+    gdn_pool,
+    gdn_bs0,
+    gdn_bs1,
+    gdn_bs2,
+    gdn_bs3,
+    gdn_ss0,
+    gdn_ss1,
+    gdn_ss2,
+    gdn_ss3,
+
+    // Phase 2: SSM_CONV (_iluvatar conv_depthwise2d_forward_kernel)
+    conv_n,
+    conv_in_w,
+    conv_c,
+    conv_out_w,
+
+    // Phase 2: M-RoPE / IMRoPE (fused/mrope.py::_mrope_key_tail_kernel)
+    mrope_n_heads,
+    mrope_head_size,
+    mrope_st,
+    mrope_sh,
+    mrope_sw,
 };
 
 struct iluvatar_manifest_arg {
@@ -193,6 +252,12 @@ struct iluvatar_manifest_contract {
     int32_t                     rotary_interleaved = -1;  // -1 = unspecified, 0 = NEOX, 1 = NORMAL
     int32_t                     has_mask           = -1;  // -1 = unspecified, 0 = unmasked, 1 = masked
     int32_t                     even_k             = -1;  // -1 = unspecified, 0 = general, 1 = K % BLOCK_K == 0
+    int32_t                     top_k              = 0;   // 0 = unspecified, else MoE top_k (1 for dense WNA16)
+    int32_t                     quant_bits         = 0;   // 0 = dense float, 4 = Q4_0 W4A16, 8 = Q8_0 W8A16
+    int32_t                     group_size         = 0;   // 0 = unspecified, else quantization group size (32)
+    int32_t                     descending         = -1;  // -1 = unspecified, 0 = asc, 1 = desc (ARGSORT)
+    int32_t                     conv_width         = 0;   // 0 = unspecified, else SSM_CONV d_conv (2, 3, 4)
+    int32_t                     mrope_interleaved  = -1;  // -1 = unspecified, 0 = MROPE, 1 = IMROPE
     std::string                 variant;                  // optional disambiguator ("rank1", "rank4", "linear", ...)
     iluvatar_shape_bucket       shape_bucket;
 };
@@ -250,6 +315,8 @@ struct iluvatar_manifest {
     std::string                           compiler_api;
     std::string                           flaggems_backend;
     std::string                           flaggems_commit;
+    std::string                           flaggems_ext_commit;
+    std::string                           runtime_dim_shim;
     std::string                           autotune_mode;
     std::vector<iluvatar_manifest_kernel> kernels;
 };

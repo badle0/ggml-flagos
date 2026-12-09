@@ -135,7 +135,9 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
             "${_args_pw_scale_r4}")
     endforeach()
 
-    # 4. FILL
+    # 4. FILL (f32, f16, i32)
+    set(_args_pw_fill_i32_r4
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"op_param_i32_0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"nelements\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"tiles_per_cta\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
     foreach (_dt f32 f16)
         flagos_iluvatar_add_mock_kernel("fill_${_dt}_rank4" "FILL" "fill_scalar_func_kernel_rank_4_${_dt}"
             "flag_gems.ops.fill::fill_scalar_func" "tiles_1d" 512 1 1 1
@@ -143,11 +145,16 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
             "\"group\": \"fill_${_dt}_rank4\", \"config_id\": \"t512_w4\", \"num_stages\": 1, \"bench_ns\": 7000, \"is_default\": true"
             "${_args_pw_fill_r4}")
     endforeach()
+    flagos_iluvatar_add_mock_kernel("fill_i32_rank4" "FILL" "fill_scalar_func_kernel_rank_4_i32"
+        "flag_gems.ops.fill::fill_scalar_func" "tiles_1d" 512 1 1 1
+        "\"dtype_dst\": \"i32\", \"dtype_src\": [\"i32\"], \"contiguous\": false, \"same_shape\": true, \"max_ne\": 2147483647, \"variant\": \"rank4\""
+        "\"group\": \"fill_i32_rank4\", \"config_id\": \"t512_w4\", \"num_stages\": 1, \"bench_ns\": 7000, \"is_default\": true"
+        "${_args_pw_fill_i32_r4}")
 
-    # 5. CPY / CONT / DUP
+    # 5. CPY / CONT / DUP (f32/f16/bf16 + i32)
     set(_args_flat_copy
         "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"nelements\", \"kind\": \"i64\", \"bytes\": 8 }, ${_scratch_args}")
-    foreach (_dt f32 f16 bf16)
+    foreach (_dt f32 f16 bf16 i32)
         flagos_iluvatar_add_mock_kernel("cpy_${_dt}_to_${_dt}_flat" "CPY" "_flat_copy_kernel_${_dt}"
             "flag_gems.ops.copy::_flat_copy_kernel" "flat_1d" 2048 1 1 1
             "\"dtype_dst\": \"${_dt}\", \"dtype_src\": [\"${_dt}\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"flat\""
@@ -163,6 +170,11 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
                 "${_args_pw_unary1_r4}")
         endforeach()
     endforeach()
+    flagos_iluvatar_add_mock_kernel("cpy_i32_to_i32_rank4" "CPY" "_copy_kernel_rank_4_i32_to_i32"
+        "flag_gems.ops.copy::_copy_kernel" "tiles_1d" 512 1 1 1
+        "\"dtype_dst\": \"i32\", \"dtype_src\": [\"i32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"rank4\""
+        "\"group\": \"cpy_i32_to_i32_rank4\", \"config_id\": \"t512_w4\", \"num_stages\": 1, \"bench_ns\": 9000, \"is_default\": true"
+        "${_args_pw_unary1_r4}")
 
     # 6. UNARY
     foreach (_uop SILU SIGMOID GELU GELU_ERF RELU)
@@ -379,12 +391,201 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         endforeach()
     endforeach()
 
+    # 15. Phase 1: DIV, CLAMP, SUM_ROWS, ARGSORT
+    flagos_iluvatar_add_mock_kernel("div_f32_rank4" "DIV" "true_div_func_kernel_rank_4_f32"
+        "flag_gems.runtime.backend._iluvatar.ops.div::true_div_func" "tiles_1d" 512 1 1 1
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"rank4\""
+        "\"group\": \"div_f32_rank4\", \"config_id\": \"t512_w4\", \"num_stages\": 1, \"bench_ns\": 9000, \"is_default\": true"
+        "${_args_pw_bin_r4}")
+
+    set(_args_pw_clamp_r4
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"op_param_f32_0\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"op_param_f32_1\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"nelements\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"tiles_per_cta\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+    flagos_iluvatar_add_mock_kernel("clamp_f32_rank4" "CLAMP" "clamp_func_kernel_rank_4_f32"
+        "flag_gems.ops.clamp::clamp_func" "tiles_1d" 512 1 1 1
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\"], \"contiguous\": false, \"same_shape\": true, \"max_ne\": 2147483647, \"variant\": \"rank4\""
+        "\"group\": \"clamp_f32_rank4\", \"config_id\": \"t512_w4\", \"num_stages\": 1, \"bench_ns\": 8000, \"is_default\": true"
+        "${_args_pw_clamp_r4}")
+
+    flagos_iluvatar_add_mock_kernel("sum_rows_f32_one_tile" "SUM_ROWS" "sum_dim_kernel_inner"
+        "flag_gems.ops.sum::sum_dim_kernel_inner" "rows_1d" 64 1 64 1
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"one_tile\", \"shape_bucket\": { \"min_k\": 1, \"max_k\": 64 }"
+        "\"group\": \"sum_rows_f32_one_tile\", \"config_id\": \"tn64_w4\", \"num_stages\": 1, \"bench_ns\": 6000, \"is_default\": true"
+        "${_args_softmax}")
+    flagos_iluvatar_add_mock_kernel("sum_rows_f32_multi_tile" "SUM_ROWS" "sum_dim_kernel_inner"
+        "flag_gems.ops.sum::sum_dim_kernel_inner" "rows_1d" 1024 1 1024 1
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"multi_tile\""
+        "\"group\": \"sum_rows_f32_multi_tile\", \"config_id\": \"tn1024_w4\", \"num_stages\": 1, \"bench_ns\": 9000, \"is_default\": true"
+        "${_args_softmax}")
+
+    set(_args_argsort
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ws_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i64\", \"bytes\": 8 }, ${_scratch_args}")
+    foreach (_bs 16 64 128 256)
+        foreach (_desc 0 1)
+            if (_desc EQUAL 1)
+                set(_dtag "desc")
+            else()
+                set(_dtag "asc")
+            endif()
+            flagos_iluvatar_add_mock_kernel("argsort_f32_${_dtag}_bs${_bs}" "ARGSORT" "sort_kernel_f32_${_dtag}"
+                "flag_gems.ops.sort::sort_kernel (trial: runtime N)" "rows_1d" ${_bs} 1 ${_bs} 1
+                "\"dtype_dst\": \"i32\", \"dtype_src\": [\"f32\"], \"contiguous\": true, \"same_shape\": true, \"max_ne\": 2147483647, \"descending\": ${_desc}"
+                "\"group\": \"argsort_f32_${_dtag}_bs${_bs}\", \"config_id\": \"bs${_bs}_w4\", \"num_stages\": 1, \"bench_ns\": 7000, \"is_default\": true"
+                "${_args_argsort}")
+        endforeach()
+    endforeach()
+
+    # 16. Phase 1: MUL_MAT_ID (MoE align + WNA16 Q4_0/Q8_0 + Dense F16/BF16/F32)
+    set(_args_align_sing
+        "{ \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_sorted_ids_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_expert_ids_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_num_padded_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_num_valid_tokens\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+    set(_args_align_s1
+        "{ \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_tokens_cnts_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_num_experts\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"moe_num_valid_tokens\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"moe_sorted_ids_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_expert_ids_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_numel_sorted\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"moe_numel_experts\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+    set(_args_align_s2
+        "{ \"role\": \"moe_tokens_cnts_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_num_experts\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+    set(_args_align_s3
+        "{ \"role\": \"moe_num_padded_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_tokens_cnts_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_cumsum_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_num_experts\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+    set(_args_align_s4
+        "{ \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_sorted_ids_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_expert_ids_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_tokens_cnts_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_cumsum_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_num_experts\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"moe_num_valid_tokens\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+
+    foreach (_bm 16 32 64)
+        flagos_iluvatar_add_mock_kernel("moe_align_singleton_bm${_bm}" "MUL_MAT_ID" "_moe_align_block_size_singleton_bm${_bm}"
+            "flaggems_vllm.ops.moe_align_block_size::_moe_align_block_size_singleton_kernel (trial: runtime num_routes)" "moe_align_routes_1d" ${_bm} ${_bm} 1 1
+            "\"dtype_dst\": \"i32\", \"dtype_src\": [\"i32\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"align_singleton\""
+            "\"group\": \"moe_align_singleton_bm${_bm}\", \"config_id\": \"bm${_bm}_w2\", \"num_stages\": 1, \"bench_ns\": 3000, \"is_default\": true"
+            "${_args_align_sing}")
+    endforeach()
+
+    flagos_iluvatar_add_mock_kernel("moe_align_stage1_tpt32" "MUL_MAT_ID" "moe_align_block_size_stage1_tpt32"
+        "flaggems_vllm.ops.moe_align_block_size::moe_align_block_size_stage1 (trial: runtime dims)" "moe_align_experts_1d" 32 64 32 1
+        "\"dtype_dst\": \"i32\", \"dtype_src\": [\"i32\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"align_stage1\""
+        "\"group\": \"moe_align_stage1_tpt32\", \"config_id\": \"tpt32_w4\", \"num_stages\": 1, \"bench_ns\": 4000, \"is_default\": true"
+        "${_args_align_s1}")
+    flagos_iluvatar_add_mock_kernel("moe_align_stage1_tpt128" "MUL_MAT_ID" "moe_align_block_size_stage1_tpt128"
+        "flaggems_vllm.ops.moe_align_block_size::moe_align_block_size_stage1 (trial: runtime dims)" "moe_align_experts_1d" 128 256 64 1
+        "\"dtype_dst\": \"i32\", \"dtype_src\": [\"i32\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"align_stage1\""
+        "\"group\": \"moe_align_stage1_tpt128\", \"config_id\": \"tpt128_w4\", \"num_stages\": 1, \"bench_ns\": 4000, \"is_default\": true"
+        "${_args_align_s1}")
+    flagos_iluvatar_add_mock_kernel("moe_align_stage1_tpt512" "MUL_MAT_ID" "moe_align_block_size_stage1_tpt512"
+        "flaggems_vllm.ops.moe_align_block_size::moe_align_block_size_stage1 (trial: runtime dims)" "moe_align_experts_1d" 512 1024 256 1
+        "\"dtype_dst\": \"i32\", \"dtype_src\": [\"i32\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"align_stage1\""
+        "\"group\": \"moe_align_stage1_tpt512\", \"config_id\": \"tpt512_w4\", \"num_stages\": 1, \"bench_ns\": 4000, \"is_default\": true"
+        "${_args_align_s1}")
+    flagos_iluvatar_add_mock_kernel("moe_align_stage1_tpt2048" "MUL_MAT_ID" "moe_align_block_size_stage1_tpt2048"
+        "flaggems_vllm.ops.moe_align_block_size::moe_align_block_size_stage1 (trial: runtime dims)" "moe_align_experts_1d" 2048 4096 1024 1
+        "\"dtype_dst\": \"i32\", \"dtype_src\": [\"i32\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"align_stage1\""
+        "\"group\": \"moe_align_stage1_tpt2048\", \"config_id\": \"tpt2048_w4\", \"num_stages\": 1, \"bench_ns\": 4000, \"is_default\": true"
+        "${_args_align_s1}")
+
+    flagos_iluvatar_add_mock_kernel("moe_align_stage2" "MUL_MAT_ID" "moe_align_block_size_stage2"
+        "flaggems_vllm.ops.moe_align_block_size::moe_align_block_size_stage2 (trial: runtime num_experts)" "moe_align_experts_1d" 1 1 1 1
+        "\"dtype_dst\": \"i32\", \"dtype_src\": [\"i32\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"align_stage2\""
+        "\"group\": \"moe_align_stage2\", \"config_id\": \"w2\", \"num_stages\": 1, \"bench_ns\": 3000, \"is_default\": true"
+        "${_args_align_s2}")
+
+    foreach (_np2 16 64 128 256)
+        foreach (_bm 16 32 64)
+            flagos_iluvatar_add_mock_kernel("moe_align_stage3_np${_np2}_bm${_bm}" "MUL_MAT_ID" "moe_align_block_size_stage3_bm${_bm}"
+                "flaggems_vllm.ops.moe_align_block_size::moe_align_block_size_stage3 (trial: runtime num_experts)" "single_cta_1d" ${_np2} ${_bm} 1 1
+                "\"dtype_dst\": \"i32\", \"dtype_src\": [\"i32\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"align_stage3\""
+                "\"group\": \"moe_align_stage3_np${_np2}_bm${_bm}\", \"config_id\": \"np${_np2}_bm${_bm}_w4\", \"num_stages\": 1, \"bench_ns\": 3000, \"is_default\": true"
+                "${_args_align_s3}")
+        endforeach()
+    endforeach()
+
+    foreach (_tpt 32 128 512 2048)
+        foreach (_bm 16 32 64)
+            flagos_iluvatar_add_mock_kernel("moe_align_stage4_tpt${_tpt}_bm${_bm}" "MUL_MAT_ID" "moe_align_block_size_stage4_tpt${_tpt}_bm${_bm}"
+                "flaggems_vllm.ops.moe_align_block_size::moe_align_block_size_stage4 (trial: runtime num_experts)" "moe_align_experts_1d" ${_tpt} ${_bm} 1 1
+                "\"dtype_dst\": \"i32\", \"dtype_src\": [\"i32\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"align_stage4\""
+                "\"group\": \"moe_align_stage4_tpt${_tpt}_bm${_bm}\", \"config_id\": \"tpt${_tpt}_bm${_bm}_w4\", \"num_stages\": 1, \"bench_ns\": 4000, \"is_default\": true"
+                "${_args_align_s4}")
+        endforeach()
+    endforeach()
+
+    set(_args_moe_wna16
+        "{ \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_b_scale_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_sorted_ids_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_expert_ids_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_num_padded_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"mm_n\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"mm_k\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"moe_em\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"moe_num_valid_tokens\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"moe_b_scale_se\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"moe_b_scale_sk\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"moe_b_scale_sn\", \"kind\": \"i64\", \"bytes\": 8 }, ${_scratch_args}")
+    foreach (_qdt q4_0 q8_0)
+        if (_qdt STREQUAL "q4_0")
+            set(_qtag "q4")
+            set(_qbits 4)
+        else()
+            set(_qtag "q8")
+            set(_qbits 8)
+        endif()
+        foreach (_tk 1 2 4 6 8 10)
+            flagos_iluvatar_add_mock_kernel("moe_wna16_${_qdt}_tk${_tk}" "MUL_MAT_ID" "fused_moe_kernel_gptq_awq_${_qtag}_tk${_tk}_bm16"
+                "flag_gems.fused.fused_moe::fused_moe_kernel_gptq_awq (trial: runtime N,K)" "moe_gemm_1d" 16 16 64 32
+                "\"dtype_dst\": \"f16\", \"dtype_src\": [\"${_qdt}\", \"f16\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"wna16\", \"top_k\": ${_tk}, \"quant_bits\": ${_qbits}, \"group_size\": 32"
+                "\"group\": \"moe_wna16_${_qdt}_tk${_tk}\", \"config_id\": \"bm16_bn64_bk32_w4_s2\", \"num_stages\": 2, \"bench_ns\": 14000, \"is_default\": true"
+                "${_args_moe_wna16}")
+        endforeach()
+    endforeach()
+
+    set(_args_moe_dense
+        "{ \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_sorted_ids_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_expert_ids_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_num_padded_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"mm_n\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"mm_k\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"moe_em\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"moe_num_valid_tokens\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s0\", \"kind\": \"i64\", \"bytes\": 8 }, ${_scratch_args}")
+    foreach (_dt f16 bf16 f32)
+        foreach (_tk 1 2 4 8)
+            flagos_iluvatar_add_mock_kernel("moe_dense_${_dt}_tk${_tk}" "MUL_MAT_ID" "fused_moe_kernel_${_dt}_tk${_tk}_bm16"
+                "flag_gems.fused.fused_moe::fused_moe_kernel" "moe_gemm_1d" 16 16 64 32
+                "\"dtype_dst\": \"f32\", \"dtype_src\": [\"${_dt}\", \"${_dt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"dense\", \"top_k\": ${_tk}"
+                "\"group\": \"moe_dense_${_dt}_tk${_tk}\", \"config_id\": \"bm16_bn64_bk32_w4_s2\", \"num_stages\": 2, \"bench_ns\": 16000, \"is_default\": true"
+                "${_args_moe_dense}")
+        endforeach()
+    endforeach()
+
+    # 17. Phase 2: GATED_DELTA_NET, SSM_CONV, M-RoPE / IMRoPE, L2_NORM
+    set(_args_gdn
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src3\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"gdn_beta_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"gdn_state_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"gdn_final_state_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"gdn_scale\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"gdn_t\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"gdn_h\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"gdn_hv\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"gdn_k\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"gdn_v\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_bs3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_bs2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_bs1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_ss3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_ss2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_ss1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_ss0\", \"kind\": \"i64\", \"bytes\": 8 }, ${_scratch_args}")
+    foreach (_bk 64 128 256)
+        flagos_iluvatar_add_mock_kernel("gdn_recurrent_f32_bk${_bk}" "GATED_DELTA_NET" "_recurrent_gdn_kernel_bv16"
+            "flaggems_vllm.ops.FLA.fused_recurrent_gated_delta_rule::_recurrent_gdn_kernel (trial: runtime dims/strides)" "gdn_recurrent_1d" ${_bk} 1 16 ${_bk}
+            "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": ${_bk}, \"variant\": \"recurrent\""
+            "\"group\": \"gdn_recurrent_f32_bk${_bk}\", \"config_id\": \"bk${_bk}_bv16_w1\", \"num_stages\": 1, \"bench_ns\": 12000, \"is_default\": true"
+            "${_args_gdn}")
+    endforeach()
+
+    set(_args_ssm_conv
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"conv_n\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"conv_in_w\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"conv_c\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"conv_out_w\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, ${_scratch_args}")
+    foreach (_cw 2 3 4)
+        flagos_iluvatar_add_mock_kernel("ssm_conv_f32_w${_cw}" "SSM_CONV" "conv_depthwise2d_forward_kernel_w${_cw}"
+            "flag_gems.runtime.backend._iluvatar.ops.conv_depthwise2d::conv_depthwise2d_forward_kernel (trial: runtime dims/strides)" "ssm_conv_2d" 64 16 64 ${_cw}
+            "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"conv_width\": ${_cw}, \"variant\": \"depthwise2d\""
+            "\"group\": \"ssm_conv_f32_w${_cw}\", \"config_id\": \"bm16_oc64_w4\", \"num_stages\": 1, \"bench_ns\": 8000, \"is_default\": true"
+            "${_args_ssm_conv}")
+    endforeach()
+
+    set(_args_mrope
+        "{ \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"rope_cos_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"rope_seq_len\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"mrope_n_heads\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"mrope_head_size\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"mrope_st\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"mrope_sh\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"mrope_sw\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+    foreach (_dt f32 f16)
+        foreach (_hd 32 64 128 256)
+            foreach (_iv 0 1)
+                if (_iv EQUAL 1)
+                    set(_itag "imrope")
+                else()
+                    set(_itag "mrope")
+                endif()
+                flagos_iluvatar_add_mock_kernel("rope_${_itag}_${_dt}_d${_hd}" "ROPE" "_mrope_key_tail_kernel_${_dt}_d${_hd}_${_itag}"
+                    "flag_gems.fused.mrope::_mrope_key_tail_kernel (trial: runtime dims/sections)" "mrope_2d" ${_hd} 1 ${_hd} 1
+                    "\"dtype_dst\": \"${_dt}\", \"dtype_src\": [\"${_dt}\", \"i32\"], \"contiguous\": true, \"same_shape\": true, \"max_ne\": 2147483647, \"head_dim\": ${_hd}, \"mrope_interleaved\": ${_iv}, \"variant\": \"mrope\""
+                    "\"group\": \"rope_${_itag}_${_dt}_d${_hd}\", \"config_id\": \"w4\", \"num_stages\": 1, \"bench_ns\": 7000, \"is_default\": true"
+                    "${_args_mrope}")
+            endforeach()
+        endforeach()
+    endforeach()
+
+    set(_args_l2_norm
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ws_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"nrows\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i64\", \"bytes\": 8 }, ${_scratch_args}")
+    flagos_iluvatar_add_mock_kernel("l2_norm_f32_norm" "L2_NORM" "l2_norm_kernel"
+        "flag_gems.ops.vector_norm::l2_norm_kernel" "l2_norm_1d" 128 4 128 1
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"norm\""
+        "\"group\": \"l2_norm_f32_norm\", \"config_id\": \"bm4_bn128_w4\", \"num_stages\": 1, \"bench_ns\": 6000, \"is_default\": true"
+        "${_args_l2_norm}")
+
     file(WRITE "${FLAGOS_ILUVATAR_MOCK_BUNDLE_DIR}/manifest.json"
 "{
   \"schema_version\": 2,
   \"target\": { \"backend\": \"corex\", \"arch\": \"ivcore11\", \"cc_major\": 7, \"cc_minor\": 1, \"warp_size\": 64 },
   \"compiler\": { \"name\": \"flagtree-triton\", \"version\": \"host-mock\", \"api\": \"triton.compile\" },
-  \"flaggems\": { \"backend\": \"_iluvatar\", \"commit\": \"86abef55-host-mock\", \"autotune_mode\": \"multi-config\" },
+  \"flaggems\": { \"backend\": \"_iluvatar\", \"commit\": \"27dc16d-host-mock\", \"ext_commit\": \"5cb76c6-host-mock\", \"runtime_dim_shim\": \"ast_strip_non_tile_constexpr_v1_trial\", \"autotune_mode\": \"multi-config\" },
   \"kernels\": [
 ${_mock_entries}
   ]

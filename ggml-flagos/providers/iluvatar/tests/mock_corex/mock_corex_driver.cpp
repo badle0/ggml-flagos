@@ -312,6 +312,23 @@ size_t mock_symbol_nparams(const std::string & sym) {
     if (starts_with(sym, "_attn_fwd_prefill_"))                    return 34;
     if (starts_with(sym, "_attn_decode_splitk_"))                  return 28;
     if (starts_with(sym, "_attn_decode_reduce_"))                  return 16;
+    // Phase 1: W4A16/W8A16 + MoE + router ops
+    if (sym == "true_div_func_kernel_rank_4_f32")                  return 23;
+    if (sym == "clamp_func_kernel_rank_4_f32")                     return 20;
+    if (sym == "sum_dim_kernel_inner")                             return 6;
+    if (starts_with(sym, "sort_kernel_f32_"))                      return 6;
+    if (starts_with(sym, "_moe_align_block_size_singleton_"))      return 7;
+    if (starts_with(sym, "moe_align_block_size_stage1_"))          return 10;
+    if (sym == "moe_align_block_size_stage2")                      return 4;
+    if (starts_with(sym, "moe_align_block_size_stage3_"))          return 6;
+    if (starts_with(sym, "moe_align_block_size_stage4_"))          return 9;
+    if (starts_with(sym, "fused_moe_kernel_gptq_awq_"))            return 23;
+    if (starts_with(sym, "fused_moe_kernel_"))                     return 19;
+    // Phase 2: Qwen3.5 hybrid ops
+    if (starts_with(sym, "_recurrent_gdn_kernel_"))                return 38;
+    if (starts_with(sym, "conv_depthwise2d_forward_kernel_"))      return 17;
+    if (starts_with(sym, "_mrope_key_tail_kernel_"))               return 11;
+    if (sym == "l2_norm_kernel")                                   return 6;
     return 0;
 }
 
@@ -491,9 +508,7 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
 
     // 7. fill_scalar_func_kernel_rank_4_<dt>
     if (starts_with(sym, "fill_scalar_func_kernel_rank_4_")) {
-        mock_dt dt;
-        if (!parse_dt_tok(sym.substr(std::strlen("fill_scalar_func_kernel_rank_4_")), &dt)) return CUDA_ERROR_NOT_FOUND;
-        const float       val = arg_as<float>(p, 1);
+        const std::string tok = sym.substr(std::strlen("fill_scalar_func_kernel_rank_4_"));
         const CUdeviceptr out = arg_as<CUdeviceptr>(p, 2);
         int64_t           sto[4], shp[4];
         for (int k = 0; k < 4; ++k) {
@@ -501,6 +516,20 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
             shp[k] = arg_as<int64_t>(p, 11 + k);
         }
         const int64_t n = arg_as<int64_t>(p, 15);
+        if (tok == "i32") {
+            const int32_t ival = arg_as<int32_t>(p, 1);
+            for (int64_t tid = 0; tid < n; ++tid) {
+                int64_t idx[4];
+                decode_c_idx4(tid, shp, idx);
+                uint8_t * pd = resolve_elem_locked(out, dot4(idx, sto), sizeof(int32_t));
+                if (pd == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                std::memcpy(pd, &ival, sizeof(int32_t));
+            }
+            return CUDA_SUCCESS;
+        }
+        mock_dt dt;
+        if (!parse_dt_tok(tok, &dt)) return CUDA_ERROR_NOT_FOUND;
+        const float val = arg_as<float>(p, 1);
         for (int64_t tid = 0; tid < n; ++tid) {
             int64_t idx[4];
             decode_c_idx4(tid, shp, idx);
@@ -513,12 +542,19 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
 
     // 8. _flat_copy_kernel_<dt>
     if (starts_with(sym, "_flat_copy_kernel_")) {
-        mock_dt dt;
-        if (!parse_dt_tok(sym.substr(std::strlen("_flat_copy_kernel_")), &dt)) return CUDA_ERROR_NOT_FOUND;
+        const std::string tok = sym.substr(std::strlen("_flat_copy_kernel_"));
+        size_t            es  = 0;
+        if (tok == "i32") {
+            es = sizeof(int32_t);
+        } else {
+            mock_dt dt;
+            if (!parse_dt_tok(tok, &dt)) return CUDA_ERROR_NOT_FOUND;
+            es = dt_bytes(dt);
+        }
         const CUdeviceptr src = arg_as<CUdeviceptr>(p, 0);
         const CUdeviceptr dst = arg_as<CUdeviceptr>(p, 1);
         const int64_t     n   = arg_as<int64_t>(p, 2);
-        const size_t      nb  = static_cast<size_t>(n) * dt_bytes(dt);
+        const size_t      nb  = static_cast<size_t>(n) * es;
         if (nb > 0) {
             uint8_t * ps = resolve_shadow_locked(src, nb);
             uint8_t * pd = resolve_shadow_locked(dst, nb);
@@ -532,13 +568,11 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
     if (starts_with(sym, "_copy_kernel_rank_4_")) {
         const std::string rest = sym.substr(std::strlen("_copy_kernel_rank_4_"));
         const size_t      sep  = rest.find("_to_");
-        mock_dt           sdt, ddt;
-        if (sep == std::string::npos || !parse_dt_tok(rest.substr(0, sep), &sdt) ||
-            !parse_dt_tok(rest.substr(sep + 4), &ddt)) {
-            return CUDA_ERROR_NOT_FOUND;
-        }
-        const CUdeviceptr src = arg_as<CUdeviceptr>(p, 0);
-        const CUdeviceptr dst = arg_as<CUdeviceptr>(p, 1);
+        if (sep == std::string::npos) return CUDA_ERROR_NOT_FOUND;
+        const std::string stok = rest.substr(0, sep);
+        const std::string dtok = rest.substr(sep + 4);
+        const CUdeviceptr src  = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr dst  = arg_as<CUdeviceptr>(p, 1);
         int64_t           sts[4], std_[4], shp[4];
         for (int k = 0; k < 4; ++k) {
             sts[k]  = arg_as<int64_t>(p, 2 + k);
@@ -546,6 +580,28 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
             shp[k]  = arg_as<int64_t>(p, 10 + k);
         }
         const int64_t n = arg_as<int64_t>(p, 14);
+        if (stok == "i32" && dtok == "i32") {
+            std::vector<int32_t> tmp(static_cast<size_t>(n));
+            for (int64_t tid = 0; tid < n; ++tid) {
+                int64_t idx[4];
+                decode_c_idx4(tid, shp, idx);
+                uint8_t * ps = resolve_elem_locked(src, dot4(idx, sts), sizeof(int32_t));
+                if (ps == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                std::memcpy(&tmp[static_cast<size_t>(tid)], ps, sizeof(int32_t));
+            }
+            for (int64_t tid = 0; tid < n; ++tid) {
+                int64_t idx[4];
+                decode_c_idx4(tid, shp, idx);
+                uint8_t * pd = resolve_elem_locked(dst, dot4(idx, std_), sizeof(int32_t));
+                if (pd == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                std::memcpy(pd, &tmp[static_cast<size_t>(tid)], sizeof(int32_t));
+            }
+            return CUDA_SUCCESS;
+        }
+        mock_dt sdt, ddt;
+        if (!parse_dt_tok(stok, &sdt) || !parse_dt_tok(dtok, &ddt)) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
         // Snapshot source first in case src/dst overlap in a view.
         std::vector<float> tmp(static_cast<size_t>(n));
         for (int64_t tid = 0; tid < n; ++tid) {
@@ -588,7 +644,7 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
             float y = x;
             if (is_sp) {
                 const float z = x * beta;
-                y             = (z > thr ? z : std::log(1.0f + std::exp(z))) / beta;
+                y = (z > thr ? z : (z < -16.0f ? std::exp(z) : std::log(1.0f + std::exp(z)))) / beta;
             } else if (sym == "unary_silu_kernel_rank_4_f32") {
                 y = x / (1.0f + std::exp(-x));
             } else if (sym == "unary_sigmoid_kernel_rank_4_f32") {
@@ -1270,6 +1326,666 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
                         return CUDA_ERROR_INVALID_VALUE;
                     }
                 }
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 27. true_div_func_kernel_rank_4_f32
+    if (sym == "true_div_func_kernel_rank_4_f32") {
+        const CUdeviceptr in0 = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr in1 = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr out = arg_as<CUdeviceptr>(p, 2);
+        int64_t           st0[4], st1[4], sto[4], shp[4];
+        for (int k = 0; k < 4; ++k) {
+            st0[k] = arg_as<int64_t>(p, 3 + k);
+            st1[k] = arg_as<int64_t>(p, 7 + k);
+            sto[k] = arg_as<int64_t>(p, 11 + k);
+            shp[k] = arg_as<int64_t>(p, 15 + k);
+        }
+        const int64_t n = arg_as<int64_t>(p, 19);
+        for (int64_t tid = 0; tid < n; ++tid) {
+            int64_t idx[4];
+            decode_c_idx4(tid, shp, idx);
+            float a = 0.0f, b = 0.0f;
+            if (!load_elem_locked(in0, dot4(idx, st0), mock_dt::f32, &a) ||
+                !load_elem_locked(in1, dot4(idx, st1), mock_dt::f32, &b) ||
+                !store_elem_locked(out, dot4(idx, sto), mock_dt::f32, a / b)) {
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 28. clamp_func_kernel_rank_4_f32
+    if (sym == "clamp_func_kernel_rank_4_f32") {
+        const CUdeviceptr in0  = arg_as<CUdeviceptr>(p, 0);
+        const float       mini = arg_as<float>(p, 1);
+        const float       maxi = arg_as<float>(p, 2);
+        const CUdeviceptr out  = arg_as<CUdeviceptr>(p, 3);
+        int64_t           st0[4], sto[4], shp[4];
+        for (int k = 0; k < 4; ++k) {
+            st0[k] = arg_as<int64_t>(p, 4 + k);
+            sto[k] = arg_as<int64_t>(p, 8 + k);
+            shp[k] = arg_as<int64_t>(p, 12 + k);
+        }
+        const int64_t n = arg_as<int64_t>(p, 16);
+        for (int64_t tid = 0; tid < n; ++tid) {
+            int64_t idx[4];
+            decode_c_idx4(tid, shp, idx);
+            float x = 0.0f;
+            if (!load_elem_locked(in0, dot4(idx, st0), mock_dt::f32, &x)) return CUDA_ERROR_INVALID_VALUE;
+            const float y = std::fmin(maxi, std::fmax(mini, x));
+            if (!store_elem_locked(out, dot4(idx, sto), mock_dt::f32, y)) return CUDA_ERROR_INVALID_VALUE;
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 29. sum_dim_kernel_inner
+    if (sym == "sum_dim_kernel_inner") {
+        const CUdeviceptr out = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr in  = arg_as<CUdeviceptr>(p, 1);
+        const int64_t     M   = arg_as<int64_t>(p, 2);
+        const int64_t     N   = arg_as<int64_t>(p, 3);
+        for (int64_t r = 0; r < M; ++r) {
+            double s = 0.0;
+            for (int64_t c = 0; c < N; ++c) {
+                float v = 0.0f;
+                if (!load_elem_locked(in, r * N + c, mock_dt::f32, &v)) return CUDA_ERROR_INVALID_VALUE;
+                s += static_cast<double>(v);
+            }
+            if (!store_elem_locked(out, r, mock_dt::f32, static_cast<float>(s))) return CUDA_ERROR_INVALID_VALUE;
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 30. sort_kernel_f32_<asc|desc>
+    if (starts_with(sym, "sort_kernel_f32_")) {
+        const bool        desc    = (sym == "sort_kernel_f32_desc");
+        const CUdeviceptr in_ptr  = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr out_val = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr out_idx = arg_as<CUdeviceptr>(p, 2);
+        const int64_t     N       = arg_as<int64_t>(p, 3);
+        const int64_t     M       = static_cast<int64_t>(gx);
+        std::vector<std::pair<float, int32_t>> row(static_cast<size_t>(N));
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t c = 0; c < N; ++c) {
+                float v = 0.0f;
+                if (!load_elem_locked(in_ptr, r * N + c, mock_dt::f32, &v)) return CUDA_ERROR_INVALID_VALUE;
+                row[static_cast<size_t>(c)] = { v, static_cast<int32_t>(c) };
+            }
+            std::stable_sort(row.begin(), row.end(), [desc](const auto & a, const auto & b) {
+                return desc ? (a.first > b.first) : (a.first < b.first);
+            });
+            for (int64_t c = 0; c < N; ++c) {
+                if (!store_elem_locked(out_val, r * N + c, mock_dt::f32, row[static_cast<size_t>(c)].first)) {
+                    return CUDA_ERROR_INVALID_VALUE;
+                }
+                uint8_t * pi = resolve_elem_locked(out_idx, r * N + c, sizeof(int32_t));
+                if (pi == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                const int32_t iv = row[static_cast<size_t>(c)].second;
+                std::memcpy(pi, &iv, sizeof(int32_t));
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 31. _moe_align_block_size_singleton_bm<bm>
+    if (starts_with(sym, "_moe_align_block_size_singleton_")) {
+        int bm = 0;
+        if (std::sscanf(sym.c_str(), "_moe_align_block_size_singleton_bm%d", &bm) != 1 || bm <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        const CUdeviceptr topk_ids   = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr sorted_ids = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr expert_ids = arg_as<CUdeviceptr>(p, 2);
+        const CUdeviceptr num_padded = arg_as<CUdeviceptr>(p, 3);
+        const int32_t     num_routes = arg_as<int32_t>(p, 4);
+        for (int32_t r = 0; r < num_routes; ++r) {
+            uint8_t * pt = resolve_elem_locked(topk_ids, r, sizeof(int32_t));
+            uint8_t * pe = resolve_elem_locked(expert_ids, r, sizeof(int32_t));
+            if (pt == nullptr || pe == nullptr) return CUDA_ERROR_INVALID_VALUE;
+            int32_t eid = 0;
+            std::memcpy(&eid, pt, sizeof(int32_t));
+            if (eid < 0) eid = -1;
+            std::memcpy(pe, &eid, sizeof(int32_t));
+            for (int32_t j = 0; j < bm; ++j) {
+                uint8_t * ps = resolve_elem_locked(sorted_ids, static_cast<int64_t>(r) * bm + j, sizeof(int32_t));
+                if (ps == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                const int32_t v = (j == 0) ? r : num_routes;
+                std::memcpy(ps, &v, sizeof(int32_t));
+            }
+        }
+        uint8_t * pn = resolve_elem_locked(num_padded, 0, sizeof(int32_t));
+        if (pn == nullptr) return CUDA_ERROR_INVALID_VALUE;
+        const int32_t total = num_routes * bm;
+        std::memcpy(pn, &total, sizeof(int32_t));
+        return CUDA_SUCCESS;
+    }
+
+    // 32. moe_align_block_size_stage1_tpt<tpt>
+    if (starts_with(sym, "moe_align_block_size_stage1_")) {
+        int tpt = 0;
+        if (std::sscanf(sym.c_str(), "moe_align_block_size_stage1_tpt%d", &tpt) != 1 || tpt <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        const CUdeviceptr topk_ids      = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr tokens_cnts   = arg_as<CUdeviceptr>(p, 1);
+        const int32_t     num_experts   = arg_as<int32_t>(p, 2);
+        const int32_t     numel         = arg_as<int32_t>(p, 3);
+        const CUdeviceptr sorted_ids    = arg_as<CUdeviceptr>(p, 4);
+        const CUdeviceptr expert_ids    = arg_as<CUdeviceptr>(p, 5);
+        const int32_t     numel_sorted  = arg_as<int32_t>(p, 6);
+        const int32_t     numel_experts = arg_as<int32_t>(p, 7);
+        for (int32_t i = 0; i < numel_sorted; ++i) {
+            uint8_t * ps = resolve_elem_locked(sorted_ids, i, sizeof(int32_t));
+            if (ps == nullptr) return CUDA_ERROR_INVALID_VALUE;
+            std::memcpy(ps, &numel, sizeof(int32_t));
+        }
+        const int32_t neg1 = -1;
+        for (int32_t i = 0; i < numel_experts; ++i) {
+            uint8_t * pe = resolve_elem_locked(expert_ids, i, sizeof(int32_t));
+            if (pe == nullptr) return CUDA_ERROR_INVALID_VALUE;
+            std::memcpy(pe, &neg1, sizeof(int32_t));
+        }
+        for (int32_t pid = 0; pid < num_experts; ++pid) {
+            const int32_t start = pid * tpt;
+            const int32_t end   = std::min(start + tpt, numel);
+            for (int32_t off = start; off < end; ++off) {
+                uint8_t * pt = resolve_elem_locked(topk_ids, off, sizeof(int32_t));
+                if (pt == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                int32_t eid = 0;
+                std::memcpy(&eid, pt, sizeof(int32_t));
+                if (eid < 0 || eid >= num_experts) continue;
+                uint8_t * pc = resolve_elem_locked(tokens_cnts, static_cast<int64_t>(pid + 1) * num_experts + eid,
+                                                   sizeof(int32_t));
+                if (pc == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                int32_t c = 0;
+                std::memcpy(&c, pc, sizeof(int32_t));
+                c += 1;
+                std::memcpy(pc, &c, sizeof(int32_t));
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 33. moe_align_block_size_stage2
+    if (sym == "moe_align_block_size_stage2") {
+        const CUdeviceptr tokens_cnts = arg_as<CUdeviceptr>(p, 0);
+        const int32_t     num_experts = arg_as<int32_t>(p, 1);
+        for (int32_t pid = 0; pid < num_experts; ++pid) {
+            int32_t last = 0;
+            for (int32_t i = 1; i <= num_experts; ++i) {
+                uint8_t * pc = resolve_elem_locked(tokens_cnts, static_cast<int64_t>(i) * num_experts + pid,
+                                                   sizeof(int32_t));
+                if (pc == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                int32_t c = 0;
+                std::memcpy(&c, pc, sizeof(int32_t));
+                last += c;
+                std::memcpy(pc, &last, sizeof(int32_t));
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 34. moe_align_block_size_stage3_bm<bm>
+    if (starts_with(sym, "moe_align_block_size_stage3_")) {
+        int bm = 0;
+        if (std::sscanf(sym.c_str(), "moe_align_block_size_stage3_bm%d", &bm) != 1 || bm <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        const CUdeviceptr total_padded = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr tokens_cnts  = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr cumsum       = arg_as<CUdeviceptr>(p, 2);
+        const int32_t     num_experts  = arg_as<int32_t>(p, 3);
+        int32_t           acc          = 0;
+        for (int32_t e = 0; e < num_experts; ++e) {
+            uint8_t * pc = resolve_elem_locked(tokens_cnts, static_cast<int64_t>(num_experts) * num_experts + e,
+                                               sizeof(int32_t));
+            uint8_t * ps = resolve_elem_locked(cumsum, 1 + e, sizeof(int32_t));
+            if (pc == nullptr || ps == nullptr) return CUDA_ERROR_INVALID_VALUE;
+            int32_t cnt = 0;
+            std::memcpy(&cnt, pc, sizeof(int32_t));
+            acc += ((cnt + bm - 1) / bm) * bm;
+            std::memcpy(ps, &acc, sizeof(int32_t));
+        }
+        uint8_t * pt = resolve_elem_locked(total_padded, 0, sizeof(int32_t));
+        if (pt == nullptr) return CUDA_ERROR_INVALID_VALUE;
+        std::memcpy(pt, &acc, sizeof(int32_t));
+        return CUDA_SUCCESS;
+    }
+
+    // 35. moe_align_block_size_stage4_tpt<tpt>_bm<bm>
+    if (starts_with(sym, "moe_align_block_size_stage4_")) {
+        int tpt = 0, bm = 0;
+        if (std::sscanf(sym.c_str(), "moe_align_block_size_stage4_tpt%d_bm%d", &tpt, &bm) != 2 || tpt <= 0 || bm <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        const CUdeviceptr topk_ids    = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr sorted_ids  = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr expert_ids  = arg_as<CUdeviceptr>(p, 2);
+        const CUdeviceptr tokens_cnts = arg_as<CUdeviceptr>(p, 3);
+        const CUdeviceptr cumsum      = arg_as<CUdeviceptr>(p, 4);
+        const int32_t     num_experts = arg_as<int32_t>(p, 5);
+        const int32_t     numel       = arg_as<int32_t>(p, 6);
+        for (int32_t pid = 0; pid < num_experts; ++pid) {
+            uint8_t * ps0 = resolve_elem_locked(cumsum, pid, sizeof(int32_t));
+            uint8_t * ps1 = resolve_elem_locked(cumsum, pid + 1, sizeof(int32_t));
+            if (ps0 == nullptr || ps1 == nullptr) return CUDA_ERROR_INVALID_VALUE;
+            int32_t st = 0, en = 0;
+            std::memcpy(&st, ps0, sizeof(int32_t));
+            std::memcpy(&en, ps1, sizeof(int32_t));
+            for (int32_t i = st; i < en; i += bm) {
+                uint8_t * pe = resolve_elem_locked(expert_ids, i / bm, sizeof(int32_t));
+                if (pe == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                std::memcpy(pe, &pid, sizeof(int32_t));
+            }
+        }
+        for (int32_t pid = 0; pid < num_experts; ++pid) {
+            const int32_t start = pid * tpt;
+            const int32_t end   = std::min(start + tpt, numel);
+            for (int32_t off = start; off < end; ++off) {
+                uint8_t * pt = resolve_elem_locked(topk_ids, off, sizeof(int32_t));
+                if (pt == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                int32_t eid = 0;
+                std::memcpy(&eid, pt, sizeof(int32_t));
+                if (eid < 0 || eid >= num_experts) continue;
+                uint8_t * pc = resolve_elem_locked(tokens_cnts, static_cast<int64_t>(pid) * num_experts + eid,
+                                                   sizeof(int32_t));
+                uint8_t * ps = resolve_elem_locked(cumsum, eid, sizeof(int32_t));
+                if (pc == nullptr || ps == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                int32_t idx_in_e = 0, base_e = 0;
+                std::memcpy(&idx_in_e, pc, sizeof(int32_t));
+                const int32_t next_idx = idx_in_e + 1;
+                std::memcpy(pc, &next_idx, sizeof(int32_t));
+                std::memcpy(&base_e, ps, sizeof(int32_t));
+                uint8_t * pd = resolve_elem_locked(sorted_ids, static_cast<int64_t>(base_e + idx_in_e), sizeof(int32_t));
+                if (pd == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                std::memcpy(pd, &off, sizeof(int32_t));
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 36. fused_moe_kernel_gptq_awq_<q4|q8>_tk<tk>_bm<bm>
+    if (starts_with(sym, "fused_moe_kernel_gptq_awq_")) {
+        char qbuf[8] = {};
+        int  tk = 0, bm = 0;
+        if (std::sscanf(sym.c_str(), "fused_moe_kernel_gptq_awq_%7[^_]_tk%d_bm%d", qbuf, &tk, &bm) != 3 ||
+            tk <= 0 || bm <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        const bool is_q4 = (std::strcmp(qbuf, "q4") == 0);
+        const bool is_q8 = (std::strcmp(qbuf, "q8") == 0);
+        if (!is_q4 && !is_q8) return CUDA_ERROR_NOT_FOUND;
+
+        const CUdeviceptr a_ptr      = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr b_ptr      = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr c_ptr      = arg_as<CUdeviceptr>(p, 2);
+        const CUdeviceptr b_scale    = arg_as<CUdeviceptr>(p, 3);
+        const CUdeviceptr sorted_ids = arg_as<CUdeviceptr>(p, 4);
+        const CUdeviceptr expert_ids = arg_as<CUdeviceptr>(p, 5);
+        const CUdeviceptr num_padded = arg_as<CUdeviceptr>(p, 6);
+        const int32_t     N          = arg_as<int32_t>(p, 7);
+        const int32_t     K          = arg_as<int32_t>(p, 8);
+        const int32_t     EM         = arg_as<int32_t>(p, 9);
+        const int32_t     num_valid  = arg_as<int32_t>(p, 10);
+        const int64_t     s_am       = arg_as<int64_t>(p, 11);
+        const int64_t     s_ak       = arg_as<int64_t>(p, 12);
+        const int64_t     s_be       = arg_as<int64_t>(p, 13);
+        const int64_t     s_bk       = arg_as<int64_t>(p, 14);
+        const int64_t     s_bn       = arg_as<int64_t>(p, 15);
+        const int64_t     s_cm       = arg_as<int64_t>(p, 16);
+        const int64_t     s_cn       = arg_as<int64_t>(p, 17);
+        const int64_t     s_bse      = arg_as<int64_t>(p, 18);
+        const int64_t     s_bsk      = arg_as<int64_t>(p, 19);
+        const int64_t     s_bsn      = arg_as<int64_t>(p, 20);
+
+        uint8_t * pnp = resolve_elem_locked(num_padded, 0, sizeof(int32_t));
+        if (pnp == nullptr) return CUDA_ERROR_INVALID_VALUE;
+        int32_t padded_val = 0;
+        std::memcpy(&padded_val, pnp, sizeof(int32_t));
+
+        const int32_t n_m_blocks = (EM + bm - 1) / bm;
+        for (int32_t pid_m = 0; pid_m < n_m_blocks; ++pid_m) {
+            if (pid_m * bm >= padded_val) continue;
+            uint8_t * pe = resolve_elem_locked(expert_ids, pid_m, sizeof(int32_t));
+            if (pe == nullptr) return CUDA_ERROR_INVALID_VALUE;
+            int32_t eid = 0;
+            std::memcpy(&eid, pe, sizeof(int32_t));
+            for (int32_t lm = 0; lm < bm; ++lm) {
+                uint8_t * ps = resolve_elem_locked(sorted_ids, static_cast<int64_t>(pid_m) * bm + lm, sizeof(int32_t));
+                if (ps == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                int32_t tok = 0;
+                std::memcpy(&tok, ps, sizeof(int32_t));
+                if (tok < 0 || tok >= num_valid) continue;
+                if (eid == -1) {
+                    for (int32_t n = 0; n < N; ++n) {
+                        if (!store_elem_locked(c_ptr, tok * s_cm + n * s_cn, mock_dt::f16, 0.0f)) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                    }
+                    continue;
+                }
+                const int64_t a_row = static_cast<int64_t>(tok) / tk;
+                for (int32_t n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (int32_t k = 0; k < K; ++k) {
+                        float av = 0.0f, sc = 0.0f;
+                        if (!load_elem_locked(a_ptr, a_row * s_am + k * s_ak, mock_dt::f16, &av) ||
+                            !load_elem_locked(b_scale, eid * s_bse + (k / 32) * s_bsk + n * s_bsn, mock_dt::f16, &sc)) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                        const int64_t b_off =
+                            is_q4 ? (eid * s_be + (k / 2) * s_bk + n * s_bn) : (eid * s_be + k * s_bk + n * s_bn);
+                        uint8_t * pb = resolve_elem_locked(b_ptr, b_off, 1);
+                        if (pb == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                        float qv = 0.0f;
+                        if (is_q4) {
+                            const int q = ((*pb) >> ((k & 1) * 4)) & 0xF;
+                            qv          = static_cast<float>(q - 8);
+                        } else {
+                            qv = static_cast<float>(static_cast<int>(*pb) - 128);
+                        }
+                        const float w = fp16_to_fp32(fp32_to_fp16(qv * sc));
+                        acc += static_cast<double>(av) * static_cast<double>(w);
+                    }
+                    if (!store_elem_locked(c_ptr, tok * s_cm + n * s_cn, mock_dt::f16, static_cast<float>(acc))) {
+                        return CUDA_ERROR_INVALID_VALUE;
+                    }
+                }
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 37. fused_moe_kernel_<dt>_tk<tk>_bm<bm>
+    if (starts_with(sym, "fused_moe_kernel_")) {
+        char dt_buf[16] = {};
+        int  tk = 0, bm = 0;
+        if (std::sscanf(sym.c_str(), "fused_moe_kernel_%15[^_]_tk%d_bm%d", dt_buf, &tk, &bm) != 3 ||
+            tk <= 0 || bm <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        mock_dt dt;
+        if (!parse_dt_tok(dt_buf, &dt)) return CUDA_ERROR_NOT_FOUND;
+
+        const CUdeviceptr a_ptr      = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr b_ptr      = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr c_ptr      = arg_as<CUdeviceptr>(p, 2);
+        const CUdeviceptr sorted_ids = arg_as<CUdeviceptr>(p, 3);
+        const CUdeviceptr expert_ids = arg_as<CUdeviceptr>(p, 4);
+        const CUdeviceptr num_padded = arg_as<CUdeviceptr>(p, 5);
+        const int32_t     N          = arg_as<int32_t>(p, 6);
+        const int32_t     K          = arg_as<int32_t>(p, 7);
+        const int32_t     EM         = arg_as<int32_t>(p, 8);
+        const int32_t     num_valid  = arg_as<int32_t>(p, 9);
+        const int64_t     s_am       = arg_as<int64_t>(p, 10);
+        const int64_t     s_ak       = arg_as<int64_t>(p, 11);
+        const int64_t     s_be       = arg_as<int64_t>(p, 12);
+        const int64_t     s_bk       = arg_as<int64_t>(p, 13);
+        const int64_t     s_bn       = arg_as<int64_t>(p, 14);
+        const int64_t     s_cm       = arg_as<int64_t>(p, 15);
+        const int64_t     s_cn       = arg_as<int64_t>(p, 16);
+
+        uint8_t * pnp = resolve_elem_locked(num_padded, 0, sizeof(int32_t));
+        if (pnp == nullptr) return CUDA_ERROR_INVALID_VALUE;
+        int32_t padded_val = 0;
+        std::memcpy(&padded_val, pnp, sizeof(int32_t));
+
+        const int32_t n_m_blocks = (EM + bm - 1) / bm;
+        for (int32_t pid_m = 0; pid_m < n_m_blocks; ++pid_m) {
+            if (pid_m * bm >= padded_val) continue;
+            uint8_t * pe = resolve_elem_locked(expert_ids, pid_m, sizeof(int32_t));
+            if (pe == nullptr) return CUDA_ERROR_INVALID_VALUE;
+            int32_t eid = 0;
+            std::memcpy(&eid, pe, sizeof(int32_t));
+            for (int32_t lm = 0; lm < bm; ++lm) {
+                uint8_t * ps = resolve_elem_locked(sorted_ids, static_cast<int64_t>(pid_m) * bm + lm, sizeof(int32_t));
+                if (ps == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                int32_t tok = 0;
+                std::memcpy(&tok, ps, sizeof(int32_t));
+                if (tok < 0 || tok >= num_valid) continue;
+                if (eid == -1) {
+                    for (int32_t n = 0; n < N; ++n) {
+                        if (!store_elem_locked(c_ptr, tok * s_cm + n * s_cn, mock_dt::f32, 0.0f)) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                    }
+                    continue;
+                }
+                const int64_t a_row = static_cast<int64_t>(tok) / tk;
+                for (int32_t n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (int32_t k = 0; k < K; ++k) {
+                        float av = 0.0f, bv = 0.0f;
+                        if (!load_elem_locked(a_ptr, a_row * s_am + k * s_ak, dt, &av) ||
+                            !load_elem_locked(b_ptr, eid * s_be + k * s_bk + n * s_bn, dt, &bv)) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                        acc += static_cast<double>(av) * static_cast<double>(bv);
+                    }
+                    if (!store_elem_locked(c_ptr, tok * s_cm + n * s_cn, mock_dt::f32, static_cast<float>(acc))) {
+                        return CUDA_ERROR_INVALID_VALUE;
+                    }
+                }
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 38. _recurrent_gdn_kernel_bv<bv>
+    if (starts_with(sym, "_recurrent_gdn_kernel_")) {
+        int bv = 0;
+        if (std::sscanf(sym.c_str(), "_recurrent_gdn_kernel_bv%d", &bv) != 1 || bv <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        const CUdeviceptr Q     = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr Kp    = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr Vp    = arg_as<CUdeviceptr>(p, 2);
+        const CUdeviceptr G     = arg_as<CUdeviceptr>(p, 3);
+        const CUdeviceptr Beta  = arg_as<CUdeviceptr>(p, 4);
+        const CUdeviceptr State = arg_as<CUdeviceptr>(p, 5);
+        const CUdeviceptr Out   = arg_as<CUdeviceptr>(p, 6);
+        const CUdeviceptr Final = arg_as<CUdeviceptr>(p, 7);
+        const float       scale = arg_as<float>(p, 8);
+        const int32_t     T     = arg_as<int32_t>(p, 9);
+        const int32_t     H     = arg_as<int32_t>(p, 10);
+        const int32_t     HV    = arg_as<int32_t>(p, 11);
+        const int32_t     K     = arg_as<int32_t>(p, 12);
+        const int32_t     V     = arg_as<int32_t>(p, 13);
+        const int64_t     qs0 = arg_as<int64_t>(p, 14), qs1 = arg_as<int64_t>(p, 15), qs2 = arg_as<int64_t>(p, 16), qs3 = arg_as<int64_t>(p, 17);
+        const int64_t     ks0 = arg_as<int64_t>(p, 18), ks1 = arg_as<int64_t>(p, 19), ks2 = arg_as<int64_t>(p, 20), ks3 = arg_as<int64_t>(p, 21);
+        const int64_t     vs0 = arg_as<int64_t>(p, 22), vs1 = arg_as<int64_t>(p, 23), vs2 = arg_as<int64_t>(p, 24), vs3 = arg_as<int64_t>(p, 25);
+        const int64_t     gs0 = arg_as<int64_t>(p, 26), gs1 = arg_as<int64_t>(p, 27), gs2 = arg_as<int64_t>(p, 28);
+        const int64_t     bs0 = arg_as<int64_t>(p, 29), bs1 = arg_as<int64_t>(p, 30), bs2 = arg_as<int64_t>(p, 31);
+        const int64_t     ss0 = arg_as<int64_t>(p, 32), ss1 = arg_as<int64_t>(p, 33), ss2 = arg_as<int64_t>(p, 34), ss3 = arg_as<int64_t>(p, 35);
+
+        const int32_t nv   = (V + bv - 1) / bv;
+        const int32_t pool = (HV > 0 && nv > 0) ? static_cast<int32_t>(gx) / (HV * nv) : 0;
+        std::vector<float> acc(static_cast<size_t>(V) * static_cast<size_t>(K));
+        std::vector<float> qv(static_cast<size_t>(K));
+        std::vector<float> kv(static_cast<size_t>(K));
+        for (int32_t n = 0; n < pool; ++n) {
+            for (int32_t hv = 0; hv < HV; ++hv) {
+                const int32_t h = hv / (HV / H);
+                for (int32_t rv = 0; rv < V; ++rv) {
+                    for (int32_t rk = 0; rk < K; ++rk) {
+                        if (!load_elem_locked(State, n * ss0 + hv * ss1 + rv * ss2 + rk * ss3, mock_dt::f32,
+                                              &acc[static_cast<size_t>(rv) * K + rk])) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                    }
+                }
+                for (int32_t t = 0; t < T; ++t) {
+                    for (int32_t rk = 0; rk < K; ++rk) {
+                        if (!load_elem_locked(Q, n * qs0 + t * qs1 + h * qs2 + rk * qs3, mock_dt::f32, &qv[rk]) ||
+                            !load_elem_locked(Kp, n * ks0 + t * ks1 + h * ks2 + rk * ks3, mock_dt::f32, &kv[rk])) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                        qv[rk] *= scale;
+                    }
+                    float gv = 0.0f, bv_sc = 0.0f;
+                    if (!load_elem_locked(G, n * gs0 + t * gs1 + hv * gs2, mock_dt::f32, &gv) ||
+                        !load_elem_locked(Beta, n * bs0 + t * bs1 + hv * bs2, mock_dt::f32, &bv_sc)) {
+                        return CUDA_ERROR_INVALID_VALUE;
+                    }
+                    const float decay = std::exp(gv);
+                    for (int32_t rv = 0; rv < V; ++rv) {
+                        float vv = 0.0f;
+                        if (!load_elem_locked(Vp, n * vs0 + t * vs1 + hv * vs2 + rv * vs3, mock_dt::f32, &vv)) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                        double sk = 0.0;
+                        for (int32_t rk = 0; rk < K; ++rk) {
+                            acc[static_cast<size_t>(rv) * K + rk] *= decay;
+                            sk += static_cast<double>(acc[static_cast<size_t>(rv) * K + rk]) * static_cast<double>(kv[rk]);
+                        }
+                        const float delta = (vv - static_cast<float>(sk)) * bv_sc;
+                        double      out_v = 0.0;
+                        for (int32_t rk = 0; rk < K; ++rk) {
+                            acc[static_cast<size_t>(rv) * K + rk] += delta * kv[rk];
+                            out_v += static_cast<double>(acc[static_cast<size_t>(rv) * K + rk]) * static_cast<double>(qv[rk]);
+                        }
+                        const int64_t tok = static_cast<int64_t>(n) * T + t;
+                        if (!store_elem_locked(Out, (tok * HV + hv) * V + rv, mock_dt::f32, static_cast<float>(out_v))) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                    }
+                }
+                for (int32_t rv = 0; rv < V; ++rv) {
+                    for (int32_t rk = 0; rk < K; ++rk) {
+                        if (!store_elem_locked(Final, n * ss0 + hv * ss1 + rv * ss2 + rk * ss3, mock_dt::f32,
+                                               acc[static_cast<size_t>(rv) * K + rk])) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                    }
+                }
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 39. conv_depthwise2d_forward_kernel_w<cw>
+    if (starts_with(sym, "conv_depthwise2d_forward_kernel_")) {
+        int cw = 0;
+        if (std::sscanf(sym.c_str(), "conv_depthwise2d_forward_kernel_w%d", &cw) != 1 || cw <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        const CUdeviceptr inp   = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr w     = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr out   = arg_as<CUdeviceptr>(p, 2);
+        const int32_t     in_n  = arg_as<int32_t>(p, 3);
+        const int32_t     in_w  = arg_as<int32_t>(p, 4);
+        const int32_t     out_c = arg_as<int32_t>(p, 5);
+        const int32_t     out_w = arg_as<int32_t>(p, 6);
+        const int64_t     i_sn  = arg_as<int64_t>(p, 7);
+        const int64_t     i_sc  = arg_as<int64_t>(p, 8);
+        const int64_t     i_sw  = arg_as<int64_t>(p, 9);
+        const int64_t     w_sn  = arg_as<int64_t>(p, 10);
+        const int64_t     w_sw  = arg_as<int64_t>(p, 11);
+        const int64_t     o_sn  = arg_as<int64_t>(p, 12);
+        const int64_t     o_sc  = arg_as<int64_t>(p, 13);
+        const int64_t     o_sw  = arg_as<int64_t>(p, 14);
+        for (int32_t n = 0; n < in_n; ++n) {
+            for (int32_t ow = 0; ow < out_w; ++ow) {
+                for (int32_t oc = 0; oc < out_c; ++oc) {
+                    float acc = 0.0f;
+                    for (int32_t kw = 0; kw < cw; ++kw) {
+                        const int32_t iw = ow + kw;
+                        if (iw < 0 || iw >= in_w) continue;
+                        float iv = 0.0f, wv = 0.0f;
+                        if (!load_elem_locked(inp, n * i_sn + oc * i_sc + iw * i_sw, mock_dt::f32, &iv) ||
+                            !load_elem_locked(w, oc * w_sn + kw * w_sw, mock_dt::f32, &wv)) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                        acc += iv * wv;
+                    }
+                    if (!store_elem_locked(out, n * o_sn + oc * o_sc + ow * o_sw, mock_dt::f32, acc)) {
+                        return CUDA_ERROR_INVALID_VALUE;
+                    }
+                }
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 40. _mrope_key_tail_kernel_<dt>_d<rdim>_<mrope|imrope>
+    if (starts_with(sym, "_mrope_key_tail_kernel_")) {
+        char dt_buf[16] = {}, mode_buf[16] = {};
+        int  rdim = 0;
+        if (std::sscanf(sym.c_str(), "_mrope_key_tail_kernel_%15[^_]_d%d_%15s", dt_buf, &rdim, mode_buf) != 3 ||
+            rdim <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        mock_dt dt;
+        if (!parse_dt_tok(dt_buf, &dt)) return CUDA_ERROR_NOT_FOUND;
+        const bool        interleaved = (std::strcmp(mode_buf, "imrope") == 0);
+        const CUdeviceptr k_ptr       = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr cache_ptr   = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr pos_ptr     = arg_as<CUdeviceptr>(p, 2);
+        const int32_t     n_tokens    = arg_as<int32_t>(p, 3);
+        const int32_t     k_heads     = arg_as<int32_t>(p, 4);
+        const int32_t     head_size   = arg_as<int32_t>(p, 5);
+        const int32_t     st          = arg_as<int32_t>(p, 6);
+        const int32_t     sh          = arg_as<int32_t>(p, 7);
+        const int32_t     sw          = arg_as<int32_t>(p, 8);
+        const int32_t     half        = rdim / 2;
+
+        for (int32_t row = 0; row < n_tokens; ++row) {
+            int64_t p0 = 0, p1 = 0, p2 = 0;
+            if (!load_idx_locked(pos_ptr, row, false, &p0) ||
+                !load_idx_locked(pos_ptr, n_tokens + row, false, &p1) ||
+                !load_idx_locked(pos_ptr, n_tokens * 2 + row, false, &p2)) {
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+            for (int32_t h = 0; h < k_heads; ++h) {
+                const int64_t base = (static_cast<int64_t>(row) * k_heads + h) * head_size;
+                for (int32_t pair = 0; pair < half; ++pair) {
+                    int axis = 0;
+                    if (interleaved) {
+                        const int mod3 = pair % 3;
+                        if (mod3 == 1 && pair < sh * 3)      axis = 1;
+                        else if (mod3 == 2 && pair < sw * 3) axis = 2;
+                        else                                 axis = 0;
+                    } else {
+                        if (pair < st)           axis = 0;
+                        else if (pair < st + sh) axis = 1;
+                        else                     axis = 2;
+                    }
+                    const int64_t pid_v = (axis == 0) ? p0 : (axis == 1 ? p1 : p2);
+                    float         cv = 0.0f, sv = 0.0f, x0 = 0.0f, x1 = 0.0f;
+                    if (!load_elem_locked(cache_ptr, pid_v * rdim + pair, mock_dt::f32, &cv) ||
+                        !load_elem_locked(cache_ptr, pid_v * rdim + half + pair, mock_dt::f32, &sv) ||
+                        !load_elem_locked(k_ptr, base + pair, dt, &x0) ||
+                        !load_elem_locked(k_ptr, base + pair + half, dt, &x1)) {
+                        return CUDA_ERROR_INVALID_VALUE;
+                    }
+                    if (!store_elem_locked(k_ptr, base + pair, dt, x0 * cv - x1 * sv) ||
+                        !store_elem_locked(k_ptr, base + pair + half, dt, x1 * cv + x0 * sv)) {
+                        return CUDA_ERROR_INVALID_VALUE;
+                    }
+                }
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 41. l2_norm_kernel
+    if (sym == "l2_norm_kernel") {
+        const CUdeviceptr X   = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr Out = arg_as<CUdeviceptr>(p, 1);
+        const int64_t     M   = arg_as<int64_t>(p, 2);
+        const int64_t     N   = arg_as<int64_t>(p, 3);
+        for (int64_t r = 0; r < M; ++r) {
+            double ss = 0.0;
+            for (int64_t c = 0; c < N; ++c) {
+                float v = 0.0f;
+                if (!load_elem_locked(X, r * N + c, mock_dt::f32, &v)) return CUDA_ERROR_INVALID_VALUE;
+                ss += static_cast<double>(v) * static_cast<double>(v);
+            }
+            if (!store_elem_locked(Out, r, mock_dt::f32, std::sqrt(static_cast<float>(ss)))) {
+                return CUDA_ERROR_INVALID_VALUE;
             }
         }
         return CUDA_SUCCESS;

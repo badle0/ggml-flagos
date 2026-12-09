@@ -157,7 +157,7 @@ python ggml-flagos/providers/iluvatar/tools/compile_kernels.py \
   --out-dir "$HOME/flagos-iluvatar-kernels" --verify
 ```
 
-Pass `--flaggems-src /path/to/FlagGems` if compiling from a local FlagGems source checkout rather than the installed package, or `--autotune-mode multi-config --autotune-top-k 3` to emit top-K `.cubin` candidates per shape bucket for runtime `cuEvent` tie-breaking (`GGML_FLAGOS_AUTOTUNE=on`). This writes `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json` (`schema_version: 2`) and the verified SHA-256 `.cubin` artifacts (236 kernels on `flag_gems==5.4.0`).
+Pass `--flaggems-src /path/to/FlagGems` if compiling from a local FlagGems source checkout rather than the installed package, `--flaggems-ext-src /path/to/FlagGems-vllm` to also compile extension kernels (`GATED_DELTA_NET` and MoE `moe_align_block_size`), `--no-runtime-dim-shim` to disable the trial runtime-dim AST adapter for dynamic non-tile dims, or `--autotune-mode multi-config --autotune-top-k 3` to emit top-K `.cubin` candidates per shape bucket for runtime `cuEvent` tie-breaking (`GGML_FLAGOS_AUTOTUNE=on`). This writes `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json` (`schema_version: 2`) and the verified SHA-256 `.cubin` artifacts (236 kernels on `flag_gems==5.4.0`; 342 kernels with `FlagGems` + `FlagGems-vllm` `release/mr100-w4a16-r2`).
 
 **2. Build `ggml-flagos` with the Iluvatar provider:**
 
@@ -196,18 +196,18 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | Provider | Device name | Execution stack | `MUL_MAT` weight types | Validated model classes |
 | --- | --- | --- | --- | --- |
 | **SpacemiT K3** (A100 AI cores) | `FlagOS:SpacemiT:0` | `spine-runtime` (`libspert`) + RVV 1.0 / IME2 (INT8/INT4 + FP16 dense `Q4_0`/`Q4_1`/`Q4_K` + compact `Q6_K` LM-head, ABI v4) | `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q8_0`, `Q6_K`, `F32` (plus 3-D expert `MUL_MAT_ID` for MoE) | Dense `Q4_0` / `Q4_K_M` (Llama / Qwen3), Hybrid GDN (Qwen3.5), MoE (Qwen3.6-35B-A3B) |
-| **Iluvatar BI-V150** (`ivcore11`) | `FlagOS:Iluvatar:0` | CoreX Driver API (`libcuda.so` only) + FlagGems (`_iluvatar`) AOT `.cubin` (`triton.compile` + autotune) + CoreX graph capture | `F32`, `F16`, `BF16` (`linear_kernel`, `mv_kernel`, `bmm_kernel`) | Dense FP16/BF16/F32 (`Qwen3-0.6B-F16.gguf`, `Qwen3-4B-f16.gguf`, Llama, GPT-2) |
+| **Iluvatar BI-V150** (`ivcore11`) | `FlagOS:Iluvatar:0` | CoreX Driver API (`libcuda.so` only) + FlagGems (`_iluvatar`) & `FlagGems-vllm` AOT `.cubin` (`triton.compile` + autotune) + CoreX graph capture | `F32`, `F16`, `BF16` (`linear_kernel`, `mv_kernel`, `bmm_kernel`), plus `Q4_0` (W4A16) & `Q8_0` (W8A16) via load-time lossless repacking + `fused_moe_kernel_gptq_awq` (and 3-D expert `MUL_MAT_ID` for MoE) | Dense FP16 (`Qwen3-0.6B/4B-F16`), Dense `Q4_0`/`Q8_0` (`Qwen3-0.6B/4B-Q4_0`, `Qwen3-0.6B-Q8_0`), MoE `Q4_0` (`OLMoE-1B-7B-Q4_0`), Hybrid GDN (`Qwen3.5-0.8B-Q8_0`) |
 
 ### Operator coverage
 
 | Category | SpacemiT K3 (`FlagOS:SpacemiT:0`) | Iluvatar BI-V150 (`FlagOS:Iluvatar:0`, FlagGems `_iluvatar`) |
 | --- | --- | --- |
-| **Elementwise & activations** | `ADD`, `MUL`, `SCALE`, `FILL`, `CLAMP`, `DIV`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS` | `ADD`, `MUL`, `SCALE`, `FILL`, `SWIGLU`, `SILU`, `SIGMOID`, `GELU`, `GELU_ERF`, `RELU` |
-| **Normalization & softmax** | `RMS_NORM` (+ fused `RMS_NORM+MUL`), `L2_NORM`, `SOFT_MAX`, `SUM_ROWS` | `RMS_NORM`, `NORM` (LayerNorm), `SOFT_MAX` |
-| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256, IME2 `vfwmadot` tiled prefill + `D=256` KV prepack & pipelined decode) | `ROPE` (`NORMAL` & `NEOX`), `FLASH_ATTN_EXT` (`F16`/`F32` K/V `d=64, 128, 256`; `BF16` K/V `d=64, 128`; prefill on `5.4.0` + unmasked Split-K decode on `master`) |
-| **Recurrent / state-space** | `SSM_CONV`, `GATED_DELTA_NET` | CPU fallback (not in FlagGems) |
-| **Projections & MoE** | `MUL_MAT`, `MUL_MAT_ID`, `ARGSORT` | `MUL_MAT` (100% FlagGems Triton: `linear_kernel`, `mv_kernel`, `bmm_kernel`) |
-| **Tensor & indexing** | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP` (+ `CONCAT` on FlagGems `master`) |
+| **Elementwise & activations** | `ADD`, `MUL`, `SCALE`, `FILL`, `CLAMP`, `DIV`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS` | `ADD`, `MUL`, `SCALE`, `FILL`, `CLAMP`, `DIV`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS`, `GELU`, `GELU_ERF`, `RELU` |
+| **Normalization & softmax** | `RMS_NORM` (+ fused `RMS_NORM+MUL`), `L2_NORM`, `SOFT_MAX`, `SUM_ROWS` | `RMS_NORM`, `NORM` (LayerNorm), `L2_NORM`, `SOFT_MAX`, `SUM_ROWS` |
+| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256, IME2 `vfwmadot` tiled prefill + `D=256` KV prepack & pipelined decode) | `ROPE` (`NORMAL`, `NEOX`, `MROPE`, `IMROPE`), `FLASH_ATTN_EXT` (`F16`/`F32` K/V `d=64, 128, 256`; `BF16` K/V `d=64, 128`; prefill on `5.4.0` + unmasked Split-K decode on `master`) |
+| **Recurrent / state-space** | `SSM_CONV`, `GATED_DELTA_NET` | `SSM_CONV`, `GATED_DELTA_NET` (via FlagGems `_iluvatar` + `FlagGems-vllm`) |
+| **Projections & MoE** | `MUL_MAT`, `MUL_MAT_ID`, `ARGSORT` | `MUL_MAT` (`F32`/`F16`/`BF16` + W4A16 `Q4_0` / W8A16 `Q8_0`), `MUL_MAT_ID` (dense + W4A16/W8A16 MoE), `ARGSORT` |
+| **Tensor & indexing** | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` (native or `_copy_kernel` fallback) |
 
 Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 
@@ -243,6 +243,7 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | `GGML_FLAGOS_AUTOTUNE` | Iluvatar | Runtime `cuEvent` multi-config autotuner: `auto` (default), `on`, or `off`. |
 | `GGML_FLAGOS_AUTOTUNE_CACHE` | Iluvatar | Optional file path to load/save runtime autotuner winners across runs. |
 | `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX graph capture mode: `auto` (default, hit-gated), `on`, or `off`. |
+| `FLAGOS_ILUVATAR_REPACK` | Iluvatar | Set to `0`/`off`/`false` to disable load-time `Q4_0`/`Q8_0` split weight repacking (falls back to CPU for quantized weights). |
 
 ---
 
@@ -262,7 +263,7 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_check.py \
 python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
   --build-dir build-spacemit --model /path/to/model.gguf --quick
 
-# Iluvatar BI-V150 acceptance suite
+# Iluvatar BI-V150 acceptance suite (supports --model, --model-q4, --model-q8, --model-moe, --model-qwen35)
 python3 ggml-flagos/providers/iluvatar/tools/iluvatar_check.py \
   --build-dir build-iluvatar --kernel-dir "$HOME/flagos-iluvatar-kernels" \
   --model /path/to/model.gguf --ppl-text /path/to/wikitext-2.raw
