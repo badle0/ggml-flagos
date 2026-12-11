@@ -54,7 +54,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[4]
 DEVICE = "FlagOS:SpacemiT:0"
 # the upstream release this tree is merged from: change it with the base
-UI_VERSION = "b12828"
+UI_VERSION = "b13186"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # the ops the provider claims (GLU cases are named by their GLU op), and the test-backend-ops graphs that chain them
 OPS = ["ADD", "MUL", "RMS_NORM", "ROPE", "SET_ROWS", "GET_ROWS", "SWIGLU", "MUL_MAT", "FLASH_ATTN_EXT", "CPY", "SCALE",

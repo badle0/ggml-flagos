@@ -41,7 +41,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[4]
 DEVICE = "FlagOS:Iluvatar:0"
-UI_VERSION = "b12828"
+UI_VERSION = "b13186"
 
 FLAGGEMS_OPS = [
     "ADD", "MUL", "DIV", "CLAMP", "RMS_NORM", "NORM", "L2_NORM",

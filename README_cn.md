@@ -1,6 +1,6 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
-  <a href="https://github.com/ggml-org/llama.cpp/releases/tag/b12828"><img src="https://img.shields.io/badge/llama.cpp-b12828-4B5563" alt="llama.cpp b12828"></a>
+  <a href="https://github.com/ggml-org/llama.cpp/releases/tag/b13186"><img src="https://img.shields.io/badge/llama.cpp-b13186-4B5563" alt="llama.cpp b13186"></a>
   <a href="#当前支持范围"><img src="https://img.shields.io/badge/providers-SpacemiT%20K3%20%7C%20Iluvatar%20BI--V150-0E7490" alt="Providers: SpacemiT K3 | Iluvatar BI-V150"></a>
   <a href="https://github.com/flagos-ai"><img src="https://img.shields.io/badge/ecosystem-FlagOS-1F2937" alt="FlagOS Ecosystem"></a>
 </p>
@@ -11,7 +11,7 @@
 
 <p align="center"><b>面向未修改原版 <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a> 的树外（out-of-tree）<a href="https://github.com/flagos-ai">FlagOS</a> ggml 后端 —— 共享 L0 运行时核心，<code>dlopen</code> 隔离各厂商插件。</b></p>
 
-`ggml-flagos` 基于未修改的上游 `llama.cpp`（固定在发布标签 `b12828`），构建单一动态加载的 ggml 后端（`libggml-flagos.so`）及按硬件厂商隔离的 provider 插件（`libflagos-provider-<vendor>.{so,dylib}`）。原版 `llama.cpp` 可执行程序（`llama-bench`、`llama-completion`、`llama-perplexity`、`llama-server`、`test-backend-ops`）只需通过 `GGML_BACKEND_PATH` 即可在运行时加载，无需对 `llama.cpp` 打任何补丁。
+`ggml-flagos` 基于未修改的上游 `llama.cpp`（固定在发布标签 `b13186`），构建单一动态加载的 ggml 后端（`libggml-flagos.so`）及按硬件厂商隔离的 provider 插件（`libflagos-provider-<vendor>.{so,dylib}`）。原版 `llama.cpp` 可执行程序（`llama-bench`、`llama-completion`、`llama-perplexity`、`llama-server`、`test-backend-ops`）只需通过 `GGML_BACKEND_PATH` 即可在运行时加载，无需对 `llama.cpp` 打任何补丁。
 
 核心架构契约是**插件边界**：`libggml-flagos.so` 不链接任何厂商 SDK。所有硬件运行时、驱动与 AOT 算子包均严格隔离在纯 C11 `dlopen` 插件 ABI 之后，新增 FlagOS 硬件支持时无需改动 `llama.cpp`，也不会将共享核心耦合到厂商工具链。
 
@@ -27,7 +27,7 @@
 
 | | |
 | --- | --- |
-| **原版 `llama.cpp` 即插即用** | 基于未修改的 `llama.cpp`（`b12828`）树外构建，通过 `GGML_BACKEND_PATH` 加载进原版二进制，无需维护 fork 运行时或自定义模型加载器。 |
+| **原版 `llama.cpp` 即插即用** | 基于未修改的 `llama.cpp`（`b13186`）树外构建，通过 `GGML_BACKEND_PATH` 加载进原版二进制，无需维护 fork 运行时或自定义模型加载器。 |
 | **核心零厂商 SDK 依赖** | `libggml-flagos.so` 仅包含 FlagOS 注册表、共享 L0 后端/计划缓存/诊断/加载层及轻量级厂商适配层；厂商库（`libspert`、CoreX `libcuda`）只链接进同级 `dlopen` 插件。 |
 | **原生指令与 FlagGems AOT 双路线** | **SpacemiT K3** 通过 `spine-runtime` 在 A100 AI 核上以整图单次调度（插件 ABI v4）执行 RVV 1.0 + IME2 算子。**Iluvatar BI-V150** 调度 [FlagGems](https://github.com/flagos-ai/FlagGems)（`_iluvatar`）与 `FlagGems-vllm` 算子，经 [FlagTree](https://github.com/flagos-ai/FlagTree) `triton.compile(ASTSource)` 离线编译与自动调优生成 `.cubin` 算子包，并结合 CoreX Graph 捕获执行。 |
 | **无硬件即可在主机侧完整测试** | 两个 provider 均内置主机测试设备 —— 多 tile K3 模拟器与插件下层 `PROT_NONE` mock CoreX 驱动（可即时捕获对设备内存的非法主机解引用），任意 Linux 或 macOS 均可运行核心、加载器与算子调度测试。 |
@@ -60,7 +60,7 @@ cmake --build build-host -j --target \
   ggml-flagos flagos-checks test-backend-ops llama-bench
 ```
 
-> 在 macOS 上，可追加 `-DGGML_METAL=OFF -DGGML_BLAS=OFF` 以单独隔离测试模拟的 FlagOS 设备。如需复用本地已有的 `b12828` 版本 `llama.cpp` 目录而非子模块，请传入 `-DFLAGOS_LLAMA_CPP_DIR=/path/to/llama.cpp`。
+> 在 macOS 上，可追加 `-DGGML_METAL=OFF -DGGML_BLAS=OFF` 以单独隔离测试模拟的 FlagOS 设备。如需复用本地已有的 `b13186` 版本 `llama.cpp` 目录而非子模块，请传入 `-DFLAGOS_LLAMA_CPP_DIR=/path/to/llama.cpp`。
 
 通过 CTest 运行核心与 provider 单元测试：
 
@@ -291,7 +291,7 @@ cmake --install build-spacemit --prefix /path/to/prefix
 | [`ggml-flagos/providers/spacemit/`](ggml-flagos/providers/spacemit/) | SpacemiT K3 轻量适配层、`spine-runtime` + RVV/IME2 插件（ABI v4）、单元测试及 K3 验收/TTFT/算子评测工具 |
 | [`ggml-flagos/providers/iluvatar/`](ggml-flagos/providers/iluvatar/) | Iluvatar BI-V150 轻量适配层、CoreX Driver（仅 `libcuda`）插件、FlagGems AOT 算子编译器（`triton.compile` + Autotune）、`PROT_NONE` mock 驱动及验收脚本 |
 | [`ggml-flagos/tests/`](ggml-flagos/tests/) | 硬件无关核心测试（`flagos-check-{provider,target,registry,core}`） |
-| `llama.cpp/` | 未修改的上游 `llama.cpp` git 子模块（固定于标签 `b12828`） |
+| `llama.cpp/` | 未修改的上游 `llama.cpp` git 子模块（固定于标签 `b13186`） |
 
 ---
 

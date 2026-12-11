@@ -36,7 +36,7 @@ option(LLAMA_BUILD_APP      "llama: build unified app"          OFF)
 option(LLAMA_BUILD_UI       "llama: build Llama Chat UI"        OFF)
 
 # Default prebuilt web UI tag so tagless shallow submodule clones do not drift to 'latest'
-set(FLAGOS_LLAMA_UI_VERSION "b12828" CACHE STRING "Default HF_UI_VERSION for llama-server prebuilt UI")
+set(FLAGOS_LLAMA_UI_VERSION "b13186" CACHE STRING "Default HF_UI_VERSION for llama-server prebuilt UI")
 if (NOT DEFINED ENV{HF_UI_VERSION} AND NOT DEFINED ENV{HF_WEBUI_VERSION})
     set(ENV{HF_UI_VERSION} "${FLAGOS_LLAMA_UI_VERSION}")
 endif()

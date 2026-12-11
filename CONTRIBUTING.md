@@ -75,7 +75,7 @@ Every pull request is checked against these boundaries:
 
 ## Bumping the Pinned `llama.cpp` Base
 
-When advancing the `llama.cpp` release tag (currently `b12828`), update all four locations
+When advancing the `llama.cpp` release tag (currently `b13186`), update all four locations
 together so prebuilt UI tags, scripts, and docs stay in sync:
 
 1. Advance the `llama.cpp` submodule pointer (`git -C llama.cpp checkout <tag>`).

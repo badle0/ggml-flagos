@@ -2199,7 +2199,7 @@ static ggml_tensor * build_flash_attn(ggml_context * ctx, ggml_tensor * q, ggml_
                                           logit_softcap);
     ggml_prec_set_acc(a, GGML_PREC_F32);
     if (sinks != nullptr) {
-        ggml_flash_attn_ext_add_sinks(a, sinks);
+        ggml_flash_attn_ext_set_sinks(a, sinks);
     }
     return a;
 }
@@ -2428,7 +2428,7 @@ class log_capture {
 // rows took the first row's slope
 static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
     // claimed exactly: llama.cpp's graph (here before allocation) at head sizes up to 256, without a mask too; not head
-    // size 257, F32 or quantized K and V, or K and V of different types
+    // size 260, F32 or quantized K and V, or K and V of different types
     ggml_init_params params = { ggml_tensor_overhead() * 512, nullptr, true };
     ggml_context *   ctx    = ggml_init(params);
     REQUIRE(ctx != nullptr);
@@ -2442,11 +2442,11 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
     CHECK(ggml_backend_dev_supports_op(dev, fa(128, GGML_TYPE_F16, GGML_TYPE_F16, true)));
     CHECK(ggml_backend_dev_supports_op(dev, fa(64, GGML_TYPE_F16, GGML_TYPE_F16, true)));
     CHECK(ggml_backend_dev_supports_op(dev, fa(128, GGML_TYPE_F16, GGML_TYPE_F16, false)));
-    CHECK(ggml_backend_dev_supports_op(dev, fa(129, GGML_TYPE_F16, GGML_TYPE_F16, true)));
+    CHECK(ggml_backend_dev_supports_op(dev, fa(132, GGML_TYPE_F16, GGML_TYPE_F16, true)));
     CHECK(ggml_backend_dev_supports_op(dev, fa(192, GGML_TYPE_F16, GGML_TYPE_F16, true)));
     CHECK(ggml_backend_dev_supports_op(dev, fa(256, GGML_TYPE_F16, GGML_TYPE_F16, true)));
     CHECK(ggml_backend_dev_supports_op(dev, fa(256, GGML_TYPE_F16, GGML_TYPE_F16, false)));
-    CHECK(!ggml_backend_dev_supports_op(dev, fa(257, GGML_TYPE_F16, GGML_TYPE_F16, true)));
+    CHECK(!ggml_backend_dev_supports_op(dev, fa(260, GGML_TYPE_F16, GGML_TYPE_F16, true)));
     CHECK(!ggml_backend_dev_supports_op(dev, fa(128, GGML_TYPE_F32, GGML_TYPE_F32, true)));
     CHECK(!ggml_backend_dev_supports_op(dev, fa(128, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true)));
     CHECK(!ggml_backend_dev_supports_op(dev, fa(128, GGML_TYPE_F16, GGML_TYPE_Q8_0, true)));
@@ -2480,8 +2480,8 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
         ggml_flash_attn_ext_set_n_kv_max(sparse, 64);
         form(true, sparse, "n_kv_max 64");
         ggml_tensor * biased = fa(128, GGML_TYPE_F16, GGML_TYPE_F16, true);
-        ggml_flash_attn_ext_add_indexed_bias(biased, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 17, 32, 7, 1),
-                                             ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 256, 7));
+        ggml_flash_attn_ext_set_bias(biased, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 17, 32, 7, 1),
+                                     ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 256, 7));
         form(false, biased, "an indexed bias of 17 bins");
         // ggml_flash_attn_ext_rows: K and V shared by the slices, the mask's columns rows of kv_rows
         ggml_tensor * kc = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128 * 8, 256);
@@ -2882,7 +2882,7 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
         n_tiled_repeat += repeat;
     }
 
-    // head sizes above 128 (plan.md "Step 2 spec", B: Qwen3.5's 256; 129 and 192 for the edges). On the K3 the backend
+    // head sizes above 128 (plan.md "Step 2 spec", B: Qwen3.5's 256; 132 and 192 for the edges, 16-byte aligned q rows). On the K3 the backend
     // runs the RVV kernels (above 128 in segments of 128) on the AI cores, on the host and under
     // GGML_FLAGOS_KERNEL_VARIANTS=0 the references. Each case must take its contract (one-step, paired split, KV-head
     // split) under its switches, a one-step case its kernel by the counter (tiled or one-chunk; the reference on the
@@ -2913,7 +2913,7 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
     const char * const     ime2_p   = "flash_attn.ime2.prepack";
     const attn_mask        causal   = attn_mask::causal;
     std::vector<wide_case> wide_cases;
-    for (int64_t d : { 129, 192, 256 }) {
+    for (int64_t d : { 132, 192, 256 }) {
         const char * const batch_first = d == 256 ? ime2_p : one_step;
         const int          batch_kern  = d == 256 ? -1 : 0;
         wide_cases.push_back({ "1 token, 37 of 256 cells valid", { 16, 4, d, 256, 1, 36 }, one_step, 1 });
@@ -2978,7 +2978,7 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
         const std::vector<float> ref(r, r + n);
         const bool               split = std::strncmp(c.first, "flash_attn.split", 16) == 0;
         // the tiled row bound where the CPU runs its tiled kernel: 64 tokens or more and DV a multiple of its vector
-        // width (ops.cpp, use_tiled: 4 floats on NEON and RVV, at most 16), so not at 129
+        // width (ops.cpp, use_tiled: 4 floats on NEON and RVV, at most 16), so not at 132
         const bool   cpu_tiled = c.s.n_tokens >= k_attn_tiled_tokens && c.s.d % 16 == 0;
         const double row_bound = cpu_tiled ? k_attn_max_row_nmse_tiled : k_attn_max_row_nmse;
 
@@ -3156,7 +3156,7 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
                 tiled_cases.size(), e_tiled, k_attn_max_nmse, e_tiled_row, k_attn_max_row_nmse, e_tiled_row64,
                 k_attn_max_row_nmse_tiled, expect_reference ? "reference" : "tiled kernel", n_tiled_ran,
                 tiled_cases.size(), n_tiled_repeat, tiled_cases.size(), reference_label());
-    std::printf("attn     head sizes 129, 192 and 256 (16 or 32 query and 4 or 8 KV heads; 8 and 2 at 256) on %zu "
+    std::printf("attn     head sizes 132, 192 and 256 (16 or 32 query and 4 or 8 KV heads; 8 and 2 at 256) on %zu "
                 "cases, the backend on the %s (1 token at n_kv 256-4096: one-chunk 4- and 2-row, ALiBi 1-row, split; "
                 "2-7 tokens: KV-head split 2-16 rows a pass, 1-row with it off; batches of 26, 99 and 128; softcap, "
                 "sinks, no mask): its contract taken in %d/%zu, the one-step kernel by the counter in %d/%d; vs CPU "
