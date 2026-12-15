@@ -254,6 +254,28 @@ void test_manifest_phase1_phase2_and_weight_repack() {
         "\"num_ctas\": 1, \"block_elems\": 128, \"tile_m\": 1, \"tile_n\": 16, \"tile_k\": 128, \"shared_mem_bytes\": 0, "
         "\"global_scratch_bytes\": 0, \"global_scratch_align\": 1, \"profile_scratch_bytes\": 0, \"profile_scratch_align\": 1 },\n"
         "      \"args\": [ { \"role\": \"gdn_beta_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"gdn_scale\", \"kind\": \"f32\", \"bytes\": 4 } ]\n"
+        "    },\n"
+        "    {\n"
+        "      \"id\": \"attn_msplitk\", \"op\": \"FLASH_ATTN_EXT\", \"artifact\": \"k.cubin\", \"format\": \"cubin\", "
+        "\"sha256\": \"" + sha + "\", \"symbol\": \"masked_attn_decode_splitk_f16_mf16_d128_g4_sk8\", \"kernel_source\": \"exp::masked_attn\",\n"
+        "      \"contract\": { \"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f16\", \"f16\", \"f16\"], \"contiguous\": false, "
+        "\"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": 128, \"group_head\": 4, \"split_k\": 8, \"has_mask\": 1, \"variant\": \"masked_decode_splitk\" },\n"
+        "      \"tune\": { \"group\": \"g4\", \"config_id\": \"bkv64_w4_s1\", \"num_stages\": 1, \"bench_ns\": 12000, \"is_default\": true },\n"
+        "      \"launch\": { \"grid_mode\": \"attn_masked_decode_2d\", \"block_x\": 256, \"block_y\": 1, \"block_z\": 1, \"num_warps\": 4, "
+        "\"num_ctas\": 1, \"block_elems\": 64, \"tile_m\": 1, \"tile_n\": 64, \"tile_k\": 1, \"shared_mem_bytes\": 0, "
+        "\"global_scratch_bytes\": 0, \"global_scratch_align\": 1, \"profile_scratch_bytes\": 0, \"profile_scratch_align\": 1 },\n"
+        "      \"args\": [ { \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_kv_ctx\", \"kind\": \"i32\", \"bytes\": 4 } ]\n"
+        "    },\n"
+        "    {\n"
+        "      \"id\": \"attn_mreduce\", \"op\": \"FLASH_ATTN_EXT\", \"artifact\": \"k.cubin\", \"format\": \"cubin\", "
+        "\"sha256\": \"" + sha + "\", \"symbol\": \"masked_attn_decode_reduce_d128_sk8\", \"kernel_source\": \"exp::masked_attn\",\n"
+        "      \"contract\": { \"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\"], \"contiguous\": false, "
+        "\"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": 128, \"split_k\": 8, \"variant\": \"masked_decode_reduce\" },\n"
+        "      \"tune\": { \"group\": \"g5\", \"config_id\": \"w4_s1\", \"num_stages\": 1, \"bench_ns\": 3000, \"is_default\": true },\n"
+        "      \"launch\": { \"grid_mode\": \"attn_masked_reduce_1d\", \"block_x\": 256, \"block_y\": 1, \"block_z\": 1, \"num_warps\": 4, "
+        "\"num_ctas\": 1, \"block_elems\": 128, \"tile_m\": 1, \"tile_n\": 128, \"tile_k\": 1, \"shared_mem_bytes\": 0, "
+        "\"global_scratch_bytes\": 0, \"global_scratch_align\": 1, \"profile_scratch_bytes\": 0, \"profile_scratch_align\": 1 },\n"
+        "      \"args\": [ { \"role\": \"attn_partial_out_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 } ]\n"
         "    }\n"
         "  ]\n"
         "}\n";
@@ -264,7 +286,7 @@ void test_manifest_phase1_phase2_and_weight_repack() {
     CHECK(iluvatar_manifest_load(mpath, "ivcore11", 64, &m, &detail));
     CHECK(m.flaggems_ext_commit == "5cb76c6");
     CHECK(m.runtime_dim_shim == "ast_strip_non_tile_constexpr_v1_trial");
-    CHECK(m.kernels.size() == 3);
+    CHECK(m.kernels.size() == 5);
     CHECK(m.kernels[0].op == GGML_OP_MUL_MAT_ID && m.kernels[0].contract.dtype_src[0] == GGML_TYPE_Q4_0);
     CHECK(m.kernels[0].contract.top_k == 8 && m.kernels[0].contract.quant_bits == 4 && m.kernels[0].contract.group_size == 32);
     CHECK(m.kernels[1].op == GGML_OP_MUL_MAT_ID && m.kernels[1].launch.grid_mode == iluvatar_grid_mode::moe_words_2d);
@@ -272,6 +294,12 @@ void test_manifest_phase1_phase2_and_weight_repack() {
     CHECK(m.kernels[1].contract.dtype_dst == GGML_TYPE_F32 && m.kernels[1].contract.dtype_src.size() == 2 &&
           m.kernels[1].contract.dtype_src[0] == GGML_TYPE_Q4_0 && m.kernels[1].contract.dtype_src[1] == GGML_TYPE_F32);
     CHECK(m.kernels[2].op == GGML_OP_GATED_DELTA_NET && m.kernels[2].launch.grid_mode == iluvatar_grid_mode::gdn_recurrent_1d);
+    CHECK(m.kernels[3].op == GGML_OP_FLASH_ATTN_EXT && m.kernels[3].launch.grid_mode == iluvatar_grid_mode::attn_masked_decode_2d);
+    CHECK(m.kernels[3].contract.variant == "masked_decode_splitk" && m.kernels[3].contract.head_dim == 128 &&
+          m.kernels[3].contract.group_head == 4 && m.kernels[3].contract.split_k == 8 && m.kernels[3].contract.has_mask == 1);
+    CHECK(m.kernels[4].op == GGML_OP_FLASH_ATTN_EXT && m.kernels[4].launch.grid_mode == iluvatar_grid_mode::attn_masked_reduce_1d);
+    CHECK(m.kernels[4].contract.variant == "masked_decode_reduce" && m.kernels[4].contract.head_dim == 128 &&
+          m.kernels[4].contract.split_k == 8);
 
     std::remove(mpath.c_str());
     std::remove(cpath.c_str());
@@ -1616,6 +1644,200 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_backend_buffer_free(in_buf);
         ggml_free(ctx);
         ggml_free(ctx_in);
+    }
+
+    // Case 13: Masked Split-KV Decode FlashAttention (Commit 2)
+    // - Q_CTX = 1 and Q_CTX = 2 (llama-server c=2 unified KV cache with opposite halves masked to -inf)
+    //   across n_kv = 128, 512, 2048 (SPLIT_K = 1, 4, 8), GQA Hq=8 / Hkv=2 (g=4), D=128, F16 KV + F16 mask vs CPU.
+    // - Unmasked decode (mask = nullptr), all-masked split & all-masked query edge cases (zero NaNs),
+    //   FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q=0 fallback toggle, and prefill (Q_CTX = 16 > max_q) -> _attn_fwd.
+    {
+        constexpr int   D   = 128;
+        constexpr int   Hq  = 8;
+        constexpr int   Hkv = 2;
+        const float     sc  = 1.0f / std::sqrt(static_cast<float>(D));
+        const ggml_fp16_t neg_inf_f16 = ggml_fp32_to_fp16(-INFINITY);
+        const ggml_fp16_t zero_f16    = ggml_fp32_to_fp16(0.0f);
+
+        const char *      prev_max_q  = std::getenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
+        const std::string saved_max_q = prev_max_q != nullptr ? std::string(prev_max_q) : std::string();
+        unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
+
+        auto run_fa_check = [&](int n_q, int n_kv, const std::vector<ggml_fp16_t> * hMask,
+                                float tol, int all_masked_q_slot) {
+            ggml_init_params pin{ ctx_mem, ctx_in_buf.data(), true };
+            ggml_init_params p{ ctx_mem, ctx_buf.data(), true };
+            ggml_context *   ctx_in = ggml_init(pin);
+            ggml_context *   ctx    = ggml_init(p);
+
+            ggml_tensor * q_dev = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, D, n_q, Hq);
+            ggml_tensor * k_dev = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D, n_kv, Hkv);
+            ggml_tensor * v_dev = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D, n_kv, Hkv);
+            ggml_tensor * m_dev = hMask != nullptr ? ggml_new_tensor_2d(ctx_in, GGML_TYPE_F16, n_kv, n_q) : nullptr;
+            ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+            CHECK(in_buf != nullptr);
+
+            std::vector<float>       hQ(static_cast<size_t>(D * n_q * Hq));
+            std::vector<ggml_fp16_t> hK(static_cast<size_t>(D * n_kv * Hkv));
+            std::vector<ggml_fp16_t> hV(static_cast<size_t>(D * n_kv * Hkv));
+            for (size_t i = 0; i < hQ.size(); ++i) hQ[i] = std::sin(static_cast<float>(i + 1) * 0.17f) * 0.6f;
+            for (size_t i = 0; i < hK.size(); ++i) hK[i] = ggml_fp32_to_fp16(std::cos(static_cast<float>(i + 3) * 0.13f) * 0.5f);
+            for (size_t i = 0; i < hV.size(); ++i) hV[i] = ggml_fp32_to_fp16(std::sin(static_cast<float>(i + 7) * 0.11f) * 0.4f);
+
+            ggml_backend_tensor_set(q_dev, hQ.data(), 0, hQ.size() * sizeof(float));
+            ggml_backend_tensor_set(k_dev, hK.data(), 0, hK.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(v_dev, hV.data(), 0, hV.size() * sizeof(ggml_fp16_t));
+            if (m_dev != nullptr) {
+                CHECK(hMask->size() == static_cast<size_t>(n_kv * n_q));
+                ggml_backend_tensor_set(m_dev, hMask->data(), 0, hMask->size() * sizeof(ggml_fp16_t));
+            }
+
+            ggml_tensor * out_dev = ggml_flash_attn_ext(ctx, q_dev, k_dev, v_dev, m_dev, sc, 0.0f, 0.0f);
+            ggml_set_output(out_dev);
+            CHECK(ggml_backend_dev_supports_op(dev_iluv, out_dev));
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out_dev);
+            ggml_backend_sched_reset(sched);
+            CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+            CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
+            CHECK(ggml_backend_sched_get_tensor_backend(sched, out_dev) == be_iluv);
+            CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+            const size_t       n_out = static_cast<size_t>(D * Hq * n_q);
+            std::vector<float> got(n_out, -1.0f);
+            ggml_backend_tensor_get(out_dev, got.data(), 0, n_out * sizeof(float));
+            for (float v : got) {
+                CHECK(!std::isnan(v) && !std::isinf(v));
+            }
+
+            // CPU golden reference
+            std::vector<uint8_t>  cpu_mem(2 * 1024 * 1024);
+            ggml_init_params      pc{ cpu_mem.size(), cpu_mem.data(), true };
+            ggml_context *        ctx_c = ggml_init(pc);
+            ggml_tensor *         qc    = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F32, D, n_q, Hq);
+            ggml_tensor *         kc    = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F16, D, n_kv, Hkv);
+            ggml_tensor *         vc    = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F16, D, n_kv, Hkv);
+            ggml_tensor *         mc    = hMask != nullptr ? ggml_new_tensor_2d(ctx_c, GGML_TYPE_F16, n_kv, n_q) : nullptr;
+            ggml_tensor *         oc    = ggml_flash_attn_ext(ctx_c, qc, kc, vc, mc, sc, 0.0f, 0.0f);
+            ggml_backend_buffer_t cbuf  = ggml_backend_alloc_ctx_tensors(ctx_c, be_cpu);
+            CHECK(cbuf != nullptr);
+            ggml_backend_tensor_set(qc, hQ.data(), 0, hQ.size() * sizeof(float));
+            ggml_backend_tensor_set(kc, hK.data(), 0, hK.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(vc, hV.data(), 0, hV.size() * sizeof(ggml_fp16_t));
+            if (mc != nullptr) {
+                ggml_backend_tensor_set(mc, hMask->data(), 0, hMask->size() * sizeof(ggml_fp16_t));
+            }
+            ggml_cgraph * gfc = ggml_new_graph(ctx_c);
+            ggml_build_forward_expand(gfc, oc);
+            const std::vector<float> ref = run_cpu_graph(gfc, oc);
+
+            if (all_masked_q_slot >= 0) {
+                const size_t slot_elems = static_cast<size_t>(D * Hq);
+                for (int qi = 0; qi < n_q; ++qi) {
+                    const size_t base = static_cast<size_t>(qi) * slot_elems;
+                    if (qi == all_masked_q_slot) {
+                        for (size_t i = 0; i < slot_elems; ++i) {
+                            CHECK(got[base + i] == 0.0f);
+                        }
+                    } else {
+                        for (size_t i = 0; i < slot_elems; ++i) {
+                            CHECK(std::fabs(got[base + i] - ref[base + i]) < tol);
+                        }
+                    }
+                }
+            } else {
+                CHECK(max_abs_diff(got, ref) < tol);
+            }
+
+            ggml_backend_buffer_free(cbuf);
+            ggml_free(ctx_c);
+            ggml_backend_buffer_free(in_buf);
+            ggml_free(ctx);
+            ggml_free(ctx_in);
+        };
+
+        // 13a. Masked & unmasked decode across Q_CTX in {1, 2} and n_kv in {128, 512, 2048} (SPLIT_K = 1, 4, 8)
+        for (int n_kv : { 128, 512, 2048 }) {
+            // Q_CTX = 1 masked (first half valid with finite bias, second half -inf) & unmasked
+            {
+                std::vector<ggml_fp16_t> hMask(static_cast<size_t>(n_kv), neg_inf_f16);
+                for (int ki = 0; ki < n_kv / 2; ++ki) {
+                    hMask[static_cast<size_t>(ki)] = ggml_fp32_to_fp16(-0.125f * static_cast<float>(ki % 5));
+                }
+                run_fa_check(1, n_kv, &hMask, 1e-3f, -1);
+                run_fa_check(1, n_kv, nullptr, 1e-3f, -1);
+            }
+            // Q_CTX = 2 unified KV cache: slot 0 attends [0, n_kv/2), slot 1 attends [n_kv/2, n_kv)
+            {
+                std::vector<ggml_fp16_t> hMask(static_cast<size_t>(2 * n_kv), neg_inf_f16);
+                for (int ki = 0; ki < n_kv / 2; ++ki) {
+                    hMask[static_cast<size_t>(ki)] = zero_f16;
+                }
+                for (int ki = n_kv / 2; ki < n_kv; ++ki) {
+                    hMask[static_cast<size_t>(n_kv + ki)] = ggml_fp32_to_fp16(-0.25f * static_cast<float>(ki % 4));
+                }
+                run_fa_check(2, n_kv, &hMask, 1e-3f, -1);
+                run_fa_check(2, n_kv, nullptr, 1e-3f, -1);
+            }
+        }
+
+        // 13b. All-masked split edge cases (n_kv = 512 -> SPLIT_K = 4):
+        //      - Partial-row all-masked splits (3 of 4 splits 100% -inf) vs CPU
+        //      - Full-row all-masked slot 0 (4 of 4 splits 100% -inf -> exact 0.0f, zero NaNs) + active slot 1 vs CPU
+        {
+            constexpr int            n_kv = 512;
+            std::vector<ggml_fp16_t> hMaskSplit(static_cast<size_t>(2 * n_kv), neg_inf_f16);
+            for (int ki = n_kv - 16; ki < n_kv; ++ki) {
+                hMaskSplit[static_cast<size_t>(ki)] = zero_f16;
+            }
+            for (int ki = 0; ki < 16; ++ki) {
+                hMaskSplit[static_cast<size_t>(n_kv + ki)] = zero_f16;
+            }
+            run_fa_check(2, n_kv, &hMaskSplit, 1e-3f, -1);
+
+            std::vector<ggml_fp16_t> hMaskAll(static_cast<size_t>(2 * n_kv), neg_inf_f16);
+            for (int ki = 256; ki < 320; ++ki) {
+                hMaskAll[static_cast<size_t>(n_kv + ki)] = zero_f16;
+            }
+            run_fa_check(2, n_kv, &hMaskAll, 1e-3f, /*all_masked_q_slot=*/0);
+        }
+
+        // 13c. FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q=0 fallback toggle (routes to _attn_fwd / legacy decode)
+        {
+            constexpr int            n_kv = 512;
+            std::vector<ggml_fp16_t> hMask(static_cast<size_t>(2 * n_kv), neg_inf_f16);
+            for (int ki = 0; ki < n_kv / 2; ++ki) {
+                hMask[static_cast<size_t>(ki)] = zero_f16;
+            }
+            for (int ki = n_kv / 2; ki < n_kv; ++ki) {
+                hMask[static_cast<size_t>(n_kv + ki)] = zero_f16;
+            }
+            setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q", "0", 1);
+            run_fa_check(2, n_kv, &hMask, 5e-3f, -1);
+            run_fa_check(1, n_kv, nullptr, 1e-3f, -1);
+            unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
+        }
+
+        // 13d. Prefill (Q_CTX = 16 > max_q=8) continues routing to _attn_fwd with causal mask
+        {
+            constexpr int            n_q  = 16;
+            constexpr int            n_kv = 128;
+            std::vector<ggml_fp16_t> hMask(static_cast<size_t>(n_q * n_kv), neg_inf_f16);
+            for (int qi = 0; qi < n_q; ++qi) {
+                const int limit = n_kv - n_q + qi + 1;
+                for (int ki = 0; ki < limit; ++ki) {
+                    hMask[static_cast<size_t>(qi * n_kv + ki)] = zero_f16;
+                }
+            }
+            run_fa_check(n_q, n_kv, &hMask, 5e-3f, -1);
+        }
+
+        if (prev_max_q != nullptr) {
+            setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q", saved_max_q.c_str(), 1);
+        } else {
+            unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
+        }
     }
 
     ggml_backend_sched_free(sched);

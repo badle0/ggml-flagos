@@ -391,6 +391,57 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         endforeach()
     endforeach()
 
+    # 14b. FLASH_ATTN_EXT masked Split-KV decode (Q_CTX = 1..8, masked & unmasked)
+    set(_args_attn_masked_decode
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src3\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_sm_scale\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"attn_partial_out_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_partial_l_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_partial_m_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"attn_z\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_q_heads\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_q_ctx\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_kv_ctx\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+    set(_args_attn_masked_reduce
+        "{ \"role\": \"attn_partial_out_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_partial_l_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_partial_m_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"attn_z\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_q_heads\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_q_ctx\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+
+    foreach (_kdt f16 bf16 f32)
+        foreach (_hd 64 128 256)
+            if ((_kdt STREQUAL "bf16" OR _kdt STREQUAL "f32") AND _hd EQUAL 256)
+                continue()
+            endif()
+            if (_hd EQUAL 256)
+                set(_bkv 32)
+            else()
+                set(_bkv 64)
+            endif()
+            foreach (_gh 1 2 4 8)
+                if (_kdt STREQUAL "f32" AND _gh EQUAL 8)
+                    continue()
+                endif()
+                foreach (_sk 1 4 8 16 32)
+                    flagos_iluvatar_add_mock_kernel("attn_masked_decode_splitk_${_kdt}_nomask_d${_hd}_g${_gh}_sk${_sk}" "FLASH_ATTN_EXT"
+                        "masked_attn_decode_splitk_${_kdt}_nomask_d${_hd}_g${_gh}_sk${_sk}"
+                        "experimental.masked_attn_decode_splitk::masked_attn_decode_splitk_kernel" "attn_masked_decode_2d" ${_bkv} 1 ${_bkv} 1
+                        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"${_kdt}\", \"${_kdt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": ${_hd}, \"group_head\": ${_gh}, \"split_k\": ${_sk}, \"has_mask\": 0, \"variant\": \"masked_decode_splitk\""
+                        "\"group\": \"attn_masked_decode_${_kdt}_nomask_d${_hd}_g${_gh}_sk${_sk}\", \"config_id\": \"bkv${_bkv}_w4_s1\", \"num_stages\": 1, \"bench_ns\": 12000, \"is_default\": true"
+                        "${_args_attn_masked_decode}")
+                    foreach (_mdt f16 f32)
+                        flagos_iluvatar_add_mock_kernel("attn_masked_decode_splitk_${_kdt}_m${_mdt}_d${_hd}_g${_gh}_sk${_sk}" "FLASH_ATTN_EXT"
+                            "masked_attn_decode_splitk_${_kdt}_m${_mdt}_d${_hd}_g${_gh}_sk${_sk}"
+                            "experimental.masked_attn_decode_splitk::masked_attn_decode_splitk_kernel" "attn_masked_decode_2d" ${_bkv} 1 ${_bkv} 1
+                            "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"${_kdt}\", \"${_kdt}\", \"${_mdt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": ${_hd}, \"group_head\": ${_gh}, \"split_k\": ${_sk}, \"has_mask\": 1, \"variant\": \"masked_decode_splitk\""
+                            "\"group\": \"attn_masked_decode_${_kdt}_m${_mdt}_d${_hd}_g${_gh}_sk${_sk}\", \"config_id\": \"bkv${_bkv}_w4_s1\", \"num_stages\": 1, \"bench_ns\": 13000, \"is_default\": true"
+                            "${_args_attn_masked_decode}")
+                    endforeach()
+                endforeach()
+            endforeach()
+        endforeach()
+    endforeach()
+
+    foreach (_hd 64 128 256)
+        foreach (_sk 1 4 8 16 32)
+            flagos_iluvatar_add_mock_kernel("attn_masked_decode_reduce_d${_hd}_sk${_sk}" "FLASH_ATTN_EXT"
+                "masked_attn_decode_reduce_d${_hd}_sk${_sk}"
+                "experimental.masked_attn_decode_splitk::masked_attn_decode_reduce_kernel" "attn_masked_reduce_1d" ${_hd} 1 ${_hd} 1
+                "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": ${_hd}, \"split_k\": ${_sk}, \"variant\": \"masked_decode_reduce\""
+                "\"group\": \"attn_masked_reduce_d${_hd}_sk${_sk}\", \"config_id\": \"w4_s1\", \"num_stages\": 1, \"bench_ns\": 3000, \"is_default\": true"
+                "${_args_attn_masked_reduce}")
+        endforeach()
+    endforeach()
+
     # 15. Phase 1: DIV, CLAMP, SUM_ROWS, ARGSORT
     flagos_iluvatar_add_mock_kernel("div_f32_rank4" "DIV" "true_div_func_kernel_rank_4_f32"
         "flag_gems.runtime.backend._iluvatar.ops.div::true_div_func" "tiles_1d" 512 1 1 1

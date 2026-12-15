@@ -547,6 +547,20 @@ bool compute_launch_grid(const iluvatar_manifest_kernel & spec, const iluvatar_s
         case iluvatar_grid_mode::attn_reduce_1d:
             *gx = static_cast<uint32_t>(ctx.attn_z * ctx.attn_q_heads);
             break;
+        case iluvatar_grid_mode::attn_masked_decode_2d: {
+            const int64_t total_rows = ctx.attn_q_ctx * ctx.attn_z * ctx.attn_q_heads;
+            *gx = spec.contract.split_k > 0 ? static_cast<uint32_t>(spec.contract.split_k) : 1;
+            *gy = total_rows > 0 ? static_cast<uint32_t>(total_rows) : 0;
+            *gz = 1;
+            break;
+        }
+        case iluvatar_grid_mode::attn_masked_reduce_1d: {
+            const int64_t total_rows = ctx.attn_q_ctx * ctx.attn_z * ctx.attn_q_heads;
+            *gx = total_rows > 0 ? static_cast<uint32_t>(total_rows) : 0;
+            *gy = 1;
+            *gz = 1;
+            break;
+        }
         case iluvatar_grid_mode::index_2d:
             *gx = cdiv_u32(ctx.idx_len, l.tile_m);
             *gy = cdiv_u32(ctx.idx_inner, l.tile_n);
@@ -1041,6 +1055,147 @@ float rope_yarn_ramp(float low, float high, int i0) {
 // Op Support & Planning Implementations
 //
 
+int64_t get_attn_splitk_max_q() {
+    const char * v = std::getenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
+    if (v == nullptr || v[0] == '\0') {
+        return 8;
+    }
+    if (std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0) {
+        return 0;
+    }
+    char *          end = nullptr;
+    const long long val = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0') {
+        return 8;
+    }
+    if (val <= 0) {
+        return 0;
+    }
+    return val > 65536 ? 65536 : static_cast<int64_t>(val);
+}
+
+struct masked_decode_attn_match {
+    kernel_selection splitk;
+    kernel_selection reduce;
+    int32_t          split_k = 0;
+
+    bool found() const {
+        return splitk.chosen != nullptr && reduce.chosen != nullptr && split_k > 0;
+    }
+};
+
+masked_decode_attn_match select_masked_decode_attn(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                   iluvatar_runtime_resources * res,
+                                                   const ggml_tensor * node) {
+    masked_decode_attn_match out;
+    const ggml_tensor * q    = node->src[0];
+    const ggml_tensor * k    = node->src[1];
+    const ggml_tensor * v    = node->src[2];
+    const ggml_tensor * mask = node->src[3];
+    if (q == nullptr || k == nullptr || v == nullptr || q->type != GGML_TYPE_F32 || k->type != v->type) {
+        return out;
+    }
+
+    const int64_t head_dim = q->ne[0];
+    const int64_t n_q      = q->ne[1];
+    const int64_t n_head   = q->ne[2];
+    const int64_t n_batch  = q->ne[3];
+    const int64_t n_kv     = k->ne[1];
+    const int64_t n_hkv    = k->ne[2];
+    const int64_t max_q    = get_attn_splitk_max_q();
+    if (max_q <= 0 || n_q <= 0 || n_q > max_q || n_kv <= 0 || n_head <= 0 || n_batch <= 0 ||
+        n_hkv <= 0 || n_head % n_hkv != 0) {
+        return out;
+    }
+    const int32_t group_head = static_cast<int32_t>(n_head / n_hkv);
+    if (head_dim != 64 && head_dim != 128 && head_dim != 256) {
+        return out;
+    }
+    if (group_head != 1 && group_head != 2 && group_head != 4 && group_head != 8) {
+        return out;
+    }
+
+    int64_t qs[4], ks[4], vs[4], ds[4];
+    get_elem_strides(q, qs);
+    get_elem_strides(k, ks);
+    get_elem_strides(v, vs);
+    get_elem_strides(node, ds);
+    if (qs[0] != 1 || ks[0] != 1 || vs[0] != 1 || ds[0] != 1) {
+        return out;
+    }
+    if (mask != nullptr) {
+        int64_t ms[4];
+        get_elem_strides(mask, ms);
+        if (ms[0] != 1) {
+            return out;
+        }
+    }
+
+    int32_t sk_pref[5] = {};
+    int     n_pref     = 0;
+    if (n_kv >= 16384) {
+        sk_pref[0] = 32; sk_pref[1] = 16; sk_pref[2] = 8; sk_pref[3] = 4; sk_pref[4] = 1;
+        n_pref = 5;
+    } else if (n_kv >= 4096) {
+        sk_pref[0] = 16; sk_pref[1] = 8; sk_pref[2] = 4; sk_pref[3] = 1;
+        n_pref = 4;
+    } else if (n_kv >= 1024) {
+        sk_pref[0] = 8; sk_pref[1] = 4; sk_pref[2] = 1;
+        n_pref = 3;
+    } else if (n_kv >= 256) {
+        sk_pref[0] = 4; sk_pref[1] = 8; sk_pref[2] = 1;
+        n_pref = 3;
+    } else {
+        sk_pref[0] = 1; sk_pref[1] = 4;
+        n_pref = 2;
+    }
+
+    const int64_t ne = ggml_nelements(node);
+    for (int i = 0; i < n_pref; ++i) {
+        const int32_t sk = sk_pref[i];
+
+        kernel_query qd;
+        qd.op         = GGML_OP_FLASH_ATTN_EXT;
+        qd.dtype_dst  = GGML_TYPE_F32;
+        qd.dtype_src  = mask != nullptr
+                            ? std::vector<enum ggml_type>{ GGML_TYPE_F32, k->type, k->type, mask->type }
+                            : std::vector<enum ggml_type>{ GGML_TYPE_F32, k->type, k->type };
+        qd.head_dim   = static_cast<int32_t>(head_dim);
+        qd.group_head = group_head;
+        qd.split_k    = sk;
+        qd.has_mask   = mask != nullptr ? 1 : 0;
+        qd.variant    = "masked_decode_splitk";
+        qd.m          = n_q;
+        qd.k          = n_kv;
+        qd.ne         = ne;
+        kernel_selection d_sel = select_kernels(kernels, res, qd);
+        if (d_sel.chosen == nullptr) {
+            continue;
+        }
+
+        kernel_query qr;
+        qr.op        = GGML_OP_FLASH_ATTN_EXT;
+        qr.dtype_dst = GGML_TYPE_F32;
+        qr.dtype_src = { GGML_TYPE_F32 };
+        qr.head_dim  = static_cast<int32_t>(head_dim);
+        qr.split_k   = sk;
+        qr.variant   = "masked_decode_reduce";
+        qr.m         = n_q;
+        qr.k         = n_kv;
+        qr.ne        = ne;
+        kernel_selection r_sel = select_kernels(kernels, res, qr);
+        if (r_sel.chosen == nullptr) {
+            continue;
+        }
+
+        out.splitk  = std::move(d_sel);
+        out.reduce  = std::move(r_sel);
+        out.split_k = sk;
+        return out;
+    }
+    return out;
+}
+
 bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
     const ggml_tensor * q    = op->src[0];
     const ggml_tensor * k    = op->src[1];
@@ -1083,6 +1238,11 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels, con
             (mask->ne[3] != 1 && mask->ne[3] != n_batch)) {
             return false;
         }
+    }
+
+    // Route 0: Masked / unmasked Split-KV decode (Q_CTX <= max_q) -> masked_decode_splitk + masked_decode_reduce
+    if (select_masked_decode_attn(kernels, nullptr, op).found()) {
+        return true;
     }
 
     // Route 1: Unmasked decode (Q_CTX == 1, F16/BF16 KV) -> _attn_decode_splitk + _attn_decode_reduce
@@ -4750,6 +4910,63 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             get_elem_strides(k, ks);
             get_elem_strides(v, vs);
             get_elem_strides(node, ds);
+
+            // Route 0: Masked / unmasked Split-KV decode (Q_CTX <= max_q) -> masked_decode_splitk + masked_decode_reduce
+            {
+                const masked_decode_attn_match m_match = select_masked_decode_attn(kernels, res, node);
+                if (m_match.found()) {
+                    const int32_t sk     = m_match.split_k;
+                    const int64_t n_rows = n_q * n_batch * n_head;
+
+                    const size_t off_pout = ws;
+                    ws = align_up(ws + static_cast<size_t>(n_rows * sk * head_dim) * sizeof(float), buffer_alignment);
+                    const size_t off_pl = ws;
+                    ws = align_up(ws + static_cast<size_t>(n_rows * sk) * sizeof(float), buffer_alignment);
+                    const size_t off_pm = ws;
+                    ws = align_up(ws + static_cast<size_t>(n_rows * sk) * sizeof(float), buffer_alignment);
+
+                    int64_t mask_s[4] = { 0, 0, 0, 0 };
+                    if (mask != nullptr) {
+                        get_elem_strides(mask, mask_s);
+                        if (mask->ne[2] == 1 && n_head > 1) { mask_s[2] = 0; }
+                        if (mask->ne[3] == 1 && n_batch > 1) { mask_s[3] = 0; }
+                    }
+
+                    iluvatar_step_ctx ctx;
+                    ctx.src0          = tensor_addr(q);
+                    ctx.src1          = tensor_addr(k);
+                    ctx.src2          = tensor_addr(v);
+                    ctx.src3          = mask != nullptr ? tensor_addr(mask) : tensor_addr(q);
+                    ctx.dst           = tensor_addr(node);
+                    ctx.attn_pout_ptr = off_pout; ctx.attn_pout_is_ws = true;
+                    ctx.attn_pl_ptr   = off_pl;   ctx.attn_pl_is_ws   = true;
+                    ctx.attn_pm_ptr   = off_pm;   ctx.attn_pm_is_ws   = true;
+                    ctx.attn_sm_scale = sm_scale;
+                    ctx.attn_z        = n_batch;
+                    ctx.attn_q_heads  = n_head;
+                    ctx.attn_kv_heads = n_hkv;
+                    ctx.attn_q_ctx    = n_q;
+                    ctx.attn_kv_ctx   = n_kv;
+                    for (int ax = 0; ax < 4; ++ax) {
+                        ctx.src0_s[ax] = qs[ax];
+                        ctx.src1_s[ax] = ks[ax];
+                        ctx.src2_s[ax] = vs[ax];
+                        ctx.src3_s[ax] = mask_s[ax];
+                        ctx.dst_s[ax]  = ds[ax];
+                    }
+
+                    if (!emit_step_from_selection(m_match.splitk, ctx, node, can_tune_op, &ws, buffer_alignment,
+                                                  out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                    if (!emit_step_from_selection(m_match.reduce, ctx, node, false, &ws, buffer_alignment,
+                                                  out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                    *out_node_ws = ws;
+                    return true;
+                }
+            }
 
             // Route 1: Unmasked Decode (Q_CTX == 1, F16/BF16 KV) -> _attn_decode_splitk + _attn_decode_reduce
             if (mask == nullptr && n_q == 1 && (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16)) {

@@ -19,8 +19,10 @@ enum class iluvatar_grid_mode {
     bmm_3d,          // (ceil(M / tile_m), ceil(N / tile_n), batch)
     attn_prefill_2d, // (Z * q_head_num, ceil(Q_CTX / tile_m), 1)  [_iluvatar _attn_fwd_prefill]
     attn_fwd_2d,     // (ceil(Q_CTX / tile_m), Z * q_head_num, 1)  [flag_gems 5.4.0 ops.attention::_attn_fwd]
-    attn_decode_2d,  // (split_k, Z * q_head_num, 1)
-    attn_reduce_1d,  // (Z * q_head_num, 1, 1)
+    attn_decode_2d,         // (split_k, Z * q_head_num, 1)
+    attn_reduce_1d,         // (Z * q_head_num, 1, 1)
+    attn_masked_decode_2d,  // (split_k, Q_CTX * Z * q_head_num, 1)
+    attn_masked_reduce_1d,  // (Q_CTX * Z * q_head_num, 1, 1)
     index_2d,        // (ceil(M / tile_m), ceil(N / tile_n), 1)
     index_copy_3d,   // (ceil(inner / tile_n), ceil(L / tile_m), outer)
     cat_copy_1d,         // (outer * ceil(L / block_elems), 1, 1)
