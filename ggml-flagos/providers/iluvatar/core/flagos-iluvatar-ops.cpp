@@ -571,6 +571,11 @@ bool compute_launch_grid(const iluvatar_manifest_kernel & spec, const iluvatar_s
             *gx               = gm * gn;
             break;
         }
+        case iluvatar_grid_mode::moe_words_2d:
+            *gx = cdiv_u32(ctx.mm_n, l.tile_n);
+            *gy = ctx.moe_num_valid_tokens > 0 ? static_cast<uint32_t>(ctx.moe_num_valid_tokens) : 0;
+            *gz = 1;
+            break;
         case iluvatar_grid_mode::moe_align_experts_1d:
             *gx = ctx.moe_num_experts > 0 ? static_cast<uint32_t>(ctx.moe_num_experts) : 0;
             break;
@@ -1247,6 +1252,62 @@ kernel_selection select_moe_gemm_kernels(const std::vector<iluvatar_bound_kernel
     return sel;
 }
 
+int64_t get_w4_words_max_m() {
+    const char * v = std::getenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
+    if (v == nullptr || v[0] == '\0') {
+        return 4;
+    }
+    if (std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0) {
+        return 0;
+    }
+    char *          end = nullptr;
+    const long long val = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0') {
+        return 4;
+    }
+    if (val <= 0) {
+        return 0;
+    }
+    return val > 65536 ? 65536 : static_cast<int64_t>(val);
+}
+
+kernel_selection select_w4_words_kernels(const std::vector<iluvatar_bound_kernel> & kernels,
+                                         iluvatar_runtime_resources * res, int32_t top_k_eff,
+                                         int64_t num_routes, int64_t n, int64_t k, int64_t ne) {
+    kernel_query q;
+    q.op         = GGML_OP_MUL_MAT_ID;
+    q.dtype_dst  = GGML_TYPE_F32;
+    q.dtype_src  = { GGML_TYPE_Q4_0, GGML_TYPE_F32 };
+    q.variant    = "wna16_words";
+    q.top_k      = top_k_eff;
+    q.quant_bits = 4;
+    q.group_size = 32;
+    q.m          = num_routes;
+    q.n          = n;
+    q.k          = k;
+    q.ne         = ne;
+
+    if ((k % 512) == 0) {
+        q.even_k             = 1;
+        kernel_selection sel = select_kernels(kernels, res, q);
+        bool even_ok         = (sel.chosen != nullptr);
+        if (even_ok) {
+            for (const iluvatar_bound_kernel * sib : sel.siblings) {
+                if ((k % static_cast<int64_t>(sib->spec.launch.tile_k)) != 0) {
+                    even_ok = false;
+                    break;
+                }
+            }
+        }
+        if (even_ok) {
+            return sel;
+        }
+    }
+
+    q.even_k = 0;
+    return select_kernels(kernels, res, q);
+}
+
 const iluvatar_bound_kernel * find_align_stage1(const std::vector<iluvatar_bound_kernel> & kernels,
                                                 int64_t num_experts, int64_t num_routes, int64_t em,
                                                 int64_t numel_experts) {
@@ -1389,6 +1450,17 @@ bool supports_mul_mat_id(const std::vector<iluvatar_bound_kernel> & kernels, con
     if (!ggml_is_contiguous(ids) && !has_copy_kernel(kernels, GGML_TYPE_I32, GGML_TYPE_I32, num_routes)) {
         return false;
     }
+
+    // Small-batch Q4_0 MoE decode fast path: direct F32 -> w4a16_words_kernel -> F32 (no align / zero-fill).
+    const int64_t words_max_m = get_w4_words_max_m();
+    if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && n_tokens <= words_max_m) {
+        const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
+                          has_copy_kernel(kernels, x->type, GGML_TYPE_F32, ggml_nelements(x));
+        if (x_ok && select_w4_words_kernels(kernels, nullptr, top_k_eff, num_routes, N, K, ne).chosen != nullptr) {
+            return true;
+        }
+    }
+
     if ((x->type != act_dt || !ggml_is_contiguous(x)) &&
         !has_copy_kernel(kernels, x->type, act_dt, ggml_nelements(x))) {
         return false;
@@ -1475,11 +1547,19 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels, const 
             (w->ne[0] % 32) != 0 || x->ne[1] <= 0 || x->ne[1] > 65536) {
             return false;
         }
+        const int64_t ne          = ggml_nelements(op);
+        const int64_t words_max_m = get_w4_words_max_m();
+        if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && x->ne[1] <= words_max_m && x->ne[1] <= 4096) {
+            const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
+                              has_copy_kernel(kernels, x->type, GGML_TYPE_F32, ggml_nelements(x));
+            if (x_ok && select_w4_words_kernels(kernels, nullptr, 1, x->ne[1], w->ne[1], w->ne[0], ne).chosen != nullptr) {
+                return true;
+            }
+        }
         if ((x->type != GGML_TYPE_F16 || !ggml_is_contiguous(x)) &&
             !has_copy_kernel(kernels, x->type, GGML_TYPE_F16, ggml_nelements(x))) {
             return false;
         }
-        const int64_t ne = ggml_nelements(op);
         for (enum ggml_type out_dt : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
             if (out_dt != GGML_TYPE_F32 && !has_copy_kernel(kernels, out_dt, GGML_TYPE_F32, ne)) {
                 continue;
@@ -3860,13 +3940,74 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             const int64_t       b2  = x->ne[2];
             const int64_t       b3  = x->ne[3];
 
-            // Quantized dense Q4_0 / Q8_0 via FlagGems fused_moe_kernel_gptq_awq (static identity routing)
+            // Quantized dense Q4_0 / Q8_0 via w4a16_words_kernel (Q4_0 small-M) or fused_moe_kernel_gptq_awq
             if (is_quant_wna16_type(w->type)) {
                 iluvatar_weight_geometry geom;
                 if (res == nullptr || res->dense_sorted_ids_addr == 0 || res->dense_expert_ids_addr == 0 ||
                     res->dense_num_padded_addr == 0 || N_x > res->dense_max_tokens ||
                     !iluvatar_tensor_weight_geometry(w, &geom)) {
                     return false;
+                }
+
+                // Small-batch Q4_0 decode fast path: direct F32 -> w4a16_words_kernel -> F32 (zero F32<->F16 casts).
+                const int64_t words_max_m = get_w4_words_max_m();
+                int64_t       dst_s_words[4];
+                get_elem_strides(node, dst_s_words);
+                if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && N_x <= words_max_m &&
+                    N_x <= (res->dense_max_tokens / 16) && dst_s_words[0] == 1) {
+                    const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
+                                      has_copy_kernel(kernels, x->type, GGML_TYPE_F32, ggml_nelements(x));
+                    kernel_selection wsel =
+                        x_ok ? select_w4_words_kernels(kernels, res, /*top_k_eff=*/1, N_x, M_w, K, ne)
+                             : kernel_selection{};
+                    if (wsel.chosen != nullptr) {
+                        uint64_t x_addr  = tensor_addr(x);
+                        bool     x_is_ws = false;
+                        int64_t  x_s[4];
+                        get_elem_strides(x, x_s);
+                        if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x)) {
+                            const size_t x_off = ws;
+                            ws = align_up(ws + static_cast<size_t>(ggml_nelements(x)) * sizeof(float), buffer_alignment);
+                            int64_t cs[4];
+                            make_contig_strides(x->ne, cs);
+                            if (!emit_copy_step(kernels, res, node, x->type, tensor_addr(x), false, x_s,
+                                                GGML_TYPE_F32, x_off, true, cs, x->ne, ggml_is_contiguous(x),
+                                                &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                                return false;
+                            }
+                            x_addr  = x_off;
+                            x_is_ws = true;
+                            for (int ax = 0; ax < 4; ++ax) {
+                                x_s[ax] = cs[ax];
+                            }
+                        }
+
+                        iluvatar_step_ctx ctx;
+                        ctx.src0                 = tensor_addr(w);
+                        ctx.src1                 = x_addr;
+                        ctx.src1_is_ws           = x_is_ws;
+                        ctx.dst                  = tensor_addr(node);
+                        ctx.moe_b_scale_ptr      = tensor_addr(w) + geom.scales_offset;
+                        ctx.moe_expert_ids_ptr   = res->dense_expert_ids_addr;
+                        ctx.mm_n                 = M_w;
+                        ctx.mm_k                 = K;
+                        ctx.moe_num_valid_tokens = N_x;
+                        ctx.src1_s[1]            = x_s[1];
+                        // Repacked Q4_0 W viewed as int32[E=1, N, K/8]: stride_we = (K/8)*N, stride_wn = K/8
+                        ctx.src0_s[2]            = (geom.k_pack / 4) * M_w;
+                        ctx.src0_s[1]            = geom.k_pack / 4;
+                        // Repacked Q4_0 Scales [E=1, N, K/32]: stride_se = (K/32)*N, stride_sn = K/32
+                        ctx.moe_b_scale_se       = geom.k_groups * M_w;
+                        ctx.moe_b_scale_sn       = geom.k_groups;
+                        ctx.dst_s[1]             = dst_s_words[1];
+
+                        if (!emit_step_from_selection(wsel, ctx, node, can_tune_op, &ws, buffer_alignment,
+                                                      out_steps, out_args, out_meta, out_pending_tunes)) {
+                            return false;
+                        }
+                        *out_node_ws = ws;
+                        return true;
+                    }
                 }
 
                 kernel_selection sel;
@@ -3950,14 +4091,25 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                 ctx.moe_num_valid_tokens = N_x;
                 ctx.src1_s[0]            = x_s[0];
                 ctx.src1_s[1]            = x_s[1];
-                // Repacked W layout [E=1, K_pack, N]: stride_be = K_pack*N, stride_bk = N, stride_bn = 1
-                ctx.src0_s[2]            = geom.k_pack * M_w;
-                ctx.src0_s[0]            = M_w;
-                ctx.src0_s[1]            = 1;
-                // Repacked Scales layout [E=1, K/32, N]: stride_bse = (K/32)*N, stride_bsk = N, stride_bsn = 1
-                ctx.moe_b_scale_se       = geom.k_groups * M_w;
-                ctx.moe_b_scale_sk       = M_w;
-                ctx.moe_b_scale_sn       = 1;
+                if (geom.layout == iluvatar_weight_layout::q4_0_w4a16_g32) {
+                    // Repacked Q4_0 W layout [E=1, N, K/2] (K-contiguous): stride_be = (K/2)*N, stride_bk = 1, stride_bn = K/2
+                    ctx.src0_s[2]      = geom.k_pack * M_w;
+                    ctx.src0_s[0]      = 1;
+                    ctx.src0_s[1]      = geom.k_pack;
+                    // Repacked Q4_0 Scales layout [E=1, N, K/32] (K-contiguous): stride_bse = (K/32)*N, stride_bsk = 1, stride_bsn = K/32
+                    ctx.moe_b_scale_se = geom.k_groups * M_w;
+                    ctx.moe_b_scale_sk = 1;
+                    ctx.moe_b_scale_sn = geom.k_groups;
+                } else {
+                    // Repacked Q8_0 W layout [E=1, K, N] (N-contiguous): stride_be = K*N, stride_bk = N, stride_bn = 1
+                    ctx.src0_s[2]      = geom.k_pack * M_w;
+                    ctx.src0_s[0]      = M_w;
+                    ctx.src0_s[1]      = 1;
+                    // Repacked Q8_0 Scales layout [E=1, K/32, N] (N-contiguous): stride_bse = (K/32)*N, stride_bsk = N, stride_bsn = 1
+                    ctx.moe_b_scale_se = geom.k_groups * M_w;
+                    ctx.moe_b_scale_sk = M_w;
+                    ctx.moe_b_scale_sn = 1;
+                }
                 ctx.dst_s[0]             = out_s[0];
                 ctx.dst_s[1]             = out_s[1];
 
@@ -4224,6 +4376,81 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                 return false;
             }
 
+            // 0. Small-batch Q4_0 MoE decode fast path: direct F32 -> w4a16_words_kernel -> F32
+            // (skips moe_align_block_size and output zero-fill; kernel handles expert < 0 directly).
+            const int64_t words_max_m = get_w4_words_max_m();
+            if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && n_tokens <= words_max_m) {
+                const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
+                                  has_copy_kernel(kernels, x->type, GGML_TYPE_F32, ggml_nelements(x));
+                kernel_selection wsel =
+                    x_ok ? select_w4_words_kernels(kernels, res, top_k_eff, num_routes, N, K, ne)
+                         : kernel_selection{};
+                if (wsel.chosen != nullptr) {
+                    // Stage non-contiguous ids into contiguous I32 workspace.
+                    uint64_t ids_addr  = tensor_addr(ids);
+                    bool     ids_is_ws = false;
+                    if (!ggml_is_contiguous(ids)) {
+                        const size_t ids_off = ws;
+                        ws = align_up(ws + static_cast<size_t>(num_routes) * sizeof(int32_t), buffer_alignment);
+                        int64_t ids_s[4], cs[4];
+                        get_elem_strides(ids, ids_s);
+                        make_contig_strides(ids->ne, cs);
+                        if (!emit_copy_step(kernels, res, node, GGML_TYPE_I32, tensor_addr(ids), false, ids_s,
+                                            GGML_TYPE_I32, ids_off, true, cs, ids->ne, false,
+                                            &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                            return false;
+                        }
+                        ids_addr  = ids_off;
+                        ids_is_ws = true;
+                    }
+
+                    // Stage activations x into contiguous F32 only if needed.
+                    uint64_t x_addr  = tensor_addr(x);
+                    bool     x_is_ws = false;
+                    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x)) {
+                        const size_t x_off = ws;
+                        ws = align_up(ws + static_cast<size_t>(ggml_nelements(x)) * sizeof(float), buffer_alignment);
+                        int64_t x_s[4], cs[4];
+                        get_elem_strides(x, x_s);
+                        make_contig_strides(x->ne, cs);
+                        if (!emit_copy_step(kernels, res, node, x->type, tensor_addr(x), false, x_s,
+                                            GGML_TYPE_F32, x_off, true, cs, x->ne, ggml_is_contiguous(x),
+                                            &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                            return false;
+                        }
+                        x_addr  = x_off;
+                        x_is_ws = true;
+                    }
+
+                    iluvatar_step_ctx wctx;
+                    wctx.src0                 = tensor_addr(w);
+                    wctx.src1                 = x_addr;
+                    wctx.src1_is_ws           = x_is_ws;
+                    wctx.dst                  = tensor_addr(node);
+                    wctx.moe_b_scale_ptr      = tensor_addr(w) + geom.scales_offset;
+                    wctx.moe_expert_ids_ptr   = ids_addr;
+                    wctx.moe_expert_ids_is_ws = ids_is_ws;
+                    wctx.mm_n                 = N;
+                    wctx.mm_k                 = K;
+                    wctx.moe_num_valid_tokens = num_routes;
+                    wctx.src1_s[1]            = K;
+                    // Repacked Q4_0 W viewed as int32[E, N, K/8]: stride_we = (K/8)*N, stride_wn = K/8
+                    wctx.src0_s[2]            = (geom.k_pack / 4) * N;
+                    wctx.src0_s[1]            = geom.k_pack / 4;
+                    // Repacked Q4_0 Scales [E, N, K/32]: stride_se = (K/32)*N, stride_sn = K/32
+                    wctx.moe_b_scale_se       = geom.k_groups * N;
+                    wctx.moe_b_scale_sn       = geom.k_groups;
+                    wctx.dst_s[1]             = N;
+
+                    if (!emit_step_from_selection(wsel, wctx, node, can_tune_op, &ws, buffer_alignment,
+                                                  out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                    *out_node_ws = ws;
+                    return true;
+                }
+            }
+
             // 1. Select MoE GEMM kernel (prefer F32 output, else act_dt + cast).
             kernel_selection gemm_sel;
             enum ggml_type   out_dt = GGML_TYPE_F32;
@@ -4461,12 +4688,23 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
 
             if (is_quant) {
                 gctx.moe_b_scale_ptr = tensor_addr(w) + geom.scales_offset;
-                gctx.src0_s[2]       = geom.k_pack * N;  // stride_be
-                gctx.src0_s[0]       = N;                // stride_bk
-                gctx.src0_s[1]       = 1;                // stride_bn
-                gctx.moe_b_scale_se  = geom.k_groups * N;
-                gctx.moe_b_scale_sk  = N;
-                gctx.moe_b_scale_sn  = 1;
+                if (geom.layout == iluvatar_weight_layout::q4_0_w4a16_g32) {
+                    // Repacked Q4_0 W layout [E, N, K/2] (K-contiguous): stride_be = (K/2)*N, stride_bk = 1, stride_bn = K/2
+                    gctx.src0_s[2]      = geom.k_pack * N;  // stride_be
+                    gctx.src0_s[0]      = 1;                // stride_bk
+                    gctx.src0_s[1]      = geom.k_pack;      // stride_bn
+                    gctx.moe_b_scale_se = geom.k_groups * N;
+                    gctx.moe_b_scale_sk = 1;
+                    gctx.moe_b_scale_sn = geom.k_groups;
+                } else {
+                    // Repacked Q8_0 W layout [E, K, N] (N-contiguous): stride_be = K*N, stride_bk = N, stride_bn = 1
+                    gctx.src0_s[2]      = geom.k_pack * N;  // stride_be
+                    gctx.src0_s[0]      = N;                // stride_bk
+                    gctx.src0_s[1]      = 1;                // stride_bn
+                    gctx.moe_b_scale_se = geom.k_groups * N;
+                    gctx.moe_b_scale_sk = N;
+                    gctx.moe_b_scale_sn = 1;
+                }
             } else {
                 // GGML dense [K, N, E] contiguous: stride_be = K*N, stride_bk = 1, stride_bn = K
                 gctx.src0_s[2] = K * N;

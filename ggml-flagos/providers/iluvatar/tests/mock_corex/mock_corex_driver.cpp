@@ -323,6 +323,7 @@ size_t mock_symbol_nparams(const std::string & sym) {
     if (starts_with(sym, "moe_align_block_size_stage3_"))          return 6;
     if (starts_with(sym, "moe_align_block_size_stage4_"))          return 9;
     if (starts_with(sym, "fused_moe_kernel_gptq_awq_"))            return 23;
+    if (starts_with(sym, "w4a16_words_kernel_"))                   return 15;
     if (starts_with(sym, "fused_moe_kernel_"))                     return 19;
     // Phase 2: Qwen3.5 hybrid ops
     if (starts_with(sym, "_recurrent_gdn_kernel_"))                return 38;
@@ -1693,6 +1694,84 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
                     if (!store_elem_locked(c_ptr, tok * s_cm + n * s_cn, mock_dt::f16, static_cast<float>(acc))) {
                         return CUDA_ERROR_INVALID_VALUE;
                     }
+                }
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 36b. w4a16_words_kernel_tk<tk>_bn<bn>
+    if (starts_with(sym, "w4a16_words_kernel_")) {
+        int tk = 0, bn = 0;
+        if (std::sscanf(sym.c_str(), "w4a16_words_kernel_tk%d_bn%d", &tk, &bn) != 2 || tk <= 0 || bn <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        const CUdeviceptr X         = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr W         = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr S         = arg_as<CUdeviceptr>(p, 2);
+        const CUdeviceptr I         = arg_as<CUdeviceptr>(p, 3);
+        const CUdeviceptr Y         = arg_as<CUdeviceptr>(p, 4);
+        const int32_t     N         = arg_as<int32_t>(p, 5);
+        const int32_t     K         = arg_as<int32_t>(p, 6);
+        const int64_t     stride_am = arg_as<int64_t>(p, 7);
+        const int64_t     stride_we = arg_as<int64_t>(p, 8);
+        const int64_t     stride_wn = arg_as<int64_t>(p, 9);
+        const int64_t     stride_se = arg_as<int64_t>(p, 10);
+        const int64_t     stride_sn = arg_as<int64_t>(p, 11);
+        const int64_t     stride_cm = arg_as<int64_t>(p, 12);
+
+        if (N <= 0 || K <= 0 || (K % 8) != 0) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        const unsigned int expected_gx = static_cast<unsigned int>((N + bn - 1) / bn);
+        if (gx != expected_gx || gz != 1u) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+
+        const int32_t k_words = K / 8;
+        for (int64_t route = 0; route < static_cast<int64_t>(gy); ++route) {
+            uint8_t * pi = resolve_elem_locked(I, route, sizeof(int32_t));
+            if (pi == nullptr) return CUDA_ERROR_INVALID_VALUE;
+            int32_t expert = 0;
+            std::memcpy(&expert, pi, sizeof(int32_t));
+            if (expert < 0) {
+                for (int32_t n = 0; n < N; ++n) {
+                    if (!store_elem_locked(Y, route * stride_cm + n, mock_dt::f32, 0.0f)) {
+                        return CUDA_ERROR_INVALID_VALUE;
+                    }
+                }
+                continue;
+            }
+            const int64_t a_row = route / static_cast<int64_t>(tk);
+            for (int32_t n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (int32_t word = 0; word < k_words; ++word) {
+                    uint8_t * pw = resolve_elem_locked(
+                        W, static_cast<int64_t>(expert) * stride_we + static_cast<int64_t>(n) * stride_wn + word,
+                        sizeof(uint32_t));
+                    uint8_t * ps = resolve_elem_locked(
+                        S, static_cast<int64_t>(expert) * stride_se + static_cast<int64_t>(n) * stride_sn + (word / 4),
+                        sizeof(uint16_t));
+                    if (pw == nullptr || ps == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                    uint32_t wq = 0;
+                    uint16_t sh = 0;
+                    std::memcpy(&wq, pw, sizeof(uint32_t));
+                    std::memcpy(&sh, ps, sizeof(uint16_t));
+                    const float scale = fp16_to_fp32(sh);
+                    float       part  = 0.0f;
+                    for (int j = 0; j < 8; ++j) {
+                        float xv = 0.0f;
+                        if (!load_elem_locked(X, a_row * stride_am + static_cast<int64_t>(word) * 8 + j,
+                                              mock_dt::f32, &xv)) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                        const float qv = static_cast<float>((wq >> (4 * j)) & 0xFu) - 8.0f;
+                        part += qv * xv;
+                    }
+                    acc += part * scale;
+                }
+                if (!store_elem_locked(Y, route * stride_cm + n, mock_dt::f32, acc)) {
+                    return CUDA_ERROR_INVALID_VALUE;
                 }
             }
         }

@@ -705,6 +705,34 @@ def instantiate_index_put_2d_jit():
     return _INDEX_PUT_2D_JIT_CACHE
 
 
+_MENTOR_W4A16_WORDS_JIT_CACHE = None
+
+
+def _mentor_w4a16_words_path() -> str:
+    return os.path.normpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "experimental", "mentor_w4a16_words.py")
+    )
+
+
+def load_mentor_w4a16_words_jit():
+    """Load experimental/mentor_w4a16_words.py::w4a16_words_kernel relative to compile_kernels.py."""
+    global _MENTOR_W4A16_WORDS_JIT_CACHE
+    if _MENTOR_W4A16_WORDS_JIT_CACHE is not None:
+        return _MENTOR_W4A16_WORDS_JIT_CACHE
+
+    kernel_path = _mentor_w4a16_words_path()
+    if not os.path.isfile(kernel_path):
+        raise FileNotFoundError(f"mentor_w4a16_words.py not found at {kernel_path}")
+    spec = importlib.util.spec_from_file_location("_flagos_mentor_w4a16_words", kernel_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to create module spec for {kernel_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    _MENTOR_W4A16_WORDS_JIT_CACHE = unwrap_jit(mod.w4a16_words_kernel)
+    return _MENTOR_W4A16_WORDS_JIT_CACHE
+
+
 def make_ast_source(jit_fn, signature: Dict[str, str], constexprs: Dict[str, Any]):
     """Build triton.compiler.ASTSource compatibly across Triton 3.0..3.8 (constants vs constexprs)."""
     from triton.compiler import ASTSource
@@ -2957,9 +2985,19 @@ def build_all_kernel_specs(
                             num_routes = m_tok * topk
                             em = ((num_routes + bm_v - 1) // bm_v) * bm_v
                             a = torch.randn((m_tok, K), dtype=torch.float16, device="cuda")
-                            b = torch.randint(0, 255, (1, k_pack, N), dtype=torch.uint8, device="cuda")
+                            if qb == 4:
+                                # Q4_0 uses K-contiguous [E, N, K/2] and [E, N, K/32] layout.
+                                b = torch.randint(0, 255, (1, N, k_pack), dtype=torch.uint8, device="cuda")
+                                bs = torch.ones((1, N, k_grp), dtype=torch.float16, device="cuda")
+                                stride_be, stride_bk, stride_bn = N * k_pack, 1, k_pack
+                                stride_bse, stride_bsk, stride_bsn = N * k_grp, 1, k_grp
+                            else:
+                                # Q8_0 keeps N-contiguous [E, K, N] and [E, K/32, N] layout.
+                                b = torch.randint(0, 255, (1, k_pack, N), dtype=torch.uint8, device="cuda")
+                                bs = torch.ones((1, k_grp, N), dtype=torch.float16, device="cuda")
+                                stride_be, stride_bk, stride_bn = k_pack * N, N, 1
+                                stride_bse, stride_bsk, stride_bsn = k_grp * N, N, 1
                             c = torch.empty((num_routes, N), dtype=torch.float16, device="cuda")
-                            bs = torch.ones((1, k_grp, N), dtype=torch.float16, device="cuda")
                             sids = torch.arange(em, dtype=torch.int32, device="cuda")
                             eids = torch.zeros((em // bm_v,), dtype=torch.int32, device="cuda")
                             npad = torch.tensor([em], dtype=torch.int32, device="cuda")
@@ -2967,7 +3005,10 @@ def build_all_kernel_specs(
                             return float(do_bench_ns(lambda: compiled[(gx, 1, 1)](
                                 a, b, c, bs, sids, eids, npad,
                                 N, K, em, num_routes,
-                                K, 1, k_pack * N, N, 1, N, 1, k_grp * N, N, 1,
+                                K, 1,
+                                stride_be, stride_bk, stride_bn,
+                                N, 1,
+                                stride_bse, stride_bsk, stride_bsn,
                             )))
                         return _bench
 
@@ -3028,6 +3069,104 @@ def build_all_kernel_specs(
                         candidates=wna_cands,
                         bench_fn=_make_wna_bench() if tk in (1, 8) else None,
                     ))
+
+    # 25b. MUL_MAT_ID (Experimental mentor W4A16 _words kernel for Q4_0 small-batch decode)
+    if os.path.isfile(_mentor_w4a16_words_path()):
+        words_buckets = [
+            ("k512", True, 64, 512, [(8, 4), (4, 4), (16, 4), (8, 2), (8, 8), (16, 8)]),
+            ("gen", False, 32, 32, [(8, 4), (4, 4), (4, 2), (8, 2)]),
+        ]
+        for tk in (1, 2, 4, 6, 8, 10):
+            for btag, k_div, words, tile_k, cfg_pairs in words_buckets:
+                words_cands = [
+                    TuneCandidate(
+                        f"bn{bn}_w{words}_nw{nw}",
+                        {"BN": bn, "WORDS": words},
+                        nw, 1, 1, bn, tile_k, bn,
+                    )
+                    for bn, nw in cfg_pairs
+                ]
+
+                def _make_words_bench(topk=tk):
+                    def _bench(compiled, cand):
+                        import torch
+                        shapes = [(2560, 2560), (9728, 2560), (2560, 9728)]
+                        total_ns = 0
+                        for N, K in shapes:
+                            k_words = K // 8
+                            k_grp = K // 32
+                            x = torch.randn((1, K), dtype=torch.float32, device="cuda")
+                            w = torch.randint(0, 0x7FFFFFFF, (1, N, k_words), dtype=torch.int32, device="cuda")
+                            s = torch.ones((1, N, k_grp), dtype=torch.float16, device="cuda")
+                            ids = torch.zeros((topk,), dtype=torch.int32, device="cuda")
+                            y = torch.empty((topk, N), dtype=torch.float32, device="cuda")
+                            gx = (N + cand.tile_n - 1) // cand.tile_n
+                            total_ns += do_bench_ns(lambda: compiled[(gx, topk, 1)](
+                                x, w, s, ids, y,
+                                N, K,
+                                K, N * k_words, k_words, N * k_grp, k_grp, N,
+                            ))
+                        return float(total_ns // max(1, len(shapes)))
+                    return _bench
+
+                specs.append(KernelSpec(
+                    base_id=f"moe_wna16_words_q4_0_tk{tk}_{btag}",
+                    op="MUL_MAT_ID",
+                    kernel_source="experimental.mentor_w4a16_words::w4a16_words_kernel",
+                    loader=load_mentor_w4a16_words_jit,
+                    signature_builder=lambda _c: {
+                        "X": "*fp32",
+                        "W": "*i32",
+                        "S": "*fp16",
+                        "I": "*i32",
+                        "Y": "*fp32",
+                        "N": "i32",
+                        "K": "i32",
+                        "stride_am": "i64",
+                        "stride_we": "i64",
+                        "stride_wn": "i64",
+                        "stride_se": "i64",
+                        "stride_sn": "i64",
+                        "stride_cm": "i64",
+                    },
+                    constexpr_builder=(lambda c, topk=tk, kdiv=k_div: {
+                        **c.constexprs,
+                        "INPUT_ROUTES": topk,
+                        "K_DIVISIBLE": kdiv,
+                    }),
+                    role_map={
+                        "X": ("src1", ("ptr",)),
+                        "W": ("src0", ("ptr",)),
+                        "S": ("moe_b_scale_ptr", ("ptr",)),
+                        "I": ("moe_expert_ids_ptr", ("ptr",)),
+                        "Y": ("dst", ("ptr",)),
+                        "N": ("mm_n", ("i32", "i64")),
+                        "K": ("mm_k", ("i32", "i64")),
+                        "stride_am": ("src1_s1", ("i64", "i32")),
+                        "stride_we": ("src0_s2", ("i64", "i32")),
+                        "stride_wn": ("src0_s1", ("i64", "i32")),
+                        "stride_se": ("moe_b_scale_se", ("i64", "i32")),
+                        "stride_sn": ("moe_b_scale_sn", ("i64", "i32")),
+                        "stride_cm": ("dst_s1", ("i64", "i32")),
+                    },
+                    grid_mode="moe_words_2d",
+                    contract={
+                        "dtype_dst": "f32",
+                        "dtype_src": ["q4_0", "f32"],
+                        "contiguous": False,
+                        "same_shape": False,
+                        "max_ne": 2147483647,
+                        "variant": "wna16_words",
+                        "top_k": tk,
+                        "quant_bits": 4,
+                        "group_size": 32,
+                        "even_k": 1 if k_div else 0,
+                        "shape_bucket": {"min_m": 1, "max_m": 2147483647},
+                    },
+                    tune_group=f"moe_wna16_words_q4_0_tk{tk}_{btag}",
+                    candidates=words_cands,
+                    bench_fn=_make_words_bench() if tk in (1, 8) else None,
+                ))
 
     # 26. MUL_MAT_ID (Dense FP16/BF16/F32 MoE via unmodified flag_gems.fused.fused_moe::fused_moe_kernel)
     if (not fg_loaded) or has_module_attr("flag_gems.fused.fused_moe", "fused_moe_kernel"):
@@ -3694,7 +3833,7 @@ def verify_flaggems_gpu_parity():
         # CoreX BI-V150 LLVM mis-folds exp2(-inf - m_ij) -> 1.0 in generic flag_gems.ops.attention::_attn_fwd
         # when HAS_ATTN_MASK=False (leaving l_i = 1.0 + sum(p)); pass an all-zero mask to match our C++ dispatch.
         if sdpa_mod == "flag_gems.ops.attention":
-            zero_mask = torch.zeros((1, 1, 64, 128), dtype=torch.float16, device="cuda")
+            zero_mask = torch.zeros((1, 1, 64, 128), dtype=torch.float16, device="cuda").expand(1, 16, 64, 128)
             oa = fg_sdpa(qa, ka, va, attn_mask=zero_mask, enable_gqa=True)
         else:
             oa = fg_sdpa(qa, ka, va, enable_gqa=True)

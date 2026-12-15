@@ -134,27 +134,30 @@ bool iluvatar_weight_pack(const iluvatar_weight_geometry & geom, const void * gg
     if (geom.layout == iluvatar_weight_layout::q4_0_w4a16_g32) {
         const size_t KP = static_cast<size_t>(geom.k_pack);  // K / 2 = G * 16
         for (size_t e = 0; e < E; ++e) {
-            uint8_t *  w_e = w_dst + e * KP * N;
-            uint16_t * s_e = s_dst + e * G * N;
+            uint8_t *  w_e = w_dst + e * N * KP;
+            uint16_t * s_e = s_dst + e * N * G;
             for (size_t n = 0; n < N; ++n) {
                 const uint8_t * row_blk = src_bytes + (e * N + n) * G * GGML_Q4_0_BLOCK_BYTES;
                 for (size_t g = 0; g < G; ++g) {
                     const uint8_t * blk = row_blk + g * GGML_Q4_0_BLOCK_BYTES;
                     uint16_t        d   = 0;
                     std::memcpy(&d, blk, sizeof(d));
-                    s_e[g * N + n] = d;
+                    // K-contiguous scales [E, N, K/32]
+                    s_e[n * G + g] = d;
 
                     const uint8_t * qs     = blk + 2;
                     const size_t    k_base = g * 16u;
                     // GGML block_q4_0 splits each 32-weight block into lo nibbles [0..15] and hi nibbles [16..31].
-                    // Repack into adjacent even/odd pairs [2m, 2m+1] matching fused_moe_kernel_gptq_awq.
+                    // Repack K-contiguous [E, N, K/2] with adjacent even/odd pairs [2m, 2m+1]:
+                    // viewed as little-endian int32[E, N, K/8] for w4a16_words_kernel and as
+                    // uint8[E, N, K/2] (stride_bn = K/2, stride_bk = 1) for fused_moe_kernel_gptq_awq.
                     for (size_t r = 0; r < 8u; ++r) {
                         const uint8_t q0  = static_cast<uint8_t>(qs[2u * r] & 0x0Fu);
                         const uint8_t q1  = static_cast<uint8_t>(qs[2u * r + 1u] & 0x0Fu);
                         const uint8_t q16 = static_cast<uint8_t>((qs[2u * r] >> 4) & 0x0Fu);
                         const uint8_t q17 = static_cast<uint8_t>((qs[2u * r + 1u] >> 4) & 0x0Fu);
-                        w_e[(k_base + r) * N + n]      = static_cast<uint8_t>(q0 | (q1 << 4));
-                        w_e[(k_base + 8u + r) * N + n] = static_cast<uint8_t>(q16 | (q17 << 4));
+                        w_e[n * KP + k_base + r]      = static_cast<uint8_t>(q0 | (q1 << 4));
+                        w_e[n * KP + k_base + 8u + r] = static_cast<uint8_t>(q16 | (q17 << 4));
                     }
                 }
             }
@@ -207,20 +210,20 @@ bool iluvatar_weight_unpack(const iluvatar_weight_geometry & geom, const void * 
     if (geom.layout == iluvatar_weight_layout::q4_0_w4a16_g32) {
         const size_t KP = static_cast<size_t>(geom.k_pack);
         for (size_t e = 0; e < E; ++e) {
-            const uint8_t *  w_e = w_src + e * KP * N;
-            const uint16_t * s_e = s_src + e * G * N;
+            const uint8_t *  w_e = w_src + e * N * KP;
+            const uint16_t * s_e = s_src + e * N * G;
             for (size_t n = 0; n < N; ++n) {
                 uint8_t * row_blk = dst_bytes + (e * N + n) * G * GGML_Q4_0_BLOCK_BYTES;
                 for (size_t g = 0; g < G; ++g) {
                     uint8_t *      blk = row_blk + g * GGML_Q4_0_BLOCK_BYTES;
-                    const uint16_t d   = s_e[g * N + n];
+                    const uint16_t d   = s_e[n * G + g];
                     std::memcpy(blk, &d, sizeof(d));
 
                     uint8_t *    qs     = blk + 2;
                     const size_t k_base = g * 16u;
                     for (size_t r = 0; r < 8u; ++r) {
-                        const uint8_t lo = w_e[(k_base + r) * N + n];
-                        const uint8_t hi = w_e[(k_base + 8u + r) * N + n];
+                        const uint8_t lo = w_e[n * KP + k_base + r];
+                        const uint8_t hi = w_e[n * KP + k_base + 8u + r];
                         qs[2u * r]      = static_cast<uint8_t>((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
                         qs[2u * r + 1u] = static_cast<uint8_t>(((lo >> 4) & 0x0Fu) | (hi & 0xF0u));
                     }
