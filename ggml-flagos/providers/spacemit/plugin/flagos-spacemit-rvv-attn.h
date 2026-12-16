@@ -38,14 +38,19 @@ void   forward_tiled(const ggml_tensor * dst, int64_t ir0, int64_t ir1, void * s
 // softcap, DK and DV as supported_shape. A tile calls split_begin, then for each of its blocks split_stage and, when
 // that returns true, split_compute, then split_end, all with the same tcm.
 // positions per block that fit tcm_size: a multiple of 8 up to 64, 0 when fewer than 8 fit
-int64_t split_block_positions(const ggml_tensor * dst, size_t tcm_size);
-void    split_begin(const ggml_tensor * dst, void * tcm, size_t tcm_size);
+int64_t split_block_positions(const ggml_tensor * dst, size_t tcm_size,
+                              int64_t max_block = 64, int64_t n_kv_override = -1);
+void    split_begin(const ggml_tensor * dst, void * tcm, size_t tcm_size,
+                    int64_t max_block = 64, int64_t n_kv_override = -1);
 // stages block b; false, with nothing copied, when the mask hides every position of it
-bool    split_stage(const ggml_tensor * dst, int64_t b, void * tcm, size_t tcm_size);
-void    split_compute(const ggml_tensor * dst, int64_t b, void * tcm, size_t tcm_size);
+bool    split_stage(const ggml_tensor * dst, int64_t b, void * tcm, size_t tcm_size,
+                    int64_t max_block = 64, int64_t n_kv_override = -1);
+void    split_compute(const ggml_tensor * dst, int64_t b, void * tcm, size_t tcm_size,
+                      int64_t max_block = 64, int64_t n_kv_override = -1);
 // the tile's partial result per query head h at partial + h * (DV + 2): the maximum score, the sum of exp(score -
 // maximum), then DV floats, V summed with those weights; -inf, 0 and zeros when it saw no visible position
-void    split_end(const ggml_tensor * dst, void * tcm, size_t tcm_size, float * partial);
+void    split_end(const ggml_tensor * dst, void * tcm, size_t tcm_size, float * partial,
+                  int64_t max_block = 64, int64_t n_kv_override = -1);
 
 // the KV-head split for a few tokens (plan.md "The KV-head split for a few tokens, from SpacemiT's fork"): step 1 of
 // ggml-spacemit's split-KV attention, flagos-spacemit-attn.cpp checks the shape and merges. A unit is (KV head, chunk

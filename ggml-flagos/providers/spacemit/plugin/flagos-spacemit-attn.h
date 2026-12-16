@@ -27,6 +27,8 @@ void   spacemit_attn_paths_take(uint64_t * tiled, uint64_t * one_chunk, uint64_t
 // test-only: the IME2 tiled attention calls since the last call (counted by tile 0): 1-step TCM path and 2-step
 // shared KV prepack path
 void   spacemit_attn_ime2_paths_take(uint64_t * tcm, uint64_t * prepack);
+// test-only: the kv_rows FLASH_ATTN_EXT calls since the last call (counted by tile 0): IME2 tiled, split-KV, reference
+void   spacemit_attn_kv_rows_paths_take(uint64_t * ime2, uint64_t * split, uint64_t * reference);
 
 // IME2 tiled attention with shared KV prepacking (D = 256, >= 32 tokens, single stream): step 1 prepacks all K and V
 // tiles once across the tiles into the shared workspace; step 2 computes tiled IME2 attention reading them

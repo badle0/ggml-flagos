@@ -36,6 +36,16 @@ void prepack_kv(const ggml_tensor * dst, int64_t ith, int64_t nth, void * worksp
 void forward_tiled(const ggml_tensor * dst, int64_t ir0, int64_t ir1, void * tcm, size_t tcm_size,
                    const void * packed_kv, size_t packed_kv_size, bool use_reference);
 
+// Per-tile TCM scratch bytes for kv_rows GQA-fused tiled IME2 attention (112 KiB at D=128, 192 KiB at D=256,
+// 160 KiB at DK=256/DV=128). Sizes both K and V ping-pong scratch slots to 64 * max(dk, dv) * sizeof(uint16_t).
+size_t kv_rows_scratch_bytes(int64_t dk, int64_t dv);
+
+// GQA-fused IME2 tiled attention for FLASH_ATTN_EXT with src[5] (kv_rows != nullptr).
+// Work units are (slice iq3, kv_head kvh, q_tile qt) over M = nq * rk2 query rows ordered (iq1, h_local).
+// Uses portable scalar reference when use_reference is true, on non-IME2 hosts, or when tcm is null/too small.
+void forward_tiled_kv_rows(const ggml_tensor * dst, int64_t ith, int64_t nth, void * tcm, size_t tcm_size,
+                           bool use_reference);
+
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)
 // Direct FP16 x FP16 -> FP32 16x32x8 vfwmadot GEMM kernel (reused by small-K dense FP16 matmul split-N/MN paths).
 void gemm_f16f16f32_m16(size_t gemm_k, const uint16_t * b_f16_k8, const uint16_t * a_f16_k8, float * c_ptr,

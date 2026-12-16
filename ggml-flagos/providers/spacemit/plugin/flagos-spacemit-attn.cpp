@@ -7,6 +7,7 @@
 
 #include "flagos-spacemit-ime-attn.h"
 #include "flagos-spacemit-kernels.h"
+#include "flagos-spacemit-qsa-ops.h"
 #include "flagos-spacemit-rvv-attn.h"
 
 #include "ggml-impl.h"
@@ -34,9 +35,10 @@ constexpr int64_t max_head_size = 256;
 constexpr int64_t tiled_rows = 9;
 #endif
 
-// test-only (spacemit_attn_paths_take, spacemit_attn_ime2_paths_take): calls counted by tile 0
+// test-only (spacemit_attn_paths_take, spacemit_attn_ime2_paths_take, spacemit_attn_kv_rows_paths_take): calls counted by tile 0
 std::atomic<uint64_t> g_attn_tiled{ 0 }, g_attn_one_chunk{ 0 }, g_attn_reference{ 0 };
 std::atomic<uint64_t> g_attn_ime2_tcm{ 0 }, g_attn_ime2_prepack{ 0 };
+std::atomic<uint64_t> g_attn_kv_rows_ime2{ 0 }, g_attn_kv_rows_split{ 0 }, g_attn_kv_rows_reference{ 0 };
 
 // IME2 tiled flash attention (vfwmadot) from this many tokens per call: 32 matches the smallest zero-waste IME2 tile
 // height (measured on K3 2026-12-04: +15..19% at pp32@d4096 over 64 with no pp16/pp26 regression; 16 regresses pp16@d4096).
@@ -50,19 +52,20 @@ bool divides(int64_t d, int64_t n) {
 // ops.cpp ggml_compute_forward_flash_attn_ext_f16_one_chunk (ggml-cpu @ ba360ef) for F16 K and V, rows [ir0, ir1):
 // q rounded to F16 and dotted with K in F32, online softmax, sinks at the end. flagos: V accumulated in F32, not F16
 void flash_attn_ref(const ggml_tensor * dst, int64_t ir0, int64_t ir1) {
-    const ggml_tensor * q     = dst->src[0];
-    const ggml_tensor * k     = dst->src[1];
-    const ggml_tensor * v     = dst->src[2];
-    const ggml_tensor * mask  = dst->src[3];
-    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * q       = dst->src[0];
+    const ggml_tensor * k       = dst->src[1];
+    const ggml_tensor * v       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * sinks   = dst->src[4];
+    const ggml_tensor * kv_rows = dst->src[5];
 
-    const int64_t DK   = k->ne[0];
-    const int64_t DV   = v->ne[0];
-    const int64_t n_kv = k->ne[1];
-    const int64_t neq1 = q->ne[1];
-    const int64_t neq2 = q->ne[2];
-    const int64_t ne1  = dst->ne[1];
-    const int64_t ne2  = dst->ne[2];
+    const int64_t DK      = k->ne[0];
+    const int64_t DV      = v->ne[0];
+    const int64_t n_cells = k->ne[1];
+    const int64_t neq1    = q->ne[1];
+    const int64_t neq2    = q->ne[2];
+    const int64_t ne1     = dst->ne[1];
+    const int64_t ne2     = dst->ne[2];
 
     // broadcast factors
     const int64_t rk2 = neq2 / k->ne[2];
@@ -97,6 +100,10 @@ void flash_attn_ref(const ggml_tensor * dst, int64_t ir0, int64_t ir1) {
         const char * k_head = (const char *) k->data + (iq2 / rk2) * k->nb[2] + (iq3 / rk3) * k->nb[3];
         const char * v_head = (const char *) v->data + (iq2 / rv2) * v->nb[2] + (iq3 / rv3) * v->nb[3];
 
+        const int32_t * rows =
+            kv_rows != nullptr ? (const int32_t *) ((const char *) kv_rows->data + iq3 * kv_rows->nb[1]) : nullptr;
+        const int64_t n_kv = rows != nullptr ? spacemit_kv_rows_active_len(rows, kv_rows->ne[0], n_cells) : n_cells;
+
         const float * pq = (const float *) ((const char *) q->data + iq1 * q->nb[1] + iq2 * q->nb[2] + iq3 * q->nb[3]);
         float         q16[max_head_size];
         for (int64_t d = 0; d < DK; ++d) {
@@ -109,12 +116,16 @@ void flash_attn_ref(const ggml_tensor * dst, int64_t ir0, int64_t ir1) {
         float M = -INFINITY;  // maximum KQ value
 
         for (int64_t ic = 0; ic < n_kv; ++ic) {
+            const int64_t row_idx = rows != nullptr ? (int64_t) rows[ic] : ic;
+            if (row_idx < 0 || row_idx >= n_cells) {
+                continue;
+            }
             const float mv = mp ? slope * GGML_FP16_TO_FP32(mp[ic]) : 0.0f;
             if (mv == -INFINITY) {
                 continue;
             }
 
-            const ggml_fp16_t * kr = (const ggml_fp16_t *) (k_head + ic * k->nb[1]);
+            const ggml_fp16_t * kr = (const ggml_fp16_t *) (k_head + row_idx * k->nb[1]);
             float               s  = 0.0f;
             for (int64_t d = 0; d < DK; ++d) {
                 s += q16[d] * GGML_FP16_TO_FP32(kr[d]);
@@ -137,7 +148,7 @@ void flash_attn_ref(const ggml_tensor * dst, int64_t ir0, int64_t ir1) {
                 vs = expf(s - M);
             }
 
-            const ggml_fp16_t * vr = (const ggml_fp16_t *) (v_head + ic * v->nb[1]);
+            const ggml_fp16_t * vr = (const ggml_fp16_t *) (v_head + row_idx * v->nb[1]);
             for (int64_t d = 0; d < DV; ++d) {
                 VKQ[d] += GGML_FP16_TO_FP32(vr[d]) * vs;
             }
@@ -205,16 +216,19 @@ int split_setting_from_env() {
 // layout (a position's cell holds every KV head, one after another), no ALiBi and no softcap, the mask (if any) one row
 // for every head
 bool split_shape(const ggml_tensor * op) {
-    const ggml_tensor * q     = op->src[0];
-    const ggml_tensor * k     = op->src[1];
-    const ggml_tensor * v     = op->src[2];
-    const ggml_tensor * mask  = op->src[3];
-    const auto          cells = [](const ggml_tensor * t) {
+    const ggml_tensor * q       = op->src[0];
+    const ggml_tensor * k       = op->src[1];
+    const ggml_tensor * v       = op->src[2];
+    const ggml_tensor * mask    = op->src[3];
+    const ggml_tensor * kv_rows = op->src[5];
+    const auto          cells   = [](const ggml_tensor * t) {
         return t->nb[2] == (size_t) t->ne[0] * sizeof(ggml_fp16_t) && t->nb[1] == (size_t) t->ne[2] * t->nb[2];
     };
-    return q->ne[1] == 1 && q->ne[3] == 1 && k->ne[1] >= split_min_kv && k->ne[2] == v->ne[2] && cells(k) && cells(v) &&
-           ggml_get_op_params_f32(op, 1) == 0.0f && ggml_get_op_params_f32(op, 2) == 0.0f &&
-           (mask == nullptr || (mask->ne[2] == 1 && mask->ne[3] == 1));
+    const int64_t n_kv   = kv_rows != nullptr ? kv_rows->ne[0] : k->ne[1];
+    const int64_t min_kv = kv_rows != nullptr ? 256 : split_min_kv;
+    return q->ne[1] == 1 && q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 && n_kv >= min_kv &&
+           k->ne[2] == v->ne[2] && cells(k) && cells(v) && ggml_get_op_params_f32(op, 1) == 0.0f &&
+           ggml_get_op_params_f32(op, 2) == 0.0f && (mask == nullptr || (mask->ne[2] == 1 && mask->ne[3] == 1));
 }
 
 // the reference of the split's step 1, also its path without the RVV kernels or without TCM: blocks of 64
@@ -224,21 +238,24 @@ struct split_ref {
     static constexpr int64_t block = 64;
 
     const ggml_tensor *  dst;
-    const ggml_tensor *  q, *k, *v, *mask;
-    int64_t              DK, DV, n_kv, n_head, rk2;
+    const ggml_tensor *  q, *k, *v, *mask, *kv_rows;
+    int64_t              DK, DV, n_cells, n_kv, n_head, rk2;
     float                scale;
     std::vector<float>   q16, acc, M, S;
     const ggml_fp16_t *  mp;
+    const int32_t *      rows;
 
-    explicit split_ref(const ggml_tensor * dst) :
+    explicit split_ref(const ggml_tensor * dst, int64_t n_kv_override = -1) :
         dst(dst),
         q(dst->src[0]),
         k(dst->src[1]),
         v(dst->src[2]),
         mask(dst->src[3]),
+        kv_rows(dst->src[5]),
         DK(k->ne[0]),
         DV(v->ne[0]),
-        n_kv(k->ne[1]),
+        n_cells(k->ne[1]),
+        n_kv(n_kv_override >= 0 ? n_kv_override : (kv_rows != nullptr ? kv_rows->ne[0] : k->ne[1])),
         n_head(q->ne[2]),
         rk2(q->ne[2] / k->ne[2]),
         scale(ggml_get_op_params_f32(dst, 0)),
@@ -246,7 +263,8 @@ struct split_ref {
         acc(n_head * DV, 0.0f),
         M(n_head, -INFINITY),
         S(n_head, 0.0f),
-        mp(mask != nullptr ? (const ggml_fp16_t *) mask->data : nullptr) {
+        mp(mask != nullptr ? (const ggml_fp16_t *) mask->data : nullptr),
+        rows(kv_rows != nullptr ? (const int32_t *) kv_rows->data : nullptr) {
         for (int64_t h = 0; h < n_head; ++h) {
             const float * pq = (const float *) ((const char *) q->data + h * q->nb[2]);
             for (int64_t d = 0; d < DK; ++d) {
@@ -262,6 +280,9 @@ struct split_ref {
     // whether block b has a visible position
     bool stage(int64_t b) const {
         for (int64_t ic = b * block; ic < std::min(n_kv, (b + 1) * block); ++ic) {
+            if (rows != nullptr && (rows[ic] < 0 || rows[ic] >= n_cells)) {
+                continue;
+            }
             if (mask_value(ic) != -INFINITY) {
                 return true;
             }
@@ -271,13 +292,17 @@ struct split_ref {
 
     void compute(int64_t b) {
         for (int64_t ic = b * block; ic < std::min(n_kv, (b + 1) * block); ++ic) {
+            const int64_t row_idx = rows != nullptr ? (int64_t) rows[ic] : ic;
+            if (row_idx < 0 || row_idx >= n_cells) {
+                continue;
+            }
             const float mv = mask_value(ic);
             if (mv == -INFINITY) {
                 continue;
             }
             for (int64_t h = 0; h < n_head; ++h) {
                 const ggml_fp16_t * kr =
-                    (const ggml_fp16_t *) ((const char *) k->data + ic * k->nb[1] + (h / rk2) * k->nb[2]);
+                    (const ggml_fp16_t *) ((const char *) k->data + row_idx * k->nb[1] + (h / rk2) * k->nb[2]);
                 float s = 0.0f;
                 for (int64_t d = 0; d < DK; ++d) {
                     s += q16[h * DK + d] * GGML_FP16_TO_FP32(kr[d]);
@@ -296,7 +321,7 @@ struct split_ref {
                     vs = expf(s - M[h]);
                 }
                 const ggml_fp16_t * vr =
-                    (const ggml_fp16_t *) ((const char *) v->data + ic * v->nb[1] + (h / rk2) * v->nb[2]);
+                    (const ggml_fp16_t *) ((const char *) v->data + row_idx * v->nb[1] + (h / rk2) * v->nb[2]);
                 for (int64_t d = 0; d < DV; ++d) {
                     acc[h * DV + d] += GGML_FP16_TO_FP32(vr[d]) * vs;
                 }
@@ -371,29 +396,50 @@ bool split_blocks(const spacemit_tile & tile, int64_t n_blocks, bool paired, Sta
 
 // step 1 of the split: this tile's partial result into its slice of the workspace
 bool split_partial(const spacemit_tile & tile, ggml_tensor * dst, bool paired) {
-    const int64_t n_head = dst->src[0]->ne[2];
-    const int64_t DV     = dst->src[2]->ne[0];
+    const ggml_tensor * kv_rows = dst->src[5];
+    const int64_t       n_head  = dst->src[0]->ne[2];
+    const int64_t       DV      = dst->src[2]->ne[0];
     GGML_ASSERT(tile.nth <= SPACEMIT_MAX_TILES && tile.workspace != nullptr &&
                 tile.workspace_size >= spacemit_flash_attn_split_workspace(dst, tile.nth));
     float * partial = (float *) tile.workspace + (size_t) tile.ith * n_head * (DV + 2);
+    int64_t n_kv    = dst->src[1]->ne[1];
+    if (kv_rows != nullptr) {
+        const int32_t * rows = (const int32_t *) kv_rows->data;
+        n_kv                 = spacemit_kv_rows_active_len(rows, kv_rows->ne[0], dst->src[1]->ne[1]);
+        if (tile.ith == 0) {
+            g_attn_kv_rows_split.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (n_kv == 0) {
+            for (int64_t h = 0; h < n_head; ++h) {
+                float * p = partial + h * (DV + 2);
+                p[0]      = -INFINITY;
+                p[1]      = 0.0f;
+                std::fill(p + 2, p + 2 + DV, 0.0f);
+            }
+            return true;
+        }
+    }
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
-    const int64_t DK    = dst->src[1]->ne[0];
-    const int64_t block = tile.tcm != nullptr ? spacemit_rvv_attn::split_block_positions(dst, tile.tcm_size) : 0;
+    const int64_t DK      = dst->src[1]->ne[0];
+    const int64_t max_blk = (kv_rows != nullptr && n_kv < 512) ? 32 : 64;
+    const int64_t n_kv_ov = kv_rows != nullptr ? n_kv : -1;
+    const int64_t block =
+        tile.tcm != nullptr ? spacemit_rvv_attn::split_block_positions(dst, tile.tcm_size, max_blk, n_kv_ov) : 0;
     if (!spacemit_use_reference() && __riscv_vlenb() == 128 && spacemit_rvv_attn::supported_shape(DK, DV) &&
         block >= 8) {
-        spacemit_rvv_attn::split_begin(dst, tile.tcm, tile.tcm_size);
+        spacemit_rvv_attn::split_begin(dst, tile.tcm, tile.tcm_size, max_blk, n_kv_ov);
         const bool ok = split_blocks(
-            tile, (dst->src[1]->ne[1] + block - 1) / block, paired,
-            [&](int64_t b) { return spacemit_rvv_attn::split_stage(dst, b, tile.tcm, tile.tcm_size); },
-            [&](int64_t b) { spacemit_rvv_attn::split_compute(dst, b, tile.tcm, tile.tcm_size); });
+            tile, (n_kv + block - 1) / block, paired,
+            [&](int64_t b) { return spacemit_rvv_attn::split_stage(dst, b, tile.tcm, tile.tcm_size, max_blk, n_kv_ov); },
+            [&](int64_t b) { spacemit_rvv_attn::split_compute(dst, b, tile.tcm, tile.tcm_size, max_blk, n_kv_ov); });
         if (!ok) {
             return false;
         }
-        spacemit_rvv_attn::split_end(dst, tile.tcm, tile.tcm_size, partial);
+        spacemit_rvv_attn::split_end(dst, tile.tcm, tile.tcm_size, partial, max_blk, n_kv_ov);
         return true;
     }
 #endif
-    split_ref  ref(dst);
+    split_ref  ref(dst, kv_rows != nullptr ? n_kv : -1);
     const auto stage   = [&](int64_t b) { return ref.stage(b); };
     const auto compute = [&](int64_t b) { ref.compute(b); };
     if (!split_blocks(tile, ref.n_blocks(), paired, stage, compute)) {
@@ -442,7 +488,7 @@ int64_t kvh_n_chunks(const ggml_tensor * op, uint32_t n_tiles) {
 // 1 to 4): one stream, as many K as V heads, 2, 4 or 8 query heads per KV head, no ALiBi, the mask (if any) one row per
 // token for every head, from 128 positions per chunk. Softcap and sinks allowed
 bool kvh_shape(const ggml_tensor * op) {
-    if (kvh_setting_from_env() == 0) {
+    if (op->src[5] != nullptr || kvh_setting_from_env() == 0) {
         return false;
     }
     const ggml_tensor * q    = op->src[0];
@@ -553,34 +599,44 @@ void kvh_partial_ref(const ggml_tensor * dst, int64_t n_chunks, int64_t ith, int
 // K3's one-chunk and KV-head-split kernels keep the sum in F16, as before this rule).
 // n_kv_max (op_params 4) is only a hint for a sparse mask: the kernels read the whole mask
 bool spacemit_flash_attn_supported(const ggml_tensor * op) {
-    const ggml_tensor * q     = op->src[0];
-    const ggml_tensor * k     = op->src[1];
-    const ggml_tensor * v     = op->src[2];
-    const ggml_tensor * mask  = op->src[3];
-    const ggml_tensor * sinks = op->src[4];
+    const ggml_tensor * q       = op->src[0];
+    const ggml_tensor * k       = op->src[1];
+    const ggml_tensor * v       = op->src[2];
+    const ggml_tensor * mask    = op->src[3];
+    const ggml_tensor * sinks   = op->src[4];
+    const ggml_tensor * kv_rows = op->src[5];
 
     const auto f16_rows = [](const ggml_tensor * t) {
         return t->type == GGML_TYPE_F16 && t->nb[0] == sizeof(ggml_fp16_t);
     };
-    const int64_t DK   = k->ne[0];
-    const int64_t DV   = v->ne[0];
-    const int32_t prec = ggml_get_op_params_i32(op, 3);
+    const int64_t DK       = k->ne[0];
+    const int64_t DV       = v->ne[0];
+    const int32_t prec     = ggml_get_op_params_i32(op, 3);
+    const bool    has_rows = kv_rows != nullptr;
+    const bool    ne3_ok   = has_rows ? (k->ne[3] == 1 && v->ne[3] == 1) : (k->ne[3] == q->ne[3] && v->ne[3] == q->ne[3]);
 
     const bool qkv = q->type == GGML_TYPE_F32 && q->nb[0] == sizeof(float) && f16_rows(k) && f16_rows(v) &&
                      q->ne[0] == DK && DK >= 1 && DK <= max_head_size && DV >= 1 && DV <= max_head_size &&
-                     k->ne[1] == v->ne[1] && divides(k->ne[2], q->ne[2]) && divides(v->ne[2], q->ne[2]) &&
-                     k->ne[3] == q->ne[3] && v->ne[3] == q->ne[3];
+                     k->ne[1] == v->ne[1] && divides(k->ne[2], q->ne[2]) && divides(v->ne[2], q->ne[2]) && ne3_ok;
     const bool out = op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) && op->ne[0] == DV && op->ne[1] == q->ne[2] &&
                      op->ne[2] == q->ne[1] && op->ne[3] == q->ne[3];
-    const bool mask_ok = mask == nullptr ||
-                         (mask->type == GGML_TYPE_F16 && ggml_is_contiguous(mask) && mask->ne[0] >= k->ne[1] &&
-                          mask->ne[1] >= q->ne[1] && divides(mask->ne[2], q->ne[2]) && divides(mask->ne[3], q->ne[3]));
+    const bool kv_rows_ok = !has_rows ||
+                            (spacemit_qsa_kv_rows_enabled() && kv_rows->type == GGML_TYPE_I32 &&
+                             ggml_is_contiguous(kv_rows) && kv_rows->ne[0] >= 0 && kv_rows->ne[1] == q->ne[3] &&
+                             kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
+    const bool mask_ok =
+        has_rows ? (mask != nullptr && mask->type == GGML_TYPE_F16 && ggml_is_contiguous(mask) &&
+                    mask->ne[0] == kv_rows->ne[0] && mask->ne[1] >= q->ne[1] && divides(mask->ne[2], q->ne[2]) &&
+                    divides(mask->ne[3], q->ne[3])) :
+                   (mask == nullptr ||
+                    (mask->type == GGML_TYPE_F16 && ggml_is_contiguous(mask) && mask->ne[0] >= k->ne[1] &&
+                     mask->ne[1] >= q->ne[1] && divides(mask->ne[2], q->ne[2]) && divides(mask->ne[3], q->ne[3])));
     const bool sinks_ok =
         sinks == nullptr || (sinks->type == GGML_TYPE_F32 && ggml_is_contiguous(sinks) && sinks->ne[0] >= q->ne[2]);
     const bool prec_ok = prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_F32 || prec == GGML_PREC_BF16 ||
                          prec == GGML_PREC_F16;
-    const bool plain   = op->src[5] == nullptr && op->src[6] == nullptr && op->src[7] == nullptr;
-    return qkv && out && mask_ok && sinks_ok && prec_ok && plain;
+    const bool plain   = op->src[6] == nullptr && op->src[7] == nullptr;
+    return qkv && out && kv_rows_ok && mask_ok && sinks_ok && prec_ok && plain;
 }
 
 // one step: each tile takes a contiguous range of rows (query head x token x stream, ggml-cpu's order) and writes
@@ -588,6 +644,38 @@ bool spacemit_flash_attn_supported(const ggml_tensor * op) {
 bool spacemit_kernel_flash_attn(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile = *tile_p;
     const ggml_tensor *   q    = dst->src[0];
+    if (dst->src[5] != nullptr) {
+        const int64_t DK = dst->src[1]->ne[0];
+        const int64_t DV = dst->src[2]->ne[0];
+        if (dst->src[1]->ne[2] == dst->src[2]->ne[2] && spacemit_ime_attn::supported_shape(DK, DV)) {
+            bool has_ime2_tcm = false;
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+            has_ime2_tcm = __riscv_vlenb() == 128 && tile.tcm != nullptr &&
+                           reinterpret_cast<uintptr_t>(tile.tcm) % alignof(float) == 0 &&
+                           tile.tcm_size >= spacemit_ime_attn::kv_rows_scratch_bytes(DK, DV);
+#endif
+            const bool use_ref = spacemit_use_reference() || !has_ime2_tcm;
+            if (tile.ith == 0) {
+                if (use_ref) {
+                    g_attn_kv_rows_reference.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    g_attn_kv_rows_ime2.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            spacemit_ime_attn::forward_tiled_kv_rows(dst, tile.ith, tile.nth, tile.tcm, tile.tcm_size, use_ref);
+            return true;
+        }
+        int64_t ir0, ir1;
+        tile_range(q->ne[1] * q->ne[2] * q->ne[3], tile, ir0, ir1);
+        if (ir0 >= ir1) {
+            return true;
+        }
+        if (tile.ith == 0) {
+            g_attn_kv_rows_reference.fetch_add(1, std::memory_order_relaxed);
+        }
+        flash_attn_ref(dst, ir0, ir1);
+        return true;
+    }
     int64_t             ir0, ir1;
     tile_range(q->ne[1] * q->ne[2] * q->ne[3], tile, ir0, ir1);
     if (ir0 >= ir1) {
@@ -654,8 +742,15 @@ void spacemit_attn_ime2_paths_take(uint64_t * tcm, uint64_t * prepack) {
     *prepack = g_attn_ime2_prepack.exchange(0);
 }
 
+void spacemit_attn_kv_rows_paths_take(uint64_t * ime2, uint64_t * split, uint64_t * reference) {
+    *ime2      = g_attn_kv_rows_ime2.exchange(0);
+    *split     = g_attn_kv_rows_split.exchange(0);
+    *reference = g_attn_kv_rows_reference.exchange(0);
+}
+
 bool spacemit_flash_attn_ime2_prepack_supported(const ggml_tensor * op) {
-    if (!spacemit_flash_attn_supported(op) || spacemit_flash_attn_split(op) != 0 || kvh_shape(op)) {
+    if (op->src[5] != nullptr || !spacemit_flash_attn_supported(op) || spacemit_flash_attn_split(op) != 0 ||
+        kvh_shape(op)) {
         return false;
     }
     const ggml_tensor * q = op->src[0];

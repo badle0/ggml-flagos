@@ -14,6 +14,7 @@
 #include "flagos-spacemit-ime-id.h"
 #include "flagos-spacemit-kernels.h"
 #include "flagos-spacemit-moe.h"
+#include "flagos-spacemit-qsa-ops.h"
 #include "flagos-spacemit-qwen4.h"
 #include "flagos-spacemit-seq.h"
 #include "flagos-spacemit-weights.h"
@@ -172,6 +173,7 @@ enum spacemit_status plugin_device_open(uint32_t index, spacemit_plugin_device *
     *dev = d;
     // the plugin's own switch, read at registration: first read in llama.cpp's trial load, its warning would be hidden
     spacemit_flash_attn_read_switch();
+    spacemit_qsa_read_switch();
     (void) spacemit_expert_q4_0();
     (void) spacemit_router_q8();
     (void) spacemit_dense_q4_0_threshold();
@@ -485,6 +487,10 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
           spacemit_cont_strided_supported, nullptr },
         { "fill.f16", (int32_t) GGML_OP_FILL, SPACEMIT_KERNEL_FLAG_PRIMARY_OP, spacemit_kernel_fill_f16,
           spacemit_fill_f16_supported, nullptr },
+        { "pad.f32", (int32_t) GGML_OP_PAD, SPACEMIT_KERNEL_FLAG_PRIMARY_OP, spacemit_kernel_pad_f32,
+          spacemit_pad_f32_supported, nullptr },
+        { "top_k_rows", (int32_t) GGML_OP_CUSTOM, SPACEMIT_KERNEL_FLAG_PRIMARY_OP, spacemit_kernel_top_k_rows,
+          spacemit_top_k_rows_supported, spacemit_top_k_rows_workspace },
     };
     if (count != nullptr) {
         *count = sizeof(kernels) / sizeof(kernels[0]);
@@ -546,6 +552,10 @@ void * plugin_get_proc_address(const char * name) {
     }
     if (std::strcmp(name, "spacemit_attn_ime2_paths_take") == 0) {
         return reinterpret_cast<void *>(static_cast<spacemit_attn_ime2_paths_take_fn>(spacemit_attn_ime2_paths_take));
+    }
+    if (std::strcmp(name, "spacemit_attn_kv_rows_paths_take") == 0) {
+        using fn = void (*)(uint64_t *, uint64_t *, uint64_t *);
+        return reinterpret_cast<void *>(static_cast<fn>(spacemit_attn_kv_rows_paths_take));
     }
     if (std::strcmp(name, "spacemit_embd_paths_take") == 0) {
         return reinterpret_cast<void *>(static_cast<spacemit_embd_paths_take_fn>(spacemit_embd_paths_take));

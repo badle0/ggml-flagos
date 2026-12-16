@@ -970,6 +970,76 @@ static inline bool rvv_any_visible(const float * mask32, int64_t n) {
     return __riscv_vcpop_m_b16(visible, vl) > 0;
 }
 
+// flagos (Phase 2A kv_rows): load F16 mask (or 0 when null), mask out rows[j] < 0 || rows[j] >= n_cells to -INFINITY
+// in registers, store mask32, and return whether any slot is visible (avoids a TCM store-load round-trip).
+static inline bool rvv_load_mask_and_filter_rows(float *             mask32,
+                                                 const ggml_fp16_t * mp,
+                                                 const int32_t *     rows,
+                                                 int64_t             np,
+                                                 int64_t             n_cells) {
+    bool    any = false;
+    int64_t rem = np;
+    while (rem > 0) {
+        const size_t     vl  = __riscv_vsetvl_e32m2((size_t) rem);
+        const vint32m2_t r   = __riscv_vle32_v_i32m2(rows, vl);
+        const vbool16_t  oob = (n_cells <= INT32_MAX)
+                                   ? __riscv_vmsgeu_vx_u32m2_b16(__riscv_vreinterpret_v_i32m2_u32m2(r),
+                                                                 (uint32_t) n_cells, vl)
+                                   : __riscv_vmslt_vx_i32m2_b16(r, 0, vl);
+        vfloat32m2_t mv =
+            mp != nullptr ? __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1((const _Float16 *) mp, vl), vl)
+                          : __riscv_vfmv_v_f_f32m2(0.0f, vl);
+        mv = __riscv_vfmerge_vfm_f32m2(mv, -INFINITY, oob, vl);
+        __riscv_vse32_v_f32m2(mask32, mv, vl);
+        if (__riscv_vcpop_m_b16(__riscv_vmfne_vf_f32m2_b16(mv, -INFINITY, vl), vl) > 0) {
+            any = true;
+        }
+        mask32 += vl;
+        if (mp != nullptr) {
+            mp += vl;
+        }
+        rows += vl;
+        rem -= (int64_t) vl;
+    }
+    return any;
+}
+
+// flagos (Phase 2A kv_rows): RVV byte zero-fill and 2-way unrolled e8m8 copy (2048 B/iter at VLEN 1024;
+// avoids noinline spacemit_ime::copy call overhead and m2 tail on 1..4 KiB coalesced kpool runs).
+static inline void rvv_zero_bytes(void * dst, size_t nbytes) {
+    uint8_t * p = (uint8_t *) dst;
+    while (nbytes > 0) {
+        const size_t     vl = __riscv_vsetvl_e8m8(nbytes);
+        const vuint8m8_t z  = __riscv_vmv_v_x_u8m8(0, vl);
+        __riscv_vse8_v_u8m8(p, z, vl);
+        p += vl;
+        nbytes -= vl;
+    }
+}
+
+static inline void rvv_copy_bytes_fast(void * dst, const void * src, size_t nbytes) {
+    uint8_t *       d = (uint8_t *) dst;
+    const uint8_t * s = (const uint8_t *) src;
+    while (nbytes >= 2048) {
+        const size_t     vl = __riscv_vsetvl_e8m8(1024);
+        const vuint8m8_t v0 = __riscv_vle8_v_u8m8(s, vl);
+        const vuint8m8_t v1 = __riscv_vle8_v_u8m8(s + vl, vl);
+        __riscv_vse8_v_u8m8(d, v0, vl);
+        __riscv_vse8_v_u8m8(d + vl, v1, vl);
+        s += 2 * vl;
+        d += 2 * vl;
+        nbytes -= 2 * vl;
+    }
+    while (nbytes > 0) {
+        const size_t     vl = __riscv_vsetvl_e8m8(nbytes);
+        const vuint8m8_t v  = __riscv_vle8_v_u8m8(s, vl);
+        __riscv_vse8_v_u8m8(d, v, vl);
+        s += vl;
+        d += vl;
+        nbytes -= vl;
+    }
+}
+
 // flagos (M2e.3 round 2): where the split keeps its data in a tile's TCM. The staged cells of one block (K, then V),
 // the transposed K rows of one KV head (rows ggml_fa_tile_config::KV apart, as the score helpers read them), q in F16
 // for every query head, per query head the F32 V sum, the running maximum and the sum, the block's mask values and the
@@ -984,7 +1054,10 @@ struct split_layout {
     size_t  total = 0;
 };
 
-static split_layout split_layout_of(const ggml_tensor * dst, size_t tcm_size) {
+static split_layout split_layout_of(const ggml_tensor * dst,
+                                    size_t              tcm_size,
+                                    int64_t             max_block,
+                                    int64_t             n_kv_override) {
     constexpr int64_t   KV = ggml_fa_tile_config::KV;
     const ggml_tensor * q  = dst->src[0];
     const ggml_tensor * k  = dst->src[1];
@@ -995,7 +1068,7 @@ static split_layout split_layout_of(const ggml_tensor * dst, size_t tcm_size) {
     L.n_head_kv = k->ne[2];
     L.DK        = k->ne[0];
     L.DV        = v->ne[0];
-    L.n_kv      = k->ne[1];
+    L.n_kv      = (n_kv_override >= 0) ? n_kv_override : (dst->src[5] != nullptr ? dst->src[5]->ne[0] : k->ne[1]);
     L.k_cell    = k->nb[1];
     L.v_cell    = v->nb[1];
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)
@@ -1025,7 +1098,8 @@ static split_layout split_layout_of(const ggml_tensor * dst, size_t tcm_size) {
         L.off_scores = off;
         return off + (size_t) (score_rows * KV) * sizeof(float);
     };
-    for (int64_t block = KV; block >= 8; block -= 8) {
+    const int64_t start_block = std::min<int64_t>(KV, std::max<int64_t>(8, max_block & ~int64_t(7)));
+    for (int64_t block = start_block; block >= 8; block -= 8) {
         L.total = layout_for(block);
         if (L.total <= tcm_size) {
             L.block = block;
@@ -2473,12 +2547,12 @@ void forward_tiled(const ggml_tensor * dst, int64_t ir0, int64_t ir1, void * scr
 
 // flagos (M2e.3 round 2, candidate (a); plan.md "M2e.3 design"): the split of one-token attention over the tiles, a
 // tile's part; flagos-spacemit-attn.cpp deals the blocks and merges. The layout: split_layout above
-int64_t split_block_positions(const ggml_tensor * dst, size_t tcm_size) {
-    return split_layout_of(dst, tcm_size).block;
+int64_t split_block_positions(const ggml_tensor * dst, size_t tcm_size, int64_t max_block, int64_t n_kv_override) {
+    return split_layout_of(dst, tcm_size, max_block, n_kv_override).block;
 }
 
-void split_begin(const ggml_tensor * dst, void * tcm, size_t tcm_size) {
-    const split_layout L = split_layout_of(dst, tcm_size);
+void split_begin(const ggml_tensor * dst, void * tcm, size_t tcm_size, int64_t max_block, int64_t n_kv_override) {
+    const split_layout L = split_layout_of(dst, tcm_size, max_block, n_kv_override);
     GGML_ASSERT(L.block >= 8 && tcm != nullptr && (uintptr_t) tcm % alignof(float) == 0);
     const ggml_tensor * q    = dst->src[0];
     char *              base = (char *) tcm;
@@ -2514,8 +2588,13 @@ void split_begin(const ggml_tensor * dst, void * tcm, size_t tcm_size) {
     }
 }
 
-bool split_stage(const ggml_tensor * dst, int64_t b, void * tcm, size_t tcm_size) {
-    const split_layout  L    = split_layout_of(dst, tcm_size);
+bool split_stage(const ggml_tensor * dst,
+                 int64_t             b,
+                 void *              tcm,
+                 size_t              tcm_size,
+                 int64_t             max_block,
+                 int64_t             n_kv_override) {
+    const split_layout  L    = split_layout_of(dst, tcm_size, max_block, n_kv_override);
     const ggml_tensor * k    = dst->src[1];
     const ggml_tensor * v    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
@@ -2524,23 +2603,72 @@ bool split_stage(const ggml_tensor * dst, int64_t b, void * tcm, size_t tcm_size
     char *              base = (char *) tcm;
 
     float * mask32 = (float *) (base + L.off_mask);
-    if (mask != nullptr) {
-        rvv_pack_scaled_f16_as_f32(mask32, 0, (const ggml_fp16_t *) mask->data + p0, 0, 1, np, 1.0f);
-        if (!rvv_any_visible(mask32, np)) {
-            return false;
+    if (dst->src[5] == nullptr) {
+        if (mask != nullptr) {
+            rvv_pack_scaled_f16_as_f32(mask32, 0, (const ggml_fp16_t *) mask->data + p0, 0, 1, np, 1.0f);
+            if (!rvv_any_visible(mask32, np)) {
+                return false;
+            }
+        } else {
+            rvv_zero_f32(mask32, np);
         }
-    } else {
-        rvv_zero_f32(mask32, np);
+        // whole cells, every KV head: one contiguous range of K and one of V
+        spacemit_ime::copy(base, (const char *) k->data + p0 * (int64_t) L.k_cell, (size_t) np * L.k_cell);
+        spacemit_ime::copy(base + L.off_v, (const char *) v->data + p0 * (int64_t) L.v_cell, (size_t) np * L.v_cell);
+        return true;
     }
-    // whole cells, every KV head: one contiguous range of K and one of V
-    spacemit_ime::copy(base, (const char *) k->data + p0 * (int64_t) L.k_cell, (size_t) np * L.k_cell);
-    spacemit_ime::copy(base + L.off_v, (const char *) v->data + p0 * (int64_t) L.v_cell, (size_t) np * L.v_cell);
+
+    const int64_t n_cells = k->ne[1];
+    if (np <= 0 || n_cells <= 0) {
+        return false;
+    }
+    const int32_t *     rows = (const int32_t *) dst->src[5]->data + p0;
+    const ggml_fp16_t * mp   = mask != nullptr ? (const ggml_fp16_t *) mask->data + p0 : nullptr;
+    if (!rvv_load_mask_and_filter_rows(mask32, mp, rows, np, n_cells)) {
+        return false;
+    }
+
+    const bool shared_kv = (v->data == k->data && L.v_cell == L.k_cell);
+    for (int64_t j = 0; j < np;) {
+        if (mask32[j] == -INFINITY) {
+            int64_t j1 = j + 1;
+            while (j1 < np && mask32[j1] == -INFINITY) {
+                ++j1;
+            }
+            const size_t n_slots = (size_t) (j1 - j);
+            rvv_zero_bytes(base + (size_t) j * L.k_cell, n_slots * L.k_cell);
+            rvv_zero_bytes(base + L.off_v + (size_t) j * L.v_cell, n_slots * L.v_cell);
+            j = j1;
+            continue;
+        }
+        const int64_t r0 = rows[j];
+        int64_t       j1 = j + 1;
+        while (j1 < np && mask32[j1] != -INFINITY && (int64_t) rows[j1] == r0 + (j1 - j)) {
+            ++j1;
+        }
+        const size_t n_slots = (size_t) (j1 - j);
+        const size_t k_bytes = n_slots * L.k_cell;
+        char *       k_dst   = base + (size_t) j * L.k_cell;
+        const char * k_src   = (const char *) k->data + r0 * (int64_t) L.k_cell;
+        rvv_copy_bytes_fast(k_dst, k_src, k_bytes);
+        const size_t v_bytes = n_slots * L.v_cell;
+        char *       v_dst   = base + L.off_v + (size_t) j * L.v_cell;
+        const char * v_src   = shared_kv ? (const char *) k_dst
+                                         : (const char *) v->data + r0 * (int64_t) L.v_cell;
+        rvv_copy_bytes_fast(v_dst, v_src, v_bytes);
+        j = j1;
+    }
     return true;
 }
 
-void split_compute(const ggml_tensor * dst, int64_t b, void * tcm, size_t tcm_size) {
+void split_compute(const ggml_tensor * dst,
+                   int64_t             b,
+                   void *              tcm,
+                   size_t              tcm_size,
+                   int64_t             max_block,
+                   int64_t             n_kv_override) {
     constexpr int64_t   KV    = ggml_fa_tile_config::KV;
-    const split_layout  L     = split_layout_of(dst, tcm_size);
+    const split_layout  L     = split_layout_of(dst, tcm_size, max_block, n_kv_override);
     const ggml_tensor * k     = dst->src[1];
     const ggml_tensor * v     = dst->src[2];
     const int64_t       np    = std::min(L.block, L.n_kv - b * L.block);
@@ -2641,8 +2769,13 @@ void split_compute(const ggml_tensor * dst, int64_t b, void * tcm, size_t tcm_si
     }
 }
 
-void split_end(const ggml_tensor * dst, void * tcm, size_t tcm_size, float * partial) {
-    const split_layout L    = split_layout_of(dst, tcm_size);
+void split_end(const ggml_tensor * dst,
+               void *              tcm,
+               size_t              tcm_size,
+               float *             partial,
+               int64_t             max_block,
+               int64_t             n_kv_override) {
+    const split_layout L    = split_layout_of(dst, tcm_size, max_block, n_kv_override);
     const char *       base = (const char *) tcm;
     const float *      acc  = (const float *) (base + L.off_acc);
     const float *      M    = (const float *) (base + L.off_max);

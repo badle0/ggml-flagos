@@ -10,7 +10,7 @@
 #   L2_NORM, SSM_CONV, CONCAT along dimension 0, CONT (F32/F16/BF16/I32/I16, including strided/transposed views),
 #   MUL_MAT_HADAMARD, SOFT_MAX (no mask, sinks or ALiBi), ARGSORT, SUM_ROWS, CLAMP, DIV, MUL_MAT_ID, DUP, FILL
 #   (F32 and F16), and the Qwen4 ops REPEAT, ABS, SQRT, SGN, CONV_2D_DW, DSV4_HC_PRE, DSV4_HC_POST,
-#   LIGHTNING_INDEXER, TOP_K, and TOP_K_MASK, and test-backend-ops passes for each and for the multi-op graphs built
+#   LIGHTNING_INDEXER, TOP_K, TOP_K_MASK, PAD, and ggml_internal_top_k_rows, and test-backend-ops passes for each and for the multi-op graphs built
 #   from them (TOPK_MOE: the router's chain), with the RVV and with the reference kernels; the benchmark of the check
 #   program;
 #   a model run with the provider and with FLAGOS_SPACEMIT_DISABLE=1 (the IME kernels quantize activations differently
@@ -63,7 +63,7 @@ OPS = ["ADD", "MUL", "RMS_NORM", "ROPE", "SET_ROWS", "GET_ROWS", "SWIGLU", "MUL_
        "GATED_DELTA_NET", "SILU", "SIGMOID", "SOFTPLUS", "L2_NORM", "SSM_CONV", "CONCAT", "CONT",
        "MUL_MAT_HADAMARD", "SOFT_MAX", "ARGSORT", "SUM_ROWS", "CLAMP", "DIV", "MUL_MAT_ID", "DUP", "FILL",
        "REPEAT", "ABS", "SQRT", "SGN", "CONV_2D_DW", "DSV4_HC_PRE", "DSV4_HC_POST", "LIGHTNING_INDEXER", "TOP_K",
-       "TOP_K_MASK"]
+       "TOP_K_MASK", "PAD", "ggml_internal_top_k_rows"]
 GRAPHS = ["RMS_NORM_MUL_ADD", "ADD_RMS_NORM", "RMS_NORM_MUL_ROPE", "ROPE_SET_ROWS", "TOPK_MOE"]
 # Named precision-hint MUL_MAT suites claimed in support() via CASE_OPS; test-backend-ops matches plain
 # [A-Z0-9_]+ filter entries strictly by exact name, so -o MUL_MAT does not execute them.
@@ -184,7 +184,7 @@ def check_spacemit(bdir, logs, name, log, args, env_extra=None, timeout=300):
     detail = "; ".join(ln for ln in out.splitlines()
                        if ln.startswith(("device", "flagos ", "loader ", "ops ", "abi_v4 ", "matmul   Q4_0",
                                          "matmul   Q4_1", "matmul   Q8_0", "matmul   Q6_K", "q6comp ", "q4_k ",
-                                         "gemv ", "rows ", "cache ", "attn ", "layer", "qwen4 ", "stream ")))
+                                         "gemv ", "rows ", "cache ", "attn ", "layer", "qwen4 ", "qwen4-2a ", "stream ")))
     fails = [ln for ln in err.splitlines() if ln.startswith("FAIL") or "timeout" in ln]
     report(name, rc == 0, detail if rc == 0 else "; ".join(fails[:3]) or last_line(err))
     for ln in out.splitlines():
