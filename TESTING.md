@@ -141,6 +141,52 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_head2head.py \
 - **主机模拟自测（无 K3 硬件）：** 可在带 `FLAGOS_SPACEMIT_HOST_TEST_DEVICE=ON` 的 host 构建上
   加 `--baseline-cpu --suites ops --quick --rounds 2` 验证整条采集与报告链路。
 
+### 3.2 SpacemiT K3 端到端 `llama-server` 服务评测
+
+[`ggml-flagos/providers/spacemit/tools/spacemit_ttft.py`](ggml-flagos/providers/spacemit/tools/spacemit_ttft.py)
+面向单流本地服务（`-t 8 -np 1 -c 8704 --cache-ram 0`）验证 `llama-server` 全层 offload、
+冷/缓存前缀 TTFT（`grid`）与单流 decode 延迟/吞吐（`decode`，`tail = 4`、`n_predict = 128`、
+`cache_prompt = True`、`ignore_eos = True`，输出 `TTFT`、`TPOT`、汇总 `ITL p50/p95/p99`、
+`E2E`、`client/server t/s` 与 SoC 峰值温度），以及长对话（`chat`）、中断恢复（`cancel` /
+`restart`）与长程生成（`tg512`）。支持 `--out-dir DIR` 指定独立日志目录以免覆盖既有记录：
+
+```bash
+python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
+  --build-dir build-spacemit \
+  --out-dir build-spacemit/logs-serve-<model> \
+  --model /path/to/model.gguf \
+  --cases grid,decode \
+  --repeats 3
+```
+
+**实测记录（`2026-12-16`，SpacemiT K3，`FlagOS:SpacemiT:0`，插件 ABI v4，`llama.cpp` `b12828` / `2881150`，`Linux 6.18.3-generic riscv64`，GNU `15.2.0`，100% 全层 offload，`graph splits = 1`，`repeats = 3`）：**
+两个模型均通过 `grid` `239/239` 与 `decode` `9/9` 检查（`cache_n` / `prompt_n` 全部精确命中）。`pp` 速率按 `grid`（`d = 0`）服务端 `prompt_ms p50` 折算（`tail / prompt_s`）；`tg128` 与单步延迟取自 `decode`。
+
+**吞吐与资源概览（`llama-server`，`c = 1`）：**
+
+| 模型 | Offload / Splits | 启动耗时 | KV Buffer | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | 峰值 SoC |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3-4B-Q4_0` | `37/37` / `1` | `5.0–5.1 s` | `1,224.0 MiB` | `231.9 t/s` | `246.4 t/s` | `162.9 t/s` | `111.4 t/s` | `11.59 t/s` | `9.93 t/s` | `7.84 t/s` | `57.0 °C` |
+| `Qwen3.6-35B-A3B-Q4_0` | `42/42` / `1` | `63.1–109.4 s` | `170.0 MiB` | `84.8 t/s` | `119.5 t/s` | `121.0 t/s` | `117.3 t/s` | `9.86 t/s` | `9.68 t/s` | `9.38 t/s` | `56.0 °C` |
+
+**单流 Decode 延迟明细（`decode`，`tail = 4`，`tg128`，`cache_prompt = True`，每深度 381 个汇总间隔）：**
+
+| 模型 | 缓存深度 | `TTFT p50 / p95` | `TPOT p50` | `ITL p50 / p95 / p99` | `E2E p50` | `Decode t/s` | 峰值 SoC |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3-4B-Q4_0` | `0` | `113.9 / 122.1 ms` | `86.27 ms` | `85.0 / 93.4 / 94.8 ms` | `11.07 s` | `11.59 t/s` | `55.0 °C` |
+| `Qwen3-4B-Q4_0` | `1024` | `153.6 / 157.8 ms` | `100.70 ms` | `100.4 / 109.3 / 111.8 ms` | `12.95 s` | `9.93 t/s` | `56.0 °C` |
+| `Qwen3-4B-Q4_0` | `4096` | `266.6 / 271.0 ms` | `127.53 ms` | `127.1 / 134.1 / 136.8 ms` | `16.46 s` | `7.84 t/s` | `57.0 °C` |
+| `Qwen3.6-35B-A3B-Q4_0` | `0` | `206.6 / 223.2 ms` | `101.42 ms` | `99.8 / 108.4 / 110.0 ms` | `13.09 s` | `9.86 t/s` | `54.0 °C` |
+| `Qwen3.6-35B-A3B-Q4_0` | `1024` | `261.5 / 264.5 ms` | `103.27 ms` | `101.6 / 110.8 / 111.4 ms` | `13.38 s` | `9.68 t/s` | `55.0 °C` |
+| `Qwen3.6-35B-A3B-Q4_0` | `4096` | `294.1 / 300.1 ms` | `106.57 ms` | `104.9 / 114.1 / 115.6 ms` | `13.83 s` | `9.38 t/s` | `56.0 °C` |
+
+**冷启动与缓存前缀 TTFT（`grid`，客户端 `p50` ms）：**
+
+| 模型 | `d0 t=128` | `d0 t=512` | `d0 t=4095` | `d1024 t=4` | `d1024 t=64` | `d4096 t=38` | `d4096 t=64` | `d4096 t=110` | `d8192 t=110` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3-4B-Q4_0` | `553.3 ms` | `2,079.9 ms` | `36,779.1 ms` | `152.1 ms` | `474.7 ms` | `827.8 ms` | `1,006.0 ms` | `1,754.1 ms` | `3,009.2 ms` |
+| `Qwen3.6-35B-A3B-Q4_0` | `1,510.0 ms` | `4,285.8 ms` | `34,919.6 ms` | `265.4 ms` | `1,172.5 ms` | `1,042.3 ms` | `1,301.4 ms` | `1,713.0 ms` | `1,968.5 ms` |
+
 ## 4. Iluvatar BI-V150 验收（手动）
 
 在板子上运行 `iluvatar_check.py`，或在任意 host 上对着 mock CoreX 驱动运行（`flag_gems==5.4.0` + `flagtree==0.7.1a1+iluvatar3.6` 编译 236 个 AOT `.cubin` 算子；配合 `FlagGems` + `FlagGems-vllm` `release/mr100-w4a16-r2` 与实验性 Option 1A 动态维度 AST 适配层可离线编译并自动调优 **342** 个 FlagGems AOT `.cubin` 算子）：

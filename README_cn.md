@@ -133,6 +133,20 @@ GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
 | `Qwen3-4B-Q4_0` | **+1,105%** | **+470%** | **+130%** | **+158%** | **+491%** | `-0.39%` |
 | `Qwen3-4B-Q4_K_M` | **+975%** | **+493%** | **+140%** | **+136%** | **+440%** | `+2.94%` |
 
+**K3 端到端 `llama-server` 服务实测（`c = 1`，`FlagOS:SpacemiT:0`）：**
+
+在 SpacemiT K3 上通过 `spacemit_ttft.py` 测得（`FlagOS:SpacemiT:0`，插件 ABI v4，`llama.cpp` `b12828` / `2881150`，`-t 8 -np 1 -c 8704 --cache-ram 0`，100% 全层 offload，`graph splits = 1`，`repeats = 3`，`grid` `239/239` 与 `decode` `9/9` 均通过）。`pp` 速率由 `grid`（`d = 0`）服务端 `prompt_ms p50` 折算；`tg128` 与单步延迟取自 `decode`（`tail = 4`、`n_predict = 128`、`cache_prompt = True`、`ignore_eos = True`）。完整分深度延迟表见 [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测)：
+
+| 模型 | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | KV Buffer | 峰值 SoC |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3-4B-Q4_0` | **231.9 t/s** | **246.4 t/s** | **162.9 t/s** | **111.4 t/s** | **11.59 t/s** | **9.93 t/s** | **7.84 t/s** | `1,224.0 MiB` | `57.0 °C` |
+| `Qwen3.6-35B-A3B-Q4_0` | **84.8 t/s** | **119.5 t/s** | **121.0 t/s** | **117.3 t/s** | **9.86 t/s** | **9.68 t/s** | **9.38 t/s** | `170.0 MiB` | `56.0 °C` |
+
+| 模型 | `TPOT p50 (d0 / d1k / d4k)` | `ITL p50 / p95 / p99 @ d4k` | `E2E p50 (d0 / d1k / d4k)` | `TTFT p50 (d4k t=38 / d8k t=110)` |
+| --- | ---: | ---: | ---: | ---: |
+| `Qwen3-4B-Q4_0` | `86.27 / 100.70 / 127.53 ms` | `127.1 / 134.1 / 136.8 ms` | `11.07 / 12.95 / 16.46 s` | `827.8 / 3,009.2 ms` |
+| `Qwen3.6-35B-A3B-Q4_0` | `101.42 / 103.27 / 106.57 ms` | `104.9 / 114.1 / 115.6 ms` | `13.09 / 13.38 / 13.83 s` | `1,042.3 / 1,968.5 ms` |
+
 - **插件 ABI v4：** 在完整保留整图单次调度（`graph splits = 1`）的前提下支持步内核间同步 `tile->sync()`、按核数动态申请 workspace 以及插件动态注册 `PRIMARY_OP` 调度，新增算子与权重布局（`Q4_K`、紧凑 `Q6_K` LM-head、FP16 直算、`D=256` 流水线 FlashAttention）均可完全收敛在 `providers/spacemit/plugin/` 内（零修改 `core/`）。
 - **多模型全层 offload：** 上述三档稠密模型均通过 `64/64` 验收（SoC 峰值温度 ≤ 56 °C），并已覆盖混合 GDN（`Qwen3.5`）与 35B MoE（`Qwen3.6-35B-A3B-Q4_0`）。
 
@@ -248,12 +262,12 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 两个 provider 均内置零外部依赖（Python 标准库）的真机验收脚本，用于检查链接/符号卫生、单元测试、`test-backend-ops`、相对 CPU 的困惑度与 KLD 一致性、多 slot `llama-server` 并发一致性及 `llama-bench` 吞吐。各层验证（Host CI、K3 快速 CI、真机深度验收）的完整测试用例清单请参阅 [`TESTING.md`](TESTING.md)：
 
 ```bash
-# SpacemiT K3 验收与 TTFT 评测套件
+# SpacemiT K3 验收、TTFT 网格与单流 decode 延迟评测套件
 python3 ggml-flagos/providers/spacemit/tools/spacemit_check.py \
   --build-dir build-spacemit --model /path/to/model.gguf --ppl-text /path/to/ppl.txt
 
 python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
-  --build-dir build-spacemit --model /path/to/model.gguf --quick
+  --build-dir build-spacemit --model /path/to/model.gguf --cases grid,decode --repeats 3
 
 # Iluvatar BI-V150 验收套件（支持 --model / --model-q4 / --model-q8 / --model-moe / --model-qwen35）
 python3 ggml-flagos/providers/iluvatar/tools/iluvatar_check.py \

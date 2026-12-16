@@ -4,16 +4,20 @@
 # Placement first, from a short -lv 4 start: every layer and the KV cache on the provider and 1 graph split, else the
 # run stops (--allow-cpu: reported only). The IME build's llama-bench before and after the cases as the control. The
 # cases, always in this order:
-#   grid: time to the first token by cached depth and new tail (C3, C5); chat: 20 turns through /v1/chat/completions,
-#   thinking off then on, each on a fresh server with the defaults (C6); cancel: the connection closed during a long
-#   prefill, then at once a 1-token request (C10); tg512: 512 tokens with ignore_eos from depths 0, 500 and 4096 (C11);
+#   grid: time to the first token by cached depth and new tail (C3, C5);
+#   decode: single-stream (c=1) cached-prefix decode latency (TTFT, TPOT, ITL p50/p95/p99, E2E, t/s, SoC thermals)
+#     at depths 0, 1024 and 4096 with tail 4 and 128 generated tokens;
+#   chat: 20 turns through /v1/chat/completions, thinking off then on, each on a fresh server with the defaults (C6);
+#   cancel: the connection closed during a long prefill, then at once a 1-token request (C10);
+#   tg512: 512 tokens with ignore_eos from depths 0, 500 and 4096 (C11);
 #   restart: kill -9 during a prefill, then a new server (C14); second: a second server beside the first (C15);
 #   alongside: the IME build's llama-bench looping beside the server, reported without a verdict (C15).
 # Checks: placement, requests answering, cache_n and prompt_n as asked, restart's next server, second's B after A has
 # gone. No limit on any speed. Rows go to ttft.jsonl, every line and the tables to summary.txt, in
-# <build-dir>/logs-ttft-<model>/. --quick cuts every case down to minutes.
-# Usage: spacemit_ttft.py [--build-dir DIR] [--model GGUF] [--cases LIST] [--repeats N] [--quick] [--ime-build DIR]
-#                         [--tcm-dir DIR] [--segv SO] [--allow-cpu] [--alongside-no-tcm]
+# <build-dir>/logs-ttft-<model>/ (or --out-dir). --quick cuts every case down to minutes.
+# Usage: spacemit_ttft.py [--build-dir DIR] [--out-dir DIR] [--model GGUF] [--cases LIST] [--repeats N] [--quick]
+#                         [--decode-depths LIST] [--decode-tail N] [--decode-tokens N] [--decode-repeats N]
+#                         [--ime-build DIR] [--tcm-dir DIR] [--segv SO] [--allow-cpu] [--alongside-no-tcm]
 import argparse
 import csv
 import glob
@@ -36,7 +40,7 @@ from types import SimpleNamespace
 
 import spacemit_check as sc
 
-CASES = ["grid", "chat", "cancel", "tg512", "restart", "second", "alongside"]
+CASES = ["grid", "decode", "chat", "cancel", "tg512", "restart", "second", "alongside"]
 N_CTX = 8704
 # chat: 20 turns of up to 512 tokens fill about 10.3k positions; 8704 ran out at turn 18 on Qwen3-4B
 CHAT_N_CTX = 12288
@@ -49,6 +53,13 @@ GRID_DEPTHS = [256, 1024, 2048, 4096, 8192]
 GRID_DEPTHS_QUICK = [256]
 GRID_TAILS = [1, 2, 3, 4, 8, 12, 26, 38, 63, 64, 110]
 GRID_TAILS_QUICK = [1, 4, 12, 63, 64]
+DECODE_DEPTHS = [0, 1024, 4096]
+DECODE_DEPTHS_QUICK = [0, 256]
+DECODE_TAIL = 4
+DECODE_TOKENS = 128
+DECODE_TOKENS_QUICK = 32
+DECODE_REPEATS = 3
+DECODE_REPEATS_QUICK = 2
 CHAT_TURNS = [
     "I want to start a small vegetable garden on a sunny balcony. What should I grow first?",
     "Which of those grows fastest?",
@@ -240,6 +251,103 @@ def stream(url, path, body, timeout):
 
 def stream_text(events):
     return "".join(ev.get("content") or "" for _, ev in events if isinstance(ev, dict))
+
+
+def token_timestamps(events):
+    """Client arrival timestamps (ms from request send) for generated tokens in /completion SSE events."""
+    ts = []
+    for ms, ev in events:
+        if not isinstance(ev, dict) or ev.get("prompt_progress"):
+            continue
+        toks = ev.get("tokens")
+        if isinstance(toks, list) and len(toks) > 0:
+            for _ in range(len(toks)):
+                ts.append(ms)
+        elif ev.get("content"):
+            ts.append(ms)
+    return ts
+
+
+def decode_metrics(events, first_ms, timings):
+    """Client and server decode latency metrics (TTFT, TPOT, ITL p50/p95/p99, E2E, client/server t/s)."""
+    ts = token_timestamps(events)
+    n_tok = len(ts)
+    ttft_ms = ts[0] if n_tok >= 1 else first_ms
+    itls = [ts[i] - ts[i - 1] for i in range(1, n_tok)] if n_tok >= 2 else []
+    tpot_ms = ((ts[-1] - ts[0]) / (n_tok - 1)) if n_tok >= 2 and ts[-1] > ts[0] else None
+    client_tps = (1000.0 / tpot_ms) if (tpot_ms is not None and tpot_ms > 0) else None
+    e2e_ms = ts[-1] if n_tok >= 1 else (events[-1][0] if events else first_ms)
+    per100 = [100.0 / ((ts[i + 100] - ts[i]) / 1000.0) for i in range(0, len(ts) - 100, 100)
+              if ts[i + 100] > ts[i]]
+    return {
+        "n_tokens_client": n_tok,
+        "ttft_ms": ttft_ms,
+        "tpot_ms": tpot_ms,
+        "e2e_ms": e2e_ms,
+        "client_per_second": client_tps,
+        "itl_p50_ms": pct(itls, 0.50),
+        "itl_p95_ms": pct(itls, 0.95),
+        "itl_p99_ms": pct(itls, 0.99),
+        "itls_ms": itls,
+        "per_100": per100,
+        "predicted_n": timings.get("predicted_n"),
+        "predicted_ms": timings.get("predicted_ms"),
+        "predicted_per_token_ms": timings.get("predicted_per_token_ms"),
+        "predicted_per_second": timings.get("predicted_per_second"),
+    }
+
+
+def max_thermal_c(recs):
+    """Highest temperature (C) observed across thermal_before/thermal_after dicts, or None."""
+    vals = []
+    for r in recs:
+        for key in ("thermal_before", "thermal_after"):
+            t = r.get(key)
+            if isinstance(t, dict):
+                vals.extend(v for v in t.values() if isinstance(v, (int, float)))
+    return max(vals) if vals else None
+
+
+def aggregate_decode_depth(runs_d, all_itls, depth, tail, n_predict, runs_total):
+    """Aggregate successful decode runs at one cached depth using pooled inter-token intervals."""
+    srv_speeds = [r["predicted_per_second"] for r in runs_d if r.get("predicted_per_second") is not None]
+    cli_speeds = [r["client_per_second"] for r in runs_d if r.get("client_per_second") is not None]
+    ttfts = [r.get("ttft_ms", r.get("client_ms")) for r in runs_d]
+    prompts = [r.get("prompt_ms") for r in runs_d]
+    tpots = [r.get("tpot_ms") for r in runs_d]
+    srv_tpots = [r.get("predicted_per_token_ms") for r in runs_d]
+    e2es = [r.get("e2e_ms") for r in runs_d]
+    if all_itls:
+        itl_p50, itl_p95, itl_p99 = pct(all_itls, 0.50), pct(all_itls, 0.95), pct(all_itls, 0.99)
+        itl_samples = len(all_itls)
+    else:
+        itl_p50 = pct([r.get("itl_p50_ms") for r in runs_d], 0.50)
+        itl_p95 = pct([r.get("itl_p95_ms") for r in runs_d], 0.95)
+        itl_p99 = pct([r.get("itl_p99_ms") for r in runs_d], 0.99)
+        itl_samples = 0
+    return {
+        "depth": depth,
+        "tail": tail,
+        "n_predict": n_predict,
+        "runs_ok": len(runs_d),
+        "runs_total": runs_total,
+        "ttft_p50_ms": pct(ttfts, 0.50),
+        "ttft_p95_ms": pct(ttfts, 0.95),
+        "prompt_p50_ms": pct(prompts, 0.50),
+        "tpot_p50_ms": pct(tpots, 0.50),
+        "tpot_p95_ms": pct(tpots, 0.95),
+        "server_tpot_p50_ms": pct(srv_tpots, 0.50),
+        "itl_p50_ms": itl_p50,
+        "itl_p95_ms": itl_p95,
+        "itl_p99_ms": itl_p99,
+        "itl_samples": itl_samples,
+        "e2e_p50_ms": pct(e2es, 0.50),
+        "client_tps_p50": pct(cli_speeds, 0.50),
+        "server_tps_p50": pct(srv_speeds, 0.50),
+        "server_tps_min": min(srv_speeds) if srv_speeds else None,
+        "server_tps_max": max(srv_speeds) if srv_speeds else None,
+        "max_soc_c": max_thermal_c(runs_d),
+    }
 
 
 # prompts as tokens
@@ -520,6 +628,72 @@ def case_grid(ctx):
     report_asked("grid", mine)
 
 
+def case_decode(ctx):
+    depths = list(ctx.decode_depths)
+    tail = ctx.decode_tail
+    n_predict = ctx.decode_tokens
+    repeats = ctx.decode_repeats
+    if thermal() is None:
+        sc.info("decode", "no /sys/class/thermal zones here: thermal_before and thermal_after are None")
+    mine, failed, answered, total = [], None, 0, len(depths) * repeats
+    proc, url, secs, why = start_server(ctx, "decode", MEASURE_FLAGS)
+    try:
+        if secs is None:
+            failed = f"the server did not come up: {why}"
+        else:
+            tails, prev = Tails(ctx.base), 0
+            for depth in depths:
+                if depth != prev:
+                    r = fill(ctx, url, "decode", prev, depth)
+                    mine.append(r)
+                    if r["error"]:
+                        failed = f"the fill to depth {depth}: {r['error']}"
+                        break
+                    prev = depth
+                runs_d, itls_d = [], []
+                for run in range(1, repeats + 1):
+                    before = thermal()
+                    body = completion(ctx.base[:depth] + tails(depth, tail), n_predict, ignore_eos=True)
+                    status, first, events, t, err = stream(url, "/completion", body, 900)
+                    after = thermal()
+                    m = decode_metrics(events, first, t)
+                    err = no_timings(err, t)
+                    if err is None and t.get("predicted_n") != n_predict:
+                        err = f"predicted_n {t.get('predicted_n')}, asked {n_predict}"
+                    if err is None and n_predict >= 2 and m["n_tokens_client"] < 2:
+                        err = f"only {m['n_tokens_client']} streamed token events, asked {n_predict}"
+                    row_fields = {k: v for k, v in m.items() if k != "itls_ms"}
+                    r = row("decode", kind="run", depth=depth, tail=tail, run=run, n_predict=n_predict,
+                            client_ms=m["ttft_ms"], thermal_before=before, thermal_after=after,
+                            status=status, error=err, **row_fields, **measured(t, depth, tail))
+                    mine.append(r)
+                    if err:
+                        failed = f"depth {depth} run {run}: {err}"
+                        break
+                    answered += 1
+                    runs_d.append(r)
+                    itls_d.extend(m["itls_ms"])
+                if runs_d:
+                    agg = aggregate_decode_depth(runs_d, itls_d, depth, tail, n_predict, repeats)
+                    row("decode", kind="summary", **agg)
+                    soc_txt = f", max SoC {fmt(agg['max_soc_c'])} C" if agg["max_soc_c"] is not None else ""
+                    sc.info(
+                        f"decode depth {depth}",
+                        f"TTFT p50 {fmt(agg['ttft_p50_ms'])} ms (p95 {fmt(agg['ttft_p95_ms'])} ms), "
+                        f"TPOT p50 {fmt(agg['tpot_p50_ms'], 2)} ms (srv {fmt(agg['server_tpot_p50_ms'], 2)} ms), "
+                        f"ITL p50/p95/p99 {fmt(agg['itl_p50_ms'])}/{fmt(agg['itl_p95_ms'])}/{fmt(agg['itl_p99_ms'])} ms, "
+                        f"E2E p50 {fmt(agg['e2e_p50_ms'])} ms, "
+                        f"client {fmt(agg['client_tps_p50'], 2)} t/s, server {fmt(agg['server_tps_p50'], 2)} t/s{soc_txt}",
+                    )
+                if failed:
+                    break
+    finally:
+        stop_server(proc)
+    sc.report(f"decode: every run answered with predicted_n == {n_predict} ({total})", failed is None,
+              f"{answered} of {total} answered" + (f"; stopped at {failed}" if failed else ""))
+    report_asked("decode", mine)
+
+
 def case_chat(ctx):
     turns = CHAT_TURNS[:ctx.chat_turns] if ctx.chat_turns else CHAT_TURNS[:3] if ctx.quick else CHAT_TURNS
     max_tokens = ctx.chat_max_tokens or (128 if ctx.quick else 512)
@@ -677,34 +851,37 @@ def case_tg512(ctx):
                         failed = f"the fill to depth {depth}: {r['error']}"
                         break
                     prev = depth
+                runs_d, itls_d = [], []
                 for run in range(1, runs + 1):
                     before = thermal()
                     body = completion(ctx.base[:depth] + tails(depth, 1), n_predict, ignore_eos=True)
                     status, first, events, t, err = stream(url, "/completion", body, 900)
                     after = thermal()
-                    ts = [ms for ms, ev in events if isinstance(ev, dict) and (ev.get("content") or ev.get("tokens"))]
-                    client = (len(ts) - 1) / ((ts[-1] - ts[0]) / 1000.0) if len(ts) > 1 and ts[-1] > ts[0] else None
-                    per100 = [100.0 / ((ts[i + 100] - ts[i]) / 1000.0) for i in range(0, len(ts) - 100, 100)
-                              if ts[i + 100] > ts[i]]
+                    m = decode_metrics(events, first, t)
                     err = no_timings(err, t)
                     if err is None and t.get("predicted_n") != n_predict:
                         err = f"predicted_n {t.get('predicted_n')}, asked {n_predict}"
+                    row_fields = {k: v for k, v in m.items() if k != "itls_ms"}
                     r = row("tg512", kind="run", depth=depth, run=run, n_predict=n_predict, client_ms=first,
-                            predicted_n=t.get("predicted_n"), predicted_per_second=t.get("predicted_per_second"),
-                            client_per_second=client, per_100=per100, thermal_before=before, thermal_after=after,
-                            status=status, error=err, **measured(t, depth, 1))
+                            thermal_before=before, thermal_after=after, status=status, error=err,
+                            **row_fields, **measured(t, depth, 1))
                     mine.append(r)
                     if err:
                         failed = f"depth {depth} run {run}: {err}"
                         break
                     answered += 1
+                    runs_d.append(r)
+                    itls_d.extend(m["itls_ms"])
+                if runs_d:
+                    agg = aggregate_decode_depth(runs_d, itls_d, depth, 1, n_predict, runs)
+                    row("tg512", kind="summary", **agg)
                 if failed:
                     break
-                runs_d = [r for r in mine if r.get("kind") == "run" and r["depth"] == depth]
-                speeds = [r["predicted_per_second"] for r in runs_d]
                 sc.info(f"tg512 depth {depth}",
-                        f"server t/s p50 {fmt(pct(speeds, 0.5), 2)}, min {fmt(min(speeds), 2)}, max "
-                        f"{fmt(max(speeds), 2)}; per 100 tokens, first run {per100_text(runs_d[0])}, last run "
+                        f"server t/s p50 {fmt(agg['server_tps_p50'], 2)}, min {fmt(agg['server_tps_min'], 2)}, max "
+                        f"{fmt(agg['server_tps_max'], 2)}; TPOT p50 {fmt(agg['tpot_p50_ms'], 2)} ms, ITL p50/p95/p99 "
+                        f"{fmt(agg['itl_p50_ms'])}/{fmt(agg['itl_p95_ms'])}/{fmt(agg['itl_p99_ms'])} ms; "
+                        f"per 100 tokens, first run {per100_text(runs_d[0])}, last run "
                         f"{per100_text(runs_d[-1])}")
     finally:
         stop_server(proc)
@@ -1005,6 +1182,29 @@ def summary(ctx):
             sc.say(f"{'tail':>6}" + "".join(f"{d:>10}" for d in depths))
             for n in tails:
                 sc.say(f"{n:>6}" + "".join(f"{fmt(grid_cell(grid, d, n, q, key)):>10}" for d in depths))
+    dec_runs = [r for r in case_rows["decode"] if r.get("kind") == "run" and not r["error"]]
+    dec_sums = {r["depth"]: r for r in case_rows["decode"] if r.get("kind") == "summary"}
+    dec_depths = sorted(set(dec_sums) | {r["depth"] for r in dec_runs})
+    if dec_depths:
+        first_dec = dec_sums.get(dec_depths[0]) or dec_runs[0]
+        sc.say(f"\ndecode (tail {first_dec['tail']}, {first_dec['n_predict']} tokens, c=1, cache_prompt=True)")
+        sc.say(
+            f"{'depth':>6}{'runs':>6}{'TTFT p50':>10}{'TTFT p95':>10}{'prompt':>10}"
+            f"{'TPOT p50':>10}{'srv TPOT':>10}{'ITL p50':>10}{'ITL p95':>10}{'ITL p99':>10}"
+            f"{'E2E p50':>11}{'cli t/s':>9}{'srv t/s':>9}{'max SoC':>9}"
+        )
+        for d in dec_depths:
+            s = dec_sums.get(d)
+            if s is None:
+                rs = [r for r in dec_runs if r["depth"] == d]
+                s = aggregate_decode_depth(rs, [], d, rs[0]["tail"], rs[0]["n_predict"], len(rs))
+            soc = "-" if s.get("max_soc_c") is None else f"{s['max_soc_c']:.1f} C"
+            sc.say(
+                f"{d:>6}{s['runs_ok']:>6}{fmt(s['ttft_p50_ms']):>10}{fmt(s['ttft_p95_ms']):>10}"
+                f"{fmt(s['prompt_p50_ms']):>10}{fmt(s['tpot_p50_ms'], 2):>10}{fmt(s['server_tpot_p50_ms'], 2):>10}"
+                f"{fmt(s['itl_p50_ms']):>10}{fmt(s['itl_p95_ms']):>10}{fmt(s['itl_p99_ms']):>10}"
+                f"{fmt(s['e2e_p50_ms']):>11}{fmt(s['client_tps_p50'], 2):>9}{fmt(s['server_tps_p50'], 2):>9}{soc:>9}"
+            )
     for mode in ("off", "on"):
         rs = [r for r in case_rows["chat"] if r["mode"] == mode]
         if rs:
@@ -1030,13 +1230,19 @@ def summary(ctx):
                    f"{r['cache_n']}, prompt_n {r['prompt_n']}" +
                    (f"; {r['error']}" if r["error"] else ""))
     tg = [r for r in case_rows["tg512"] if r.get("kind") == "run" and not r["error"]]
+    tg_sums = {r["depth"]: r for r in case_rows["tg512"] if r.get("kind") == "summary"}
     if tg:
-        sc.say(f"\ntg512 ({tg[0]['n_predict']} tokens), server t/s")
+        sc.say(f"\ntg512 ({tg[0]['n_predict']} tokens), server t/s and latency")
     for d in sorted({r["depth"] for r in tg}):
         rs = [r for r in tg if r["depth"] == d]
         speeds = [r["predicted_per_second"] for r in rs]
+        s = tg_sums.get(d) or aggregate_decode_depth(rs, [], d, 1, rs[0]["n_predict"], len(rs))
+        soc_txt = f", max SoC {fmt(s['max_soc_c'])} C" if s.get("max_soc_c") is not None else ""
         sc.say(f"  depth {d:>5}: p50 {fmt(pct(speeds, 0.5), 2)}, min {fmt(min(speeds), 2)}, max {fmt(max(speeds), 2)} "
-               f"over {len(rs)} runs; per 100 tokens, first run {per100_text(rs[0])}, last run {per100_text(rs[-1])}")
+               f"over {len(rs)} runs; TPOT p50 {fmt(s['tpot_p50_ms'], 2)} ms, ITL p50/p95/p99 "
+               f"{fmt(s['itl_p50_ms'])}/{fmt(s['itl_p95_ms'])}/{fmt(s['itl_p99_ms'])} ms, "
+               f"E2E p50 {fmt(s['e2e_p50_ms'])} ms{soc_txt}; "
+               f"per 100 tokens, first run {per100_text(rs[0])}, last run {per100_text(rs[-1])}")
     rounds = [r for r in case_rows["restart"] if r.get("kind") == "round"]
     if rounds:
         sc.say("\nrestart")
@@ -1106,6 +1312,22 @@ def case_list(text):
     return [c for c in CASES if c in names]
 
 
+def depth_list(text):
+    parts = [s.strip() for s in text.split(",") if s.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("depth list must not be empty")
+    vals = []
+    for p in parts:
+        try:
+            v = int(p)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"invalid depth {p!r} (expected non-negative integer)")
+        if v < 0:
+            raise argparse.ArgumentTypeError(f"depth must be >= 0, got {v}")
+        vals.append(v)
+    return sorted(set(vals))
+
+
 def git_commit(logs):
     git = ["git", "-c", f"safe.directory={sc.REPO}", "-C", str(sc.REPO)]
     rc, out, _ = sc.run([*git, "rev-parse", "--short", "HEAD"], logs / "git-rev-parse", timeout=60)
@@ -1122,14 +1344,24 @@ def on_sigterm(signum, frame):
 
 def main():
     global jsonl
-    ap = argparse.ArgumentParser(description="TTFT baseline for the FlagOS SpacemiT provider (run on the K3)")
+    ap = argparse.ArgumentParser(description="TTFT and single-stream decode latency harness for the FlagOS SpacemiT provider (run on the K3)")
     ap.add_argument("--build-dir", default=str(sc.REPO / "build-flagos"),
                     help="FlagOS build directory (default: %(default)s)")
+    ap.add_argument("--out-dir", default="",
+                    help="output directory for logs, summary.txt and ttft.jsonl (default: <build-dir>/logs-ttft-<model>)")
     ap.add_argument("--model", required=True, help="GGUF model path")
     ap.add_argument("--cases", type=case_list, default=list(CASES),
                     help=f"comma list from {','.join(CASES)} (default: all; always run in that order)")
     ap.add_argument("--repeats", type=int, default=None, help="the grid's repeats (default: 5, 2 with --quick)")
     ap.add_argument("--quick", action="store_true", help="every case cut down to minutes")
+    ap.add_argument("--decode-depths", type=depth_list, default=None,
+                    help="comma-separated cached depths for decode (default: 0,1024,4096; 0,256 with --quick)")
+    ap.add_argument("--decode-tail", type=int, default=DECODE_TAIL,
+                    help="new prompt tokens after each cached prefix for decode (default: %(default)s)")
+    ap.add_argument("--decode-tokens", type=int, default=None,
+                    help="generated tokens per request for decode (default: 128; 32 with --quick)")
+    ap.add_argument("--decode-repeats", type=int, default=None,
+                    help="measured repeats per depth for decode (default: 3; 2 with --quick)")
     ap.add_argument("--chat-thinking", choices=["off", "on", "both"], default="both",
                     help="which of the chat case's thinking modes run (default: %(default)s)")
     ap.add_argument("--chat-turns", type=int, default=None,
@@ -1150,6 +1382,21 @@ def main():
     args = ap.parse_args()
     if args.repeats is not None and args.repeats < 1:
         ap.error("--repeats must be at least 1")
+    decode_depths = (args.decode_depths if args.decode_depths is not None
+                     else (list(DECODE_DEPTHS_QUICK) if args.quick else list(DECODE_DEPTHS)))
+    decode_tokens = (args.decode_tokens if args.decode_tokens is not None
+                     else (DECODE_TOKENS_QUICK if args.quick else DECODE_TOKENS))
+    decode_repeats = (args.decode_repeats if args.decode_repeats is not None
+                      else (DECODE_REPEATS_QUICK if args.quick else DECODE_REPEATS))
+    if args.decode_tail < 1:
+        ap.error("--decode-tail must be at least 1")
+    if decode_tokens < 1:
+        ap.error("--decode-tokens must be at least 1")
+    if decode_repeats < 1:
+        ap.error("--decode-repeats must be at least 1")
+    if "decode" in args.cases and max(decode_depths) + args.decode_tail + decode_tokens > N_CTX:
+        ap.error(f"decode max(depth)+tail+tokens ({max(decode_depths) + args.decode_tail + decode_tokens}) "
+                 f"exceeds N_CTX ({N_CTX})")
     if args.chat_turns is not None and not 1 <= args.chat_turns <= len(CHAT_TURNS):
         ap.error(f"--chat-turns must be from 1 to {len(CHAT_TURNS)}")
     if args.chat_max_tokens is not None and args.chat_max_tokens < 1:
@@ -1164,12 +1411,15 @@ def main():
     if not module.is_file():
         sys.exit(f"not found: {module}")
     os.environ["GGML_BACKEND_PATH"] = str(module)
+    logs = Path(args.out_dir).resolve() if args.out_dir else (bdir / f"logs-ttft-{Path(args.model).stem}")
     ctx = SimpleNamespace(model=args.model, server=bdir / "bin" / "llama-server", quick=args.quick,
                           repeats=args.repeats if args.repeats is not None else (2 if args.quick else 5),
+                          decode_depths=decode_depths, decode_tail=args.decode_tail,
+                          decode_tokens=decode_tokens, decode_repeats=decode_repeats,
                           ime_bench=Path(args.ime_build) / "bin" / "llama-bench", tcm_dir=args.tcm_dir,
                           allow_cpu=args.allow_cpu, alongside_no_tcm=args.alongside_no_tcm, base=None,
                           chat_thinking=args.chat_thinking, chat_turns=args.chat_turns,
-                          chat_max_tokens=args.chat_max_tokens, logs=bdir / f"logs-ttft-{Path(args.model).stem}")
+                          chat_max_tokens=args.chat_max_tokens, logs=logs)
     problem = (f"model not found: {args.model}" if not Path(args.model).is_file() else
                f"not found: {ctx.server}" if not ctx.server.is_file() else "")
     if problem:
@@ -1192,10 +1442,13 @@ def main():
            ("\nenv " + " ".join(f"{k}={v}" for k, v in env.items()) if env else "") + "\n")
     row("meta", repo=str(sc.REPO), build_dir=str(bdir), logs=str(ctx.logs), model=args.model, commit=commit,
         uname=uname, start=start, crash_reporter=sc.preload.get("LD_PRELOAD"), env=env,
-        args={**vars(args), "repeats": ctx.repeats}, measure_flags=MEASURE_FLAGS, chat_flags=CHAT_FLAGS)
+        args={**vars(args), "repeats": ctx.repeats, "decode_depths": ctx.decode_depths,
+              "decode_tail": ctx.decode_tail, "decode_tokens": ctx.decode_tokens,
+              "decode_repeats": ctx.decode_repeats},
+        measure_flags=MEASURE_FLAGS, chat_flags=CHAT_FLAGS)
 
-    fns = {"grid": case_grid, "chat": case_chat, "cancel": case_cancel, "tg512": case_tg512, "restart": case_restart,
-           "second": case_second, "alongside": case_alongside}
+    fns = {"grid": case_grid, "decode": case_decode, "chat": case_chat, "cancel": case_cancel, "tg512": case_tg512,
+           "restart": case_restart, "second": case_second, "alongside": case_alongside}
     interrupted = False
     try:
         if placement(ctx):
