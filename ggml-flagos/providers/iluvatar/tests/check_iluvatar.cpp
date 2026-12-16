@@ -1806,14 +1806,15 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             run_fa_check(2, n_kv, &hMaskAll, 1e-3f, /*all_masked_q_slot=*/0);
         }
 
-        // 13c. FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q=0 fallback toggle (routes to _attn_fwd / legacy decode)
+        // 13c. FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q=0 fallback toggle (routes to _attn_fwd / legacy decode;
+        //      both rows keep valid leading prefix tokens so upstream _attn_fwd does not hit an all--inf first tile)
         {
             constexpr int            n_kv = 512;
             std::vector<ggml_fp16_t> hMask(static_cast<size_t>(2 * n_kv), neg_inf_f16);
             for (int ki = 0; ki < n_kv / 2; ++ki) {
                 hMask[static_cast<size_t>(ki)] = zero_f16;
             }
-            for (int ki = n_kv / 2; ki < n_kv; ++ki) {
+            for (int ki = 0; ki < (3 * n_kv) / 4; ++ki) {
                 hMask[static_cast<size_t>(n_kv + ki)] = zero_f16;
             }
             setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q", "0", 1);

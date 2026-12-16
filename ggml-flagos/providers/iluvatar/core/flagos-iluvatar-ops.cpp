@@ -1208,10 +1208,8 @@ masked_decode_attn_match select_masked_decode_attn(const std::vector<iluvatar_bo
     if (force_sk > 0) {
         push_sk(force_sk);
     }
-    if (n_kv >= 16384) {
+    if (n_kv >= 4096) {
         push_sk(32); push_sk(16); push_sk(8); push_sk(4); push_sk(1);
-    } else if (n_kv >= 4096) {
-        push_sk(16); push_sk(8); push_sk(4); push_sk(1);
     } else if (n_kv >= 1024) {
         push_sk(8); push_sk(4); push_sk(1);
     } else if (n_kv >= 256) {
