@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -86,11 +87,16 @@ struct iluvatar_runtime_resources {
     int32_t                    dense_max_tokens       = 0;
     int32_t                    default_max_pos        = 40960;
 
-    std::mutex                                                                             mu;
+    mutable std::mutex                                                                     mu;
     std::unordered_map<iluvatar_rope_table_key, iluvatar_rope_table_entry, iluvatar_rope_table_key_hash> rope_tables;
     // Key: "<tune_group>|<shape_key>" -> winning kernel id
     std::unordered_map<std::string, std::string>                                           autotune_cache;
     std::string                                                                            autotune_cache_path;
+
+    // Read-only pre-sorted kernel lookup index built once at device init to avoid O(N_kernels) scans per op.
+    std::array<std::vector<const iluvatar_bound_kernel *>, GGML_OP_COUNT>                  op_kernels;
+    std::unordered_map<std::string, std::vector<const iluvatar_bound_kernel *>>            attn_variant_kernels;
+    bool                                                                                   kernel_index_ready = false;
 };
 
 enum class iluvatar_autotune_mode {
@@ -109,6 +115,8 @@ bool iluvatar_get_or_create_rope_table(iluvatar_runtime_resources * res, const g
 bool iluvatar_get_or_create_mrope_cache(iluvatar_runtime_resources * res, const ggml_tensor * node,
                                         uint64_t * out_cos_sin_addr);
 
+void iluvatar_runtime_resources_build_index(iluvatar_runtime_resources * res,
+                                            const std::vector<iluvatar_bound_kernel> & kernels);
 void iluvatar_runtime_resources_load_cache(iluvatar_runtime_resources * res);
 void iluvatar_runtime_resources_save_winner(iluvatar_runtime_resources * res, const std::string & cache_key,
                                             const std::string & kernel_id);
@@ -161,7 +169,8 @@ struct iluvatar_pending_tune {
 
 // Returns true iff `op` is supported by the bound FlagGems AOT kernels.
 bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
-                          ggml_backend_buffer_type_t own_buft, const ggml_tensor * op);
+                          ggml_backend_buffer_type_t own_buft, const ggml_tensor * op,
+                          const iluvatar_runtime_resources * res = nullptr);
 
 // Appends one or more executable plan steps for `node` (and any runtime autotune candidates).
 bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernels,

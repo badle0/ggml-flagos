@@ -410,7 +410,7 @@ enum flagos_core_status rt_stream_synchronize(void * p, void * stream_opaque) {
 bool rt_supports_op(void * p, const ggml_tensor * op) {
     auto * d = static_cast<iluvatar_adapter_context *>(p);
     ggml_backend_buffer_type_t own_buft = const_cast<ggml_backend_buffer_type_t>(&d->core_dev.buffer_type);
-    return iluvatar_supports_op(d->kernels, own_buft, op);
+    return iluvatar_supports_op(d->kernels, own_buft, op, &d->resources);
 }
 
 void * rt_plan_create(void *) {
@@ -1036,6 +1036,7 @@ bool iluvatar_probe_impl(ggml_backend_reg_t owner_reg) {
     g_device.arch                            = info.arch;
     g_device.target                          = info.arch;
     g_device.kernels                         = std::move(bound);
+    iluvatar_runtime_resources_build_index(&g_device.resources, g_device.kernels);
     g_device.resources.table                 = table;
     g_device.resources.dev                   = pdev;
     g_device.resources.zero_buf              = zero_buf;

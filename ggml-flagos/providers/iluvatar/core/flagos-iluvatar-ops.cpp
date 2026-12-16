@@ -313,31 +313,64 @@ struct kernel_selection {
     bool                                       from_cache = false;
 };
 
+bool kernel_rank_less(const iluvatar_bound_kernel * a, const iluvatar_bound_kernel * b) {
+    if (a->spec.tune.is_default != b->spec.tune.is_default) {
+        return a->spec.tune.is_default && !b->spec.tune.is_default;
+    }
+    const int64_t an = a->spec.tune.bench_ns >= 0 ? a->spec.tune.bench_ns : INT64_MAX;
+    const int64_t bn = b->spec.tune.bench_ns >= 0 ? b->spec.tune.bench_ns : INT64_MAX;
+    if (an != bn) {
+        return an < bn;
+    }
+    return a->id_num < b->id_num;
+}
+
+const std::vector<const iluvatar_bound_kernel *> * get_indexed_bucket(const iluvatar_runtime_resources * res,
+                                                                      enum ggml_op op, const char * variant) {
+    if (res == nullptr || !res->kernel_index_ready) {
+        return nullptr;
+    }
+    if (op == GGML_OP_FLASH_ATTN_EXT && variant != nullptr && variant[0] != '\0') {
+        auto it = res->attn_variant_kernels.find(variant);
+        if (it != res->attn_variant_kernels.end()) {
+            return &it->second;
+        }
+        static const std::vector<const iluvatar_bound_kernel *> k_empty;
+        return &k_empty;
+    }
+    const int op_idx = static_cast<int>(op);
+    if (op_idx >= 0 && op_idx < static_cast<int>(GGML_OP_COUNT)) {
+        return &res->op_kernels[static_cast<size_t>(op_idx)];
+    }
+    return nullptr;
+}
+
 kernel_selection select_kernels(const std::vector<iluvatar_bound_kernel> & kernels,
-                                iluvatar_runtime_resources * res, const kernel_query & q) {
+                                const iluvatar_runtime_resources * res, const kernel_query & q,
+                                bool use_autotune_cache = true) {
     kernel_selection                           sel;
     std::vector<const iluvatar_bound_kernel *> matched;
-    for (const iluvatar_bound_kernel & bk : kernels) {
-        if (matches_query(bk, q)) {
-            matched.push_back(&bk);
+    const auto *                               bucket = get_indexed_bucket(res, q.op, q.variant);
+    if (bucket != nullptr) {
+        for (const iluvatar_bound_kernel * bk : *bucket) {
+            if (matches_query(*bk, q)) {
+                matched.push_back(bk);
+            }
+        }
+    } else {
+        for (const iluvatar_bound_kernel & bk : kernels) {
+            if (matches_query(bk, q)) {
+                matched.push_back(&bk);
+            }
         }
     }
     if (matched.empty()) {
         return sel;
     }
 
-    auto rank_less = [](const iluvatar_bound_kernel * a, const iluvatar_bound_kernel * b) {
-        if (a->spec.tune.is_default != b->spec.tune.is_default) {
-            return a->spec.tune.is_default && !b->spec.tune.is_default;
-        }
-        const int64_t an = a->spec.tune.bench_ns >= 0 ? a->spec.tune.bench_ns : INT64_MAX;
-        const int64_t bn = b->spec.tune.bench_ns >= 0 ? b->spec.tune.bench_ns : INT64_MAX;
-        if (an != bn) {
-            return an < bn;
-        }
-        return a->id_num < b->id_num;
-    };
-    std::sort(matched.begin(), matched.end(), rank_less);
+    if (bucket == nullptr && matched.size() > 1) {
+        std::sort(matched.begin(), matched.end(), kernel_rank_less);
+    }
 
     sel.chosen = matched[0];
     const std::string & group = sel.chosen->spec.tune.group;
@@ -349,7 +382,7 @@ kernel_selection select_kernels(const std::vector<iluvatar_bound_kernel> & kerne
         }
         if (sel.siblings.size() > 1) {
             sel.cache_key = group + "|" + make_shape_key(q.m, q.n, q.k, q.ne);
-            if (res != nullptr) {
+            if (use_autotune_cache && res != nullptr) {
                 std::lock_guard<std::mutex> lock(res->mu);
                 auto                        it = res->autotune_cache.find(sel.cache_key);
                 if (it != res->autotune_cache.end()) {
@@ -371,8 +404,23 @@ kernel_selection select_kernels(const std::vector<iluvatar_bound_kernel> & kerne
 }
 
 const iluvatar_bound_kernel * find_any_kernel(const std::vector<iluvatar_bound_kernel> & kernels,
-                                              const kernel_query & q) {
-    return select_kernels(kernels, nullptr, q).chosen;
+                                              const iluvatar_runtime_resources * res, const kernel_query & q) {
+    const auto * bucket = get_indexed_bucket(res, q.op, q.variant);
+    if (bucket != nullptr) {
+        for (const iluvatar_bound_kernel * bk : *bucket) {
+            if (matches_query(*bk, q)) {
+                return bk;
+            }
+        }
+        return nullptr;
+    }
+    const iluvatar_bound_kernel * best = nullptr;
+    for (const iluvatar_bound_kernel & bk : kernels) {
+        if (matches_query(bk, q) && (best == nullptr || kernel_rank_less(&bk, best))) {
+            best = &bk;
+        }
+    }
+    return best;
 }
 
 //
@@ -1007,15 +1055,15 @@ bool emit_copy_step(const std::vector<iluvatar_bound_kernel> & kernels, iluvatar
                                     out_steps, out_args, out_meta, out_pending_tunes);
 }
 
-bool has_copy_kernel(const std::vector<iluvatar_bound_kernel> & kernels, enum ggml_type src_dt,
-                     enum ggml_type dst_dt, int64_t ne) {
+bool has_copy_kernel(const std::vector<iluvatar_bound_kernel> & kernels, const iluvatar_runtime_resources * res,
+                     enum ggml_type src_dt, enum ggml_type dst_dt, int64_t ne) {
     kernel_query q;
     q.op        = GGML_OP_CPY;
     q.dtype_dst = dst_dt;
     q.dtype_src = { src_dt };
     q.variant   = "rank4";
     q.ne        = ne;
-    return find_any_kernel(kernels, q) != nullptr;
+    return find_any_kernel(kernels, res, q) != nullptr;
 }
 
 void make_contig_strides(const int64_t shape[4], int64_t out[4]) {
@@ -1074,6 +1122,19 @@ int64_t get_attn_splitk_max_q() {
     return val > 65536 ? 65536 : static_cast<int64_t>(val);
 }
 
+int32_t get_attn_splitk_force() {
+    const char * v = std::getenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0 || std::strcmp(v, "0") == 0) {
+        return 0;
+    }
+    char *          end = nullptr;
+    const long long val = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || val <= 0 || val > 256) {
+        return 0;
+    }
+    return static_cast<int32_t>(val);
+}
+
 struct masked_decode_attn_match {
     kernel_selection splitk;
     kernel_selection reduce;
@@ -1085,8 +1146,8 @@ struct masked_decode_attn_match {
 };
 
 masked_decode_attn_match select_masked_decode_attn(const std::vector<iluvatar_bound_kernel> & kernels,
-                                                   iluvatar_runtime_resources * res,
-                                                   const ggml_tensor * node) {
+                                                   const iluvatar_runtime_resources * res,
+                                                   const ggml_tensor * node, bool use_autotune_cache = true) {
     masked_decode_attn_match out;
     const ggml_tensor * q    = node->src[0];
     const ggml_tensor * k    = node->src[1];
@@ -1131,23 +1192,32 @@ masked_decode_attn_match select_masked_decode_attn(const std::vector<iluvatar_bo
         }
     }
 
-    int32_t sk_pref[5] = {};
+    int32_t sk_pref[6] = {};
     int     n_pref     = 0;
+    auto    push_sk    = [&](int32_t sk) {
+        for (int j = 0; j < n_pref; ++j) {
+            if (sk_pref[j] == sk) {
+                return;
+            }
+        }
+        if (n_pref < 6) {
+            sk_pref[n_pref++] = sk;
+        }
+    };
+    const int32_t force_sk = get_attn_splitk_force();
+    if (force_sk > 0) {
+        push_sk(force_sk);
+    }
     if (n_kv >= 16384) {
-        sk_pref[0] = 32; sk_pref[1] = 16; sk_pref[2] = 8; sk_pref[3] = 4; sk_pref[4] = 1;
-        n_pref = 5;
+        push_sk(32); push_sk(16); push_sk(8); push_sk(4); push_sk(1);
     } else if (n_kv >= 4096) {
-        sk_pref[0] = 16; sk_pref[1] = 8; sk_pref[2] = 4; sk_pref[3] = 1;
-        n_pref = 4;
+        push_sk(16); push_sk(8); push_sk(4); push_sk(1);
     } else if (n_kv >= 1024) {
-        sk_pref[0] = 8; sk_pref[1] = 4; sk_pref[2] = 1;
-        n_pref = 3;
+        push_sk(8); push_sk(4); push_sk(1);
     } else if (n_kv >= 256) {
-        sk_pref[0] = 4; sk_pref[1] = 8; sk_pref[2] = 1;
-        n_pref = 3;
+        push_sk(4); push_sk(8); push_sk(1);
     } else {
-        sk_pref[0] = 1; sk_pref[1] = 4;
-        n_pref = 2;
+        push_sk(1); push_sk(4);
     }
 
     const int64_t ne = ggml_nelements(node);
@@ -1168,7 +1238,7 @@ masked_decode_attn_match select_masked_decode_attn(const std::vector<iluvatar_bo
         qd.m          = n_q;
         qd.k          = n_kv;
         qd.ne         = ne;
-        kernel_selection d_sel = select_kernels(kernels, res, qd);
+        kernel_selection d_sel = select_kernels(kernels, res, qd, use_autotune_cache);
         if (d_sel.chosen == nullptr) {
             continue;
         }
@@ -1183,7 +1253,7 @@ masked_decode_attn_match select_masked_decode_attn(const std::vector<iluvatar_bo
         qr.m         = n_q;
         qr.k         = n_kv;
         qr.ne        = ne;
-        kernel_selection r_sel = select_kernels(kernels, res, qr);
+        kernel_selection r_sel = select_kernels(kernels, res, qr, use_autotune_cache);
         if (r_sel.chosen == nullptr) {
             continue;
         }
@@ -1196,7 +1266,8 @@ masked_decode_attn_match select_masked_decode_attn(const std::vector<iluvatar_bo
     return out;
 }
 
-bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
+bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels,
+                         const iluvatar_runtime_resources * res, const ggml_tensor * op) {
     const ggml_tensor * q    = op->src[0];
     const ggml_tensor * k    = op->src[1];
     const ggml_tensor * v    = op->src[2];
@@ -1241,7 +1312,7 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels, con
     }
 
     // Route 0: Masked / unmasked Split-KV decode (Q_CTX <= max_q) -> masked_decode_splitk + masked_decode_reduce
-    if (select_masked_decode_attn(kernels, nullptr, op).found()) {
+    if (select_masked_decode_attn(kernels, res, op, /*use_autotune_cache=*/false).found()) {
         return true;
     }
 
@@ -1272,7 +1343,7 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels, con
             qr.split_k   = sk;
             qr.variant   = "decode_reduce";
             qr.ne        = ggml_nelements(op);
-            if (find_any_kernel(kernels, qd) != nullptr && find_any_kernel(kernels, qr) != nullptr) {
+            if (find_any_kernel(kernels, res, qd) != nullptr && find_any_kernel(kernels, res, qr) != nullptr) {
                 return true;
             }
         }
@@ -1291,7 +1362,7 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels, con
     qp.k          = n_kv;
     qp.ne         = ggml_nelements(op);
 
-    const iluvatar_bound_kernel * p_bk      = find_any_kernel(kernels, qp);
+    const iluvatar_bound_kernel * p_bk      = find_any_kernel(kernels, res, qp);
     bool                          is_log2e  = false;
     if (p_bk == nullptr) {
         qp.variant = "prefill_log2e";
@@ -1302,17 +1373,17 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels, con
             kernel_query qm = qp;
             qm.has_mask     = 1;
             qm.dtype_src    = { k->type, k->type, k->type, GGML_TYPE_F16 };
-            p_bk            = find_any_kernel(kernels, qm);
+            p_bk            = find_any_kernel(kernels, res, qm);
         }
         if (p_bk == nullptr) {
-            p_bk = find_any_kernel(kernels, qp);
+            p_bk = find_any_kernel(kernels, res, qp);
         }
         is_log2e = (p_bk != nullptr);
     }
     if (p_bk == nullptr) {
         return false;
     }
-    if (q->type != k->type && !has_copy_kernel(kernels, q->type, k->type, ggml_nelements(q))) {
+    if (q->type != k->type && !has_copy_kernel(kernels, res, q->type, k->type, ggml_nelements(q))) {
         return false;
     }
     if (mask != nullptr) {
@@ -1326,7 +1397,7 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels, con
             qsc.require_zero_bias_ok = true;
             qsc.variant              = "rank4";
             qsc.ne                   = n_kv * n_q * mask->ne[2] * mask->ne[3];
-            if (find_any_kernel(kernels, qsc) == nullptr) {
+            if (find_any_kernel(kernels, res, qsc) == nullptr) {
                 return false;
             }
         } else if (n_q > 1 && (n_q % static_cast<int64_t>(p_bk->spec.launch.tile_m) != 0)) {
@@ -1336,7 +1407,8 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels, con
             qf.dtype_dst = mask->type;
             qf.dtype_src = { mask->type };
             qf.variant   = "rank4";
-            if (find_any_kernel(kernels, qf) == nullptr || !has_copy_kernel(kernels, mask->type, mask->type, ggml_nelements(mask))) {
+            if (find_any_kernel(kernels, res, qf) == nullptr ||
+                !has_copy_kernel(kernels, res, mask->type, mask->type, ggml_nelements(mask))) {
                 return false;
             }
         }
@@ -1344,7 +1416,7 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels, con
     int64_t ks[4], vs[4];
     get_elem_strides(k, ks);
     get_elem_strides(v, vs);
-    if ((ks[2] != vs[2] || ks[3] != vs[3]) && !has_copy_kernel(kernels, v->type, v->type, ggml_nelements(v))) {
+    if ((ks[2] != vs[2] || ks[3] != vs[3]) && !has_copy_kernel(kernels, res, v->type, v->type, ggml_nelements(v))) {
         return false;
     }
     return true;
@@ -1353,34 +1425,38 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels, con
 // Helper: select WNA16/dense MoE GEMM kernels whose tile_k divides K (required for unmasked
 // weight loads in fused_moe_kernel_gptq_awq when block_k_diviable=True).
 kernel_selection select_moe_gemm_kernels(const std::vector<iluvatar_bound_kernel> & kernels,
-                                         iluvatar_runtime_resources * res, const kernel_query & q,
-                                         bool require_k_div_tile_k) {
+                                         const iluvatar_runtime_resources * res, const kernel_query & q,
+                                         bool require_k_div_tile_k, bool use_autotune_cache = true) {
     kernel_selection                           sel;
     std::vector<const iluvatar_bound_kernel *> matched;
-    for (const iluvatar_bound_kernel & bk : kernels) {
-        if (!matches_query(bk, q)) {
-            continue;
+    const auto *                               bucket = get_indexed_bucket(res, q.op, q.variant);
+    if (bucket != nullptr) {
+        for (const iluvatar_bound_kernel * bk : *bucket) {
+            if (!matches_query(*bk, q)) {
+                continue;
+            }
+            if (require_k_div_tile_k && (q.k % static_cast<int64_t>(bk->spec.launch.tile_k) != 0)) {
+                continue;
+            }
+            matched.push_back(bk);
         }
-        if (require_k_div_tile_k && (q.k % static_cast<int64_t>(bk.spec.launch.tile_k) != 0)) {
-            continue;
+    } else {
+        for (const iluvatar_bound_kernel & bk : kernels) {
+            if (!matches_query(bk, q)) {
+                continue;
+            }
+            if (require_k_div_tile_k && (q.k % static_cast<int64_t>(bk.spec.launch.tile_k) != 0)) {
+                continue;
+            }
+            matched.push_back(&bk);
         }
-        matched.push_back(&bk);
     }
     if (matched.empty()) {
         return sel;
     }
-    auto rank_less = [](const iluvatar_bound_kernel * a, const iluvatar_bound_kernel * b) {
-        if (a->spec.tune.is_default != b->spec.tune.is_default) {
-            return a->spec.tune.is_default && !b->spec.tune.is_default;
-        }
-        const int64_t an = a->spec.tune.bench_ns >= 0 ? a->spec.tune.bench_ns : INT64_MAX;
-        const int64_t bn = b->spec.tune.bench_ns >= 0 ? b->spec.tune.bench_ns : INT64_MAX;
-        if (an != bn) {
-            return an < bn;
-        }
-        return a->id_num < b->id_num;
-    };
-    std::sort(matched.begin(), matched.end(), rank_less);
+    if (bucket == nullptr && matched.size() > 1) {
+        std::sort(matched.begin(), matched.end(), kernel_rank_less);
+    }
     sel.chosen = matched[0];
     const std::string & group = sel.chosen->spec.tune.group;
     if (!group.empty()) {
@@ -1391,7 +1467,7 @@ kernel_selection select_moe_gemm_kernels(const std::vector<iluvatar_bound_kernel
         }
         if (sel.siblings.size() > 1) {
             sel.cache_key = group + "|" + make_shape_key(q.m, q.n, q.k, q.ne);
-            if (res != nullptr) {
+            if (use_autotune_cache && res != nullptr) {
                 std::lock_guard<std::mutex> lock(res->mu);
                 auto                        it = res->autotune_cache.find(sel.cache_key);
                 if (it != res->autotune_cache.end()) {
@@ -1432,8 +1508,9 @@ int64_t get_w4_words_max_m() {
 }
 
 kernel_selection select_w4_words_kernels(const std::vector<iluvatar_bound_kernel> & kernels,
-                                         iluvatar_runtime_resources * res, int32_t top_k_eff,
-                                         int64_t num_routes, int64_t n, int64_t k, int64_t ne) {
+                                         const iluvatar_runtime_resources * res, int32_t top_k_eff,
+                                         int64_t num_routes, int64_t n, int64_t k, int64_t ne,
+                                         bool use_autotune_cache = true) {
     kernel_query q;
     q.op         = GGML_OP_MUL_MAT_ID;
     q.dtype_dst  = GGML_TYPE_F32;
@@ -1449,7 +1526,7 @@ kernel_selection select_w4_words_kernels(const std::vector<iluvatar_bound_kernel
 
     if ((k % 512) == 0) {
         q.even_k             = 1;
-        kernel_selection sel = select_kernels(kernels, res, q);
+        kernel_selection sel = select_kernels(kernels, res, q, use_autotune_cache);
         bool even_ok         = (sel.chosen != nullptr);
         if (even_ok) {
             for (const iluvatar_bound_kernel * sib : sel.siblings) {
@@ -1465,31 +1542,48 @@ kernel_selection select_w4_words_kernels(const std::vector<iluvatar_bound_kernel
     }
 
     q.even_k = 0;
-    return select_kernels(kernels, res, q);
+    return select_kernels(kernels, res, q, use_autotune_cache);
 }
 
 const iluvatar_bound_kernel * find_align_stage1(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                const iluvatar_runtime_resources * res,
                                                 int64_t num_experts, int64_t num_routes, int64_t em,
                                                 int64_t numel_experts) {
-    const iluvatar_bound_kernel * best = nullptr;
-    for (const iluvatar_bound_kernel & bk : kernels) {
+    const iluvatar_bound_kernel * best   = nullptr;
+    const auto *                  bucket = get_indexed_bucket(res, GGML_OP_MUL_MAT_ID, nullptr);
+    auto                          check  = [&](const iluvatar_bound_kernel & bk) {
         if (bk.spec.op != GGML_OP_MUL_MAT_ID || bk.spec.contract.variant != "align_stage1") {
-            continue;
+            return;
         }
         const int64_t tpt = static_cast<int64_t>(bk.spec.launch.block_elems);
         const int64_t bss = static_cast<int64_t>(bk.spec.launch.tile_m);
         const int64_t bse = static_cast<int64_t>(bk.spec.launch.tile_n);
         if (num_experts * tpt < num_routes || num_experts * bss < em || num_experts * bse < numel_experts) {
-            continue;
+            return;
         }
         if (best == nullptr || bk.spec.launch.block_elems < best->spec.launch.block_elems) {
             best = &bk;
         }
+    };
+    if (bucket != nullptr) {
+        for (const iluvatar_bound_kernel * bk : *bucket) { check(*bk); }
+    } else {
+        for (const iluvatar_bound_kernel & bk : kernels) { check(bk); }
     }
     return best;
 }
 
-const iluvatar_bound_kernel * find_align_stage2(const std::vector<iluvatar_bound_kernel> & kernels) {
+const iluvatar_bound_kernel * find_align_stage2(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                const iluvatar_runtime_resources * res) {
+    const auto * bucket = get_indexed_bucket(res, GGML_OP_MUL_MAT_ID, nullptr);
+    if (bucket != nullptr) {
+        for (const iluvatar_bound_kernel * bk : *bucket) {
+            if (bk->spec.op == GGML_OP_MUL_MAT_ID && bk->spec.contract.variant == "align_stage2") {
+                return bk;
+            }
+        }
+        return nullptr;
+    }
     for (const iluvatar_bound_kernel & bk : kernels) {
         if (bk.spec.op == GGML_OP_MUL_MAT_ID && bk.spec.contract.variant == "align_stage2") {
             return &bk;
@@ -1499,24 +1593,42 @@ const iluvatar_bound_kernel * find_align_stage2(const std::vector<iluvatar_bound
 }
 
 const iluvatar_bound_kernel * find_align_stage3(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                const iluvatar_runtime_resources * res,
                                                 int64_t num_experts, uint32_t block_m) {
-    const iluvatar_bound_kernel * best = nullptr;
-    for (const iluvatar_bound_kernel & bk : kernels) {
+    const iluvatar_bound_kernel * best   = nullptr;
+    const auto *                  bucket = get_indexed_bucket(res, GGML_OP_MUL_MAT_ID, nullptr);
+    auto                          check  = [&](const iluvatar_bound_kernel & bk) {
         if (bk.spec.op != GGML_OP_MUL_MAT_ID || bk.spec.contract.variant != "align_stage3") {
-            continue;
+            return;
         }
         if (bk.spec.launch.tile_m != block_m || static_cast<int64_t>(bk.spec.launch.block_elems) < num_experts) {
-            continue;
+            return;
         }
         if (best == nullptr || bk.spec.launch.block_elems < best->spec.launch.block_elems) {
             best = &bk;
         }
+    };
+    if (bucket != nullptr) {
+        for (const iluvatar_bound_kernel * bk : *bucket) { check(*bk); }
+    } else {
+        for (const iluvatar_bound_kernel & bk : kernels) { check(bk); }
     }
     return best;
 }
 
 const iluvatar_bound_kernel * find_align_stage4(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                const iluvatar_runtime_resources * res,
                                                 uint32_t tokens_per_thread, uint32_t block_m) {
+    const auto * bucket = get_indexed_bucket(res, GGML_OP_MUL_MAT_ID, nullptr);
+    if (bucket != nullptr) {
+        for (const iluvatar_bound_kernel * bk : *bucket) {
+            if (bk->spec.op == GGML_OP_MUL_MAT_ID && bk->spec.contract.variant == "align_stage4" &&
+                bk->spec.launch.tile_m == block_m && bk->spec.launch.block_elems == tokens_per_thread) {
+                return bk;
+            }
+        }
+        return nullptr;
+    }
     for (const iluvatar_bound_kernel & bk : kernels) {
         if (bk.spec.op == GGML_OP_MUL_MAT_ID && bk.spec.contract.variant == "align_stage4" &&
             bk.spec.launch.tile_m == block_m && bk.spec.launch.block_elems == tokens_per_thread) {
@@ -1527,7 +1639,18 @@ const iluvatar_bound_kernel * find_align_stage4(const std::vector<iluvatar_bound
 }
 
 const iluvatar_bound_kernel * find_align_singleton(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                   const iluvatar_runtime_resources * res,
                                                    uint32_t block_m) {
+    const auto * bucket = get_indexed_bucket(res, GGML_OP_MUL_MAT_ID, nullptr);
+    if (bucket != nullptr) {
+        for (const iluvatar_bound_kernel * bk : *bucket) {
+            if (bk->spec.op == GGML_OP_MUL_MAT_ID && bk->spec.contract.variant == "align_singleton" &&
+                bk->spec.launch.tile_m == block_m) {
+                return bk;
+            }
+        }
+        return nullptr;
+    }
     for (const iluvatar_bound_kernel & bk : kernels) {
         if (bk.spec.op == GGML_OP_MUL_MAT_ID && bk.spec.contract.variant == "align_singleton" &&
             bk.spec.launch.tile_m == block_m) {
@@ -1538,25 +1661,33 @@ const iluvatar_bound_kernel * find_align_singleton(const std::vector<iluvatar_bo
 }
 
 const iluvatar_bound_kernel * find_argsort_kernel(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                  const iluvatar_runtime_resources * res,
                                                   int64_t ne0, int32_t descending, int64_t ne) {
-    const iluvatar_bound_kernel * best = nullptr;
-    for (const iluvatar_bound_kernel & bk : kernels) {
+    const iluvatar_bound_kernel * best   = nullptr;
+    const auto *                  bucket = get_indexed_bucket(res, GGML_OP_ARGSORT, nullptr);
+    auto                          check  = [&](const iluvatar_bound_kernel & bk) {
         if (bk.spec.op != GGML_OP_ARGSORT || bk.spec.contract.dtype_dst != GGML_TYPE_I32 ||
             bk.spec.contract.dtype_src != std::vector<enum ggml_type>{ GGML_TYPE_F32 } ||
             bk.spec.contract.descending != descending || ne > bk.spec.contract.max_ne) {
-            continue;
+            return;
         }
         if (static_cast<int64_t>(bk.spec.launch.block_elems) < ne0) {
-            continue;
+            return;
         }
         if (best == nullptr || bk.spec.launch.block_elems < best->spec.launch.block_elems) {
             best = &bk;
         }
+    };
+    if (bucket != nullptr) {
+        for (const iluvatar_bound_kernel * bk : *bucket) { check(*bk); }
+    } else {
+        for (const iluvatar_bound_kernel & bk : kernels) { check(bk); }
     }
     return best;
 }
 
-bool supports_mul_mat_id(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
+bool supports_mul_mat_id(const std::vector<iluvatar_bound_kernel> & kernels,
+                         const iluvatar_runtime_resources * res, const ggml_tensor * op) {
     const ggml_tensor * w   = op->src[0];
     const ggml_tensor * x   = op->src[1];
     const ggml_tensor * ids = op->src[2];
@@ -1607,7 +1738,7 @@ bool supports_mul_mat_id(const std::vector<iluvatar_bound_kernel> & kernels, con
     const int64_t ne         = ggml_nelements(op);
     const enum ggml_type act_dt = is_quant ? GGML_TYPE_F16 : w->type;
 
-    if (!ggml_is_contiguous(ids) && !has_copy_kernel(kernels, GGML_TYPE_I32, GGML_TYPE_I32, num_routes)) {
+    if (!ggml_is_contiguous(ids) && !has_copy_kernel(kernels, res, GGML_TYPE_I32, GGML_TYPE_I32, num_routes)) {
         return false;
     }
 
@@ -1615,21 +1746,21 @@ bool supports_mul_mat_id(const std::vector<iluvatar_bound_kernel> & kernels, con
     const int64_t words_max_m = get_w4_words_max_m();
     if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && n_tokens <= words_max_m) {
         const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
-                          has_copy_kernel(kernels, x->type, GGML_TYPE_F32, ggml_nelements(x));
-        if (x_ok && select_w4_words_kernels(kernels, nullptr, top_k_eff, num_routes, N, K, ne).chosen != nullptr) {
+                          has_copy_kernel(kernels, res, x->type, GGML_TYPE_F32, ggml_nelements(x));
+        if (x_ok && select_w4_words_kernels(kernels, res, top_k_eff, num_routes, N, K, ne, /*use_autotune_cache=*/false).chosen != nullptr) {
             return true;
         }
     }
 
     if ((x->type != act_dt || !ggml_is_contiguous(x)) &&
-        !has_copy_kernel(kernels, x->type, act_dt, ggml_nelements(x))) {
+        !has_copy_kernel(kernels, res, x->type, act_dt, ggml_nelements(x))) {
         return false;
     }
 
     // Prefer F32-out GEMM if bound, else act_dt-out GEMM + cast to F32.
     const iluvatar_bound_kernel * gemm_bk = nullptr;
     for (enum ggml_type out_dt : { GGML_TYPE_F32, act_dt }) {
-        if (out_dt != GGML_TYPE_F32 && !has_copy_kernel(kernels, out_dt, GGML_TYPE_F32, ne)) {
+        if (out_dt != GGML_TYPE_F32 && !has_copy_kernel(kernels, res, out_dt, GGML_TYPE_F32, ne)) {
             continue;
         }
         kernel_query q;
@@ -1644,7 +1775,7 @@ bool supports_mul_mat_id(const std::vector<iluvatar_bound_kernel> & kernels, con
         q.n          = N;
         q.k          = K;
         q.ne         = ne;
-        kernel_selection sel = select_moe_gemm_kernels(kernels, nullptr, q, /*require_k_div_tile_k=*/is_quant);
+        kernel_selection sel = select_moe_gemm_kernels(kernels, res, q, /*require_k_div_tile_k=*/is_quant, /*use_autotune_cache=*/false);
         if (sel.chosen != nullptr) {
             gemm_bk = sel.chosen;
             break;
@@ -1656,15 +1787,15 @@ bool supports_mul_mat_id(const std::vector<iluvatar_bound_kernel> & kernels, con
 
     const uint32_t block_m = gemm_bk->spec.launch.tile_m;
     if (n_tokens == 1) {
-        return find_align_singleton(kernels, block_m) != nullptr;
+        return find_align_singleton(kernels, res, block_m) != nullptr;
     }
 
     const int64_t em            = static_cast<int64_t>(align_up(static_cast<size_t>(num_routes + E * (block_m - 1)), block_m));
     const int64_t numel_experts = em / static_cast<int64_t>(block_m);
-    const iluvatar_bound_kernel * s1 = find_align_stage1(kernels, E, num_routes, em, numel_experts);
-    if (s1 == nullptr || find_align_stage2(kernels) == nullptr ||
-        find_align_stage3(kernels, E, block_m) == nullptr ||
-        find_align_stage4(kernels, s1->spec.launch.block_elems, block_m) == nullptr) {
+    const iluvatar_bound_kernel * s1 = find_align_stage1(kernels, res, E, num_routes, em, numel_experts);
+    if (s1 == nullptr || find_align_stage2(kernels, res) == nullptr ||
+        find_align_stage3(kernels, res, E, block_m) == nullptr ||
+        find_align_stage4(kernels, res, s1->spec.launch.block_elems, block_m) == nullptr) {
         return false;
     }
     kernel_query qf;
@@ -1673,7 +1804,7 @@ bool supports_mul_mat_id(const std::vector<iluvatar_bound_kernel> & kernels, con
     qf.dtype_src = { GGML_TYPE_I32 };
     qf.variant   = "rank4";
     qf.ne        = (E + 1) * E;
-    if (find_any_kernel(kernels, qf) == nullptr) {
+    if (find_any_kernel(kernels, res, qf) == nullptr) {
         return false;
     }
     // Pre-zero output buffer for n_tokens > 1 so skipped expert slots (id == -1) yield 0.0f.
@@ -1683,10 +1814,11 @@ bool supports_mul_mat_id(const std::vector<iluvatar_bound_kernel> & kernels, con
     qz.dtype_src = { gemm_bk->spec.contract.dtype_dst };
     qz.variant   = "rank4";
     qz.ne        = ne;
-    return find_any_kernel(kernels, qz) != nullptr;
+    return find_any_kernel(kernels, res, qz) != nullptr;
 }
 
-bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
+bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels,
+                      const iluvatar_runtime_resources * res, const ggml_tensor * op) {
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
     if (w == nullptr || x == nullptr || op->src[2] != nullptr || op->src[3] != nullptr || op->type != GGML_TYPE_F32) {
@@ -1711,17 +1843,17 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels, const 
         const int64_t words_max_m = get_w4_words_max_m();
         if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && x->ne[1] <= words_max_m && x->ne[1] <= 4096) {
             const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
-                              has_copy_kernel(kernels, x->type, GGML_TYPE_F32, ggml_nelements(x));
-            if (x_ok && select_w4_words_kernels(kernels, nullptr, 1, x->ne[1], w->ne[1], w->ne[0], ne).chosen != nullptr) {
+                              has_copy_kernel(kernels, res, x->type, GGML_TYPE_F32, ggml_nelements(x));
+            if (x_ok && select_w4_words_kernels(kernels, res, 1, x->ne[1], w->ne[1], w->ne[0], ne, /*use_autotune_cache=*/false).chosen != nullptr) {
                 return true;
             }
         }
         if ((x->type != GGML_TYPE_F16 || !ggml_is_contiguous(x)) &&
-            !has_copy_kernel(kernels, x->type, GGML_TYPE_F16, ggml_nelements(x))) {
+            !has_copy_kernel(kernels, res, x->type, GGML_TYPE_F16, ggml_nelements(x))) {
             return false;
         }
         for (enum ggml_type out_dt : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
-            if (out_dt != GGML_TYPE_F32 && !has_copy_kernel(kernels, out_dt, GGML_TYPE_F32, ne)) {
+            if (out_dt != GGML_TYPE_F32 && !has_copy_kernel(kernels, res, out_dt, GGML_TYPE_F32, ne)) {
                 continue;
             }
             kernel_query q;
@@ -1736,7 +1868,7 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels, const 
             q.n          = w->ne[1];
             q.k          = w->ne[0];
             q.ne         = ne;
-            if (select_moe_gemm_kernels(kernels, nullptr, q, /*require_k_div_tile_k=*/true).chosen != nullptr) {
+            if (select_moe_gemm_kernels(kernels, res, q, /*require_k_div_tile_k=*/true, /*use_autotune_cache=*/false).chosen != nullptr) {
                 return true;
             }
         }
@@ -1778,11 +1910,11 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels, const 
         q.n         = M_w;
         q.k         = K;
         q.ne        = ggml_nelements(op);
-        return find_any_kernel(kernels, q) != nullptr;
+        return find_any_kernel(kernels, res, q) != nullptr;
     }
 
     if (b2 == 1 && b3 == 1 && N_x > 1) {
-        if (x->type != w->type && !has_copy_kernel(kernels, x->type, w->type, ggml_nelements(x))) {
+        if (x->type != w->type && !has_copy_kernel(kernels, res, x->type, w->type, ggml_nelements(x))) {
             return false;
         }
         // Check even_k fast path first
@@ -1796,7 +1928,7 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels, const 
         qe.n         = M_w;
         qe.k         = K;
         qe.ne        = ggml_nelements(op);
-        const iluvatar_bound_kernel * bk_e = find_any_kernel(kernels, qe);
+        const iluvatar_bound_kernel * bk_e = find_any_kernel(kernels, res, qe);
         if (bk_e != nullptr && (K % static_cast<int64_t>(bk_e->spec.launch.tile_k) == 0)) {
             return true;
         }
@@ -1811,14 +1943,14 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels, const 
         qg.n         = M_w;
         qg.k         = K;
         qg.ne        = ggml_nelements(op);
-        if (find_any_kernel(kernels, qg) == nullptr) {
+        if (find_any_kernel(kernels, res, qg) == nullptr) {
             return false;
         }
-        return w->type == GGML_TYPE_F32 || has_copy_kernel(kernels, w->type, GGML_TYPE_F32, ggml_nelements(op));
+        return w->type == GGML_TYPE_F32 || has_copy_kernel(kernels, res, w->type, GGML_TYPE_F32, ggml_nelements(op));
     }
 
     // Batched 3D/4D -> bmm_kernel
-    if (x->type != w->type && !has_copy_kernel(kernels, x->type, w->type, ggml_nelements(x))) {
+    if (x->type != w->type && !has_copy_kernel(kernels, res, x->type, w->type, ggml_nelements(x))) {
         return false;
     }
     kernel_query qb;
@@ -1830,30 +1962,38 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels, const 
     qb.n         = M_w;
     qb.k         = K;
     qb.ne        = ggml_nelements(op);
-    return find_any_kernel(kernels, qb) != nullptr;
+    return find_any_kernel(kernels, res, qb) != nullptr;
 }
 
 const iluvatar_bound_kernel * find_gdn_kernel(const std::vector<iluvatar_bound_kernel> & kernels,
+                                              const iluvatar_runtime_resources * res,
                                               int64_t head_dim, int64_t ne) {
-    const iluvatar_bound_kernel * best = nullptr;
-    for (const iluvatar_bound_kernel & bk : kernels) {
+    const iluvatar_bound_kernel * best   = nullptr;
+    const auto *                  bucket = get_indexed_bucket(res, GGML_OP_GATED_DELTA_NET, nullptr);
+    auto                          check  = [&](const iluvatar_bound_kernel & bk) {
         if (bk.spec.op != GGML_OP_GATED_DELTA_NET || bk.spec.contract.dtype_dst != GGML_TYPE_F32 ||
             bk.spec.contract.dtype_src != std::vector<enum ggml_type>{ GGML_TYPE_F32 } ||
             ne > bk.spec.contract.max_ne) {
-            continue;
+            return;
         }
         if (static_cast<int64_t>(bk.spec.launch.tile_k) < head_dim) {
-            continue;
+            return;
         }
         if (best == nullptr || bk.spec.launch.tile_k < best->spec.launch.tile_k ||
             (bk.spec.launch.tile_k == best->spec.launch.tile_k && bk.spec.tune.is_default && !best->spec.tune.is_default)) {
             best = &bk;
         }
+    };
+    if (bucket != nullptr) {
+        for (const iluvatar_bound_kernel * bk : *bucket) { check(*bk); }
+    } else {
+        for (const iluvatar_bound_kernel & bk : kernels) { check(bk); }
     }
     return best;
 }
 
-bool supports_gated_delta_net(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
+bool supports_gated_delta_net(const std::vector<iluvatar_bound_kernel> & kernels,
+                              const iluvatar_runtime_resources * res, const ggml_tensor * op) {
     const ggml_tensor * q     = op->src[0];
     const ggml_tensor * k     = op->src[1];
     const ggml_tensor * v     = op->src[2];
@@ -1909,13 +2049,14 @@ bool supports_gated_delta_net(const std::vector<iluvatar_bound_kernel> & kernels
         return false;
     }
     if ((H_v != H_k || q->ne[3] != n_seqs || k->ne[3] != n_seqs) &&
-        !has_copy_kernel(kernels, GGML_TYPE_F32, GGML_TYPE_F32, S_v * H_v * n_tokens * n_seqs)) {
+        !has_copy_kernel(kernels, res, GGML_TYPE_F32, GGML_TYPE_F32, S_v * H_v * n_tokens * n_seqs)) {
         return false;
     }
-    return find_gdn_kernel(kernels, S_v, ggml_nelements(op)) != nullptr;
+    return find_gdn_kernel(kernels, res, S_v, ggml_nelements(op)) != nullptr;
 }
 
-bool supports_ssm_conv(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
+bool supports_ssm_conv(const std::vector<iluvatar_bound_kernel> & kernels,
+                       const iluvatar_runtime_resources * res, const ggml_tensor * op) {
     const ggml_tensor * s0 = op->src[0];
     const ggml_tensor * s1 = op->src[1];
     if (s0 == nullptr || s1 == nullptr || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 ||
@@ -1950,17 +2091,18 @@ bool supports_ssm_conv(const std::vector<iluvatar_bound_kernel> & kernels, const
     q.n          = d_inner;
     q.k          = d_conv;
     q.ne         = ggml_nelements(op);
-    return find_any_kernel(kernels, q) != nullptr;
+    return find_any_kernel(kernels, res, q) != nullptr;
 }
 
-bool supports_l2_norm(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
+bool supports_l2_norm(const std::vector<iluvatar_bound_kernel> & kernels,
+                      const iluvatar_runtime_resources * res, const ggml_tensor * op) {
     const ggml_tensor * s0 = op->src[0];
     if (s0 == nullptr || op->type != GGML_TYPE_F32 || s0->type != GGML_TYPE_F32 ||
         !ggml_are_same_shape(s0, op) || !elem_strides_valid(s0) || !elem_strides_valid(op)) {
         return false;
     }
     const int64_t ne = ggml_nelements(op);
-    if (!ggml_is_contiguous(s0) && !has_copy_kernel(kernels, GGML_TYPE_F32, GGML_TYPE_F32, ne)) {
+    if (!ggml_is_contiguous(s0) && !has_copy_kernel(kernels, res, GGML_TYPE_F32, GGML_TYPE_F32, ne)) {
         return false;
     }
     kernel_query qn;
@@ -1970,7 +2112,7 @@ bool supports_l2_norm(const std::vector<iluvatar_bound_kernel> & kernels, const 
     qn.variant   = "norm";
     qn.k         = op->ne[0];
     qn.ne        = ne;
-    if (find_any_kernel(kernels, qn) == nullptr) {
+    if (find_any_kernel(kernels, res, qn) == nullptr) {
         return false;
     }
     kernel_query qc;
@@ -1979,7 +2121,7 @@ bool supports_l2_norm(const std::vector<iluvatar_bound_kernel> & kernels, const 
     qc.dtype_src = { GGML_TYPE_F32 };
     qc.variant   = "rank4";
     qc.ne        = ggml_nrows(op);
-    if (find_any_kernel(kernels, qc) == nullptr) {
+    if (find_any_kernel(kernels, res, qc) == nullptr) {
         return false;
     }
     kernel_query qd;
@@ -1988,10 +2130,11 @@ bool supports_l2_norm(const std::vector<iluvatar_bound_kernel> & kernels, const 
     qd.dtype_src = { GGML_TYPE_F32, GGML_TYPE_F32 };
     qd.variant   = "rank4";
     qd.ne        = ne;
-    return find_any_kernel(kernels, qd) != nullptr;
+    return find_any_kernel(kernels, res, qd) != nullptr;
 }
 
-bool supports_rope(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
+bool supports_rope(const std::vector<iluvatar_bound_kernel> & kernels,
+                   const iluvatar_runtime_resources * res, const ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * pos  = op->src[1];
     const ggml_tensor * freq = op->src[2];
@@ -2032,7 +2175,7 @@ bool supports_rope(const std::vector<iluvatar_bound_kernel> & kernels, const ggm
                 return false;
             }
         }
-        if (!has_copy_kernel(kernels, src0->type, op->type, ggml_nelements(op))) {
+        if (!has_copy_kernel(kernels, res, src0->type, op->type, ggml_nelements(op))) {
             return false;
         }
         kernel_query q;
@@ -2043,7 +2186,7 @@ bool supports_rope(const std::vector<iluvatar_bound_kernel> & kernels, const ggm
         q.head_dim          = n_dims;
         q.mrope_interleaved = (mode == GGML_ROPE_TYPE_IMROPE) ? 1 : 0;
         q.ne                = ggml_nelements(op);
-        return find_any_kernel(kernels, q) != nullptr;
+        return find_any_kernel(kernels, res, q) != nullptr;
     }
 
     if ((mode & ~(GGML_ROPE_TYPE_NEOX)) != 0) {
@@ -2052,7 +2195,7 @@ bool supports_rope(const std::vector<iluvatar_bound_kernel> & kernels, const ggm
     // Needs copy kernel for partial RoPE trailing dims and for staging in-place RoPE inputs
     // out-of-place (upstream apply_rotary_pos_emb_kernel has no cross-warp barrier between
     // rotated_q load and output store when oq_ptr aliases q_ptr).
-    if (!has_copy_kernel(kernels, src0->type, op->type, ggml_nelements(op))) {
+    if (!has_copy_kernel(kernels, res, src0->type, op->type, ggml_nelements(op))) {
         return false;
     }
 
@@ -2074,7 +2217,7 @@ bool supports_rope(const std::vector<iluvatar_bound_kernel> & kernels, const ggm
             q.n_heads            = ch;
             q.rotary_interleaved = interleaved;
             q.ne                 = ggml_nelements(op);
-            if (find_any_kernel(kernels, q) != nullptr) {
+            if (find_any_kernel(kernels, res, q) != nullptr) {
                 rem -= ch;
                 matched = true;
                 break;
@@ -2087,7 +2230,8 @@ bool supports_rope(const std::vector<iluvatar_bound_kernel> & kernels, const ggm
     return true;
 }
 
-bool supports_soft_max(const std::vector<iluvatar_bound_kernel> & kernels, const ggml_tensor * op) {
+bool supports_soft_max(const std::vector<iluvatar_bound_kernel> & kernels,
+                       const iluvatar_runtime_resources * res, const ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * mask = op->src[1];
     const ggml_tensor * sink = op->src[2];
@@ -2111,7 +2255,7 @@ bool supports_soft_max(const std::vector<iluvatar_bound_kernel> & kernels, const
             (mask->ne[3] != 1 && mask->ne[3] != op->ne[3])) {
             return false;
         }
-        if (mask->type == GGML_TYPE_F16 && !has_copy_kernel(kernels, GGML_TYPE_F16, GGML_TYPE_F32, ggml_nelements(op))) {
+        if (mask->type == GGML_TYPE_F16 && !has_copy_kernel(kernels, res, GGML_TYPE_F16, GGML_TYPE_F32, ggml_nelements(op))) {
             return false;
         }
         kernel_query qa;
@@ -2120,7 +2264,7 @@ bool supports_soft_max(const std::vector<iluvatar_bound_kernel> & kernels, const
         qa.dtype_src = { GGML_TYPE_F32, GGML_TYPE_F32 };
         qa.variant   = "rank4";
         qa.ne        = ggml_nelements(op);
-        if (find_any_kernel(kernels, qa) == nullptr) {
+        if (find_any_kernel(kernels, res, qa) == nullptr) {
             return false;
         }
     }
@@ -2131,12 +2275,12 @@ bool supports_soft_max(const std::vector<iluvatar_bound_kernel> & kernels, const
         qs.dtype_src = { GGML_TYPE_F32 };
         qs.variant   = ggml_is_contiguous(src0) ? "contig" : "rank4";
         qs.ne        = ggml_nelements(op);
-        if (find_any_kernel(kernels, qs) == nullptr) {
+        if (find_any_kernel(kernels, res, qs) == nullptr) {
             return false;
         }
     }
     if ((!ggml_is_contiguous(src0) || !ggml_is_contiguous(op)) &&
-        !has_copy_kernel(kernels, GGML_TYPE_F32, GGML_TYPE_F32, ggml_nelements(op))) {
+        !has_copy_kernel(kernels, res, GGML_TYPE_F32, GGML_TYPE_F32, ggml_nelements(op))) {
         return false;
     }
 
@@ -2146,7 +2290,7 @@ bool supports_soft_max(const std::vector<iluvatar_bound_kernel> & kernels, const
     q.dtype_src = { GGML_TYPE_F32 };
     q.k         = op->ne[0];
     q.ne        = ggml_nelements(op);
-    return find_any_kernel(kernels, q) != nullptr;
+    return find_any_kernel(kernels, res, q) != nullptr;
 }
 
 }  // namespace
@@ -2217,6 +2361,37 @@ void iluvatar_runtime_resources_save_winner(iluvatar_runtime_resources * res, co
     }
 }
 
+void iluvatar_runtime_resources_build_index(iluvatar_runtime_resources * res,
+                                            const std::vector<iluvatar_bound_kernel> & kernels) {
+    if (res == nullptr) {
+        return;
+    }
+    for (auto & v : res->op_kernels) {
+        v.clear();
+    }
+    res->attn_variant_kernels.clear();
+    for (const iluvatar_bound_kernel & bk : kernels) {
+        const int op_idx = static_cast<int>(bk.spec.op);
+        if (op_idx >= 0 && op_idx < static_cast<int>(GGML_OP_COUNT)) {
+            res->op_kernels[static_cast<size_t>(op_idx)].push_back(&bk);
+        }
+        if (bk.spec.op == GGML_OP_FLASH_ATTN_EXT && !bk.spec.contract.variant.empty()) {
+            res->attn_variant_kernels[bk.spec.contract.variant].push_back(&bk);
+        }
+    }
+    for (auto & v : res->op_kernels) {
+        if (v.size() > 1) {
+            std::sort(v.begin(), v.end(), kernel_rank_less);
+        }
+    }
+    for (auto & kv : res->attn_variant_kernels) {
+        if (kv.second.size() > 1) {
+            std::sort(kv.second.begin(), kv.second.end(), kernel_rank_less);
+        }
+    }
+    res->kernel_index_ready = true;
+}
+
 void iluvatar_runtime_resources_destroy(iluvatar_runtime_resources * res) {
     if (res == nullptr) {
         return;
@@ -2249,6 +2424,11 @@ void iluvatar_runtime_resources_destroy(iluvatar_runtime_resources * res) {
     }
     res->rope_tables.clear();
     res->autotune_cache.clear();
+    for (auto & v : res->op_kernels) {
+        v.clear();
+    }
+    res->attn_variant_kernels.clear();
+    res->kernel_index_ready    = false;
     res->zero_buf              = nullptr;
     res->zero_addr             = 0;
     res->dense_sorted_ids_buf  = nullptr;
@@ -2462,7 +2642,8 @@ bool iluvatar_get_or_create_mrope_cache(iluvatar_runtime_resources * res, const 
 //
 
 bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
-                          ggml_backend_buffer_type_t own_buft, const ggml_tensor * op) {
+                          ggml_backend_buffer_type_t own_buft, const ggml_tensor * op,
+                          const iluvatar_runtime_resources * res) {
     if (op == nullptr) {
         return false;
     }
@@ -2500,12 +2681,12 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             q.ne        = ne;
             if (contig_same) {
                 q.variant = (op->op == GGML_OP_ADD) ? "rank1" : "contig";
-                if (find_any_kernel(kernels, q) != nullptr) {
+                if (find_any_kernel(kernels, res, q) != nullptr) {
                     return true;
                 }
             }
             q.variant = "rank4";
-            return find_any_kernel(kernels, q) != nullptr;
+            return find_any_kernel(kernels, res, q) != nullptr;
         }
 
         case GGML_OP_SCALE: {
@@ -2523,12 +2704,12 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             q.ne                   = ne;
             if (bias == 0.0f && ggml_is_contiguous(s0) && ggml_is_contiguous(op)) {
                 q.variant = "contig";
-                if (find_any_kernel(kernels, q) != nullptr) {
+                if (find_any_kernel(kernels, res, q) != nullptr) {
                     return true;
                 }
             }
             q.variant = "rank4";
-            return find_any_kernel(kernels, q) != nullptr;
+            return find_any_kernel(kernels, res, q) != nullptr;
         }
 
         case GGML_OP_DIV: {
@@ -2548,7 +2729,7 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             q.dtype_src = { GGML_TYPE_F32, GGML_TYPE_F32 };
             q.variant   = "rank4";
             q.ne        = ne;
-            return find_any_kernel(kernels, q) != nullptr;
+            return find_any_kernel(kernels, res, q) != nullptr;
         }
 
         case GGML_OP_CLAMP: {
@@ -2563,7 +2744,7 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             q.dtype_src = { GGML_TYPE_F32 };
             q.variant   = "rank4";
             q.ne        = ne;
-            return find_any_kernel(kernels, q) != nullptr;
+            return find_any_kernel(kernels, res, q) != nullptr;
         }
 
         case GGML_OP_SUM_ROWS: {
@@ -2575,8 +2756,8 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             }
             const bool need_stage_in  = !ggml_is_contiguous(s0);
             const bool need_stage_out = !ggml_is_contiguous(op);
-            if ((need_stage_in && !has_copy_kernel(kernels, GGML_TYPE_F32, GGML_TYPE_F32, ggml_nelements(s0))) ||
-                (need_stage_out && !has_copy_kernel(kernels, GGML_TYPE_F32, GGML_TYPE_F32, ne))) {
+            if ((need_stage_in && !has_copy_kernel(kernels, res, GGML_TYPE_F32, GGML_TYPE_F32, ggml_nelements(s0))) ||
+                (need_stage_out && !has_copy_kernel(kernels, res, GGML_TYPE_F32, GGML_TYPE_F32, ne))) {
                 return false;
             }
             kernel_query q;
@@ -2587,12 +2768,12 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             q.ne        = ggml_nelements(s0);
             if (s0->ne[0] <= 64) {
                 q.variant = "one_tile";
-                if (find_any_kernel(kernels, q) != nullptr) {
+                if (find_any_kernel(kernels, res, q) != nullptr) {
                     return true;
                 }
             }
             q.variant = "multi_tile";
-            return find_any_kernel(kernels, q) != nullptr;
+            return find_any_kernel(kernels, res, q) != nullptr;
         }
 
         case GGML_OP_ARGSORT: {
@@ -2605,11 +2786,11 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             if (order != GGML_SORT_ORDER_ASC && order != GGML_SORT_ORDER_DESC) {
                 return false;
             }
-            if ((!ggml_is_contiguous(s0) && !has_copy_kernel(kernels, GGML_TYPE_F32, GGML_TYPE_F32, ne)) ||
-                (!ggml_is_contiguous(op) && !has_copy_kernel(kernels, GGML_TYPE_I32, GGML_TYPE_I32, ne))) {
+            if ((!ggml_is_contiguous(s0) && !has_copy_kernel(kernels, res, GGML_TYPE_F32, GGML_TYPE_F32, ne)) ||
+                (!ggml_is_contiguous(op) && !has_copy_kernel(kernels, res, GGML_TYPE_I32, GGML_TYPE_I32, ne))) {
                 return false;
             }
-            return find_argsort_kernel(kernels, op->ne[0], order == GGML_SORT_ORDER_DESC ? 1 : 0, ne) != nullptr;
+            return find_argsort_kernel(kernels, res, op->ne[0], order == GGML_SORT_ORDER_DESC ? 1 : 0, ne) != nullptr;
         }
 
         case GGML_OP_FILL: {
@@ -2623,7 +2804,7 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             q.dtype_src = { op->type };
             q.variant   = "rank4";
             q.ne        = ne;
-            return find_any_kernel(kernels, q) != nullptr;
+            return find_any_kernel(kernels, res, q) != nullptr;
         }
 
         case GGML_OP_CPY:
@@ -2638,12 +2819,12 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             if (!both_float && !both_i32) {
                 return false;
             }
-            if (!has_copy_kernel(kernels, s0->type, op->type, ne)) {
+            if (!has_copy_kernel(kernels, res, s0->type, op->type, ne)) {
                 return false;
             }
             if (!ggml_are_same_shape(s0, op) && (!ggml_is_contiguous(s0) || !ggml_is_contiguous(op))) {
-                return has_copy_kernel(kernels, s0->type, s0->type, ne) &&
-                       has_copy_kernel(kernels, op->type, op->type, ne);
+                return has_copy_kernel(kernels, res, s0->type, s0->type, ne) &&
+                       has_copy_kernel(kernels, res, op->type, op->type, ne);
             }
             return true;
         }
@@ -2662,7 +2843,7 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             q.unary_op  = static_cast<int32_t>(uop);
             q.variant   = "rank4";
             q.ne        = ne;
-            return find_any_kernel(kernels, q) != nullptr;
+            return find_any_kernel(kernels, res, q) != nullptr;
         }
 
         case GGML_OP_RMS_NORM:
@@ -2678,13 +2859,13 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             q.dtype_src = { GGML_TYPE_F32 };
             q.k         = op->ne[0];
             q.ne        = ne;
-            if (find_any_kernel(kernels, q) == nullptr) {
+            if (find_any_kernel(kernels, res, q) == nullptr) {
                 return false;
             }
             const bool need_stage = (op->op == GGML_OP_NORM)
                                         ? (!ggml_is_contiguous(s0) || !ggml_is_contiguous(op))
                                         : (!is_2d_row_flattenable(s0) || !is_2d_row_flattenable(op));
-            return !need_stage || has_copy_kernel(kernels, GGML_TYPE_F32, GGML_TYPE_F32, ne);
+            return !need_stage || has_copy_kernel(kernels, res, GGML_TYPE_F32, GGML_TYPE_F32, ne);
         }
 
         case GGML_OP_GLU: {
@@ -2709,7 +2890,7 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
                 q.glu_op    = static_cast<int32_t>(GGML_GLU_OP_SWIGLU);
                 q.variant   = "split";
                 q.ne        = ne;
-                return find_any_kernel(kernels, q) != nullptr;
+                return find_any_kernel(kernels, res, q) != nullptr;
             }
             if (s0->ne[0] != 2 * op->ne[0] || s0->ne[1] != op->ne[1] || s0->ne[2] != op->ne[2] ||
                 s0->ne[3] != op->ne[3]) {
@@ -2723,7 +2904,7 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
                 q.glu_op    = static_cast<int32_t>(GGML_GLU_OP_SWIGLU);
                 q.variant   = "single";
                 q.ne        = ne;
-                if (find_any_kernel(kernels, q) != nullptr) {
+                if (find_any_kernel(kernels, res, q) != nullptr) {
                     return true;
                 }
             }
@@ -2734,7 +2915,7 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             qs.glu_op    = static_cast<int32_t>(GGML_GLU_OP_SWIGLU);
             qs.variant   = "split";
             qs.ne        = ne;
-            return find_any_kernel(kernels, qs) != nullptr;
+            return find_any_kernel(kernels, res, qs) != nullptr;
         }
 
         case GGML_OP_GET_ROWS: {
@@ -2755,10 +2936,10 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             q.dtype_dst = s0->type;
             q.dtype_src = { s0->type, s1->type };
             q.ne        = ne;
-            if (find_any_kernel(kernels, q) == nullptr) {
+            if (find_any_kernel(kernels, res, q) == nullptr) {
                 return false;
             }
-            return s0->type == op->type || has_copy_kernel(kernels, s0->type, op->type, ne);
+            return s0->type == op->type || has_copy_kernel(kernels, res, s0->type, op->type, ne);
         }
 
         case GGML_OP_SET_ROWS: {
@@ -2779,11 +2960,11 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
             q.dtype_dst = op->type;
             q.dtype_src = { op->type, s1->type };
             q.ne        = ggml_nelements(s0);
-            if (find_any_kernel(kernels, q) == nullptr) {
+            if (find_any_kernel(kernels, res, q) == nullptr) {
                 return false;
             }
             const bool need_stage = !ggml_is_contiguous(s0) || s0->type != op->type;
-            return !need_stage || has_copy_kernel(kernels, s0->type, op->type, ggml_nelements(s0));
+            return !need_stage || has_copy_kernel(kernels, res, s0->type, op->type, ggml_nelements(s0));
         }
 
         case GGML_OP_CONCAT: {
@@ -2811,22 +2992,22 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
                 q.dtype_src = { op->type, op->type };
                 q.variant   = ggml_is_contiguous(p) ? "copy" : "general";
                 q.ne        = ne;
-                if (find_any_kernel(kernels, q) != nullptr) {
+                if (find_any_kernel(kernels, res, q) != nullptr) {
                     return true;
                 }
-                return has_copy_kernel(kernels, p->type, op->type, ggml_nelements(p));
+                return has_copy_kernel(kernels, res, p->type, op->type, ggml_nelements(p));
             };
             return check_part(s0) && check_part(s1);
         }
 
-        case GGML_OP_ROPE:            return supports_rope(kernels, op);
-        case GGML_OP_SOFT_MAX:        return supports_soft_max(kernels, op);
-        case GGML_OP_MUL_MAT:         return supports_mul_mat(kernels, op);
-        case GGML_OP_MUL_MAT_ID:      return supports_mul_mat_id(kernels, op);
-        case GGML_OP_FLASH_ATTN_EXT:  return supports_flash_attn(kernels, op);
-        case GGML_OP_GATED_DELTA_NET: return supports_gated_delta_net(kernels, op);
-        case GGML_OP_SSM_CONV:        return supports_ssm_conv(kernels, op);
-        case GGML_OP_L2_NORM:         return supports_l2_norm(kernels, op);
+        case GGML_OP_ROPE:            return supports_rope(kernels, res, op);
+        case GGML_OP_SOFT_MAX:        return supports_soft_max(kernels, res, op);
+        case GGML_OP_MUL_MAT:         return supports_mul_mat(kernels, res, op);
+        case GGML_OP_MUL_MAT_ID:      return supports_mul_mat_id(kernels, res, op);
+        case GGML_OP_FLASH_ATTN_EXT:  return supports_flash_attn(kernels, res, op);
+        case GGML_OP_GATED_DELTA_NET: return supports_gated_delta_net(kernels, res, op);
+        case GGML_OP_SSM_CONV:        return supports_ssm_conv(kernels, res, op);
+        case GGML_OP_L2_NORM:         return supports_l2_norm(kernels, res, op);
 
         default:
             return false;
@@ -2845,7 +3026,7 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                                std::vector<iluvatar_plan_step_meta> & out_meta,
                                std::vector<iluvatar_pending_tune> & out_pending_tunes, size_t * out_node_ws) {
     *out_node_ws = 0;
-    if (!iluvatar_supports_op(kernels, own_buft, node)) {
+    if (!iluvatar_supports_op(kernels, own_buft, node, res)) {
         return false;
     }
     if (ggml_op_is_empty(node->op) || ggml_is_empty(node)) {
@@ -3092,7 +3273,7 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
         case GGML_OP_ARGSORT: {
             const ggml_tensor * s0         = node->src[0];
             const int32_t       descending = node->op_params[0] == GGML_SORT_ORDER_DESC ? 1 : 0;
-            const iluvatar_bound_kernel * bk = find_argsort_kernel(kernels, node->ne[0], descending, ne);
+            const iluvatar_bound_kernel * bk = find_argsort_kernel(kernels, res, node->ne[0], descending, ne);
             if (bk == nullptr) {
                 return false;
             }
@@ -4116,7 +4297,7 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                 if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && N_x <= words_max_m &&
                     N_x <= (res->dense_max_tokens / 16) && dst_s_words[0] == 1) {
                     const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
-                                      has_copy_kernel(kernels, x->type, GGML_TYPE_F32, ggml_nelements(x));
+                                      has_copy_kernel(kernels, res, x->type, GGML_TYPE_F32, ggml_nelements(x));
                     kernel_selection wsel =
                         x_ok ? select_w4_words_kernels(kernels, res, /*top_k_eff=*/1, N_x, M_w, K, ne)
                              : kernel_selection{};
@@ -4173,7 +4354,7 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                 kernel_selection sel;
                 enum ggml_type   out_dt = GGML_TYPE_F32;
                 for (enum ggml_type cand_dt : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
-                    if (cand_dt != GGML_TYPE_F32 && !has_copy_kernel(kernels, cand_dt, GGML_TYPE_F32, ne)) {
+                    if (cand_dt != GGML_TYPE_F32 && !has_copy_kernel(kernels, res, cand_dt, GGML_TYPE_F32, ne)) {
                         continue;
                     }
                     kernel_query q;
@@ -4541,7 +4722,7 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             const int64_t words_max_m = get_w4_words_max_m();
             if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && n_tokens <= words_max_m) {
                 const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
-                                  has_copy_kernel(kernels, x->type, GGML_TYPE_F32, ggml_nelements(x));
+                                  has_copy_kernel(kernels, res, x->type, GGML_TYPE_F32, ggml_nelements(x));
                 kernel_selection wsel =
                     x_ok ? select_w4_words_kernels(kernels, res, top_k_eff, num_routes, N, K, ne)
                          : kernel_selection{};
@@ -4615,7 +4796,7 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             kernel_selection gemm_sel;
             enum ggml_type   out_dt = GGML_TYPE_F32;
             for (enum ggml_type cand_dt : { GGML_TYPE_F32, act_dt }) {
-                if (cand_dt != GGML_TYPE_F32 && !has_copy_kernel(kernels, cand_dt, GGML_TYPE_F32, ne)) {
+                if (cand_dt != GGML_TYPE_F32 && !has_copy_kernel(kernels, res, cand_dt, GGML_TYPE_F32, ne)) {
                     continue;
                 }
                 kernel_query q;
@@ -4692,7 +4873,7 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             ws = align_up(ws + sizeof(int32_t), buffer_alignment);
 
             if (n_tokens == 1) {
-                const iluvatar_bound_kernel * sing_bk = find_align_singleton(kernels, block_m);
+                const iluvatar_bound_kernel * sing_bk = find_align_singleton(kernels, res, block_m);
                 if (sing_bk == nullptr) {
                     return false;
                 }
@@ -4712,11 +4893,11 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                     return false;
                 }
             } else {
-                const iluvatar_bound_kernel * s1 = find_align_stage1(kernels, E, num_routes, em, numel_experts);
-                const iluvatar_bound_kernel * s2 = find_align_stage2(kernels);
-                const iluvatar_bound_kernel * s3 = find_align_stage3(kernels, E, block_m);
+                const iluvatar_bound_kernel * s1 = find_align_stage1(kernels, res, E, num_routes, em, numel_experts);
+                const iluvatar_bound_kernel * s2 = find_align_stage2(kernels, res);
+                const iluvatar_bound_kernel * s3 = find_align_stage3(kernels, res, E, block_m);
                 const iluvatar_bound_kernel * s4 =
-                    s1 != nullptr ? find_align_stage4(kernels, s1->spec.launch.block_elems, block_m) : nullptr;
+                    s1 != nullptr ? find_align_stage4(kernels, res, s1->spec.launch.block_elems, block_m) : nullptr;
                 if (s1 == nullptr || s2 == nullptr || s3 == nullptr || s4 == nullptr) {
                     return false;
                 }
@@ -5314,16 +5495,26 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             if (res == nullptr || res->zero_addr == 0) {
                 return false;
             }
-            const iluvatar_bound_kernel * gdn_bk = find_gdn_kernel(kernels, S_v, ne);
+            const iluvatar_bound_kernel * gdn_bk = find_gdn_kernel(kernels, res, S_v, ne);
             if (gdn_bk == nullptr) {
                 return false;
             }
             kernel_selection gdn_sel;
             gdn_sel.chosen = gdn_bk;
-            for (const iluvatar_bound_kernel & cand : kernels) {
-                if (!gdn_bk->spec.tune.group.empty() && cand.spec.tune.group == gdn_bk->spec.tune.group &&
-                    cand.spec.launch.tile_k == gdn_bk->spec.launch.tile_k) {
-                    gdn_sel.siblings.push_back(&cand);
+            const auto * gdn_bucket = get_indexed_bucket(res, GGML_OP_GATED_DELTA_NET, nullptr);
+            if (gdn_bucket != nullptr) {
+                for (const iluvatar_bound_kernel * cand : *gdn_bucket) {
+                    if (!gdn_bk->spec.tune.group.empty() && cand->spec.tune.group == gdn_bk->spec.tune.group &&
+                        cand->spec.launch.tile_k == gdn_bk->spec.launch.tile_k) {
+                        gdn_sel.siblings.push_back(cand);
+                    }
+                }
+            } else {
+                for (const iluvatar_bound_kernel & cand : kernels) {
+                    if (!gdn_bk->spec.tune.group.empty() && cand.spec.tune.group == gdn_bk->spec.tune.group &&
+                        cand.spec.launch.tile_k == gdn_bk->spec.launch.tile_k) {
+                        gdn_sel.siblings.push_back(&cand);
+                    }
                 }
             }
             if (gdn_sel.siblings.empty()) {

@@ -1659,9 +1659,12 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         const ggml_fp16_t neg_inf_f16 = ggml_fp32_to_fp16(-INFINITY);
         const ggml_fp16_t zero_f16    = ggml_fp32_to_fp16(0.0f);
 
-        const char *      prev_max_q  = std::getenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
-        const std::string saved_max_q = prev_max_q != nullptr ? std::string(prev_max_q) : std::string();
+        const char *      prev_max_q   = std::getenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
+        const std::string saved_max_q  = prev_max_q != nullptr ? std::string(prev_max_q) : std::string();
+        const char *      prev_sk_frc  = std::getenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
+        const std::string saved_sk_frc = prev_sk_frc != nullptr ? std::string(prev_sk_frc) : std::string();
         unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
+        unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
 
         auto run_fa_check = [&](int n_q, int n_kv, const std::vector<ggml_fp16_t> * hMask,
                                 float tol, int all_masked_q_slot) {
@@ -1833,10 +1836,33 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             run_fa_check(n_q, n_kv, &hMask, 5e-3f, -1);
         }
 
+        // 13e. FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE runtime SPLIT_K override (n_kv=512 default=4 -> force 1, 8, auto)
+        {
+            constexpr int            n_kv = 512;
+            std::vector<ggml_fp16_t> hMask(static_cast<size_t>(2 * n_kv), neg_inf_f16);
+            for (int ki = 0; ki < n_kv / 2; ++ki) {
+                hMask[static_cast<size_t>(ki)] = zero_f16;
+            }
+            for (int ki = n_kv / 2; ki < n_kv; ++ki) {
+                hMask[static_cast<size_t>(n_kv + ki)] = ggml_fp32_to_fp16(-0.125f * static_cast<float>(ki % 4));
+            }
+            for (const char * force_val : { "1", "8", "auto" }) {
+                setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE", force_val, 1);
+                run_fa_check(1, n_kv, nullptr, 1e-3f, -1);
+                run_fa_check(2, n_kv, &hMask, 1e-3f, -1);
+            }
+            unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
+        }
+
         if (prev_max_q != nullptr) {
             setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q", saved_max_q.c_str(), 1);
         } else {
             unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
+        }
+        if (prev_sk_frc != nullptr) {
+            setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE", saved_sk_frc.c_str(), 1);
+        } else {
+            unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
         }
     }
 
