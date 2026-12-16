@@ -177,7 +177,7 @@ f16_dims dims_of(const ggml_tensor * node) {
     d.n       = w->ne[1];
     d.m_pad   = GGML_PAD(d.m, out_rows);
     d.m_tiles = d.m_pad / out_rows;
-    d.n_tiles = d.n / out_cols;
+    d.n_tiles = div_up(d.n, out_cols);
     return d;
 }
 
@@ -574,16 +574,16 @@ struct f16_leaves {
         return true;
     }
 
-    bool products_f32(int64_t ks, const uint16_t * b, const uint16_t * a, float * c, int64_t rows, int64_t ldc,
-                      bool accumulate) {
+    bool products_f32(int64_t ks, const uint16_t * b, const uint16_t * a, float * c, int64_t rows, int64_t cols,
+                      int64_t ldc, bool accumulate) {
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)
         if (kernels) {
-            spacemit_ime_attn::gemm_f16f16f32_m16((size_t) ks, b, a, c, (size_t) rows, (size_t) out_cols, (size_t) ldc,
+            spacemit_ime_attn::gemm_f16f16f32_m16((size_t) ks, b, a, c, (size_t) rows, (size_t) cols, (size_t) ldc,
                                                   accumulate);
             return true;
         }
 #endif
-        products_f32_ref(ks, b, a, c, rows, out_cols, ldc, accumulate);
+        products_f32_ref(ks, b, a, c, rows, cols, ldc, accumulate);
         return true;
     }
 };
@@ -819,15 +819,16 @@ bool f16_sum(const spacemit_tile & tile, ggml_tensor * node, bool kernels) {
             const int64_t    mt   = t / d.n_tiles;
             const int64_t    nt   = t % d.n_tiles;
             const int64_t    rows = std::min(out_rows, d.m - mt * out_rows);
+            const int64_t    cols = std::min(out_cols, d.n - nt * out_cols);
             const uint16_t * pt   = partials + t * tile_len;
             float *          ot   = out + mt * out_rows * d.n + nt * out_cols;
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)
             if (kernels) {
-                spacemit_f16::reduce_tile(pt, ot, stride, rows, out_cols, r.slices);
+                spacemit_f16::reduce_tile(pt, ot, stride, rows, cols, r.slices);
                 continue;
             }
 #endif
-            reduce_ref(pt, ot, stride, rows, out_cols, r.slices);
+            reduce_ref(pt, ot, stride, rows, cols, r.slices);
         }
     }
     return true;
@@ -922,13 +923,14 @@ bool f16_direct_run(const spacemit_tile & tile, ggml_tensor * node, bool kernels
                     }
                 }
                 for (int64_t nt = tile.ith; nt < nt_count; nt += tile.nth) {
+                    const int64_t cols = std::min(out_cols, d.n - nt * out_cols);
                     if (!lv.dequant(wb, d.k, nt, k0, kk, b_tile)) {
                         return false;
                     }
                     for (int64_t mt = 0; mt < m_tiles; mt++) {
                         const int64_t tm0 = mt * out_rows;
                         if (!lv.products_f32(kk, b_tile, a_tile + mt * out_rows * kb_a,
-                                             out + tm0 * d.n + nt * out_cols, std::min(out_rows, d.m - tm0), d.n,
+                                             out + tm0 * d.n + nt * out_cols, std::min(out_rows, d.m - tm0), cols, d.n,
                                              k0 != 0)) {
                             return false;
                         }
@@ -951,6 +953,7 @@ bool f16_direct_run(const spacemit_tile & tile, ggml_tensor * node, bool kernels
         uint16_t * a_tile = stage;
         uint16_t * b_tile = a_tile + m_fit * kb;
         for (int64_t nt = tile.ith; nt < nt_count; nt += tile.nth) {
+            const int64_t cols = std::min(out_cols, d.n - nt * out_cols);
             for (int64_t k0 = 0; k0 < d.k; k0 += kb) {
                 const int64_t kk = std::min(kb, d.k - k0);
                 if (!lv.dequant(wb, d.k, nt, k0, kk, b_tile)) {
@@ -966,7 +969,7 @@ bool f16_direct_run(const spacemit_tile & tile, ggml_tensor * node, bool kernels
                             return false;
                         }
                         if (!lv.products_f32(kk, b_tile, a_tile + mt * out_rows * kb, out + tm0 * d.n + nt * out_cols,
-                                             std::min(out_rows, d.m - tm0), d.n, k0 != 0)) {
+                                             std::min(out_rows, d.m - tm0), cols, d.n, k0 != 0)) {
                             return false;
                         }
                     }
@@ -1026,13 +1029,14 @@ bool f16_direct_run(const spacemit_tile & tile, ggml_tensor * node, bool kernels
                 }
             }
             for (int64_t nt = nt_begin; nt < nt_end; nt++) {
+                const int64_t cols = std::min(out_cols, d.n - nt * out_cols);
                 if (!lv.dequant(wb, d.k, nt, k0, kk, b_tile)) {
                     return false;
                 }
                 for (int64_t mt = 0; mt < m_tiles_g; mt++) {
                     const int64_t tm0 = mb + mt * out_rows;
                     if (!lv.products_f32(kk, b_tile, a_tile + mt * out_rows * kb, out + tm0 * d.n + nt * out_cols,
-                                         std::min(out_rows, d.m - tm0), d.n, k0 != 0)) {
+                                         std::min(out_rows, d.m - tm0), cols, d.n, k0 != 0)) {
                         return false;
                     }
                 }

@@ -14,6 +14,7 @@
 #include "flagos-spacemit-ime-id.h"
 #include "flagos-spacemit-kernels.h"
 #include "flagos-spacemit-moe.h"
+#include "flagos-spacemit-qwen4.h"
 #include "flagos-spacemit-seq.h"
 #include "flagos-spacemit-weights.h"
 
@@ -397,6 +398,9 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
         { "mul_mat.q6_compact", (int32_t) GGML_OP_MUL_MAT,
           SPACEMIT_KERNEL_FLAG_PRIMARY_OP | SPACEMIT_KERNEL_FLAG_PRIORITY | SPACEMIT_KERNEL_FLAG_USES_SYNC,
           spacemit_mul_mat_q6_compact, spacemit_mul_mat_q6_compact_supported, spacemit_mul_mat_q6_compact_workspace },
+        { "mul_mat.bf16", (int32_t) GGML_OP_MUL_MAT,
+          SPACEMIT_KERNEL_FLAG_PRIMARY_OP | SPACEMIT_KERNEL_FLAG_PRIORITY | SPACEMIT_KERNEL_FLAG_USES_SYNC,
+          spacemit_kernel_mul_mat_bf16, spacemit_mul_mat_bf16_supported, spacemit_mul_mat_bf16_workspace },
         { "mul_mat.f16.direct", (int32_t) GGML_OP_MUL_MAT,
           SPACEMIT_KERNEL_FLAG_PRIMARY_OP | SPACEMIT_KERNEL_FLAG_PRIORITY, spacemit_mul_mat_f16_direct,
           spacemit_mul_mat_f16_direct_supported, spacemit_mul_mat_f16_direct_workspace },
@@ -451,6 +455,36 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
         { "sum_rows.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_sum_rows_f32, nullptr, nullptr },
         { "clamp.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_clamp_f32, nullptr, nullptr },
         { "div.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_div_f32, nullptr, nullptr },
+        // ABI v4 PRIMARY_OP Qwen4 ops and fallback extensions
+        { "repeat.f32_f16", (int32_t) GGML_OP_REPEAT, SPACEMIT_KERNEL_FLAG_PRIMARY_OP, spacemit_kernel_repeat,
+          spacemit_repeat_supported, nullptr },
+        { "abs.f32", (int32_t) GGML_OP_UNARY, SPACEMIT_KERNEL_FLAG_PRIMARY_OP, spacemit_kernel_abs_f32,
+          spacemit_abs_f32_supported, nullptr },
+        { "sqrt.f32", (int32_t) GGML_OP_SQRT, SPACEMIT_KERNEL_FLAG_PRIMARY_OP, spacemit_kernel_sqrt_f32,
+          spacemit_sqrt_f32_supported, nullptr },
+        { "sgn.f32", (int32_t) GGML_OP_UNARY, SPACEMIT_KERNEL_FLAG_PRIMARY_OP, spacemit_kernel_sgn_f32,
+          spacemit_sgn_f32_supported, nullptr },
+        { "conv_2d_dw.f32", (int32_t) GGML_OP_CONV_2D_DW, SPACEMIT_KERNEL_FLAG_PRIMARY_OP,
+          spacemit_kernel_conv_2d_dw_f32, spacemit_conv_2d_dw_f32_supported, nullptr },
+        { "dsv4_hc_pre.f32", (int32_t) GGML_OP_DSV4_HC_PRE, SPACEMIT_KERNEL_FLAG_PRIMARY_OP,
+          spacemit_kernel_dsv4_hc_pre_f32, spacemit_dsv4_hc_pre_f32_supported, nullptr },
+        { "dsv4_hc_post.f32", (int32_t) GGML_OP_DSV4_HC_POST, SPACEMIT_KERNEL_FLAG_PRIMARY_OP,
+          spacemit_kernel_dsv4_hc_post_f32, spacemit_dsv4_hc_post_f32_supported, nullptr },
+        { "lightning_indexer.f32", (int32_t) GGML_OP_LIGHTNING_INDEXER, SPACEMIT_KERNEL_FLAG_PRIMARY_OP,
+          spacemit_kernel_lightning_indexer_f32, spacemit_lightning_indexer_f32_supported,
+          spacemit_lightning_indexer_f32_workspace },
+        { "top_k.f32", (int32_t) GGML_OP_TOP_K, SPACEMIT_KERNEL_FLAG_PRIMARY_OP, spacemit_kernel_top_k_f32,
+          spacemit_top_k_f32_supported, spacemit_top_k_f32_workspace },
+        { "top_k_mask.f16_f32", (int32_t) GGML_OP_TOP_K_MASK, SPACEMIT_KERNEL_FLAG_PRIMARY_OP,
+          spacemit_kernel_top_k_mask, spacemit_top_k_mask_supported, nullptr },
+        { "get_rows.f16_bf16", (int32_t) GGML_OP_GET_ROWS, SPACEMIT_KERNEL_FLAG_PRIMARY_OP,
+          spacemit_kernel_get_rows_f16_bf16, spacemit_get_rows_f16_bf16_supported, nullptr },
+        { "get_rows.iq4_nl", (int32_t) GGML_OP_GET_ROWS, SPACEMIT_KERNEL_FLAG_PRIMARY_OP,
+          spacemit_kernel_get_rows_iq4_nl, spacemit_get_rows_iq4_nl_supported, nullptr },
+        { "cont.strided", (int32_t) GGML_OP_CONT, SPACEMIT_KERNEL_FLAG_PRIMARY_OP, spacemit_kernel_cont_strided,
+          spacemit_cont_strided_supported, nullptr },
+        { "fill.f16", (int32_t) GGML_OP_FILL, SPACEMIT_KERNEL_FLAG_PRIMARY_OP, spacemit_kernel_fill_f16,
+          spacemit_fill_f16_supported, nullptr },
     };
     if (count != nullptr) {
         *count = sizeof(kernels) / sizeof(kernels[0]);

@@ -137,6 +137,7 @@ const mm_format & mm_format_of(const ggml_tensor * w) {
         case spacemit_layout::f32_q8_0_32x32:
             return k_q8_0_32x32;
         case spacemit_layout::q6_k_compact_32x256:
+        case spacemit_layout::bf16_128:
         case spacemit_layout::plain:
             break;
     }
@@ -269,11 +270,13 @@ bool gemv(const spacemit_tile & tile, const uint8_t * w, float * out, const mm_d
         return true;
     }
 
-    // the slab starting at column n0, if there is one: copied into TCM, or multiplied there
+    // the slab starting at column n0, if there is one: copied into TCM, or multiplied there.
+    // Partial trailing 32-row tiles are stored zero-padded to nb_cols, so TCM staging copies the full tile.
     uint8_t *  buf      = tcm + a_off;
     const auto stage    = [&](int64_t n0) {
         if (n0 < d.n) {
-            spacemit_ime::copy(buf, w + n0 * d.b_row_bytes, std::min(d.n - n0, slab) * d.b_row_bytes);
+            const int64_t copy_cols = GGML_PAD(std::min(d.n - n0, slab), nb_cols);
+            spacemit_ime::copy(buf, w + n0 * d.b_row_bytes, copy_cols * d.b_row_bytes);
         }
     };
     const auto multiply = [&](int64_t n0) {
@@ -342,11 +345,11 @@ void gemm_slabs(const spacemit_tile & tile, const uint8_t * qa, const uint8_t * 
         return;
     }
     spacemit_ime::copy(tcm, qa, d.m * d.a_row_bytes);
-    spacemit_ime::copy(buf, w + n_beg * d.b_row_bytes, std::min(d.n - n_beg, nb_cols) * d.b_row_bytes);
+    spacemit_ime::copy(buf, w + n_beg * d.b_row_bytes, nb_cols * d.b_row_bytes);
     for (int64_t n0 = n_beg; n0 < d.n; n0 += step) {
         gemm_rows(tcm, buf, out + n0, d.m, std::min(d.n - n0, nb_cols), d, reference);
         if (n0 + step < d.n) {
-            spacemit_ime::copy(buf, w + (n0 + step) * d.b_row_bytes, std::min(d.n - n0 - step, nb_cols) * d.b_row_bytes);
+            spacemit_ime::copy(buf, w + (n0 + step) * d.b_row_bytes, nb_cols * d.b_row_bytes);
         }
     }
 }
@@ -354,8 +357,11 @@ void gemm_slabs(const spacemit_tile & tile, const uint8_t * qa, const uint8_t * 
 }  // namespace
 
 bool spacemit_mul_mat_int8_plugin_supported(const ggml_tensor * op) {
-    return op != nullptr && op->src[0] != nullptr &&
-           spacemit_weight_layout(op->src[0]) != spacemit_layout::q6_k_compact_32x256;
+    if (op == nullptr || op->src[0] == nullptr) {
+        return false;
+    }
+    const spacemit_layout layout = spacemit_weight_layout(op->src[0]);
+    return layout != spacemit_layout::q6_k_compact_32x256 && layout != spacemit_layout::bf16_128;
 }
 
 size_t spacemit_mul_mat_workspace(const ggml_tensor * node, uint32_t n_tiles) {
@@ -606,7 +612,7 @@ bool spacemit_mul_mat_q6_compact(spacemit_tile * tile_p, ggml_tensor * node) {
         }
     }
 
-    const size_t n_tiles = n / spacemit_ime::row_tile;
+    const size_t n_tiles = div_up(n, spacemit_ime::row_tile);
     const size_t ith     = tile.ith;
     const size_t nth     = tile.nth;
     const bool   staged  = stage != nullptr && tile_bytes <= stage_size;
@@ -617,12 +623,25 @@ bool spacemit_mul_mat_q6_compact(spacemit_tile * tile_p, ggml_tensor * node) {
         stage_size -= a_padded;
     }
 
+    const auto emit_tile = [&](size_t t, const uint8_t * b) {
+        const size_t col0 = t * spacemit_ime::row_tile;
+        const size_t cols = std::min<size_t>(spacemit_ime::row_tile, n - col0);
+        if (cols == spacemit_ime::row_tile) {
+            for (size_t row = 0; row < rows; ++row) {
+                spacemit_ime::q6_compact_dot_tile(a + row * row_bytes, b, out + row * n + col0, k256, reference);
+            }
+        } else {
+            float tmp[spacemit_ime::row_tile];
+            for (size_t row = 0; row < rows; ++row) {
+                spacemit_ime::q6_compact_dot_tile(a + row * row_bytes, b, tmp, k256, reference);
+                std::memcpy(out + row * n + col0, tmp, cols * sizeof(float));
+            }
+        }
+    };
+
     if (!staged) {
         for (size_t t = ith; t < n_tiles; t += nth) {
-            const uint8_t * b = weights + t * tile_bytes;
-            for (size_t row = 0; row < rows; ++row) {
-                spacemit_ime::q6_compact_dot_tile(a + row * row_bytes, b, out + row * n + t * 32, k256, reference);
-            }
+            emit_tile(t, weights + t * tile_bytes);
         }
         return true;
     }
@@ -643,9 +662,7 @@ bool spacemit_mul_mat_q6_compact(spacemit_tile * tile_p, ggml_tensor * node) {
     };
     const auto dot_tile = [&](size_t t) {
         if (t < n_tiles) {
-            for (size_t row = 0; row < rows; ++row) {
-                spacemit_ime::q6_compact_dot_tile(a + row * row_bytes, stage, out + row * n + t * 32, k256, reference);
-            }
+            emit_tile(t, stage);
         }
     };
 

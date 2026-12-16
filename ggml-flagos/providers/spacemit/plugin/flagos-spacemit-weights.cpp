@@ -14,15 +14,15 @@
 #include <thread>
 #include <vector>
 
-// llama.cpp's KV cache and recurrent state, named before they are allocated (src/llama-kv-cache.cpp:231-235,
-// src/llama-memory-recurrent.cpp:102-103)
+// llama.cpp's KV/indexer/PLE cache and recurrent state tensors, named cache_* before allocation
+// (src/llama-kv-cache.cpp, src/llama-memory-recurrent.cpp, src/llama-memory-hybrid-idx.cpp)
 static bool spacemit_is_cache_name(const char * name) {
-    for (const char * prefix : { "cache_k_", "cache_v_", "cache_r_", "cache_s_" }) {
-        if (std::strncmp(name, prefix, std::strlen(prefix)) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return std::strncmp(name, "cache_", 6) == 0;
+}
+
+// Huge lazy-mmap per-layer embedding tables (Qwen4 PLE) are gather-only and must stay in ggml's plain layout.
+static bool spacemit_is_plain_only_name(const char * name) {
+    return std::strcmp(name, "per_layer_token_embd.weight") == 0;
 }
 
 namespace {
@@ -257,14 +257,32 @@ uint32_t spacemit_dense_q4_k_f16_threshold() {
 }
 
 // a 3-D tensor (MUL_MAT_ID's experts, [K, N, n_expert]) is stored as its ggml_nrows rows in 32-row groups, each
-// expert's N rows whole groups (N % 32 == 0), so expert e's rows start at row e * N. Q4_1 takes the lossless
-// q4_1_min_32x256 layout in 3-D and in 2-D when ne[0] % 256 == 0 (unless FLAGOS_SPACEMIT_DENSE_Q4_1=q8), and falls
-// back to q4_1_q8_0_32x32 in 2-D for non-256 multiples (e.g. K = 2880) or under FLAGOS_SPACEMIT_DENSE_Q4_1=q8. A 3-D
-// Q4_0 weight takes the q4_0s layout (unless FLAGOS_SPACEMIT_EXPERT_Q4_0=plain), a 2-D one never. An F32 tensor only
-// as the router (2-D), unless FLAGOS_SPACEMIT_ROUTER=f32
+// expert's N rows whole groups (N % 32 == 0), so expert e's rows start at row e * N. A 2-D quantized weight
+// (ne[2] == 1) in a lossless or high-precision layout (Q4_0, Q4_1 q4_1_min, Q8_0, Q5_0, Q6_K) accepts any N >= 32
+// (including partial trailing tiles such as Qwen4's N = 260 hc_*_down_inject weights), with the allocation padded to
+// GGML_PAD(N, 32) and the trailing rows zero-filled. The two lossy 4-bit requantization layouts (q4_1_q8_0_32x32 for
+// K % 256 != 0 and q4_k_q41_32x32) keep N % 32 == 0 so non-32-aligned test-backend-ops cases that round-trip weights
+// through approximate unpack (k=96 imatrix Q4_1 and nonzero-mean src1=[0,1] Q4_K) stay within upstream's 5e-4 NMSE
+// bound. Q4_1 takes the lossless q4_1_min_32x256 layout in 3-D and in 2-D when ne[0] % 256 == 0 (unless
+// FLAGOS_SPACEMIT_DENSE_Q4_1=q8), and falls back to q4_1_q8_0_32x32 in 2-D for non-256 multiples (e.g. K = 2880) or
+// under FLAGOS_SPACEMIT_DENSE_Q4_1=q8. A 3-D Q4_0 weight takes the q4_0s layout (unless
+// FLAGOS_SPACEMIT_EXPERT_Q4_0=plain), a 2-D one never. A 2-D BF16 weight with ne[1] % 128 == 0 takes the lossless
+// bf16_128 blocked layout. An F32 tensor only as the router (2-D, ne[1] % 32 == 0), unless FLAGOS_SPACEMIT_ROUTER=f32.
 spacemit_layout spacemit_weight_layout(const ggml_tensor * t) {
-    if (t->view_src != nullptr || t->ne[1] % spacemit_ime::row_tile != 0 || t->ne[3] != 1 ||
-        !ggml_is_contiguous(t) || spacemit_is_cache_name(t->name)) {
+    if (t->view_src != nullptr || t->ne[3] != 1 || !ggml_is_contiguous(t) || spacemit_is_cache_name(t->name) ||
+        spacemit_is_plain_only_name(t->name)) {
+        return spacemit_layout::plain;
+    }
+    if (t->type == GGML_TYPE_BF16) {
+        if (t->ne[2] == 1 && t->ne[0] > 0 && t->ne[1] > 0 &&
+            t->ne[1] % (int64_t) spacemit_ime::bf16_row_tile == 0) {
+            return spacemit_layout::bf16_128;
+        }
+        return spacemit_layout::plain;
+    }
+    const bool aligned32 = t->ne[1] % (int64_t) spacemit_ime::row_tile == 0;
+    const bool rows_ok   = t->ne[2] == 1 ? t->ne[1] >= (int64_t) spacemit_ime::row_tile : aligned32;
+    if (!rows_ok) {
         return spacemit_layout::plain;
     }
     if (t->type == GGML_TYPE_Q4_0 && t->ne[0] % spacemit_ime::q4_0_k_block == 0) {
@@ -275,7 +293,7 @@ spacemit_layout spacemit_weight_layout(const ggml_tensor * t) {
         if (t->ne[0] % spacemit_ime::q4_0_k_block == 0 && dense_q4_1_from_env() >= dense_q4_1_int8) {
             return spacemit_layout::q4_1_min_32x256;
         }
-        if (t->ne[0] % spacemit_ime::q8_0_k_block == 0) {
+        if (aligned32 && t->ne[0] % spacemit_ime::q8_0_k_block == 0) {
             return spacemit_layout::q4_1_q8_0_32x32;
         }
     }
@@ -298,14 +316,14 @@ spacemit_layout spacemit_weight_layout(const ggml_tensor * t) {
     if (t->type == GGML_TYPE_Q5_0 && t->ne[0] % spacemit_ime::q8_0_k_block == 0) {  // always true for Q5_0
         return spacemit_layout::q5_0_q8_0_32x32;
     }
-    if (t->type == GGML_TYPE_Q4_K && t->ne[0] % ggml_blck_size(GGML_TYPE_Q4_K) == 0 &&
+    if (t->type == GGML_TYPE_Q4_K && aligned32 && t->ne[0] % ggml_blck_size(GGML_TYPE_Q4_K) == 0 &&
         dense_q4_k_from_env() >= dense_q4_k_int8) {
         return spacemit_layout::q4_k_q41_32x32;
     }
-    if (t->type == GGML_TYPE_Q5_K && t->ne[0] % ggml_blck_size(GGML_TYPE_Q5_K) == 0) {
+    if (t->type == GGML_TYPE_Q5_K && aligned32 && t->ne[0] % ggml_blck_size(GGML_TYPE_Q5_K) == 0) {
         return spacemit_layout::q5_k_q51_32x32;
     }
-    if (t->type == GGML_TYPE_F32 && t->ne[2] == 1 && t->ne[0] % spacemit_ime::q8_0_k_block == 0 &&
+    if (t->type == GGML_TYPE_F32 && t->ne[2] == 1 && aligned32 && t->ne[0] % spacemit_ime::q8_0_k_block == 0 &&
         router_from_env() != 0 && is_router_name(t->name)) {
         return spacemit_layout::f32_q8_0_32x32;
     }
@@ -318,6 +336,7 @@ struct spacemit_layout_desc {
     spacemit_layout id;
     const char *    name;
     bool            lossy;
+    int64_t         row_group;
     size_t (*alloc_size)(const ggml_tensor * t);
     size_t (*dst_row_bytes)(const ggml_tensor * t);
     int    (*repack)(ggml_tensor * t, const void * data, size_t size);
@@ -328,8 +347,13 @@ static size_t layout_alloc_nbytes(const ggml_tensor * t) {
     return ggml_nbytes(t);
 }
 
+static size_t layout_alloc_padded_src(const ggml_tensor * t) {
+    return GGML_PAD((size_t) ggml_nrows(t), spacemit_ime::row_tile) * ggml_row_size(t->type, t->ne[0]);
+}
+
 static size_t layout_alloc_q8_0(const ggml_tensor * t) {
-    return (size_t) ggml_nrows(t) * spacemit_ime::q8_0_weight_row_bytes((size_t) t->ne[0]);
+    return GGML_PAD((size_t) ggml_nrows(t), spacemit_ime::row_tile) *
+           spacemit_ime::q8_0_weight_row_bytes((size_t) t->ne[0]);
 }
 
 static size_t layout_dst_row_src(const ggml_tensor * t) {
@@ -341,7 +365,8 @@ static size_t layout_dst_row_q8_0(const ggml_tensor * t) {
 }
 
 static size_t layout_alloc_q6_compact(const ggml_tensor * t) {
-    return (size_t) ggml_nrows(t) * spacemit_ime::q6_compact_weight_row_bytes((size_t) t->ne[0]);
+    return GGML_PAD((size_t) ggml_nrows(t), spacemit_ime::row_tile) *
+           spacemit_ime::q6_compact_weight_row_bytes((size_t) t->ne[0]);
 }
 
 static size_t layout_dst_row_q6_compact(const ggml_tensor * t) {
@@ -349,7 +374,8 @@ static size_t layout_dst_row_q6_compact(const ggml_tensor * t) {
 }
 
 static size_t layout_alloc_q4_k_q41(const ggml_tensor * t) {
-    return (size_t) ggml_nrows(t) * spacemit_ime::q4_k_q41_weight_row_bytes((size_t) t->ne[0]);
+    return GGML_PAD((size_t) ggml_nrows(t), spacemit_ime::row_tile) *
+           spacemit_ime::q4_k_q41_weight_row_bytes((size_t) t->ne[0]);
 }
 
 static size_t layout_dst_row_q4_k_q41(const ggml_tensor * t) {
@@ -365,28 +391,31 @@ static size_t layout_dst_row_q5_k_q51(const ggml_tensor * t) {
 }
 
 static const spacemit_layout_desc k_layout_descs[] = {
-    { spacemit_layout::q4_0_32x256, "q4_0_32x256", false, layout_alloc_nbytes, layout_dst_row_src,
-      spacemit_ime::repack_q4_0, spacemit_ime::unpack_q4_0 },
-    { spacemit_layout::q4_1_q8_0_32x32, "q4_1_q8_0_32x32", true, layout_alloc_q8_0, layout_dst_row_q8_0,
-      spacemit_ime::repack_q4_1_q8_0, spacemit_ime::unpack_q4_1_q8_0 },
-    { spacemit_layout::q8_0_32x32, "q8_0_32x32", false, layout_alloc_nbytes, layout_dst_row_q8_0,
-      spacemit_ime::repack_q8_0, spacemit_ime::unpack_q8_0 },
-    { spacemit_layout::q6_k_q8_0_32x32, "q6_k_q8_0_32x32", true, layout_alloc_q8_0, layout_dst_row_q8_0,
-      spacemit_ime::repack_q6_k, spacemit_ime::unpack_q6_k },
-    { spacemit_layout::q6_k_compact_32x256, "q6_k_compact_32x256", false, layout_alloc_q6_compact,
-      layout_dst_row_q6_compact, spacemit_ime::repack_q6_compact, spacemit_ime::unpack_q6_compact },
-    { spacemit_layout::q5_0_q8_0_32x32, "q5_0_q8_0_32x32", false, layout_alloc_q8_0, layout_dst_row_q8_0,
-      spacemit_ime::repack_q5_0_q8_0, spacemit_ime::unpack_q5_0_q8_0 },
-    { spacemit_layout::q4_1_min_32x256, "q4_1_min_32x256", false, layout_alloc_nbytes, layout_dst_row_src,
-      spacemit_ime::repack_q4_1_min, spacemit_ime::unpack_q4_1_min },
-    { spacemit_layout::q4_0s_32x256, "q4_0s_32x256", false, layout_alloc_nbytes, layout_dst_row_src,
-      spacemit_ime::repack_q4_0s, spacemit_ime::unpack_q4_0s },
-    { spacemit_layout::f32_q8_0_32x32, "f32_q8_0_32x32", true, layout_alloc_nbytes, layout_dst_row_q8_0,
-      spacemit_ime::repack_f32_q8_0, spacemit_ime::unpack_f32_q8_0 },
-    { spacemit_layout::q4_k_q41_32x32, "q4_k_q41_32x32", true, layout_alloc_q4_k_q41, layout_dst_row_q4_k_q41,
-      spacemit_ime::repack_q4_k_q41, spacemit_ime::unpack_q4_k_q41 },
-    { spacemit_layout::q5_k_q51_32x32, "q5_k_q51_32x32", true, layout_alloc_q5_k_q51, layout_dst_row_q5_k_q51,
-      spacemit_ime::repack_q5_k_q51, spacemit_ime::unpack_q5_k_q51 },
+    { spacemit_layout::q4_0_32x256, "q4_0_32x256", false, (int64_t) spacemit_ime::row_tile, layout_alloc_padded_src,
+      layout_dst_row_src, spacemit_ime::repack_q4_0, spacemit_ime::unpack_q4_0 },
+    { spacemit_layout::q4_1_q8_0_32x32, "q4_1_q8_0_32x32", true, (int64_t) spacemit_ime::row_tile, layout_alloc_q8_0,
+      layout_dst_row_q8_0, spacemit_ime::repack_q4_1_q8_0, spacemit_ime::unpack_q4_1_q8_0 },
+    { spacemit_layout::q8_0_32x32, "q8_0_32x32", false, (int64_t) spacemit_ime::row_tile, layout_alloc_q8_0,
+      layout_dst_row_q8_0, spacemit_ime::repack_q8_0, spacemit_ime::unpack_q8_0 },
+    { spacemit_layout::q6_k_q8_0_32x32, "q6_k_q8_0_32x32", true, (int64_t) spacemit_ime::row_tile, layout_alloc_q8_0,
+      layout_dst_row_q8_0, spacemit_ime::repack_q6_k, spacemit_ime::unpack_q6_k },
+    { spacemit_layout::q6_k_compact_32x256, "q6_k_compact_32x256", false, (int64_t) spacemit_ime::row_tile,
+      layout_alloc_q6_compact, layout_dst_row_q6_compact, spacemit_ime::repack_q6_compact,
+      spacemit_ime::unpack_q6_compact },
+    { spacemit_layout::q5_0_q8_0_32x32, "q5_0_q8_0_32x32", false, (int64_t) spacemit_ime::row_tile, layout_alloc_q8_0,
+      layout_dst_row_q8_0, spacemit_ime::repack_q5_0_q8_0, spacemit_ime::unpack_q5_0_q8_0 },
+    { spacemit_layout::q4_1_min_32x256, "q4_1_min_32x256", false, (int64_t) spacemit_ime::row_tile,
+      layout_alloc_padded_src, layout_dst_row_src, spacemit_ime::repack_q4_1_min, spacemit_ime::unpack_q4_1_min },
+    { spacemit_layout::q4_0s_32x256, "q4_0s_32x256", false, (int64_t) spacemit_ime::row_tile, layout_alloc_padded_src,
+      layout_dst_row_src, spacemit_ime::repack_q4_0s, spacemit_ime::unpack_q4_0s },
+    { spacemit_layout::f32_q8_0_32x32, "f32_q8_0_32x32", true, (int64_t) spacemit_ime::row_tile, layout_alloc_nbytes,
+      layout_dst_row_q8_0, spacemit_ime::repack_f32_q8_0, spacemit_ime::unpack_f32_q8_0 },
+    { spacemit_layout::q4_k_q41_32x32, "q4_k_q41_32x32", true, (int64_t) spacemit_ime::row_tile, layout_alloc_q4_k_q41,
+      layout_dst_row_q4_k_q41, spacemit_ime::repack_q4_k_q41, spacemit_ime::unpack_q4_k_q41 },
+    { spacemit_layout::q5_k_q51_32x32, "q5_k_q51_32x32", true, (int64_t) spacemit_ime::row_tile, layout_alloc_q5_k_q51,
+      layout_dst_row_q5_k_q51, spacemit_ime::repack_q5_k_q51, spacemit_ime::unpack_q5_k_q51 },
+    { spacemit_layout::bf16_128, "bf16_128", false, (int64_t) spacemit_ime::bf16_row_tile, layout_alloc_nbytes,
+      layout_dst_row_src, spacemit_ime::repack_bf16_128, spacemit_ime::unpack_bf16_128 },
 };
 
 static const spacemit_layout_desc * find_layout_desc(spacemit_layout layout) {
@@ -483,7 +512,8 @@ static void spacemit_pack(ggml_tensor * t, const void * data) {
     GGML_ASSERT(desc != nullptr && "tensor has no IME layout");
     const size_t  size   = ggml_nbytes(t);
     const int64_t nrows  = ggml_nrows(t);
-    const int64_t groups = nrows / (int64_t) spacemit_ime::row_tile;
+    const int64_t tile   = desc->row_group;
+    const int64_t groups = div_up(nrows, tile);
     const bool    split  = !(size < repack_min_bytes || groups <= 1);
     int64_t       n      = split ? std::min<int64_t>(repack_threads, groups) : 1;
     const bool    x100   = n > 1 && repack_on_x100;
@@ -506,7 +536,8 @@ static void spacemit_pack(ggml_tensor * t, const void * data) {
         return;
     }
 
-    // a weight layout has ne[1] % 32 == 0, ne[3] == 1 and no view; each range's stand-in is a 2-D tensor of its rows.
+    // Ranges 0..n-2 take whole tile-row groups; the last range takes the remaining rows (which may end in a partial
+    // 32-row tile whose storage was padded in alloc_size and zero-filled by desc->repack).
     const size_t              src_row = ggml_row_size(t->type, t->ne[0]);
     const size_t              dst_row = desc->dst_row_bytes(t);
     std::vector<ggml_tensor>  parts((size_t) n);
@@ -515,7 +546,9 @@ static void spacemit_pack(ggml_tensor * t, const void * data) {
     std::vector<int>          rcs((size_t) n, -1);
     int64_t                   row0 = 0;
     for (int64_t i = 0; i < n; i++) {
-        const int64_t rows = (groups / n + (i < groups % n ? 1 : 0)) * (int64_t) spacemit_ime::row_tile;
+        const int64_t group_rows = (groups / n + (i < groups % n ? 1 : 0)) * tile;
+        const int64_t rows       = i + 1 < n ? group_rows : nrows - row0;
+        GGML_ASSERT(rows > 0 && row0 % tile == 0);
         ggml_tensor & p    = parts[i];
         p                  = *t;
         p.ne[1]            = rows;

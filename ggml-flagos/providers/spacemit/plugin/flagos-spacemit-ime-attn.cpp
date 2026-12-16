@@ -595,7 +595,6 @@ static __attribute__((noinline)) void gemm_kernel_f16f16f32_m16_vfwmadot_impl(si
     GGML_ASSERT(count_m > 0 && count_m <= 16);
     GGML_ASSERT(count_n > 0 && count_n <= 32);
     GGML_ASSERT(gemm_k > 0 && gemm_k % 8 == 0);
-    GGML_ASSERT(count_m == 16 || count_n == 32 || !accumulate);
 
     alignas(128) float tile[16 * 32];
     const _Float16 *   a0            = a_f16_k8;

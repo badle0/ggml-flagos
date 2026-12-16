@@ -140,23 +140,28 @@ static int repack_q4_0_to_q4_0_256_32_bl_ref(ggml_tensor *              t,
     int                 nrow    = ggml_nrows(t);
     int                 nblocks = t->ne[0] / QK4_0;
 
-    GGML_ASSERT(data_size == nrow * nblocks * sizeof(block_q4_0));
+    GGML_ASSERT(data_size == (size_t) nrow * (size_t) nblocks * sizeof(block_q4_0));
     GGML_ASSERT(nblocks % 8 == 0);  // for 256-block interleaving
-    if (t->ne[1] % nrows_interleaved != 0 || t->ne[0] % QK4_0 != 0) {
+    if (t->ne[0] % QK4_0 != 0) {
         return -1;
     }
 
     for (int b = 0; b < nrow; b += nrows_interleaved) {
+        const int nr = std::min(nrows_interleaved, nrow - b);
         for (int64_t x = 0; x < nblocks; x += 8) {
             for (int j = 0; j < 8; j++) {
-                for (int i = 0; i < nrows_interleaved; i++) {
+                int i = 0;
+                for (; i < nr; i++) {
                     dst_tmp[i] = src[x + j + i * nblocks];
+                }
+                for (; i < nrows_interleaved; i++) {
+                    std::memset(&dst_tmp[i], 0, sizeof(block_q4_0));
                 }
                 dst->blocks[j] = make_block_q4_0x32(dst_tmp, interleave_block);
             }
             dst++;
         }
-        src += nrows_interleaved * nblocks;
+        src += nr * nblocks;
     }
     return 0;
 
@@ -228,7 +233,7 @@ static int repack_q8_0_to_q8_0_32_bl_ref(ggml_tensor *              t,
             }
             *dst++ = make_block_q8_0x32(dst_tmp, interleave_block);
         }
-        src += nrows_interleaved * nblocks;
+        src += nrows_real * nblocks;
     }
     return 0;
 
@@ -331,7 +336,7 @@ static int repack_q6_k_to_q8_0_32_bl_ref(ggml_tensor *              t,
                 *dst++ = make_block_q8_0x32(dst_tmp, interleave_block);
             }
         }
-        src += nrows_interleaved * nblocks;
+        src += nrow_real * nblocks;
     }
     return 0;
 
@@ -828,9 +833,10 @@ void gemm_kernel_i8i4_hp_m1(size_t          blk_len,
 
     if (quant_b_zp == NULL) {
         for (size_t ni = 0; ni < count_n; ni += 32) {
-            uint8_t * b_data = (uint8_t *) quant_b_data + (ni / NB_COLS) * b_tile_stride;
-            int8_t *  a_data = (int8_t *) quant_a_ptr;
-            float *   dst_c  = c_ptr + ni;
+            const size_t nb_real = std::min<size_t>(NB_COLS, count_n - ni);
+            uint8_t *    b_data  = (uint8_t *) quant_b_data + (ni / NB_COLS) * b_tile_stride;
+            int8_t *     a_data  = (int8_t *) quant_a_ptr;
+            float *      dst_c   = c_ptr + ni;
 
             asm volatile(
                 "vsetvli        t0, x0, e16, m1         \n\t"
@@ -913,13 +919,13 @@ void gemm_kernel_i8i4_hp_m1(size_t          blk_len,
                 "bgtz           t4, BLK_LOOP%=          \n\t"
 
                 // save
-                "vsetvli        t0, x0, e32, m1         \n\t"
+                "vsetvli        t0, %[NBLKS], e32, m1   \n\t"
                 "vse32.v        v31, (%[DST])           \n\t"
                 : [A] "+r"(a_data), [B] "+r"(b_data)
-                : [DST] "r"(dst_c), [BK] "r"(k_blks)
+                : [DST] "r"(dst_c), [BK] "r"(k_blks), [NBLKS] "r"(nb_real)
                 : "t0", "t1", "t2", "t3", "t4", "t5", "t6", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9",
                   "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
-                  "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "ft0", "ft1");
+                  "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "ft0", "ft1", "memory");
         }
     } else {
         // TODO: support quant_b_zp for i8i4 hp kernel
@@ -963,9 +969,6 @@ void gemm_kernel_i8i4_hp_m4(size_t          blk_len,
     if (quant_b_zp != nullptr) {
         for (size_t ni = 0; ni < count_n; ni += NB_COLS) {
             const size_t nb_real = std::min<size_t>(NB_COLS, count_n - ni);
-            if (nb_real != NB_COLS) {
-                break;
-            }
 
             uint8_t * b_tile_base = (uint8_t *) quant_b_data + (ni / NB_COLS) * b_tile_stride;
             uint8_t * a_block     = (uint8_t *) quant_a_ptr;
@@ -1131,7 +1134,7 @@ void gemm_kernel_i8i4_hp_m4(size_t          blk_len,
                 "bgtz           t5, _BLK_LPST%=           \n\t"
 
                 "_BLK_LPND%=:                             \n\t"
-                "vsetvli        t0, x0, e32, m1           \n\t"
+                "vsetvli        t0, %[NBLKS], e32, m1     \n\t"
                 "add            t2, %[LDC], %[DST]        \n\t"
                 "vse32.v        v28, (%[DST])             \n\t"
                 "add            t3, %[LDC], t2            \n\t"
@@ -1140,8 +1143,8 @@ void gemm_kernel_i8i4_hp_m4(size_t          blk_len,
                 "vse32.v        v30, (t3)                 \n\t"
                 "vse32.v        v31, (t2)                 \n\t"
                 : [A] "+r"(a_block), [B] "+r"(b_tile_base)
-                : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks), [HP16] "f"(hp_scale_16),
-                  [HP1] "f"(hp_scale_1), [HP0125] "f"(hp_scale_0125)
+                : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks), [NBLKS] "r"(nb_real),
+                  [HP16] "f"(hp_scale_16), [HP1] "f"(hp_scale_1), [HP0125] "f"(hp_scale_0125)
                 : "t0", "t1", "t2", "t3", "t4", "t5", "t6", "s5", "s6", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
                   "v8", "v10", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v24",
                   "v25", "v26", "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "ft1", "ft2", "ft3", "ft4",
@@ -1151,9 +1154,6 @@ void gemm_kernel_i8i4_hp_m4(size_t          blk_len,
     } else {
         for (size_t ni = 0; ni < count_n; ni += NB_COLS) {
             const size_t nb_real = std::min<size_t>(NB_COLS, count_n - ni);
-            if (nb_real != NB_COLS) {
-                break;
-            }
 
             uint8_t * b_tile_base = (uint8_t *) quant_b_data + (ni / NB_COLS) * b_tile_stride;
             uint8_t * a_block     = (uint8_t *) quant_a_ptr;
@@ -1292,7 +1292,7 @@ void gemm_kernel_i8i4_hp_m4(size_t          blk_len,
                 "bgtz           t5, _BLK_LPST%=           \n\t"
 
                 "_BLK_LPND%=:                             \n\t"
-                "vsetvli        t0, x0, e32, m1           \n\t"
+                "vsetvli        t0, %[NBLKS], e32, m1     \n\t"
                 "add            t2, %[LDC], %[DST]        \n\t"
                 "vse32.v        v28, (%[DST])             \n\t"
                 "add            t3, %[LDC], t2            \n\t"
@@ -1301,7 +1301,8 @@ void gemm_kernel_i8i4_hp_m4(size_t          blk_len,
                 "vse32.v        v30, (t3)                 \n\t"
                 "vse32.v        v31, (t2)                 \n\t"
                 : [A] "+r"(a_block), [B] "+r"(b_tile_base)
-                : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks), [HP16] "f"(hp_scale_16), [HP1] "f"(hp_scale_1)
+                : [DST] "r"(dst_c), [LDC] "r"(ldc * 4), [BK] "r"(k_blks), [NBLKS] "r"(nb_real),
+                  [HP16] "f"(hp_scale_16), [HP1] "f"(hp_scale_1)
                 : "t0", "t2", "t3", "t4", "t5", "t6", "s5", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v10",
                   "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v24", "v25", "v26",
                   "v27", "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "ft1", "ft2", "ft3", "ft4", "memory");
@@ -2704,19 +2705,20 @@ size_t q4_0_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count
 // kernel's asm writes c but declares no "memory" clobber, so its writes and the correction's reads of c must not
 // share a function body
 static __attribute__((noinline)) size_t q4_1_min_q4_0_part(const uint8_t * qa, const uint8_t * tile, float * c,
-                                                           size_t count_m, size_t k_blocks, size_t ldc,
+                                                           size_t count_m, size_t cols, size_t k_blocks, size_t ldc,
                                                            bool reference) {
-    return q4_0_gemm(qa, tile, c, count_m, row_tile, k_blocks, ldc, reference);
+    return q4_0_gemm(qa, tile, c, count_m, cols, k_blocks, ldc, reference);
 }
 
-// flagos: adds sum_b (m_b + 8 d_b) S_b to rows (1 or 4) rows of one tile's 32 columns of c, in float. S_b is the sum
-// of the row's activations over 32-value subblock b as the hp pack holds it (quantize_a_nrow_i8_hp_ref and the RVV
-// quantizers): a_sum = fp16(-sum(qa)) * 8, the subblock's a_scale = fp16(scale / avg) and the block's avg in fp16, so
-// S_b = -a_sum / 8 * a_scale * avg, the dequantized int8 values' sum. It is the sum the kernel's -8 offset multiplies,
+// flagos: adds sum_b (m_b + 8 d_b) S_b to rows (1 or 4) rows of one tile's cols (<= 32) columns of c, in float. S_b is
+// the sum of the row's activations over 32-value subblock b as the hp pack holds it (quantize_a_nrow_i8_hp_ref and the
+// RVV quantizers): a_sum = fp16(-sum(qa)) * 8, the subblock's a_scale = fp16(scale / avg) and the block's avg in fp16,
+// so S_b = -a_sum / 8 * a_scale * avg, the dequantized int8 values' sum. It is the sum the kernel's -8 offset multiplies,
 // so the two 8 d terms cancel but for the kernel's fp16 rounding; a_sum is exact for |sum(qa)| <= 2048, else rounded
 // to 11 bits. 4 rows: the pack of 4 rows a block, one a_scale and avg for the 4, an a_sum per row
 static __attribute__((noinline)) void q4_1_min_correct(const uint8_t * qa, const uint8_t * tile, float * c,
-                                                       size_t rows, size_t k_blocks, size_t ldc, bool reference) {
+                                                       size_t rows, size_t cols, size_t k_blocks, size_t ldc,
+                                                       bool reference) {
     constexpr size_t n_sub      = q4_0_k_block / 32;
     const size_t     blk_stride = q8_hp_blk_size(q4_0_k_block, true, true) * rows;
     const size_t     sub_stride = q8_hp_blk_size(32) * rows;
@@ -2724,9 +2726,9 @@ static __attribute__((noinline)) void q4_1_min_correct(const uint8_t * qa, const
     const uint8_t *  mins       = tile + k_blocks * sizeof(block_q4_0x32x256);
 
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)
-    // one f32m4 register holds the 32 columns when VLEN >= 256
+    // one f32m4 register holds up to 32 columns when VLEN >= 256
     if (!reference && __riscv_vsetvl_e32m4(row_tile) == row_tile) {
-        const size_t vl   = row_tile;
+        const size_t vl   = cols;
         vfloat32m4_t acc0 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
         vfloat32m4_t acc1 = acc0;
         vfloat32m4_t acc2 = acc0;
@@ -2791,18 +2793,18 @@ static __attribute__((noinline)) void q4_1_min_correct(const uint8_t * qa, const
             std::memcpy(d, q4[kb].blocks[b].d, sizeof(d));
             std::memcpy(m, mins + (kb * n_sub + b) * row_tile * sizeof(_Float16), sizeof(m));
             float w[row_tile];
-            for (size_t col = 0; col < row_tile; col++) {
+            for (size_t col = 0; col < cols; col++) {
                 w[col] = (float) m[col] + 8.0f * (float) d[col];
             }
             for (size_t r = 0; r < rows; r++) {
-                for (size_t col = 0; col < row_tile; col++) {
+                for (size_t col = 0; col < cols; col++) {
                     acc[r][col] += w[col] * s[r];
                 }
             }
         }
     }
     for (size_t r = 0; r < rows; r++) {
-        for (size_t col = 0; col < row_tile; col++) {
+        for (size_t col = 0; col < cols; col++) {
             c[r * ldc + col] += acc[r][col];
         }
     }
@@ -2812,13 +2814,14 @@ static __attribute__((noinline)) void q4_1_min_correct(const uint8_t * qa, const
 // flag picks the variant of both); the same contract as q4_0_gemm
 size_t q4_1_min_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count_m, size_t count_n,
                      size_t k_blocks, size_t ldc, bool reference) {
-    GGML_ASSERT(count_n > 0 && count_n % row_tile == 0);  // else the return value, the rows done, would be 0
+    GGML_ASSERT(count_n > 0);
     const size_t tile_bytes = row_tile * q4_1_min_weight_row_bytes(k_blocks * q4_0_k_block);
     size_t       done       = 0;
     for (size_t n0 = 0; n0 < count_n; n0 += row_tile) {
+        const size_t    cols = std::min<size_t>(row_tile, count_n - n0);
         const uint8_t * tile = qb + n0 / row_tile * tile_bytes;
-        done                 = q4_1_min_q4_0_part(qa, tile, c + n0, count_m, k_blocks, ldc, reference);
-        q4_1_min_correct(qa, tile, c + n0, done, k_blocks, ldc, reference);
+        done                 = q4_1_min_q4_0_part(qa, tile, c + n0, count_m, cols, k_blocks, ldc, reference);
+        q4_1_min_correct(qa, tile, c + n0, done, cols, k_blocks, ldc, reference);
     }
     return done;
 }
@@ -3399,11 +3402,12 @@ static void unpack_q4_0_xor(const ggml_tensor * t, void * data, uint8_t flip) {
     const int64_t             nrow    = ggml_nrows(t);
     const int64_t             nblocks = t->ne[0] / QK4_0;
 
-    for (int64_t b = 0; b < nrow; b += 32, dst += 32 * nblocks) {
+    for (int64_t b = 0; b < nrow; b += 32) {
+        const int64_t nr = std::min<int64_t>(32, nrow - b);
         for (int64_t x = 0; x < nblocks; x += 8, src++) {
             for (int64_t j = 0; j < 8; j++) {
                 const block_q4_0x32 & in = src->blocks[j];
-                for (int64_t i = 0; i < 32; i++) {
+                for (int64_t i = 0; i < nr; i++) {
                     block_q4_0 & out = dst[x + j + i * nblocks];
                     out.d            = in.d[i];
                     for (int64_t k = 0; k < QK4_0 / 4; k++) {
@@ -3415,6 +3419,7 @@ static void unpack_q4_0_xor(const ggml_tensor * t, void * data, uint8_t flip) {
                 }
             }
         }
+        dst += nr * nblocks;
     }
 }
 
@@ -3430,7 +3435,7 @@ int repack_q4_0s(ggml_tensor * t, const void * data, size_t size) {
         return rc;
     }
     block_q4_0x32x256 * blk = static_cast<block_q4_0x32x256 *>(t->data);
-    const int64_t       n   = ggml_nrows(t) / (int64_t) row_tile * (t->ne[0] / (int64_t) q4_0_k_block);
+    const int64_t       n   = (int64_t) div_round_up((size_t) ggml_nrows(t), row_tile) * (t->ne[0] / (int64_t) q4_0_k_block);
     for (int64_t i = 0; i < n; i++) {
         for (block_q4_0x32 & b : blk[i].blocks) {
             for (uint8_t & q : b.qs) {
@@ -3456,14 +3461,16 @@ void unpack_q8_0(const ggml_tensor * t, void * data) {
     const int64_t         nrow    = ggml_nrows(t);
     const int64_t         nblocks = t->ne[0] / QK8_0;
 
-    for (int64_t b = 0; b < nrow; b += 32, dst += 32 * nblocks) {
+    for (int64_t b = 0; b < nrow; b += 32) {
+        const int64_t nr = std::min<int64_t>(32, nrow - b);
         for (int64_t x = 0; x < nblocks; x++, src++) {
-            for (int64_t i = 0; i < 32; i++) {
+            for (int64_t i = 0; i < nr; i++) {
                 block_q8_0 & out = dst[x + i * nblocks];
                 out.d            = src->d[i];
                 read_q8_0x32_row(src->qs, (size_t) i, out.qs);
             }
         }
+        dst += nr * nblocks;
     }
 }
 
@@ -3484,8 +3491,9 @@ void unpack_q6_k(const ggml_tensor * t, void * data) {
     std::vector<float>    rows((size_t) (32 * k));
 
     for (int64_t b = 0; b < nrow; b += 32) {
+        const int64_t nr = std::min<int64_t>(32, nrow - b);
         for (int64_t x = 0; x < nblocks; x++, src++) {
-            for (int64_t i = 0; i < 32; i++) {
+            for (int64_t i = 0; i < nr; i++) {
                 const float d = GGML_FP16_TO_FP32(src->d[i]);
                 int8_t      v[QK8_0];
                 read_q8_0x32_row(src->qs, (size_t) i, v);
@@ -3494,7 +3502,7 @@ void unpack_q6_k(const ggml_tensor * t, void * data) {
                 }
             }
         }
-        ggml_quantize_chunk(GGML_TYPE_Q6_K, rows.data(), static_cast<char *>(data) + b * row_size, 0, 32, k, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_Q6_K, rows.data(), static_cast<char *>(data) + b * row_size, 0, nr, k, nullptr);
     }
 }
 
@@ -3540,8 +3548,8 @@ static void q6_compact_pack_tile(const void * raw, size_t row_stride_blocks, siz
     }
 }
 
-static void q6_compact_unpack_tile(const uint8_t * tile, block_q6_K * raw, size_t stride) {
-    for (size_t r = 0; r < 32; ++r) {
+static void q6_compact_unpack_tile(const uint8_t * tile, block_q6_K * raw, size_t stride, size_t real_rows) {
+    for (size_t r = 0; r < real_rows; ++r) {
         block_q6_K & block = raw[r * stride];
         std::memset(&block, 0, sizeof(block));
         std::memcpy(&block.d, tile + 2 * r, sizeof(block.d));
@@ -3568,15 +3576,16 @@ int repack_q6_compact(ggml_tensor * t, const void * data, size_t size) {
     static_assert(sizeof(block_q6_K) == 210, "block_q6_K size");
     const int64_t nrow = ggml_nrows(t);
     if (t->type != GGML_TYPE_Q6_K || size != ggml_nbytes(t) || !ggml_is_contiguous(t) ||
-        t->ne[0] % (int64_t) q6_compact_k_block != 0 || nrow % (int64_t) row_tile != 0) {
+        t->ne[0] % (int64_t) q6_compact_k_block != 0 || nrow <= 0) {
         return -1;
     }
     const size_t       blocks = (size_t) t->ne[0] / QK_K;
     auto *             dst    = static_cast<uint8_t *>(t->data);
     const block_q6_K * src    = static_cast<const block_q6_K *>(data);
     for (int64_t n = 0; n < nrow; n += 32) {
+        const size_t real_rows = (size_t) std::min<int64_t>(32, nrow - n);
         for (size_t b = 0; b < blocks; ++b) {
-            q6_compact_pack_tile(src + (size_t) n * blocks + b, blocks, 32, dst);
+            q6_compact_pack_tile(src + (size_t) n * blocks + b, blocks, real_rows, dst);
             dst += q6_compact_tile_bytes;
         }
     }
@@ -3585,14 +3594,14 @@ int repack_q6_compact(ggml_tensor * t, const void * data, size_t size) {
 
 void unpack_q6_compact(const ggml_tensor * t, void * data) {
     const int64_t nrow = ggml_nrows(t);
-    GGML_ASSERT(t->type == GGML_TYPE_Q6_K && t->ne[0] % (int64_t) q6_compact_k_block == 0 &&
-                nrow % (int64_t) row_tile == 0);
+    GGML_ASSERT(t->type == GGML_TYPE_Q6_K && t->ne[0] % (int64_t) q6_compact_k_block == 0 && nrow > 0);
     const size_t    blocks = (size_t) t->ne[0] / QK_K;
     const uint8_t * src    = static_cast<const uint8_t *>(t->data);
     block_q6_K *    dst    = static_cast<block_q6_K *>(data);
     for (int64_t n = 0; n < nrow; n += 32) {
+        const size_t real_rows = (size_t) std::min<int64_t>(32, nrow - n);
         for (size_t b = 0; b < blocks; ++b) {
-            q6_compact_unpack_tile(src, dst + (size_t) n * blocks + b, blocks);
+            q6_compact_unpack_tile(src, dst + (size_t) n * blocks + b, blocks, real_rows);
             src += q6_compact_tile_bytes;
         }
     }
@@ -3743,7 +3752,7 @@ int repack_q5_0_q8_0(ggml_tensor * t, const void * data, size_t size) {
     block_q8_0x32 *    dst = static_cast<block_q8_0x32 *>(t->data);
     block_q8_0         group[32];
 
-    for (int64_t b = 0; b < nrow; b += 32, src += 32 * nblocks) {
+    for (int64_t b = 0; b < nrow; b += 32) {
         const int64_t nr = std::min<int64_t>(32, nrow - b);
         for (int64_t x = 0; x < nblocks; x++) {
             int64_t i = 0;
@@ -3755,6 +3764,7 @@ int repack_q5_0_q8_0(ggml_tensor * t, const void * data, size_t size) {
             }
             *dst++ = make_block_q8_0x32(group, 32);
         }
+        src += nr * nblocks;
     }
     return 0;
 }
@@ -3766,7 +3776,7 @@ void unpack_q5_0_q8_0(const ggml_tensor * t, void * data) {
     const int64_t         nrow    = ggml_nrows(t);
     const int64_t         nblocks = t->ne[0] / QK5_0;
 
-    for (int64_t b = 0; b < nrow; b += 32, dst += 32 * nblocks) {
+    for (int64_t b = 0; b < nrow; b += 32) {
         const int64_t nr = std::min<int64_t>(32, nrow - b);
         for (int64_t x = 0; x < nblocks; x++, src++) {
             for (int64_t i = 0; i < nr; i++) {
@@ -3785,6 +3795,7 @@ void unpack_q5_0_q8_0(const ggml_tensor * t, void * data) {
                 std::memcpy(out.qh, &qh, sizeof(qh));
             }
         }
+        dst += nr * nblocks;
     }
 }
 
@@ -3795,7 +3806,7 @@ int repack_q4_1_min(ggml_tensor * t, const void * data, size_t size) {
     static_assert(QK4_1 == QK4_0, "one Q4_0 block per Q4_1 block");
     const int64_t nrow    = ggml_nrows(t);
     const int64_t nblocks = t->ne[0] / QK4_1;
-    if (t->ne[0] % (int64_t) q4_0_k_block != 0 || nrow % (int64_t) row_tile != 0 || size != ggml_nbytes(t)) {
+    if (t->ne[0] % (int64_t) q4_0_k_block != 0 || nrow <= 0 || size != ggml_nbytes(t)) {
         return -1;
     }
     const block_q4_1 * src        = static_cast<const block_q4_1 *>(data);
@@ -3803,20 +3814,27 @@ int repack_q4_1_min(ggml_tensor * t, const void * data, size_t size) {
     const size_t       tile_bytes = row_tile * q4_1_min_weight_row_bytes((size_t) t->ne[0]);
     block_q4_0         group[32];
 
-    for (int64_t b = 0; b < nrow; b += 32, src += 32 * nblocks, dst += tile_bytes) {
+    for (int64_t b = 0; b < nrow; b += 32, dst += tile_bytes) {
+        const int64_t       nr   = std::min<int64_t>(32, nrow - b);
         block_q4_0x32x256 * q4   = reinterpret_cast<block_q4_0x32x256 *>(dst);
         ggml_half *         mins = reinterpret_cast<ggml_half *>(dst + nblocks / 8 * sizeof(block_q4_0x32x256));
         for (int64_t x = 0; x < nblocks; x += 8, q4++) {
             for (int64_t j = 0; j < 8; j++) {
-                for (int64_t i = 0; i < 32; i++) {
+                int64_t i = 0;
+                for (; i < nr; i++) {
                     const block_q4_1 & in = src[x + j + i * nblocks];
                     group[i].d            = in.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d;
                     std::memcpy(group[i].qs, in.qs, sizeof(group[i].qs));
                     mins[(x + j) * 32 + i] = in.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.m;
                 }
+                for (; i < 32; i++) {
+                    std::memset(&group[i], 0, sizeof(block_q4_0));
+                    mins[(x + j) * 32 + i] = 0;
+                }
                 q4->blocks[j] = make_block_q4_0x32(group, 32);
             }
         }
+        src += nr * nblocks;
     }
     return 0;
 }
@@ -3829,13 +3847,14 @@ void unpack_q4_1_min(const ggml_tensor * t, void * data) {
     const int64_t   nblocks    = t->ne[0] / QK4_1;
     const size_t    tile_bytes = row_tile * q4_1_min_weight_row_bytes((size_t) t->ne[0]);
 
-    for (int64_t b = 0; b < nrow; b += 32, dst += 32 * nblocks, src += tile_bytes) {
+    for (int64_t b = 0; b < nrow; b += 32, src += tile_bytes) {
+        const int64_t             nr   = std::min<int64_t>(32, nrow - b);
         const block_q4_0x32x256 * q4   = reinterpret_cast<const block_q4_0x32x256 *>(src);
         const ggml_half *         mins = reinterpret_cast<const ggml_half *>(src + nblocks / 8 * sizeof(block_q4_0x32x256));
         for (int64_t x = 0; x < nblocks; x += 8, q4++) {
             for (int64_t j = 0; j < 8; j++) {
                 const block_q4_0x32 & in = q4->blocks[j];
-                for (int64_t i = 0; i < 32; i++) {
+                for (int64_t i = 0; i < nr; i++) {
                     block_q4_1 & out                            = dst[x + j + i * nblocks];
                     out.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d = in.d[i];
                     out.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.m = mins[(x + j) * 32 + i];
@@ -3848,27 +3867,33 @@ void unpack_q4_1_min(const ggml_tensor * t, void * data) {
                 }
             }
         }
+        dst += nr * nblocks;
     }
 }
 
-// Q4_K -> 608-byte Q41Block<32, 32, 2> repack (ported verbatim from spacemit-com/llama.cpp@v0.2.6 repack.cpp:2087-2122)
+// Q4_K -> 608-byte Q41Block<32, 32, 2> repack (ported from spacemit-com/llama.cpp@v0.2.6 repack.cpp:2087-2122,
+// extended with zero-filled partial trailing 32-row tile support)
 int repack_q4_k_q41(ggml_tensor * t, const void * data, size_t size) {
     GGML_ASSERT(t->type == GGML_TYPE_Q4_K);
     const int64_t k          = t->ne[0];
     const int64_t nrow       = ggml_nrows(t);
     const int64_t kblocks    = k / 32;
     const int64_t src_blocks = k / QK_K;
-    if (k % QK_K != 0 || t->ne[1] % 32 != 0 || nrow % 32 != 0 || size != ggml_nbytes(t)) {
+    if (k % QK_K != 0 || nrow <= 0 || size != ggml_nbytes(t)) {
         return -1;
     }
 
     auto *       dst = static_cast<block_q41_32x32 *>(t->data);
     const auto * src = static_cast<const block_q4_K *>(data);
     for (int64_t n0 = 0; n0 < nrow; n0 += 32) {
+        const int64_t nr = std::min<int64_t>(32, nrow - n0);
         for (int64_t j = 0; j < kblocks; ++j) {
             block_q41_32x32 & blk = dst[(n0 / 32) * kblocks + j];
-            const int         sub = (int) (j % (QK_K / 32));
-            for (int i = 0; i < 32; ++i) {
+            if (nr < 32) {
+                std::memset(&blk, 0, sizeof(blk));
+            }
+            const int sub = (int) (j % (QK_K / 32));
+            for (int64_t i = 0; i < nr; ++i) {
                 const block_q4_K & b = src[(n0 + i) * src_blocks + j / (QK_K / 32)];
                 uint8_t            sc, mn;
                 q4_k_get_scale_min(sub, b.scales, &sc, &mn);
@@ -3915,6 +3940,45 @@ void unpack_q4_k_q41(const ggml_tensor * t, void * data) {
             }
         }
         ggml_quantize_chunk(GGML_TYPE_Q4_K, rows.data(), static_cast<char *>(data) + n0 * row_size, 0, nr, k, nullptr);
+    }
+}
+
+// Lossless BF16 128-row K-major tile transpose (matching mtmd-backend scalar_kernels.cpp:546, without duplicating storage)
+int repack_bf16_128(ggml_tensor * t, const void * data, size_t size) {
+    const int64_t nrow = ggml_nrows(t);
+    const int64_t k    = t->ne[0];
+    if (t->type != GGML_TYPE_BF16 || size != ggml_nbytes(t) || !ggml_is_contiguous(t) || k <= 0 || nrow <= 0 ||
+        nrow % (int64_t) bf16_row_tile != 0) {
+        return -1;
+    }
+    const auto * src = static_cast<const uint16_t *>(data);
+    auto *       dst = static_cast<uint16_t *>(t->data);
+    for (int64_t col = 0; col < nrow; col += (int64_t) bf16_row_tile) {
+        uint16_t * tile_dst = dst + (size_t) col * (size_t) k;
+        for (int64_t i = 0; i < k; ++i) {
+            uint16_t * out_k = tile_dst + (size_t) i * bf16_row_tile;
+            for (size_t lane = 0; lane < bf16_row_tile; ++lane) {
+                out_k[lane] = src[((size_t) col + lane) * (size_t) k + (size_t) i];
+            }
+        }
+    }
+    return 0;
+}
+
+void unpack_bf16_128(const ggml_tensor * t, void * data) {
+    const int64_t nrow = ggml_nrows(t);
+    const int64_t k    = t->ne[0];
+    GGML_ASSERT(t->type == GGML_TYPE_BF16 && k > 0 && nrow > 0 && nrow % (int64_t) bf16_row_tile == 0);
+    const auto * src = static_cast<const uint16_t *>(t->data);
+    auto *       dst = static_cast<uint16_t *>(data);
+    for (int64_t col = 0; col < nrow; col += (int64_t) bf16_row_tile) {
+        const uint16_t * tile_src = src + (size_t) col * (size_t) k;
+        for (int64_t i = 0; i < k; ++i) {
+            const uint16_t * in_k = tile_src + (size_t) i * bf16_row_tile;
+            for (size_t lane = 0; lane < bf16_row_tile; ++lane) {
+                dst[((size_t) col + lane) * (size_t) k + (size_t) i] = in_k[lane];
+            }
+        }
     }
 }
 

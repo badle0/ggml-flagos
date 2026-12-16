@@ -3,14 +3,16 @@
 #   (--build) configure and build build-flagos/; FlagOS Common's checks; flagos-check-spacemit with the device present
 #   (with --full: Qwen3-4B's shapes), with the reference kernels on the AI cores and with FLAGOS_SPACEMIT_DISABLE=1 (no
 #   device); the plugin loaded through the loader; llama.cpp lists the device; the provider claims exactly ADD, MUL,
-#   RMS_NORM, ROPE, SET_ROWS, GET_ROWS, SWIGLU, MUL_MAT (Q4_0, Q4_1, Q8_0 and Q6_K weights in their IME layouts),
-#   FLASH_ATTN_EXT (F16 K and V, head sizes up to 256), CPY (F32 into the quantized and BF16 cache types, and F32
-#   into F32), SCALE (F32, no bias) and GATED_DELTA_NET (F32, the shapes ggml_gated_delta_net builds, state side up
-#   to 256), SILU, SIGMOID, SOFTPLUS, L2_NORM, SSM_CONV, CONCAT along dimension 0, CONT and MUL_MAT on a plain F32
-#   weight (all F32), and the MoE router's SOFT_MAX (no mask, sinks or ALiBi), ARGSORT, SUM_ROWS, CLAMP and DIV (F32,
-#   ARGSORT into I32), DUP (F32, as CONT) and FILL (F32), which the graphs of upstream b12828 add, and
-#   test-backend-ops passes for each and for the multi-op graphs built from them (TOPK_MOE: the router's chain), with
-#   the RVV and with the reference kernels; the benchmark of the check program;
+#   RMS_NORM, ROPE, SET_ROWS, GET_ROWS (F32, F16, BF16, quantized including IQ4_NL), SWIGLU, MUL_MAT (Q4_0, Q4_1,
+#   Q8_0, Q5_0, Q6_K, Q4_K weights in IME layouts, BF16 blocked/plain, and plain F32), FLASH_ATTN_EXT (F16 K and V,
+#   head sizes up to 256), CPY (F32 into the quantized and BF16 cache types, and F32 into F32), SCALE (F32, no bias)
+#   and GATED_DELTA_NET (F32, the shapes ggml_gated_delta_net builds, state side up to 256), SILU, SIGMOID, SOFTPLUS,
+#   L2_NORM, SSM_CONV, CONCAT along dimension 0, CONT (F32/F16/BF16/I32/I16, including strided/transposed views),
+#   MUL_MAT_HADAMARD, SOFT_MAX (no mask, sinks or ALiBi), ARGSORT, SUM_ROWS, CLAMP, DIV, MUL_MAT_ID, DUP, FILL
+#   (F32 and F16), and the Qwen4 ops REPEAT, ABS, SQRT, SGN, CONV_2D_DW, DSV4_HC_PRE, DSV4_HC_POST,
+#   LIGHTNING_INDEXER, TOP_K, and TOP_K_MASK, and test-backend-ops passes for each and for the multi-op graphs built
+#   from them (TOPK_MOE: the router's chain), with the RVV and with the reference kernels; the benchmark of the check
+#   program;
 #   a model run with the provider and with FLAGOS_SPACEMIT_DISABLE=1 (the IME kernels quantize activations differently
 #   from the CPU, so the text is reported, not compared): the weights, every layer and the KV cache on the provider
 #   (IGPU, D3), -fa auto keeping flash attention there (FAIL with llama.cpp's warning if it turns it off, or if the
@@ -59,7 +61,9 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # the ops the provider claims (GLU cases are named by their GLU op), and the test-backend-ops graphs that chain them
 OPS = ["ADD", "MUL", "RMS_NORM", "ROPE", "SET_ROWS", "GET_ROWS", "SWIGLU", "MUL_MAT", "FLASH_ATTN_EXT", "CPY", "SCALE",
        "GATED_DELTA_NET", "SILU", "SIGMOID", "SOFTPLUS", "L2_NORM", "SSM_CONV", "CONCAT", "CONT",
-       "MUL_MAT_HADAMARD", "SOFT_MAX", "ARGSORT", "SUM_ROWS", "CLAMP", "DIV", "MUL_MAT_ID", "DUP", "FILL"]
+       "MUL_MAT_HADAMARD", "SOFT_MAX", "ARGSORT", "SUM_ROWS", "CLAMP", "DIV", "MUL_MAT_ID", "DUP", "FILL",
+       "REPEAT", "ABS", "SQRT", "SGN", "CONV_2D_DW", "DSV4_HC_PRE", "DSV4_HC_POST", "LIGHTNING_INDEXER", "TOP_K",
+       "TOP_K_MASK"]
 GRAPHS = ["RMS_NORM_MUL_ADD", "ADD_RMS_NORM", "RMS_NORM_MUL_ROPE", "ROPE_SET_ROWS", "TOPK_MOE"]
 # Named precision-hint MUL_MAT suites claimed in support() via CASE_OPS; test-backend-ops matches plain
 # [A-Z0-9_]+ filter entries strictly by exact name, so -o MUL_MAT does not execute them.
@@ -180,7 +184,7 @@ def check_spacemit(bdir, logs, name, log, args, env_extra=None, timeout=300):
     detail = "; ".join(ln for ln in out.splitlines()
                        if ln.startswith(("device", "flagos ", "loader ", "ops ", "abi_v4 ", "matmul   Q4_0",
                                          "matmul   Q4_1", "matmul   Q8_0", "matmul   Q6_K", "q6comp ", "q4_k ",
-                                         "gemv ", "rows ", "cache ", "attn ", "layer", "stream ")))
+                                         "gemv ", "rows ", "cache ", "attn ", "layer", "qwen4 ", "stream ")))
     fails = [ln for ln in err.splitlines() if ln.startswith("FAIL") or "timeout" in ln]
     report(name, rc == 0, detail if rc == 0 else "; ".join(fails[:3]) or last_line(err))
     for ln in out.splitlines():
@@ -326,11 +330,12 @@ def attention_on_provider(log, rc):
                 f"{'/'.join(map(str, splits)) or '?'}, layers {layers or '?'}")
 
 
-def model_run(bdir, logs, model):
+def model_run(bdir, logs, model, lazy_mmap=False):
     if not Path(model).is_file():
         report("model run", False, f"model not found: {model}")
         return
-    cmd = [str(bdir / "bin" / "llama-completion"), "-m", model, "-p", "The capital of France is", "-n", "32",
+    extra_args = ["--load-mode", "mmap", "--lazy-mode", "on", "-fit", "off", "-c", "4096"] if lazy_mmap else []
+    cmd = [str(bdir / "bin" / "llama-completion"), "-m", model, *extra_args, "-p", "The capital of France is", "-n", "32",
            "--temp", "0", "-no-cnv", "-t", "8", "-lv", "4"]
     rc_on, text_on, log_on = run(cmd, logs / "model-enabled", env_extra=preload, env_drop=("FLAGOS_SPACEMIT_DISABLE",))
     rc_off, text_off, log_off = run(cmd, logs / "model-disabled", env_extra=preload, env_drop=("GGML_BACKEND_PATH",))
@@ -368,7 +373,7 @@ def generated_tokens(log):
     return int(found[-1]) if found else None
 
 
-def cache_runs(bdir, logs, model):
+def cache_runs(bdir, logs, model, lazy_mmap=False):
     """The two settings that aborted with the KV cache in the provider's buffer before the provider wrote it
     (structural-experiments.md E2-neg, F8), each with the provider and with FLAGOS_SPACEMIT_DISABLE=1: a Q8_0 KV cache
     (its SET_ROWS on the provider, the attention over it on the CPU) and a context shift (the K cache rotated in place,
@@ -376,7 +381,8 @@ def cache_runs(bdir, logs, model):
     if not Path(model).is_file():
         report("KV cache runs", False, f"model not found: {model}")
         return
-    cmd = [str(bdir / "bin" / "llama-completion"), "-m", model, "-p", "The capital of France is", "--temp", "0",
+    extra_args = ["--load-mode", "mmap", "--lazy-mode", "on", "-fit", "off"] if lazy_mmap else []
+    cmd = [str(bdir / "bin" / "llama-completion"), "-m", model, *extra_args, "-p", "The capital of France is", "--temp", "0",
            "-no-cnv", "-t", "8", "-lv", "4"]
     for tag, label, args in (
             ("q8", "Q8_0 KV cache", ["-n", "32", "-c", "512", "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on"]),
@@ -555,7 +561,7 @@ def server_reuse(replies, reused, scratch, why):
                 f"{shared} shared tokens and the rest (limit {SERVER_KLD_LIMIT})" + "".join(guard))
 
 
-def server_checks(bdir, logs, model, baseline):
+def server_checks(bdir, logs, model, baseline, lazy_mmap=False):
     """llama-server on the provider through the paths single-user clients use: its default 4 slots in one unified KV
     cache, a follow-up turn reusing the cache, conversations reloaded from its host-RAM prompt cache, KV shifting
     (--cache-reuse 16), a follow-up ending in 2 to 8 tokens; every reply saved in logs/server.json, the baseline S2 must
@@ -576,8 +582,9 @@ def server_checks(bdir, logs, model, baseline):
         for name in names:
             report(name, False, problem)
         return
+    extra_args = ["--load-mode", "mmap", "--lazy-mode", "on", "-fit", "off"] if lazy_mmap else []
     # the reference first, so that it and the server never run at the same time
-    rc_ref, ref_out, ref_err = run([str(bdir / "bin" / "llama-completion"), "-m", model, "-p", SERVER_PROMPT_A, "-n",
+    rc_ref, ref_out, ref_err = run([str(bdir / "bin" / "llama-completion"), "-m", model, *extra_args, "-p", SERVER_PROMPT_A, "-n",
                                     "32", "--temp", "0", "-no-cnv", "-t", "8", "-c", "4096"], logs / "server-reference",
                                    env_extra=preload, env_drop=("FLAGOS_SPACEMIT_DISABLE",))
     # the environment of the model runs, as run() builds it
@@ -592,7 +599,7 @@ def server_checks(bdir, logs, model, baseline):
     with open(log_path, "w") as log:
         srv = None
         try:
-            srv = subprocess.Popen([str(server), "-m", model, "--host", "127.0.0.1", "--port", str(port), "-t", "8", "-c",
+            srv = subprocess.Popen([str(server), "-m", model, *extra_args, "--host", "127.0.0.1", "--port", str(port), "-t", "8", "-c",
                                     "4096", "-lv", "4", "--cache-reuse", "16"], stdin=subprocess.DEVNULL, stdout=log,
                                    stderr=subprocess.STDOUT, env=env)
             up_s, failure = server_wait(srv, url)
@@ -723,12 +730,13 @@ def server_checks(bdir, logs, model, baseline):
 
 
 def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0.05, fast_ppl=False,
-               cpu_cache_dir=""):
+               cpu_cache_dir="", lazy_mmap=False, cpu_threads=1):
     if not Path(text).is_file():
         report("perplexity", False, f"text not found: {text}")
         return
     chunks = 4 if fast_ppl else 8
-    cmd = [str(bdir / "bin" / "llama-perplexity"), "-m", model, "-f", text, "-c", "512", "--chunks", str(chunks),
+    extra_args = ["--load-mode", "mmap", "--lazy-mode", "on", "-fit", "off"] if lazy_mmap else []
+    cmd = [str(bdir / "bin" / "llama-perplexity"), "-m", model, *extra_args, "-f", text, "-c", "512", "--chunks", str(chunks),
            "-lv", "4"]
     # Single-threaded CPU baseline (2026-10-29, PROJECT.md §6 item 28): cached on disk when --cpu-ppl-cache is set so
     # repeated K3 runs skip the ~30-minute CPU reference pass.
@@ -738,7 +746,8 @@ def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0
     if cpu_cache_dir:
         st_m = Path(model).stat()
         corpus_hash = hashlib.sha256(Path(text).read_bytes()).hexdigest()[:16]
-        cache_key = f"{Path(model).name}-{st_m.st_size}-{st_m.st_mtime_ns}-{corpus_hash}-c{chunks}"
+        t_tag = "" if cpu_threads == 1 else f"-t{cpu_threads}"
+        cache_key = f"{Path(model).name}-{st_m.st_size}-{st_m.st_mtime_ns}-{corpus_hash}-c{chunks}{t_tag}"
         cache_root = Path(cpu_cache_dir)
         cache_root.mkdir(parents=True, exist_ok=True)
         cache_meta = cache_root / f"{cache_key}.json"
@@ -755,7 +764,7 @@ def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0
     runs = [("enabled", ["-t", "8", "-fa", "on"], {}, ("FLAGOS_SPACEMIT_DISABLE",)),
             ("enabled-fa-auto", ["-t", "8"], {}, ("FLAGOS_SPACEMIT_DISABLE",))]
     if cached_cpu is None:
-        runs.insert(1, ("disabled", ["-t", "1", "-fa", "on", "--kl-divergence-base", str(kld_tmp)], {},
+        runs.insert(1, ("disabled", ["-t", str(cpu_threads), "-fa", "on", "--kl-divergence-base", str(kld_tmp)], {},
                         ("GGML_BACKEND_PATH",)))
         kld_tmp.unlink(missing_ok=True)
 
@@ -801,7 +810,7 @@ def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0
         report("perplexity -fa auto: flash attention on the provider", *fa_auto)
 
     # GGML_FLAGOS_DISABLE_OPS=FLASH_ATTN_EXT: self-consistency check (<= 2.0% over 2 chunks vs enabled [2]).
-    rc, out, err = run([str(bdir / "bin" / "llama-perplexity"), "-m", model, "-f", text, "-c", "512", "--chunks", "2",
+    rc, out, err = run([str(bdir / "bin" / "llama-perplexity"), "-m", model, *extra_args, "-f", text, "-c", "512", "--chunks", "2",
                         "-t", "8", "-fa", "on", "-lv", "4"], logs / "ppl-disabled-ops",
                        env_extra={"GGML_FLAGOS_DISABLE_OPS": "FLASH_ATTN_EXT", **preload},
                        env_drop=("FLAGOS_SPACEMIT_DISABLE",), timeout=3600)
@@ -814,7 +823,11 @@ def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0
     m = re.search(r"\[2\]([0-9.]+)", enabled_log)
     ref = float(m.group(1)) if m else None
     both = None not in (value, ref)
-    ok = bool(splits) and layers is not None and max(splits) >= layers and both and abs(value / ref - 1.0) <= 0.02
+    # Hybrid recurrent+attention models only run FLASH_ATTN_EXT on full-attention layers, so disabling it splits the
+    # graph across those attention layers (>= 3 splits) rather than every layer in n_layer.
+    hybrid = "llama_memory_recurrent" in err
+    split_ok = bool(splits) and layers is not None and (max(splits) >= 3 if hybrid else max(splits) >= layers)
+    ok = split_ok and both and abs(value / ref - 1.0) <= 0.02
     missing = "; ".join(s for s in (
         "" if splits else "no graph splits line",
         "" if layers is not None else "no n_layer line",
@@ -827,15 +840,17 @@ def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0
               f"{'?' if ref is None else f'{ref:.4f}'}" + (f" ({100.0 * (value / ref - 1.0):+.2f}%)" if both else ""))
     report("ops disabled by name leave the provider (<= 2.0%)", ok, "; ".join(s for s in (detail, missing) if s))
     kl_divergence(bdir, logs, model, text, kld_base, chunks=chunks, kld_limit=kld_limit, fast_ppl=fast_ppl,
-                  keep_base=cache_bin is not None)
+                  keep_base=cache_bin is not None, lazy_mmap=lazy_mmap)
 
 
-def kl_divergence(bdir, logs, model, text, base, chunks=8, kld_limit=0.05, fast_ppl=False, keep_base=False):
+def kl_divergence(bdir, logs, model, text, base, chunks=8, kld_limit=0.05, fast_ppl=False, keep_base=False,
+                  lazy_mmap=False):
     """Mean KLD of the provider's logits against the CPU's (hard gate <= kld_limit, info target <= 0.01)."""
     if not base.is_file():
         report("KLD against the CPU", False, f"no CPU logits: {base} (the CPU perplexity run failed)")
         return
-    cmd = [str(bdir / "bin" / "llama-perplexity"), "-m", model, "-f", text, "-c", "512", "--chunks", str(chunks),
+    extra_args = ["--load-mode", "mmap", "--lazy-mode", "on", "-fit", "off"] if lazy_mmap else []
+    cmd = [str(bdir / "bin" / "llama-perplexity"), "-m", model, *extra_args, "-f", text, "-c", "512", "--chunks", str(chunks),
            "-t", "8", "-fa", "on", "--kl-divergence-base", str(base), "--kl-divergence"]
     cases = [("512-token batches", [], "")]
     if fast_ppl:
@@ -860,14 +875,16 @@ def kl_divergence(bdir, logs, model, text, base, chunks=8, kld_limit=0.05, fast_
 
 
 def llama_bench(bdir, logs, model, ime_build, tcm_dir, depth, perf_baseline="", save_perf_baseline="",
-                perf_floor=0.95):
+                perf_floor=0.95, lazy_mmap=False, bench_gen=128):
     # as M0.5 (build.md §7), 3 repetitions
-    args = ["-m", model, "-t", "8", "-p", "128", "-n", "128", "-ub", "128", "-fa", "1", "-lm", "none", "-r", "3",
+    lm_args = ["-lm", "mmap", "-lzm", "on"] if lazy_mmap else ["-lm", "none"]
+    tg_key = f"tg{bench_gen}"
+    args = ["-m", model, "-t", "8", "-p", "128", "-n", str(bench_gen), "-ub", "128", "-fa", "1", *lm_args, "-r", "3",
             "-o", "csv"]
-    depth_args = ["-m", model, "-t", "8", "-p", "0", "-n", "32", "-d", "0,1024,4096", "-fa", "1", "-lm", "none", "-r", "1",
+    depth_args = ["-m", model, "-t", "8", "-p", "0", "-n", "32", "-d", "0,1024,4096", "-fa", "1", *lm_args, "-r", "1",
                   "-o", "csv"]
     depths = [0, 1024, 4096]
-    pp_depth_args = ["-m", model, "-t", "8", "-p", "512", "-n", "0", "-d", "4096", "-fa", "1", "-lm", "none", "-r", "1",
+    pp_depth_args = ["-m", model, "-t", "8", "-p", "512", "-n", "0", "-d", "4096", "-fa", "1", *lm_args, "-r", "1",
                      "-o", "csv"]
     modes = [("provider", bdir, {}, ("FLAGOS_SPACEMIT_DISABLE",)), ("cpu", bdir, {}, ("GGML_BACKEND_PATH",))]
     if ime_build and (Path(ime_build) / "bin" / "llama-bench").is_file():
@@ -889,8 +906,8 @@ def llama_bench(bdir, logs, model, ime_build, tcm_dir, depth, perf_baseline="", 
         for row in rows:
             if row.get("n_prompt") == "128" and row.get("n_gen") == "0":
                 speeds["pp128"] = float(row["avg_ts"])
-            elif row.get("n_prompt") == "0" and row.get("n_gen") == "128":
-                speeds["tg128"] = float(row["avg_ts"])
+            elif row.get("n_prompt") == "0" and row.get("n_gen") == str(bench_gen):
+                speeds[tg_key] = float(row["avg_ts"])
         info(f"llama-bench {name}", ", ".join(f"{k} {v:.2f} t/s" for k, v in speeds.items()) or f"no result (rc={rc})")
 
     if depth:
@@ -936,7 +953,7 @@ def llama_bench(bdir, logs, model, ime_build, tcm_dir, depth, perf_baseline="", 
             report("throughput baseline loaded", False, f"cannot read {perf_baseline}: {e}")
 
     # Prominent Rate Summary Table
-    metric_order = ["pp128", "tg128"] + (["tg32_d0", "tg32_d1024", "tg32_d4096", "pp512_d4096"] if depth else [])
+    metric_order = ["pp128", tg_key] + (["tg32_d0", "tg32_d1024", "tg32_d4096", "pp512_d4096"] if depth else [])
     present = [m for m in metric_order if any(m in all_speeds[md] for md in all_speeds) or m in base_metrics]
     if present:
         say("\n=== Rate Summary (tokens/s) ===")
@@ -992,9 +1009,21 @@ def main():
                     help="llama-bench: also tg32 at depths 0, 1024 and 4096 and pp512 at depth 4096 for each mode "
                          "(long)")
     ap.add_argument("--skip-server", action="store_true", help="skip the llama-server checks")
+    ap.add_argument("--skip-cache", action="store_true",
+                    help="skip the Q8_0 KV cache / context-shift runs (for hybrid recurrent models such as Qwen4)")
+    ap.add_argument("--lazy-mmap", action="store_true",
+                    help="pass --load-mode mmap --lazy-mode on -fit off (and -lm mmap -lzm on for llama-bench) "
+                         "so large lazy-PLE models (e.g. Qwen4-35B-A3B) fit in 32 GB RAM")
+    ap.add_argument("--cpu-threads", type=int, default=1, metavar="N",
+                    help="CPU thread count for the perplexity/KLD CPU baseline (default: %(default)s)")
+    ap.add_argument("--bench-gen", type=int, default=128, metavar="N",
+                    help="generation token count for llama-bench (default: %(default)s)")
     ap.add_argument("--quick", action="store_true",
                     help="stop after the tool, support, operator and bench checks: no model, server or perplexity runs "
                          "(for CI without a model file)")
+    ap.add_argument("--model-only", action="store_true",
+                    help="skip the tool, support, operator and unit-bench checks and run only the --model checks "
+                         "(useful after --quick has already passed)")
     ap.add_argument("--server-baseline", default="", metavar="JSON",
                     help="a saved logs/server.json: also check that llama-server's replies equal it")
     ap.add_argument("--ppl-tol", type=float, default=0.05, metavar="F",
@@ -1050,30 +1079,37 @@ def main():
     release = tcm_tool(args.tcm_dir, "tcmrelease")
     if release:
         run([release, "--apply"], logs / "tcm-release", timeout=120)
-    check_tools(cdir, logs)
-    list_devices(tdir, logs)
-    if not args.skip_support:
-        support(tdir, logs)
-    op_correctness(tdir, logs)
-    bench(cdir, logs)
-    if args.quick:
-        n_fail = results.count(False)
-        say(f"\nQUICK: {len(results) - n_fail}/{len(results)} checks passed" + ("" if n_fail == 0 else f", see {logs}"))
-        summary.close()
-        sys.exit(1 if n_fail else 0)
+    if args.quick and args.model_only:
+        sys.exit("--quick cannot be combined with --model-only")
+    if args.model_only and not args.model:
+        sys.exit("--model-only requires --model")
+    if not args.model_only:
+        check_tools(cdir, logs)
+        list_devices(tdir, logs)
+        if not args.skip_support:
+            support(tdir, logs)
+        op_correctness(tdir, logs)
+        bench(cdir, logs)
+        if args.quick:
+            n_fail = results.count(False)
+            say(f"\nQUICK: {len(results) - n_fail}/{len(results)} checks passed" + ("" if n_fail == 0 else f", see {logs}"))
+            summary.close()
+            sys.exit(1 if n_fail else 0)
     if args.model:
-        model_run(tdir, logs, args.model)
-        cache_runs(tdir, logs, args.model)
+        model_run(tdir, logs, args.model, lazy_mmap=args.lazy_mmap)
+        if not args.skip_cache:
+            cache_runs(tdir, logs, args.model, lazy_mmap=args.lazy_mmap)
         if not args.skip_server:
-            server_checks(tdir, logs, args.model, args.server_baseline or None)
+            server_checks(tdir, logs, args.model, args.server_baseline or None, lazy_mmap=args.lazy_mmap)
         if args.ppl_text:
             perplexity(tdir, logs, args.model, args.ppl_text, ppl_tol=args.ppl_tol, ppl_warn=args.ppl_warn,
-                       kld_limit=args.kld_limit, fast_ppl=args.fast_ppl, cpu_cache_dir=args.cpu_ppl_cache)
+                       kld_limit=args.kld_limit, fast_ppl=args.fast_ppl, cpu_cache_dir=args.cpu_ppl_cache,
+                       lazy_mmap=args.lazy_mmap, cpu_threads=args.cpu_threads)
         else:
             info("perplexity", "skipped: --ppl-text not specified")
         llama_bench(tdir, logs, args.model, args.ime_build, args.tcm_dir, args.depth,
                     perf_baseline=args.perf_baseline, save_perf_baseline=args.save_perf_baseline,
-                    perf_floor=args.perf_floor)
+                    perf_floor=args.perf_floor, lazy_mmap=args.lazy_mmap, bench_gen=args.bench_gen)
     else:
         info("model checks", "skipped: --model not specified")
     tcm_hygiene(args.tcm_dir, logs)

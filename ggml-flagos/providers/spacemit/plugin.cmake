@@ -44,7 +44,9 @@ add_library(flagos-provider-spacemit SHARED
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-gdn.h"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-gdn.cpp"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-moe.h"
-    "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-moe.cpp")
+    "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-moe.cpp"
+    "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-qwen4.h"
+    "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-qwen4.cpp")
 target_link_libraries(flagos-provider-spacemit PRIVATE ggml-base)
 if (DEFINED GGML_SRC_DIR)
     target_include_directories(flagos-provider-spacemit PRIVATE "${GGML_SRC_DIR}")
@@ -115,7 +117,8 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
                                 "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-rvv-attn.cpp"
                                 "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-gdn.cpp"
                                 "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-seq.cpp"
-                                "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-moe.cpp" PROPERTIES
+                                "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-moe.cpp"
+                                "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-qwen4.cpp" PROPERTIES
         COMPILE_OPTIONS "-march=rv64gcv_zfh_zvfh_zba;-mabi=lp64d")
     set_source_files_properties("${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-ime-kernels.cpp"
                                 "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-q5k-m1.cpp"

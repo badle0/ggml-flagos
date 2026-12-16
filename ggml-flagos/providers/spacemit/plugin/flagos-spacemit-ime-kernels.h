@@ -27,8 +27,9 @@ struct ggml_tensor;
 
 namespace spacemit_ime {
 
-constexpr size_t row_tile     = 32;   // weight rows interleaved together, in every layout
-constexpr size_t q4_0_k_block = 256;  // K values per IME block, layout q4_0 32x256
+constexpr size_t row_tile      = 32;   // weight rows interleaved together, in every IME layout
+constexpr size_t bf16_row_tile = 128;  // weight rows interleaved together in the bf16_128 blocked layout
+constexpr size_t q4_0_k_block  = 256;  // K values per IME block, layout q4_0 32x256
 constexpr size_t q8_0_k_block = 32;   // K values per IME block, layout q8_0 32x32
 constexpr size_t i8_k_block   = 32;   // K values per block of the i8 activations, which the 32x32 layout uses
 static_assert(q8_0_k_block == i8_k_block, "the 32x32 layout takes the i8 activations");
@@ -195,5 +196,8 @@ void unpack_q4_0s(const ggml_tensor * t, void * data);
 // floats (approximate)
 int  repack_f32_q8_0(ggml_tensor * t, const void * data, size_t size);
 void unpack_f32_q8_0(const ggml_tensor * t, void * data);
+// BF16 in 128-row K-major interleaved uint16_t tiles (lossless, same size as ggml_nbytes)
+int  repack_bf16_128(ggml_tensor * t, const void * data, size_t size);
+void unpack_bf16_128(const ggml_tensor * t, void * data);
 
 }  // namespace spacemit_ime
