@@ -602,6 +602,13 @@ bool compute_launch_grid(const iluvatar_manifest_kernel & spec, const iluvatar_s
             *gz = 1;
             break;
         }
+        case iluvatar_grid_mode::attn_masked_decode_gqa_2d: {
+            const int64_t total_kv_rows = ctx.attn_q_ctx * ctx.attn_z * ctx.attn_kv_heads;
+            *gx = spec.contract.split_k > 0 ? static_cast<uint32_t>(spec.contract.split_k) : 1;
+            *gy = total_kv_rows > 0 ? static_cast<uint32_t>(total_kv_rows) : 0;
+            *gz = 1;
+            break;
+        }
         case iluvatar_grid_mode::attn_masked_reduce_1d: {
             const int64_t total_rows = ctx.attn_q_ctx * ctx.attn_z * ctx.attn_q_heads;
             *gx = total_rows > 0 ? static_cast<uint32_t>(total_rows) : 0;
@@ -1135,6 +1142,14 @@ int32_t get_attn_splitk_force() {
     return static_cast<int32_t>(val);
 }
 
+bool get_attn_gqa_enabled() {
+    const char * v = std::getenv("FLAGOS_ILUVATAR_ATTN_GQA");
+    if (v == nullptr || v[0] == '\0') {
+        return true;
+    }
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+}
+
 struct masked_decode_attn_match {
     kernel_selection splitk;
     kernel_selection reduce;
@@ -1192,6 +1207,96 @@ masked_decode_attn_match select_masked_decode_attn(const std::vector<iluvatar_bo
         }
     }
 
+    const int32_t force_sk = get_attn_splitk_force();
+    const int64_t ne       = ggml_nelements(node);
+
+    auto try_variant = [&](const char * variant, const int32_t * sk_list, int sk_count) -> bool {
+        for (int i = 0; i < sk_count; ++i) {
+            const int32_t sk = sk_list[i];
+
+            kernel_query qd;
+            qd.op         = GGML_OP_FLASH_ATTN_EXT;
+            qd.dtype_dst  = GGML_TYPE_F32;
+            qd.dtype_src  = mask != nullptr
+                                ? std::vector<enum ggml_type>{ GGML_TYPE_F32, k->type, k->type, mask->type }
+                                : std::vector<enum ggml_type>{ GGML_TYPE_F32, k->type, k->type };
+            qd.head_dim   = static_cast<int32_t>(head_dim);
+            qd.group_head = group_head;
+            qd.split_k    = sk;
+            qd.has_mask   = mask != nullptr ? 1 : 0;
+            qd.variant    = variant;
+            qd.m          = n_q;
+            qd.k          = n_kv;
+            qd.ne         = ne;
+            kernel_selection d_sel = select_kernels(kernels, res, qd, use_autotune_cache);
+            if (d_sel.chosen == nullptr) {
+                continue;
+            }
+
+            kernel_query qr;
+            qr.op        = GGML_OP_FLASH_ATTN_EXT;
+            qr.dtype_dst = GGML_TYPE_F32;
+            qr.dtype_src = { GGML_TYPE_F32 };
+            qr.head_dim  = static_cast<int32_t>(head_dim);
+            qr.split_k   = sk;
+            qr.variant   = "masked_decode_reduce";
+            qr.m         = n_q;
+            qr.k         = n_kv;
+            qr.ne        = ne;
+            kernel_selection r_sel = select_kernels(kernels, res, qr, use_autotune_cache);
+            if (r_sel.chosen == nullptr) {
+                continue;
+            }
+
+            out.splitk  = std::move(d_sel);
+            out.reduce  = std::move(r_sel);
+            out.split_k = sk;
+            return true;
+        }
+        return false;
+    };
+
+    // Route 0a: GQA-grouped tl.dot Stage 1 (loads each K/V tile once per KV head).
+    // Eligible for GROUP_HEAD > 1, F16/BF16 KV, and unmasked or head-broadcast mask (mask->ne[2] == 1).
+    const bool try_gqa = get_attn_gqa_enabled() && group_head > 1 &&
+                         (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16) &&
+                         (mask == nullptr || mask->ne[2] == 1);
+    if (try_gqa) {
+        int32_t gqa_pref[8] = {};
+        int     n_gqa       = 0;
+        auto    push_gqa    = [&](int32_t sk) {
+            for (int j = 0; j < n_gqa; ++j) {
+                if (gqa_pref[j] == sk) {
+                    return;
+                }
+            }
+            if (n_gqa < 8) {
+                gqa_pref[n_gqa++] = sk;
+            }
+        };
+        if (force_sk > 0) {
+            push_gqa(force_sk);
+        }
+        if (n_kv >= 16384) {
+            if (n_q == 1) {
+                push_gqa(128); push_gqa(64); push_gqa(32); push_gqa(16); push_gqa(8); push_gqa(4); push_gqa(1);
+            } else {
+                push_gqa(64); push_gqa(128); push_gqa(32); push_gqa(16); push_gqa(8); push_gqa(4); push_gqa(1);
+            }
+        } else if (n_kv >= 1024) {
+            push_gqa(16); push_gqa(32); push_gqa(64); push_gqa(8); push_gqa(4); push_gqa(1);
+        } else if (n_kv >= 256) {
+            push_gqa(4); push_gqa(16); push_gqa(8); push_gqa(1);
+        } else {
+            push_gqa(1); push_gqa(4);
+        }
+        if (try_variant("masked_decode_gqa_splitk", gqa_pref, n_gqa)) {
+            return out;
+        }
+    }
+
+    // Route 0b: Per-Q-head Stage 1 fallback (g == 1, F32 KV, per-head mask, FLAGOS_ILUVATAR_ATTN_GQA=0,
+    // or older bundles without masked_decode_gqa_splitk).
     int32_t sk_pref[6] = {};
     int     n_pref     = 0;
     auto    push_sk    = [&](int32_t sk) {
@@ -1204,7 +1309,6 @@ masked_decode_attn_match select_masked_decode_attn(const std::vector<iluvatar_bo
             sk_pref[n_pref++] = sk;
         }
     };
-    const int32_t force_sk = get_attn_splitk_force();
     if (force_sk > 0) {
         push_sk(force_sk);
     }
@@ -1217,50 +1321,7 @@ masked_decode_attn_match select_masked_decode_attn(const std::vector<iluvatar_bo
     } else {
         push_sk(1); push_sk(4);
     }
-
-    const int64_t ne = ggml_nelements(node);
-    for (int i = 0; i < n_pref; ++i) {
-        const int32_t sk = sk_pref[i];
-
-        kernel_query qd;
-        qd.op         = GGML_OP_FLASH_ATTN_EXT;
-        qd.dtype_dst  = GGML_TYPE_F32;
-        qd.dtype_src  = mask != nullptr
-                            ? std::vector<enum ggml_type>{ GGML_TYPE_F32, k->type, k->type, mask->type }
-                            : std::vector<enum ggml_type>{ GGML_TYPE_F32, k->type, k->type };
-        qd.head_dim   = static_cast<int32_t>(head_dim);
-        qd.group_head = group_head;
-        qd.split_k    = sk;
-        qd.has_mask   = mask != nullptr ? 1 : 0;
-        qd.variant    = "masked_decode_splitk";
-        qd.m          = n_q;
-        qd.k          = n_kv;
-        qd.ne         = ne;
-        kernel_selection d_sel = select_kernels(kernels, res, qd, use_autotune_cache);
-        if (d_sel.chosen == nullptr) {
-            continue;
-        }
-
-        kernel_query qr;
-        qr.op        = GGML_OP_FLASH_ATTN_EXT;
-        qr.dtype_dst = GGML_TYPE_F32;
-        qr.dtype_src = { GGML_TYPE_F32 };
-        qr.head_dim  = static_cast<int32_t>(head_dim);
-        qr.split_k   = sk;
-        qr.variant   = "masked_decode_reduce";
-        qr.m         = n_q;
-        qr.k         = n_kv;
-        qr.ne        = ne;
-        kernel_selection r_sel = select_kernels(kernels, res, qr, use_autotune_cache);
-        if (r_sel.chosen == nullptr) {
-            continue;
-        }
-
-        out.splitk  = std::move(d_sel);
-        out.reduce  = std::move(r_sel);
-        out.split_k = sk;
-        return out;
-    }
+    try_variant("masked_decode_splitk", sk_pref, n_pref);
     return out;
 }
 

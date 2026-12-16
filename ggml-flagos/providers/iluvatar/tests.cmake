@@ -431,8 +431,48 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         endforeach()
     endforeach()
 
+    # 14c. FLASH_ATTN_EXT GQA-grouped masked Split-KV decode (Q_CTX = 1..8, GROUP_HEAD in {2,4,8}, F16/BF16 KV)
+    set(_args_attn_masked_decode_gqa
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src3\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_sm_scale\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"attn_partial_out_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_partial_l_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_partial_m_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"attn_z\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_kv_heads\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_q_ctx\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_kv_ctx\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+
+    foreach (_kdt f16 bf16)
+        foreach (_hd 64 128 256)
+            if (_kdt STREQUAL "bf16" AND _hd EQUAL 256)
+                continue()
+            endif()
+            if (_kdt STREQUAL "f16" AND NOT _hd EQUAL 256)
+                set(_gqa_sks 1 4 8 16 32 64 128)
+            else()
+                set(_gqa_sks 1 8 16 32 64)
+            endif()
+            foreach (_gh 2 4 8)
+                foreach (_sk ${_gqa_sks})
+                    flagos_iluvatar_add_mock_kernel("attn_masked_decode_gqa_splitk_${_kdt}_nomask_d${_hd}_g${_gh}_sk${_sk}" "FLASH_ATTN_EXT"
+                        "masked_attn_decode_gqa_splitk_${_kdt}_nomask_d${_hd}_g${_gh}_sk${_sk}"
+                        "experimental.masked_attn_decode_splitk::masked_attn_decode_gqa_splitk_kernel" "attn_masked_decode_gqa_2d" 32 1 32 1
+                        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"${_kdt}\", \"${_kdt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": ${_hd}, \"group_head\": ${_gh}, \"split_k\": ${_sk}, \"has_mask\": 0, \"variant\": \"masked_decode_gqa_splitk\""
+                        "\"group\": \"attn_masked_decode_gqa_${_kdt}_nomask_d${_hd}_g${_gh}_sk${_sk}\", \"config_id\": \"bkv32_w2_s1\", \"num_stages\": 1, \"bench_ns\": 8000, \"is_default\": true"
+                        "${_args_attn_masked_decode_gqa}")
+                    if (_kdt STREQUAL "f16")
+                        set(_gqa_mdts f16 f32)
+                    else()
+                        set(_gqa_mdts f16)
+                    endif()
+                    foreach (_mdt ${_gqa_mdts})
+                        flagos_iluvatar_add_mock_kernel("attn_masked_decode_gqa_splitk_${_kdt}_m${_mdt}_d${_hd}_g${_gh}_sk${_sk}" "FLASH_ATTN_EXT"
+                            "masked_attn_decode_gqa_splitk_${_kdt}_m${_mdt}_d${_hd}_g${_gh}_sk${_sk}"
+                            "experimental.masked_attn_decode_splitk::masked_attn_decode_gqa_splitk_kernel" "attn_masked_decode_gqa_2d" 32 1 32 1
+                            "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"${_kdt}\", \"${_kdt}\", \"${_mdt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": ${_hd}, \"group_head\": ${_gh}, \"split_k\": ${_sk}, \"has_mask\": 1, \"variant\": \"masked_decode_gqa_splitk\""
+                            "\"group\": \"attn_masked_decode_gqa_${_kdt}_m${_mdt}_d${_hd}_g${_gh}_sk${_sk}\", \"config_id\": \"bkv32_w2_s1\", \"num_stages\": 1, \"bench_ns\": 9000, \"is_default\": true"
+                            "${_args_attn_masked_decode_gqa}")
+                    endforeach()
+                endforeach()
+            endforeach()
+        endforeach()
+    endforeach()
+
     foreach (_hd 64 128 256)
-        foreach (_sk 1 4 8 16 32)
+        foreach (_sk 1 4 8 16 32 64 128)
             flagos_iluvatar_add_mock_kernel("attn_masked_decode_reduce_d${_hd}_sk${_sk}" "FLASH_ATTN_EXT"
                 "masked_attn_decode_reduce_d${_hd}_sk${_sk}"
                 "experimental.masked_attn_decode_splitk::masked_attn_decode_reduce_kernel" "attn_masked_reduce_1d" ${_hd} 1 ${_hd} 1

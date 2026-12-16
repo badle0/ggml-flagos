@@ -770,6 +770,11 @@ def load_masked_attn_decode_splitk_jit():
     return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_decode_splitk_kernel)
 
 
+def load_masked_attn_decode_gqa_splitk_jit():
+    """Load experimental/masked_attn_decode_splitk.py::masked_attn_decode_gqa_splitk_kernel."""
+    return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_decode_gqa_splitk_kernel)
+
+
 def load_masked_attn_decode_reduce_jit():
     """Load experimental/masked_attn_decode_splitk.py::masked_attn_decode_reduce_kernel."""
     return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_decode_reduce_kernel)
@@ -2445,8 +2450,155 @@ def build_all_kernel_specs(
                                     ),
                                 ))
 
+        # 15c. FLASH_ATTN_EXT GQA-grouped masked Split-KV decode (Q_CTX=1..8, GROUP_HEAD in {2,4,8}, F16/BF16 KV):
+        #      experimental/masked_attn_decode_splitk.py::masked_attn_decode_gqa_splitk_kernel
+        gqa_cands_le128 = [
+            TuneCandidate("bkv32_w2_s1", {"BLOCK_KV": 32}, 2, 1, 1, 32, 1, 32),
+            TuneCandidate("bkv32_w4_s1", {"BLOCK_KV": 32}, 4, 1, 1, 32, 1, 32),
+            TuneCandidate("bkv64_w2_s1", {"BLOCK_KV": 64}, 2, 1, 1, 64, 1, 64),
+            TuneCandidate("bkv64_w4_s1", {"BLOCK_KV": 64}, 4, 1, 1, 64, 1, 64),
+        ]
+        gqa_cands_256 = [
+            TuneCandidate("bkv32_w2_s1", {"BLOCK_KV": 32}, 2, 1, 1, 32, 1, 32),
+            TuneCandidate("bkv32_w4_s1", {"BLOCK_KV": 32}, 4, 1, 1, 32, 1, 32),
+            TuneCandidate("bkv16_w4_s1", {"BLOCK_KV": 16}, 4, 1, 1, 16, 1, 16),
+        ]
+        for kv_dt in ("f16", "bf16"):
+            for head_dim in (64, 128, 256):
+                if kv_dt == "bf16" and head_dim == 256:
+                    continue
+                gqa_cands = gqa_cands_256 if head_dim == 256 else gqa_cands_le128
+                split_ks = (1, 4, 8, 16, 32, 64, 128) if (kv_dt == "f16" and head_dim <= 128) else (1, 8, 16, 32, 64)
+                for group_head in (2, 4, 8):
+                    for split_k in split_ks:
+                        for has_mask in (False, True):
+                            mask_dts = ("f16", "f32") if (has_mask and kv_dt == "f16") else (("f16",) if has_mask else (kv_dt,))
+                            for m_dt in mask_dts:
+                                m_tag = f"m{m_dt}" if has_mask else "nomask"
+                                dtype_src = ["f32", kv_dt, kv_dt, m_dt] if has_mask else ["f32", kv_dt, kv_dt]
+                                do_bench_this = (
+                                    kv_dt == "f16"
+                                    and head_dim == 128
+                                    and group_head in (2, 4)
+                                    and m_dt == "f16"
+                                )
+
+                                def _make_gqa_mdec_bench(kdt=kv_dt, mdt=m_dt, hd=head_dim, gh=group_head,
+                                                         sk=split_k, hm=has_mask):
+                                    def _bench(compiled, cand):
+                                        import torch
+                                        hq = 32 if gh == 4 else (16 if gh <= 16 else gh)
+                                        hkv = hq // gh
+                                        q_ctx = 1
+                                        kv = 16384 if sk >= 32 else 4096
+                                        q = torch.randn((1, hq, q_ctx, hd), dtype=torch.float32, device="cuda")
+                                        k = torch.randn((1, hkv, kv, hd), dtype=torch_dt(kdt), device="cuda")
+                                        v = torch.randn((1, hkv, kv, hd), dtype=torch_dt(kdt), device="cuda")
+                                        if hm:
+                                            mask_t = torch.zeros((1, 1, q_ctx, kv), dtype=torch_dt(mdt), device="cuda")
+                                        else:
+                                            mask_t = torch.empty((1,), dtype=torch_dt(mdt), device="cuda")
+                                        op = torch.empty((q_ctx * hq, sk, hd), dtype=torch.float32, device="cuda")
+                                        lp = torch.empty((q_ctx * hq, sk), dtype=torch.float32, device="cuda")
+                                        mp = torch.empty((q_ctx * hq, sk), dtype=torch.float32, device="cuda")
+                                        sm = 1.0 / math.sqrt(hd)
+                                        return float(do_bench_ns(lambda: compiled[(sk, q_ctx * hkv, 1)](
+                                            q, k, v, mask_t, sm, op, lp, mp,
+                                            hq * q_ctx * hd, q_ctx * hd, hd,
+                                            hkv * kv * hd, kv * hd, hd,
+                                            hkv * kv * hd, kv * hd, hd,
+                                            0, kv if hm else 0, 1 if hm else 0,
+                                            1, hkv, q_ctx, kv,
+                                        )))
+                                    return _bench
+
+                                specs.append(KernelSpec(
+                                    base_id=f"attn_masked_decode_gqa_splitk_{kv_dt}_{m_tag}_d{head_dim}_g{group_head}_sk{split_k}",
+                                    op="FLASH_ATTN_EXT",
+                                    kernel_source="experimental.masked_attn_decode_splitk::masked_attn_decode_gqa_splitk_kernel",
+                                    loader=load_masked_attn_decode_gqa_splitk_jit,
+                                    signature_builder=(lambda _c, kdt=kv_dt, mdt=m_dt: {
+                                        "Q": "*fp32",
+                                        "K": GGML_TO_TRITON_PTR[kdt],
+                                        "V": GGML_TO_TRITON_PTR[kdt],
+                                        "Mask": GGML_TO_TRITON_PTR[mdt],
+                                        "sm_scale": "fp32",
+                                        "Out_partial": "*fp32",
+                                        "L_partial": "*fp32",
+                                        "M_partial": "*fp32",
+                                        "stride_q_b": "i64",
+                                        "stride_q_h": "i64",
+                                        "stride_q_s": "i64",
+                                        "stride_k_b": "i64",
+                                        "stride_k_h": "i64",
+                                        "stride_k_s": "i64",
+                                        "stride_v_b": "i64",
+                                        "stride_v_h": "i64",
+                                        "stride_v_s": "i64",
+                                        "stride_m_b": "i64",
+                                        "stride_m_q": "i64",
+                                        "stride_m_kv": "i64",
+                                        "Z": "i32",
+                                        "kv_head_num": "i32",
+                                        "Q_CTX": "i32",
+                                        "KV_CTX": "i32",
+                                    }),
+                                    constexpr_builder=(lambda c, gh=group_head, sk=split_k, hd=head_dim, hm=has_mask: {
+                                        "GROUP_HEAD": gh,
+                                        "SPLIT_K": sk,
+                                        "HEAD_DIM": hd,
+                                        "BLOCK_KV": c.constexprs["BLOCK_KV"],
+                                        "HAS_ATTN_MASK": hm,
+                                    }),
+                                    role_map={
+                                        "Q": ("src0", ("ptr",)),
+                                        "K": ("src1", ("ptr",)),
+                                        "V": ("src2", ("ptr",)),
+                                        "Mask": ("src3", ("ptr",)),
+                                        "sm_scale": ("attn_sm_scale", ("f32",)),
+                                        "Out_partial": ("attn_partial_out_ptr", ("ptr",)),
+                                        "L_partial": ("attn_partial_l_ptr", ("ptr",)),
+                                        "M_partial": ("attn_partial_m_ptr", ("ptr",)),
+                                        "stride_q_b": ("src0_s3", ("i64", "i32")),
+                                        "stride_q_h": ("src0_s2", ("i64", "i32")),
+                                        "stride_q_s": ("src0_s1", ("i64", "i32")),
+                                        "stride_k_b": ("src1_s3", ("i64", "i32")),
+                                        "stride_k_h": ("src1_s2", ("i64", "i32")),
+                                        "stride_k_s": ("src1_s1", ("i64", "i32")),
+                                        "stride_v_b": ("src2_s3", ("i64", "i32")),
+                                        "stride_v_h": ("src2_s2", ("i64", "i32")),
+                                        "stride_v_s": ("src2_s1", ("i64", "i32")),
+                                        "stride_m_b": ("src3_s3", ("i64", "i32")),
+                                        "stride_m_q": ("src3_s1", ("i64", "i32")),
+                                        "stride_m_kv": ("src3_s0", ("i64", "i32")),
+                                        "Z": ("attn_z", ("i32", "i64")),
+                                        "kv_head_num": ("attn_kv_heads", ("i32", "i64")),
+                                        "Q_CTX": ("attn_q_ctx", ("i32", "i64")),
+                                        "KV_CTX": ("attn_kv_ctx", ("i32", "i64")),
+                                    },
+                                    grid_mode="attn_masked_decode_gqa_2d",
+                                    contract={
+                                        "dtype_dst": "f32",
+                                        "dtype_src": dtype_src,
+                                        "contiguous": False,
+                                        "same_shape": False,
+                                        "max_ne": 2147483647,
+                                        "head_dim": head_dim,
+                                        "group_head": group_head,
+                                        "split_k": split_k,
+                                        "has_mask": 1 if has_mask else 0,
+                                        "variant": "masked_decode_gqa_splitk",
+                                    },
+                                    tune_group=f"attn_masked_decode_gqa_splitk_{kv_dt}_{m_tag}_d{head_dim}_g{group_head}_sk{split_k}",
+                                    candidates=gqa_cands,
+                                    bench_fn=_make_gqa_mdec_bench() if do_bench_this else None,
+                                    optional_dropped_params=() if has_mask else (
+                                        "Mask", "stride_m_b", "stride_m_q", "stride_m_kv",
+                                    ),
+                                ))
+
         for head_dim in (64, 128, 256):
-            for split_k in (1, 4, 8, 16, 32):
+            for split_k in (1, 4, 8, 16, 32, 64, 128):
                 specs.append(KernelSpec(
                     base_id=f"attn_masked_decode_reduce_d{head_dim}_sk{split_k}",
                     op="FLASH_ATTN_EXT",

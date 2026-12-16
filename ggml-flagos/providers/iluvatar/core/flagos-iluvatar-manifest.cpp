@@ -458,8 +458,9 @@ bool parse_grid_mode(const std::string & s, iluvatar_grid_mode * out) {
     if (s == "attn_fwd_2d")          { *out = iluvatar_grid_mode::attn_fwd_2d;          return true; }
     if (s == "attn_decode_2d")       { *out = iluvatar_grid_mode::attn_decode_2d;       return true; }
     if (s == "attn_reduce_1d")       { *out = iluvatar_grid_mode::attn_reduce_1d;       return true; }
-    if (s == "attn_masked_decode_2d") { *out = iluvatar_grid_mode::attn_masked_decode_2d; return true; }
-    if (s == "attn_masked_reduce_1d") { *out = iluvatar_grid_mode::attn_masked_reduce_1d; return true; }
+    if (s == "attn_masked_decode_2d")     { *out = iluvatar_grid_mode::attn_masked_decode_2d;     return true; }
+    if (s == "attn_masked_decode_gqa_2d") { *out = iluvatar_grid_mode::attn_masked_decode_gqa_2d; return true; }
+    if (s == "attn_masked_reduce_1d")     { *out = iluvatar_grid_mode::attn_masked_reduce_1d;     return true; }
     if (s == "index_2d")             { *out = iluvatar_grid_mode::index_2d;             return true; }
     if (s == "index_copy_3d")        { *out = iluvatar_grid_mode::index_copy_3d;        return true; }
     if (s == "cat_copy_1d")          { *out = iluvatar_grid_mode::cat_copy_1d;          return true; }

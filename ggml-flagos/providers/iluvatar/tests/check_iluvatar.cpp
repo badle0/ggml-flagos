@@ -1663,8 +1663,11 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         const std::string saved_max_q  = prev_max_q != nullptr ? std::string(prev_max_q) : std::string();
         const char *      prev_sk_frc  = std::getenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
         const std::string saved_sk_frc = prev_sk_frc != nullptr ? std::string(prev_sk_frc) : std::string();
+        const char *      prev_gqa     = std::getenv("FLAGOS_ILUVATAR_ATTN_GQA");
+        const std::string saved_gqa    = prev_gqa != nullptr ? std::string(prev_gqa) : std::string();
         unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
         unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
+        unsetenv("FLAGOS_ILUVATAR_ATTN_GQA");
 
         auto run_fa_check = [&](int n_q, int n_kv, const std::vector<ggml_fp16_t> * hMask,
                                 float tol, int all_masked_q_slot) {
@@ -1837,7 +1840,8 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             run_fa_check(n_q, n_kv, &hMask, 5e-3f, -1);
         }
 
-        // 13e. FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE runtime SPLIT_K override (n_kv=512 default=4 -> force 1, 8, auto)
+        // 13e. FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE runtime SPLIT_K override (n_kv=512 -> force 1, 8, auto;
+        //      n_kv=2048 -> force 64, 128 on GQA Stage 1 + Stage 2 reduce)
         {
             constexpr int            n_kv = 512;
             std::vector<ggml_fp16_t> hMask(static_cast<size_t>(2 * n_kv), neg_inf_f16);
@@ -1852,7 +1856,108 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                 run_fa_check(1, n_kv, nullptr, 1e-3f, -1);
                 run_fa_check(2, n_kv, &hMask, 1e-3f, -1);
             }
+
+            constexpr int            n_kv_long = 2048;
+            std::vector<ggml_fp16_t> hMaskLong(static_cast<size_t>(2 * n_kv_long), neg_inf_f16);
+            for (int ki = 0; ki < n_kv_long / 2; ++ki) {
+                hMaskLong[static_cast<size_t>(ki)] = zero_f16;
+            }
+            for (int ki = n_kv_long / 2; ki < n_kv_long; ++ki) {
+                hMaskLong[static_cast<size_t>(n_kv_long + ki)] = zero_f16;
+            }
+            for (const char * force_val : { "64", "128" }) {
+                setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE", force_val, 1);
+                run_fa_check(1, n_kv_long, nullptr, 1e-3f, -1);
+                run_fa_check(2, n_kv_long, &hMaskLong, 1e-3f, -1);
+            }
             unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
+        }
+
+        // 13f. FLAGOS_ILUVATAR_ATTN_GQA=0 fallback toggle + per-head mask (mask->ne[2] == Hq) fallback to per-Q-head Split-KV
+        {
+            constexpr int            n_kv = 512;
+            std::vector<ggml_fp16_t> hMask(static_cast<size_t>(2 * n_kv), neg_inf_f16);
+            for (int ki = 0; ki < n_kv / 2; ++ki) {
+                hMask[static_cast<size_t>(ki)] = zero_f16;
+            }
+            for (int ki = n_kv / 2; ki < n_kv; ++ki) {
+                hMask[static_cast<size_t>(n_kv + ki)] = zero_f16;
+            }
+            setenv("FLAGOS_ILUVATAR_ATTN_GQA", "0", 1);
+            run_fa_check(1, n_kv, nullptr, 1e-3f, -1);
+            run_fa_check(2, n_kv, &hMask, 1e-3f, -1);
+            unsetenv("FLAGOS_ILUVATAR_ATTN_GQA");
+
+            // Per-head mask (ne[2] == Hq): GQA path must fall back to per-Q-head masked_decode_splitk
+            ggml_init_params pin{ ctx_mem, ctx_in_buf.data(), true };
+            ggml_init_params p{ ctx_mem, ctx_buf.data(), true };
+            ggml_context *   ctx_in = ggml_init(pin);
+            ggml_context *   ctx    = ggml_init(p);
+
+            ggml_tensor * q_dev = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, D, 1, Hq);
+            ggml_tensor * k_dev = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D, n_kv, Hkv);
+            ggml_tensor * v_dev = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D, n_kv, Hkv);
+            ggml_tensor * m_dev = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, n_kv, 1, Hq);
+            ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+            CHECK(in_buf != nullptr);
+
+            std::vector<float>       hQ(static_cast<size_t>(D * Hq));
+            std::vector<ggml_fp16_t> hK(static_cast<size_t>(D * n_kv * Hkv));
+            std::vector<ggml_fp16_t> hV(static_cast<size_t>(D * n_kv * Hkv));
+            std::vector<ggml_fp16_t> hM3(static_cast<size_t>(n_kv * Hq), neg_inf_f16);
+            for (size_t i = 0; i < hQ.size(); ++i) hQ[i] = std::sin(static_cast<float>(i + 1) * 0.17f) * 0.6f;
+            for (size_t i = 0; i < hK.size(); ++i) hK[i] = ggml_fp32_to_fp16(std::cos(static_cast<float>(i + 3) * 0.13f) * 0.5f);
+            for (size_t i = 0; i < hV.size(); ++i) hV[i] = ggml_fp32_to_fp16(std::sin(static_cast<float>(i + 7) * 0.11f) * 0.4f);
+            for (int h = 0; h < Hq; ++h) {
+                const int start = (h % 2 == 0) ? 0 : (n_kv / 2);
+                const int end   = start + n_kv / 2;
+                for (int ki = start; ki < end; ++ki) {
+                    hM3[static_cast<size_t>(h * n_kv + ki)] = ggml_fp32_to_fp16(-0.0625f * static_cast<float>(h));
+                }
+            }
+            ggml_backend_tensor_set(q_dev, hQ.data(), 0, hQ.size() * sizeof(float));
+            ggml_backend_tensor_set(k_dev, hK.data(), 0, hK.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(v_dev, hV.data(), 0, hV.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(m_dev, hM3.data(), 0, hM3.size() * sizeof(ggml_fp16_t));
+
+            ggml_tensor * out_dev = ggml_flash_attn_ext(ctx, q_dev, k_dev, v_dev, m_dev, sc, 0.0f, 0.0f);
+            ggml_set_output(out_dev);
+            CHECK(ggml_backend_dev_supports_op(dev_iluv, out_dev));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out_dev);
+            ggml_backend_sched_reset(sched);
+            CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+            CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
+            CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> got(static_cast<size_t>(D * Hq), -1.0f);
+            ggml_backend_tensor_get(out_dev, got.data(), 0, got.size() * sizeof(float));
+            for (float v : got) { CHECK(!std::isnan(v) && !std::isinf(v)); }
+
+            std::vector<uint8_t>  cpu_mem(2 * 1024 * 1024);
+            ggml_init_params      pc{ cpu_mem.size(), cpu_mem.data(), true };
+            ggml_context *        ctx_c = ggml_init(pc);
+            ggml_tensor *         qc    = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F32, D, 1, Hq);
+            ggml_tensor *         kc    = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F16, D, n_kv, Hkv);
+            ggml_tensor *         vc    = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F16, D, n_kv, Hkv);
+            ggml_tensor *         mc    = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F16, n_kv, 1, Hq);
+            ggml_tensor *         oc    = ggml_flash_attn_ext(ctx_c, qc, kc, vc, mc, sc, 0.0f, 0.0f);
+            ggml_backend_buffer_t cbuf  = ggml_backend_alloc_ctx_tensors(ctx_c, be_cpu);
+            CHECK(cbuf != nullptr);
+            ggml_backend_tensor_set(qc, hQ.data(), 0, hQ.size() * sizeof(float));
+            ggml_backend_tensor_set(kc, hK.data(), 0, hK.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(vc, hV.data(), 0, hV.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(mc, hM3.data(), 0, hM3.size() * sizeof(ggml_fp16_t));
+            ggml_cgraph * gfc = ggml_new_graph(ctx_c);
+            ggml_build_forward_expand(gfc, oc);
+            const std::vector<float> ref = run_cpu_graph(gfc, oc);
+            CHECK(max_abs_diff(got, ref) < 1e-3f);
+
+            ggml_backend_buffer_free(cbuf);
+            ggml_free(ctx_c);
+            ggml_backend_buffer_free(in_buf);
+            ggml_free(ctx);
+            ggml_free(ctx_in);
         }
 
         if (prev_max_q != nullptr) {
@@ -1864,6 +1969,11 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE", saved_sk_frc.c_str(), 1);
         } else {
             unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
+        }
+        if (prev_gqa != nullptr) {
+            setenv("FLAGOS_ILUVATAR_ATTN_GQA", saved_gqa.c_str(), 1);
+        } else {
+            unsetenv("FLAGOS_ILUVATAR_ATTN_GQA");
         }
     }
 
