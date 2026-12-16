@@ -2461,7 +2461,7 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
     CHECK(!ggml_backend_dev_supports_op(dev, fa(128, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true)));
     CHECK(!ggml_backend_dev_supports_op(dev, fa(128, GGML_TYPE_F16, GGML_TYPE_Q8_0, true)));
 
-    // the new base's forms: the K/V rows by index (kv_rows), the indexed bias and the accumulators Q8 and Q4 refused;
+    // the new base's forms: the indexed bias and the accumulators Q8 and Q4 refused; K/V rows by index (kv_rows),
     // F32, BF16, F16 and none taken, and a nonzero n_kv_max (those run against the CPU below)
     int        n_forms = 0, n_forms_ok = 0;
     const auto form    = [&](bool want, ggml_tensor * node, const char * what) {
@@ -3159,8 +3159,8 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
         sizeof(cases) / sizeof(cases[0]), worst, k_attn_max_nmse, worst_row, k_attn_max_row_nmse, worst_row_tiled,
         k_attn_max_row_nmse_tiled, e_low, e_none, e_alibi,
         reference_label());
-    std::printf("attn     the new base's forms: K and V rows by index, an indexed bias and the accumulators Q8 and Q4 "
-                "refused, F32, BF16, F16, none and n_kv_max taken: %d/%d; the four accumulators with n_kv_max 128 "
+    std::printf("attn     the new base's forms: an indexed bias and the accumulators Q8 and Q4 refused, K and V rows "
+                "by index, F32, BF16, F16, none and n_kv_max taken: %d/%d; the four accumulators with n_kv_max 128 "
                 "(7 tokens at n_kv 256) vs CPU max NMSE %.2e (bound %.0e)\n",
                 n_forms_ok, n_forms, e_forms, k_attn_max_nmse);
     std::printf("attn     split over the tiles (the default; FLAGOS_SPACEMIT_ATTN=split without the turns) on %d "
@@ -17845,7 +17845,7 @@ static int check_qwen4_2a(ggml_backend_dev_t dev, bool host) {
             if (c.expect_path == 1) {
                 CHECK(c_split >= 1 && c_ime2 == 0 && c_ref == 0);
             } else if (c.expect_path == 2) {
-                if (host) {
+                if (host || reference_label()[0] != '\0') {
                     CHECK(c_ref >= 1 && c_ime2 == 0 && c_split == 0);
                 } else {
                     CHECK(c_ime2 >= 1 && c_split == 0);
