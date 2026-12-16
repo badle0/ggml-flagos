@@ -30,6 +30,11 @@ add_library(flagos-provider-spacemit SHARED
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-ime-id.cpp"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-ime-kernels.h"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-ime-kernels.cpp"
+    "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-q5k.h"
+    "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-q5k-m1.cpp"
+    "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-q5k-m4.cpp"
+    "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-q5k-repack.cpp"
+    "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-q5k-host.cpp"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-attn.h"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-attn.cpp"
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-ime-attn.h"
@@ -113,6 +118,8 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
                                 "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-moe.cpp" PROPERTIES
         COMPILE_OPTIONS "-march=rv64gcv_zfh_zvfh_zba;-mabi=lp64d")
     set_source_files_properties("${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-ime-kernels.cpp"
+                                "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-q5k-m1.cpp"
+                                "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-q5k-m4.cpp"
                                 "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-f16-kernels.cpp"
                                 "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-ime-attn.cpp" PROPERTIES
         COMPILE_OPTIONS "${FLAGOS_SPACEMIT_IME_MARCH};-mabi=lp64d")

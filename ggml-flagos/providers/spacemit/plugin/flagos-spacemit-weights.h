@@ -34,6 +34,8 @@ enum class spacemit_layout {
     q4_k_q41_32x32,       // Q4_K weights in mtmd-backend's 608-byte Q41Block<32, 32, 2> layout (19 bytes per row per
                           // 32 weights vs. 18 raw Q4_K; lossy scale/zp folding; 2-D MUL_MAT and 3-D MUL_MAT_ID unless
                           // FLAGOS_SPACEMIT_DENSE_Q4_K=off)
+    q5_k_q51_32x32,       // Q5_K weights in mtmd-backend's 736-byte nrow_block_q5_1<32> layout (23 bytes per row per
+                          // 32 weights vs. 22 raw Q5_K; lossy integer zero point; 2-D MUL_MAT and 3-D MUL_MAT_ID)
 };
 
 // decided from the tensor's type, shape and name alone, never from how the buffer is used: test-backend-ops places

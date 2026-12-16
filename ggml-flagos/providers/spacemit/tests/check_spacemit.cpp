@@ -1733,6 +1733,7 @@ static int check_weight_round_trip(ggml_backend_dev_t dev) {
 
 static int check_q6_compact(ggml_backend_dev_t dev);
 static int check_q4_k(ggml_backend_dev_t dev);
+static int check_q5_k(ggml_backend_dev_t dev);
 
 // MUL_MAT then ADD in one launch (3 steps): the residual pattern of every layer
 static int check_mul_mat_add(ggml_backend_dev_t dev, ggml_backend_t backend, ggml_backend_t cpu) {
@@ -1811,7 +1812,7 @@ static double q4_1_conversion_nmse(ggml_backend_dev_t dev, ggml_backend_t cpu) {
 // weights and with ggml's Q8_0 of them (mm_weight)
 static int check_mul_mat(ggml_backend_dev_t dev, bool full) {
     if (check_mul_mat_claims(dev) != 0 || check_weight_round_trip(dev) != 0 || check_q6_compact(dev) != 0 ||
-        check_q4_k(dev) != 0) {
+        check_q4_k(dev) != 0 || check_q5_k(dev) != 0) {
         return 1;
     }
     // the IME int8 kernels against the CPU: Q4_0 and Q4_1 at 32 rows and up would take the f16 path (check_mul_mat_f16's)
@@ -11050,8 +11051,8 @@ static int check_mul_mat_id(ggml_backend_dev_t dev, bool host, bool full) {
                "Q4_0 rows of 96 (not a multiple of 256)");
         expect(false, ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 64, 4), x1, ids2),
                "an F32 weight");
-        expect(false, ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_Q5_K, 256, 64, 4), x1, ids2),
-               "a Q5_K weight (no layout)");
+        expect(false, ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_Q3_K, 256, 64, 4), x1, ids2),
+               "a Q3_K weight (no layout)");
         expect(false, ggml_mul_mat_id(ctx, ggml_view_3d(ctx, w, 256, 64, 2, w->nb[1], w->nb[2], 0), x1, ids2),
                "a view of a weight");
         expect(false, ggml_mul_mat_id(ctx, w, ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, 1, 512), ids2),
@@ -11334,7 +11335,7 @@ static int check_mul_mat_id(ggml_backend_dev_t dev, bool host, bool full) {
                 n_ok, n_total, n_same, n_total, worst[0], n_runs[0], worst[1], n_runs[1], worst[2], n_runs[2],
                 worst_q8[2], worst[3], n_runs[3], k_mul_mat_max_nmse, k_requant_max_nmse, kernels_used);
     std::printf("mmid     claims and refused forms (a 3-D Q4_1 weight claimed, but not of K 128, also in our buffer; "
-                "rows per expert not a multiple of 32, Q4_0 rows not a multiple of 256, F32 and Q5_K weights, a viewed "
+                "rows per expert not a multiple of 32, Q4_0 rows not a multiple of 256, F32 and Q3_K weights, a viewed "
                 "weight, F16 or strided activations, a CPU-buffer weight, MUL_MAT on a 3-D weight) %d/%d; ids outside "
                 "the experts fail the graph %d/%d\n",
                 n_claims_ok, n_claims, n_bad_ok, n_bad);
@@ -15539,6 +15540,433 @@ static int check_q4_k(ggml_backend_dev_t dev) {
         std::printf("q4_k     FLAGOS_SPACEMIT_DENSE_Q4_K (f16/f16:2/int8/off/bad), 608B Q41Block + threaded repack, "
                     "10 MUL_MAT shapes (max NMSE %.2e) + 2 MUL_MAT_ID (max NMSE %.2e, raw GGUF %.2e, mt==st): checked\n",
                     worst_nmse, worst_mmid, worst_mmid_gguf);
+    }
+    return 0;
+}
+
+// Q5_K via mtmd-backend's 736-byte nrow_block_q5_1<32> layout (23 B/row/32w vs 22 raw): always-on routing (never FP16),
+// 736B binary layout across all 8 sub-blocks of rows 0 and 31, zero-scale (d1 == 0) guard, lossy round-trip & threaded
+// repack, 2-D MUL_MAT (m=1/2/4/7/16, TCM & no-TCM), and 3-D MUL_MAT_ID (small & Qwen3.6-35B ffn_down_exps shapes,
+// mt==st determinism, and scalar i8i5 reference parity).
+static int check_q5_k(ggml_backend_dev_t dev) {
+    const ggml_backend_buffer_type_t buft  = ggml_backend_dev_buffer_type(dev);
+    const spacemit_plugin_v1 *       table = spacemit_plugin_table(spacemit_device_plugin(dev));
+    REQUIRE(table != nullptr);
+    spacemit_ops ops;
+    std::string  detail;
+    REQUIRE(spacemit_ops_bind(table, &ops, &detail));
+
+    // 1. Routing matrix: 2-D MUL_MAT always routes to mul_mat.quantize (never FP16), 3-D MUL_MAT_ID routes to
+    //    mul_mat_id.quantize, and ne[1] not a multiple of 32 stays plain/refused.
+    {
+        ggml_init_params params = { ggml_tensor_overhead() * 128, nullptr, true };
+        ggml_context *   ctx    = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * w_sm    = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, 512, 64);
+        ggml_tensor * w_lg    = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, 2048, 64);
+        ggml_tensor * w_3d    = ggml_new_tensor_3d(ctx, GGML_TYPE_Q5_K, 512, 64, 4);
+        ggml_tensor * w_bad2d = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, 512, 48);
+        ggml_tensor * w_bad3d = ggml_new_tensor_3d(ctx, GGML_TYPE_Q5_K, 512, 48, 4);
+        ggml_tensor * x1_s    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, 1);
+        ggml_tensor * x4_s    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, 4);
+        ggml_tensor * x16_s   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, 16);
+        ggml_tensor * x1_l    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 1);
+        ggml_tensor * x4_l    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 4);
+        ggml_tensor * x16_l   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 16);
+        ggml_tensor * x3d     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 512, 2, 4);
+        ggml_tensor * id      = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 4);
+
+        const auto check_route = [&](ggml_tensor * node, const char * want) {
+            const spacemit_op * op      = spacemit_find_op(ops, node, buft);
+            const std::string   got     = op != nullptr && op->n_steps > 0 ? op->steps[0]->name : "refused";
+            const bool          claimed = ggml_backend_dev_supports_op(dev, node);
+            CHECK(got == want);
+            CHECK(claimed == (std::strcmp(want, "refused") != 0));
+        };
+        check_route(ggml_mul_mat(ctx, w_sm, x1_s), "mul_mat.quantize");
+        check_route(ggml_mul_mat(ctx, w_sm, x4_s), "mul_mat.quantize");
+        check_route(ggml_mul_mat(ctx, w_sm, x16_s), "mul_mat.quantize");
+        check_route(ggml_mul_mat(ctx, w_lg, x1_l), "mul_mat.quantize");
+        check_route(ggml_mul_mat(ctx, w_lg, x4_l), "mul_mat.quantize");
+        check_route(ggml_mul_mat(ctx, w_lg, x16_l), "mul_mat.quantize");
+        check_route(ggml_mul_mat_id(ctx, w_3d, x3d, id), "mul_mat_id.quantize");
+        check_route(ggml_mul_mat(ctx, w_bad2d, x1_s), "refused");
+        check_route(ggml_mul_mat_id(ctx, w_bad3d, x3d, id), "refused");
+        CHECK(ggml_backend_buft_get_alloc_size(buft, w_bad2d) == ggml_nbytes(w_bad2d));
+        CHECK(ggml_backend_buft_get_alloc_size(buft, w_bad3d) == ggml_nbytes(w_bad3d));
+        ggml_free(ctx);
+    }
+
+    // 2. Alloc size (23 B/row/32w > 22 raw), exact 736-byte nrow_block_q5_1<32> layout check across all 8 sub-blocks
+    //    of rows 0 and 31, zero-scale (d1 == 0.0f) guard + finite MUL_MAT check, lossy round-trip & 8-way repack.
+    {
+        ggml_init_params params = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_context *   ctx    = ggml_init(params);
+        REQUIRE(ctx != nullptr);
+        const int64_t k = 256, n = 32;
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, k, n);
+        CHECK(ggml_backend_buft_get_alloc_size(buft, w) == (size_t) (n * (k / 32) * 23));
+        CHECK(ggml_backend_buft_get_alloc_size(buft, w) > ggml_nbytes(w));
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        REQUIRE(buf != nullptr);
+
+        std::vector<uint8_t> raw = quantize_weights(GGML_TYPE_Q5_K, k, n, 8101);
+        ggml_backend_tensor_set(w, raw.data(), 0, raw.size());
+        const uint8_t * packed = static_cast<const uint8_t *>(w->data);
+
+        // Verify all 8 sub-blocks of row 0 and row 31 against nrow_block_q5_1<32> offsets 0/64/96/224
+        for (int r : { 0, 31 }) {
+            block_q5_K src_b;
+            std::memcpy(&src_b, raw.data() + (size_t) r * sizeof(block_q5_K), sizeof(block_q5_K));
+            const float d_sup    = GGML_FP16_TO_FP32(src_b.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d);
+            const float dmin_sup = GGML_FP16_TO_FP32(src_b.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.dmin);
+            for (int sub = 0; sub < 8; sub++) {
+                uint8_t sc = 0, mn = 0;
+                if (sub < 4) {
+                    sc = src_b.scales[sub] & 63;
+                    mn = src_b.scales[sub + 4] & 63;
+                } else {
+                    sc = (uint8_t) ((src_b.scales[sub + 4] & 0x0F) | ((src_b.scales[sub - 4] >> 6) << 4));
+                    mn = (uint8_t) ((src_b.scales[sub + 4] >> 4) | ((src_b.scales[sub] >> 6) << 4));
+                }
+                const ggml_fp16_t d1   = GGML_FP32_TO_FP16(d_sup * (float) sc);
+                const float       d1_f = GGML_FP16_TO_FP32(d1);
+                const float       m1   = dmin_sup * (float) mn;
+                uint8_t           want_zp = 0;
+                if (d1_f != 0.0f) {
+                    const float mid = std::nearbyintf(m1 / d1_f);
+                    if (mid > 0.0f) {
+                        want_zp = mid >= 31.0f ? 31 : static_cast<uint8_t>(mid);
+                    }
+                }
+                const uint8_t * blk = packed + (size_t) sub * 736;
+                ggml_fp16_t     got_d;
+                std::memcpy(&got_d, blk + (size_t) r * sizeof(ggml_fp16_t), sizeof(got_d));
+                CHECK(got_d == d1);
+                CHECK(blk[64 + r] == want_zp);
+                for (int bi = 0; bi < 4; bi++) {
+                    uint8_t want_qh = 0;
+                    for (int bit = 0; bit < 8; bit++) {
+                        want_qh |= (uint8_t) (((src_b.qh[bi * 8 + bit] >> sub) & 1) << bit);
+                    }
+                    CHECK(blk[96 + r * 4 + bi] == want_qh);
+                }
+                const uint8_t * qs_sub = src_b.qs + (sub / 2) * 32;
+                const int       sh     = (sub % 2) * 4;
+                for (int p = 0; p < 16; p++) {
+                    const uint8_t want_qs =
+                        (uint8_t) (((qs_sub[2 * p] >> sh) & 0x0F) | (((qs_sub[2 * p + 1] >> sh) & 0x0F) << 4));
+                    CHECK(blk[224 + r * 16 + p] == want_qs);
+                }
+            }
+        }
+
+        // Lossy round-trip readback NMSE < 1e-2
+        std::vector<uint8_t> back(raw.size(), 0);
+        ggml_backend_tensor_get(w, back.data(), 0, back.size());
+        const std::vector<float> f_orig = dequantize(GGML_TYPE_Q5_K, raw);
+        const std::vector<float> f_back = dequantize(GGML_TYPE_Q5_K, back);
+        const double             rt_err = nmse(f_back.data(), f_orig.data(), k * n);
+        CHECK(rt_err >= 0.0 && rt_err < 1e-2);
+
+        // Zero-scale edge cases: row 0 all-zero (0/0), row 1 d == 0 with nonzero m1 (m1/0) -> zp == 0, finite MUL_MAT
+        std::vector<uint8_t> raw_zero = raw;
+        std::memset(raw_zero.data(), 0, sizeof(block_q5_K));
+        block_q5_K row1_b;
+        std::memset(&row1_b, 0, sizeof(row1_b));
+        row1_b.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d    = GGML_FP32_TO_FP16(0.0f);
+        row1_b.GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.dmin = GGML_FP32_TO_FP16(1.0f);
+        for (int s = 4; s < 8; s++) {
+            row1_b.scales[s] = 5;
+        }
+        std::memcpy(raw_zero.data() + sizeof(block_q5_K), &row1_b, sizeof(block_q5_K));
+        ggml_backend_tensor_set(w, raw_zero.data(), 0, raw_zero.size());
+        for (int sub = 0; sub < 8; sub++) {
+            const uint8_t * blk = packed + (size_t) sub * 736;
+            ggml_fp16_t     d0_got, d1_got;
+            std::memcpy(&d0_got, blk + 0, sizeof(d0_got));
+            std::memcpy(&d1_got, blk + 2, sizeof(d1_got));
+            CHECK(GGML_FP16_TO_FP32(d0_got) == 0.0f && blk[64 + 0] == 0);
+            CHECK(GGML_FP16_TO_FP32(d1_got) == 0.0f && blk[64 + 1] == 0);
+        }
+        {
+            ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+            REQUIRE(be != nullptr);
+            for (int64_t mz : { int64_t(1), int64_t(4) }) {
+                ggml_init_params pz    = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
+                ggml_context *   ctx_h = ggml_init(pz);
+                ggml_context *   ctx_d = ggml_init(pz);
+                REQUIRE(ctx_h != nullptr && ctx_d != nullptr);
+                ggml_tensor *         xz = ggml_new_tensor_2d(ctx_h, GGML_TYPE_F32, k, mz);
+                ggml_tensor *         yz = ggml_mul_mat(ctx_d, w, xz);
+                ggml_backend_buffer_t bh = ggml_backend_alloc_ctx_tensors_from_buft(ctx_h, ggml_backend_cpu_buffer_type());
+                ggml_backend_buffer_t bd = ggml_backend_alloc_ctx_tensors_from_buft(ctx_d, buft);
+                REQUIRE(bh != nullptr && bd != nullptr);
+                const std::vector<float> xv = random_values(k * mz, (uint32_t) (8150 + mz), 1.5f);
+                ggml_backend_tensor_set(xz, xv.data(), 0, ggml_nbytes(xz));
+                ggml_cgraph * gz = ggml_new_graph(ctx_d);
+                ggml_build_forward_expand(gz, yz);
+                CHECK(ggml_backend_graph_compute(be, gz) == GGML_STATUS_SUCCESS);
+                std::vector<float> out_z((size_t) (n * mz), NAN);
+                ggml_backend_tensor_get(yz, out_z.data(), 0, ggml_nbytes(yz));
+                for (float v : out_z) {
+                    CHECK(std::isfinite(v));
+                }
+                for (int64_t mi = 0; mi < mz; mi++) {
+                    CHECK(out_z[(size_t) (mi * n + 0)] == 0.0f);
+                    CHECK(out_z[(size_t) (mi * n + 1)] == 0.0f);
+                }
+                ggml_backend_buffer_free(bh);
+                ggml_backend_buffer_free(bd);
+                ggml_free(ctx_h);
+                ggml_free(ctx_d);
+            }
+            ggml_backend_free(be);
+        }
+
+        // Large tensor (2048x1024, >= 1 MiB) triggers 8-way parallel repack
+        ggml_tensor *         w_big   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, 2048, 1024);
+        const size_t          big_sz  = ggml_backend_buft_get_alloc_size(buft, w_big);
+        CHECK(big_sz == (size_t) (1024 * (2048 / 32) * 23));
+        ggml_backend_buffer_t buf_big = ggml_backend_buft_alloc_buffer(buft, big_sz);
+        REQUIRE(buf_big != nullptr);
+        REQUIRE(ggml_backend_tensor_alloc(buf_big, w_big, ggml_backend_buffer_get_base(buf_big)) == GGML_STATUS_SUCCESS);
+        std::vector<uint8_t> raw_big = quantize_weights(GGML_TYPE_Q5_K, 2048, 1024, 8102);
+        uint64_t             thr = 0, mr = 0;
+        g_repack_take(&thr, &mr);
+        ggml_backend_tensor_set(w_big, raw_big.data(), 0, raw_big.size());
+        g_repack_take(&thr, &mr);
+        CHECK(thr == 1 && mr > 1);
+        ggml_backend_buffer_free(buf_big);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    // 3. 2-D MUL_MAT accuracy (vs readback & raw GGUF) and mt==st bit-identical determinism across m=1/2/4/7/16
+    constexpr double k_q5k_gguf_max_nmse = 1e-2;
+    double           worst_mm_rb         = 0.0;
+    double           worst_mm_gguf       = 0.0;
+    double           worst_mmid_rb       = 0.0;
+    double           worst_mmid_gguf     = 0.0;
+    double           worst_mmid_ref      = 0.0;
+    {
+        ggml_backend_t cpu = cpu_init();
+        REQUIRE(cpu != nullptr);
+        cpu_set_n_threads(cpu, 1);
+
+        struct q5k_case {
+            int64_t      k, n, m;
+            const char * tcm;
+        };
+        const q5k_case cases[] = {
+            {  256,  64,  1, "393216" },  // decode m1, TCM
+            { 1024, 128,  1, "0"      },  // decode m1, no TCM
+            {  512,  64,  2, "393216" },  // decode m2 (2 x m1)
+            {  512,  96,  4, "393216" },  // decode m4
+            { 1024, 128,  7, "393216" },  // decode m7 (m4 + 3 x m1)
+            {  512,  64, 16, "393216" },  // m16 (4 x m4)
+        };
+        for (const q5k_case & c : cases) {
+            env_override               tcm_ov("FLAGOS_SPACEMIT_TEST_TCM", c.tcm);
+            const std::vector<uint8_t> raw_w =
+                quantize_weights(GGML_TYPE_Q5_K, c.k, c.n, (uint32_t) (8200 + c.k + c.n + c.m));
+            mm_weight w;
+            REQUIRE(w.init_with(dev, GGML_TYPE_Q5_K, c.k, c.n, raw_w, false));
+            mm_run run;
+            REQUIRE(run.init(dev, w, c.m, (uint32_t) (8300 + c.m)));
+            const spacemit_op * op = spacemit_find_op(ops, run.y, buft);
+            CHECK(op != nullptr && op->n_steps > 0 && std::strcmp(op->steps[0]->name, "mul_mat.quantize") == 0);
+
+            ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+            REQUIRE(be != nullptr);
+            const double e_rb = run.compare(dev, be, cpu);
+            worst_mm_rb       = std::max(worst_mm_rb, e_rb);
+            CHECK(e_rb >= 0.0 && e_rb <= k_mul_mat_max_nmse);
+            std::vector<float> out_mt((size_t) (c.n * c.m));
+            ggml_backend_tensor_get(run.y, out_mt.data(), 0, ggml_nbytes(run.y));
+            ggml_backend_free(be);
+
+            // Raw-GGUF accuracy check
+            ggml_backend_tensor_set(w.w_cpu, raw_w.data(), 0, raw_w.size());
+            CHECK(ggml_backend_graph_compute(cpu, run.g_cpu) == GGML_STATUS_SUCCESS);
+            const double e_gguf = nmse(out_mt.data(), static_cast<const float *>(run.y_ref->data), c.n * c.m);
+            worst_mm_gguf       = std::max(worst_mm_gguf, e_gguf);
+            CHECK(e_gguf >= 0.0 && e_gguf <= k_q5k_gguf_max_nmse);
+
+            // mt == st bit-identical determinism
+            env_override   thr0("FLAGOS_SPACEMIT_TEST_THREADS", "0");
+            ggml_backend_t be0 = ggml_backend_dev_init(dev, nullptr);
+            REQUIRE(be0 != nullptr);
+            CHECK(ggml_backend_graph_compute(be0, run.g_dev) == GGML_STATUS_SUCCESS);
+            std::vector<float> out_st((size_t) (c.n * c.m), NAN);
+            ggml_backend_tensor_get(run.y, out_st.data(), 0, ggml_nbytes(run.y));
+            ggml_backend_free(be0);
+            CHECK(std::memcmp(out_mt.data(), out_st.data(), out_mt.size() * sizeof(float)) == 0);
+        }
+
+        // 4. 3-D Q5_K MUL_MAT_ID experts: small [512, 64, 4] (n_tok=1,5,16) and Qwen3.6-35B ffn_down_exps [512, 2048, 4]
+        //    (n_tok=1,5), verifying readback NMSE, raw GGUF NMSE, mt==st determinism, and scalar i8i5 reference parity
+        //    (verifying IME2 m1/m4 kernels against scalar reference parity in-process; GGML_FLAGOS_KERNEL_VARIANTS=0
+        //    exercises the plugin's own scalar reference path).
+        struct q5k_mmid_shape {
+            int64_t              k, n, n_as, n_used;
+            uint32_t             seed;
+            std::vector<int64_t> toks;
+        };
+        const q5k_mmid_shape mmid_shapes[] = {
+            { 512,   64, 4, 2, 8400, { 1, 5, 16 } },
+            { 512, 2048, 4, 2, 8500, { 1, 5 }     },
+        };
+        env_override tcm_ov("FLAGOS_SPACEMIT_TEST_TCM", "393216");
+        for (const q5k_mmid_shape & s : mmid_shapes) {
+            const std::vector<uint8_t> w_raw = quantize_weights(GGML_TYPE_Q5_K, s.k, s.n * s.n_as, s.seed);
+            const int64_t              k_blks = s.k / 32;
+            const size_t               exp_bytes = (size_t) s.n * (size_t) k_blks * 23;
+            for (int64_t n_tok : s.toks) {
+                ggml_init_params p     = { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2, nullptr, true };
+                ggml_context *   ctx_d = ggml_init(p);
+                ggml_context *   ctx_c = ggml_init(p);
+                REQUIRE(ctx_d != nullptr && ctx_c != nullptr);
+                ggml_tensor * wd  = ggml_new_tensor_3d(ctx_d, GGML_TYPE_Q5_K, s.k, s.n, s.n_as);
+                ggml_tensor * xd  = ggml_new_tensor_3d(ctx_d, GGML_TYPE_F32, s.k, 1, n_tok);
+                ggml_tensor * idd = ggml_new_tensor_2d(ctx_d, GGML_TYPE_I32, s.n_used, n_tok);
+                ggml_tensor * yd  = ggml_mul_mat_id(ctx_d, wd, xd, idd);
+                ggml_tensor * wc  = ggml_new_tensor_3d(ctx_c, GGML_TYPE_Q5_K, s.k, s.n, s.n_as);
+                ggml_tensor * xc  = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F32, s.k, 1, n_tok);
+                ggml_tensor * idc = ggml_new_tensor_2d(ctx_c, GGML_TYPE_I32, s.n_used, n_tok);
+                ggml_tensor * yc  = ggml_mul_mat_id(ctx_c, wc, xc, idc);
+                const spacemit_op * op = spacemit_find_op(ops, yd, buft);
+                CHECK(op != nullptr && op->n_steps > 0 && std::strcmp(op->steps[0]->name, "mul_mat_id.quantize") == 0);
+                ggml_backend_buffer_t bd = ggml_backend_alloc_ctx_tensors_from_buft(ctx_d, buft);
+                ggml_backend_buffer_t bc = ggml_backend_alloc_ctx_tensors_from_buft(ctx_c, ggml_backend_cpu_buffer_type());
+                REQUIRE(bd != nullptr && bc != nullptr);
+                ggml_backend_tensor_set(wd, w_raw.data(), 0, w_raw.size());
+                std::vector<uint8_t> w_back(w_raw.size());
+                ggml_backend_tensor_get(wd, w_back.data(), 0, w_back.size());
+                const std::vector<float> xv = random_values(ggml_nelements(xd), s.seed + 10 + (uint32_t) n_tok, 1.0f);
+                std::vector<int32_t>     iv((size_t) (s.n_used * n_tok));
+                if (n_tok == 5 && s.n_used == 2 && s.n_as == 4) {
+                    // Skew expert 0 to 4 rows (hits m4) while experts 1/2/3 receive 3/2/1 rows (hits m1)
+                    const int32_t skewed[10] = { 0, 1, 0, 2, 0, 3, 0, 1, 1, 2 };
+                    std::copy(skewed, skewed + 10, iv.begin());
+                } else {
+                    for (size_t i = 0; i < iv.size(); i++) {
+                        iv[i] = (int32_t) (i % (size_t) s.n_as);
+                    }
+                }
+                ggml_backend_tensor_set(xd, xv.data(), 0, ggml_nbytes(xd));
+                ggml_backend_tensor_set(xc, xv.data(), 0, ggml_nbytes(xc));
+                ggml_backend_tensor_set(idd, iv.data(), 0, ggml_nbytes(idd));
+                ggml_backend_tensor_set(idc, iv.data(), 0, ggml_nbytes(idc));
+                ggml_cgraph * gd = ggml_new_graph(ctx_d);
+                ggml_cgraph * gc = ggml_new_graph(ctx_c);
+                ggml_build_forward_expand(gd, yd);
+                ggml_build_forward_expand(gc, yc);
+
+                ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+                REQUIRE(be != nullptr);
+                CHECK(ggml_backend_graph_compute(be, gd) == GGML_STATUS_SUCCESS);
+                std::vector<float> out_d((size_t) ggml_nelements(yd));
+                ggml_backend_tensor_get(yd, out_d.data(), 0, ggml_nbytes(yd));
+                ggml_backend_free(be);
+
+                // mt == st bit-identical determinism
+                {
+                    env_override   thr0("FLAGOS_SPACEMIT_TEST_THREADS", "0");
+                    ggml_backend_t be0 = ggml_backend_dev_init(dev, nullptr);
+                    REQUIRE(be0 != nullptr);
+                    CHECK(ggml_backend_graph_compute(be0, gd) == GGML_STATUS_SUCCESS);
+                    std::vector<float> out_st((size_t) ggml_nelements(yd), NAN);
+                    ggml_backend_tensor_get(yd, out_st.data(), 0, ggml_nbytes(yd));
+                    ggml_backend_free(be0);
+                    CHECK(std::memcmp(out_d.data(), out_st.data(), out_d.size() * sizeof(float)) == 0);
+                }
+
+                // Readback NMSE
+                ggml_backend_tensor_set(wc, w_back.data(), 0, w_back.size());
+                CHECK(ggml_backend_graph_compute(cpu, gc) == GGML_STATUS_SUCCESS);
+                const double e_rb = nmse(out_d.data(), static_cast<const float *>(yc->data), ggml_nelements(yd));
+                worst_mmid_rb     = std::max(worst_mmid_rb, e_rb);
+                CHECK(e_rb >= 0.0 && e_rb <= k_mul_mat_max_nmse);
+
+                // Raw GGUF NMSE
+                ggml_backend_tensor_set(wc, w_raw.data(), 0, w_raw.size());
+                CHECK(ggml_backend_graph_compute(cpu, gc) == GGML_STATUS_SUCCESS);
+                const double e_gguf = nmse(out_d.data(), static_cast<const float *>(yc->data), ggml_nelements(yd));
+                worst_mmid_gguf     = std::max(worst_mmid_gguf, e_gguf);
+                CHECK(e_gguf >= 0.0 && e_gguf <= k_q5k_gguf_max_nmse);
+
+                // Direct scalar i8i5 reference on the repacked 736B block_q5_1_32x32 tiles (IME2 vs scalar parity)
+                std::vector<float>   ref_out((size_t) ggml_nelements(yd), 0.0f);
+                const uint8_t *      w_packed = static_cast<const uint8_t *>(wd->data);
+                std::vector<float>   a_scales((size_t) k_blks);
+                std::vector<int16_t> a_neg_sums((size_t) k_blks);
+                std::vector<int8_t>  a_quants((size_t) s.k);
+                for (int64_t tok = 0; tok < n_tok; tok++) {
+                    const float * x_row = xv.data() + (size_t) tok * (size_t) s.k;
+                    for (int64_t kb = 0; kb < k_blks; kb++) {
+                        float max_abs = 0.0f;
+                        for (int l = 0; l < 32; l++) {
+                            max_abs = std::max(max_abs, std::abs(x_row[kb * 32 + l]));
+                        }
+                        const float rep_s  = max_abs > 0.0f ? 127.0f / max_abs : 0.0f;
+                        a_scales[kb]       = rep_s > 0.0f ? 1.0f / rep_s : 0.0f;
+                        int16_t sum        = 0;
+                        for (int l = 0; l < 32; l++) {
+                            const int8_t q = static_cast<int8_t>(
+                                std::clamp(std::nearbyintf(x_row[kb * 32 + l] * rep_s), -128.0f, 127.0f));
+                            a_quants[kb * 32 + l] = q;
+                            sum                   = static_cast<int16_t>(sum + q);
+                        }
+                        a_neg_sums[kb] = static_cast<int16_t>(-sum);
+                    }
+                    for (int64_t slot = 0; slot < s.n_used; slot++) {
+                        const int32_t   exp_id = iv[(size_t) (tok * s.n_used + slot)];
+                        const uint8_t * w_exp  = w_packed + (size_t) exp_id * exp_bytes;
+                        float *         dst_y  = ref_out.data() + (size_t) (tok * s.n_used + slot) * (size_t) s.n;
+                        for (int64_t ci = 0; ci < s.n; ci++) {
+                            const int64_t tile = ci / 32;
+                            const int64_t r    = ci % 32;
+                            float         acc  = 0.0f;
+                            for (int64_t kb = 0; kb < k_blks; kb++) {
+                                const uint8_t * blk = w_exp + (size_t) (tile * k_blks + kb) * 736;
+                                ggml_fp16_t     d16;
+                                std::memcpy(&d16, blk + (size_t) r * sizeof(ggml_fp16_t), sizeof(d16));
+                                const float     b_scale = GGML_FP16_TO_FP32(d16);
+                                const int32_t   zp      = blk[64 + r];
+                                const uint8_t * qh      = blk + 96 + r * 4;
+                                const uint8_t * qs      = blk + 224 + r * 16;
+                                const int8_t *  aq      = a_quants.data() + kb * 32;
+                                int32_t         dot     = static_cast<int32_t>(a_neg_sums[kb]) * zp;
+                                for (int p = 0; p < 16; p++) {
+                                    const int32_t q0 =
+                                        (qs[p] & 0x0F) | (((qh[(2 * p) / 8] >> ((2 * p) % 8)) & 1) << 4);
+                                    const int32_t q1 =
+                                        ((qs[p] >> 4) & 0x0F) | (((qh[(2 * p + 1) / 8] >> ((2 * p + 1) % 8)) & 1) << 4);
+                                    dot += static_cast<int32_t>(aq[2 * p]) * q0 +
+                                           static_cast<int32_t>(aq[2 * p + 1]) * q1;
+                                }
+                                acc += static_cast<float>(dot) * (b_scale * a_scales[kb]);
+                            }
+                            dst_y[ci] = acc;
+                        }
+                    }
+                }
+                const double e_ref = nmse(out_d.data(), ref_out.data(), ggml_nelements(yd));
+                worst_mmid_ref     = std::max(worst_mmid_ref, e_ref);
+                CHECK(e_ref >= 0.0 && e_ref <= k_mul_mat_max_nmse);
+
+                ggml_backend_buffer_free(bd);
+                ggml_backend_buffer_free(bc);
+                ggml_free(ctx_d);
+                ggml_free(ctx_c);
+            }
+        }
+        ggml_backend_free(cpu);
+        std::printf("q5_k     always-on routing (INT8 only), 736B nrow_block_q5_1<32> + zero-scale + threaded repack, "
+                    "6 MUL_MAT (max NMSE rb %.2e, gguf %.2e) + 5 MUL_MAT_ID (rb %.2e, gguf %.2e, ref %.2e, mt==st)%s: "
+                    "checked\n",
+                    worst_mm_rb, worst_mm_gguf, worst_mmid_rb, worst_mmid_gguf, worst_mmid_ref, reference_label());
     }
     return 0;
 }

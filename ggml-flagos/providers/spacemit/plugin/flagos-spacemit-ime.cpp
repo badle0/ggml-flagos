@@ -99,6 +99,23 @@ const mm_format k_q4_k_q41_32x32  = { (int64_t) spacemit_ime::q4_k_q41_k_block,
                                       0,
                                       nullptr };
 
+// Q5_K weights in mtmd-backend's 736-byte nrow_block_q5_1<32> layout: reuses the i8 activation quantizers
+// (1-row 38B/32w, 4-row r4_al 192B/32w) with per-row uint8 zero-point correction
+const mm_format k_q5_k_q51_32x32  = { (int64_t) spacemit_ime::q5_k_q51_k_block,
+                                      spacemit_ime::i8_act_row_stride_bytes,
+                                      spacemit_ime::i8_act_row_bytes,
+                                      spacemit_ime::q5_k_q51_weight_row_bytes,
+                                      spacemit_ime::i8_quantize_row,
+                                      spacemit_ime::i8_quantize_4rows,
+                                      spacemit_ime::q5_k_q51_gemm,
+                                      nullptr,
+                                      nullptr,
+                                      0,
+                                      0,
+                                      0,
+                                      0,
+                                      nullptr };
+
 }  // namespace
 
 const mm_format & mm_format_of(const ggml_tensor * w) {
@@ -111,6 +128,8 @@ const mm_format & mm_format_of(const ggml_tensor * w) {
             return k_q4_1_min_32x256;
         case spacemit_layout::q4_k_q41_32x32:
             return k_q4_k_q41_32x32;
+        case spacemit_layout::q5_k_q51_32x32:
+            return k_q5_k_q51_32x32;
         case spacemit_layout::q4_1_q8_0_32x32:
         case spacemit_layout::q8_0_32x32:
         case spacemit_layout::q6_k_q8_0_32x32:

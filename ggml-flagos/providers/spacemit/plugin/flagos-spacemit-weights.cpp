@@ -302,6 +302,9 @@ spacemit_layout spacemit_weight_layout(const ggml_tensor * t) {
         dense_q4_k_from_env() >= dense_q4_k_int8) {
         return spacemit_layout::q4_k_q41_32x32;
     }
+    if (t->type == GGML_TYPE_Q5_K && t->ne[0] % ggml_blck_size(GGML_TYPE_Q5_K) == 0) {
+        return spacemit_layout::q5_k_q51_32x32;
+    }
     if (t->type == GGML_TYPE_F32 && t->ne[2] == 1 && t->ne[0] % spacemit_ime::q8_0_k_block == 0 &&
         router_from_env() != 0 && is_router_name(t->name)) {
         return spacemit_layout::f32_q8_0_32x32;
@@ -353,6 +356,14 @@ static size_t layout_dst_row_q4_k_q41(const ggml_tensor * t) {
     return spacemit_ime::q4_k_q41_weight_row_bytes((size_t) t->ne[0]);
 }
 
+static size_t layout_alloc_q5_k_q51(const ggml_tensor * t) {
+    return (size_t) ggml_nrows(t) * spacemit_ime::q5_k_q51_weight_row_bytes((size_t) t->ne[0]);
+}
+
+static size_t layout_dst_row_q5_k_q51(const ggml_tensor * t) {
+    return spacemit_ime::q5_k_q51_weight_row_bytes((size_t) t->ne[0]);
+}
+
 static const spacemit_layout_desc k_layout_descs[] = {
     { spacemit_layout::q4_0_32x256, "q4_0_32x256", false, layout_alloc_nbytes, layout_dst_row_src,
       spacemit_ime::repack_q4_0, spacemit_ime::unpack_q4_0 },
@@ -374,6 +385,8 @@ static const spacemit_layout_desc k_layout_descs[] = {
       spacemit_ime::repack_f32_q8_0, spacemit_ime::unpack_f32_q8_0 },
     { spacemit_layout::q4_k_q41_32x32, "q4_k_q41_32x32", true, layout_alloc_q4_k_q41, layout_dst_row_q4_k_q41,
       spacemit_ime::repack_q4_k_q41, spacemit_ime::unpack_q4_k_q41 },
+    { spacemit_layout::q5_k_q51_32x32, "q5_k_q51_32x32", true, layout_alloc_q5_k_q51, layout_dst_row_q5_k_q51,
+      spacemit_ime::repack_q5_k_q51, spacemit_ime::unpack_q5_k_q51 },
 };
 
 static const spacemit_layout_desc * find_layout_desc(spacemit_layout layout) {
