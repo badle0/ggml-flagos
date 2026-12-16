@@ -482,6 +482,42 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         endforeach()
     endforeach()
 
+    # 14d. FLASH_ATTN_EXT NaN-safe tile-skipping prefill FlashAttention (zero workspace copies)
+    set(_args_attn_masked_prefill
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src3\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_sm_scale\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"attn_z\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_q_heads\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_q_ctx\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_kv_ctx\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+
+    foreach (_kdt f16 bf16 f32)
+        foreach (_hd 64 128 256)
+            if ((_kdt STREQUAL "bf16" OR _kdt STREQUAL "f32") AND _hd EQUAL 256)
+                continue()
+            endif()
+            foreach (_gh 1 2 4 8)
+                if (_kdt STREQUAL "f32" AND _gh EQUAL 8)
+                    continue()
+                endif()
+                flagos_iluvatar_add_mock_kernel("attn_masked_prefill_${_kdt}_nomask_d${_hd}_g${_gh}" "FLASH_ATTN_EXT"
+                    "masked_attn_prefill_${_kdt}_nomask_d${_hd}_g${_gh}"
+                    "experimental.masked_attn_decode_splitk::masked_attn_prefill_kernel" "attn_fwd_2d" 64 64 64 1
+                    "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"${_kdt}\", \"${_kdt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": ${_hd}, \"group_head\": ${_gh}, \"has_mask\": 0, \"variant\": \"masked_prefill\""
+                    "\"group\": \"attn_masked_prefill_${_kdt}_nomask_d${_hd}_g${_gh}\", \"config_id\": \"bm64_bn64_w4_s1\", \"num_stages\": 1, \"bench_ns\": 10000, \"is_default\": true"
+                    "${_args_attn_masked_prefill}")
+                if (_kdt STREQUAL "bf16")
+                    set(_mp_mdts f16)
+                else()
+                    set(_mp_mdts f16 f32)
+                endif()
+                foreach (_mdt ${_mp_mdts})
+                    flagos_iluvatar_add_mock_kernel("attn_masked_prefill_${_kdt}_m${_mdt}_d${_hd}_g${_gh}" "FLASH_ATTN_EXT"
+                        "masked_attn_prefill_${_kdt}_m${_mdt}_d${_hd}_g${_gh}"
+                        "experimental.masked_attn_decode_splitk::masked_attn_prefill_kernel" "attn_fwd_2d" 64 64 64 1
+                        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"${_kdt}\", \"${_kdt}\", \"${_mdt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": ${_hd}, \"group_head\": ${_gh}, \"has_mask\": 1, \"variant\": \"masked_prefill\""
+                        "\"group\": \"attn_masked_prefill_${_kdt}_m${_mdt}_d${_hd}_g${_gh}\", \"config_id\": \"bm64_bn64_w4_s1\", \"num_stages\": 1, \"bench_ns\": 11000, \"is_default\": true"
+                        "${_args_attn_masked_prefill}")
+                endforeach()
+            endforeach()
+        endforeach()
+    endforeach()
+
     # 15. Phase 1: DIV, CLAMP, SUM_ROWS, ARGSORT
     flagos_iluvatar_add_mock_kernel("div_f32_rank4" "DIV" "true_div_func_kernel_rank_4_f32"
         "flag_gems.runtime.backend._iluvatar.ops.div::true_div_func" "tiles_1d" 512 1 1 1

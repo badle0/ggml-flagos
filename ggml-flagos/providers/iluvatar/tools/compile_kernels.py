@@ -780,6 +780,11 @@ def load_masked_attn_decode_reduce_jit():
     return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_decode_reduce_kernel)
 
 
+def load_masked_attn_prefill_jit():
+    """Load experimental/masked_attn_decode_splitk.py::masked_attn_prefill_kernel."""
+    return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_prefill_kernel)
+
+
 def make_ast_source(jit_fn, signature: Dict[str, str], constexprs: Dict[str, Any]):
     """Build triton.compiler.ASTSource compatibly across Triton 3.0..3.8 (constants vs constexprs)."""
     from triton.compiler import ASTSource
@@ -2647,6 +2652,161 @@ def build_all_kernel_specs(
                     candidates=[TuneCandidate("w4_s1", {}, 4, 1, 1, head_dim, 1, head_dim)],
                     optional_dropped_params=("Q_CTX",),
                 ))
+
+        # 15d. FLASH_ATTN_EXT NaN-safe, tile-skipping prefill FlashAttention:
+        #      experimental/masked_attn_decode_splitk.py::masked_attn_prefill_kernel
+        mprefill_cands_le128 = [
+            TuneCandidate("bm64_bn64_w4_s1", {"BLOCK_M": 64, "BLOCK_N": 64}, 4, 1, 64, 64, 1, 64),
+            TuneCandidate("bm128_bn64_w4_s1", {"BLOCK_M": 128, "BLOCK_N": 64}, 4, 1, 128, 64, 1, 128),
+            TuneCandidate("bm128_bn64_w8_s1", {"BLOCK_M": 128, "BLOCK_N": 64}, 8, 1, 128, 64, 1, 128),
+            TuneCandidate("bm64_bn128_w4_s1", {"BLOCK_M": 64, "BLOCK_N": 128}, 4, 1, 64, 128, 1, 64),
+            TuneCandidate("bm128_bn128_w8_s1", {"BLOCK_M": 128, "BLOCK_N": 128}, 8, 1, 128, 128, 1, 128),
+            TuneCandidate("bm32_bn64_w2_s1", {"BLOCK_M": 32, "BLOCK_N": 64}, 2, 1, 32, 64, 1, 32),
+        ]
+        mprefill_cands_256 = [
+            TuneCandidate("bm64_bn32_w4_s1", {"BLOCK_M": 64, "BLOCK_N": 32}, 4, 1, 64, 32, 1, 64),
+            TuneCandidate("bm32_bn32_w4_s1", {"BLOCK_M": 32, "BLOCK_N": 32}, 4, 1, 32, 32, 1, 32),
+            TuneCandidate("bm64_bn64_w4_s1", {"BLOCK_M": 64, "BLOCK_N": 64}, 4, 1, 64, 64, 1, 64),
+        ]
+        for kv_dt in ("f16", "bf16", "f32"):
+            for head_dim in (64, 128, 256):
+                if kv_dt in ("bf16", "f32") and head_dim == 256:
+                    continue
+                mprefill_cands = mprefill_cands_256 if head_dim == 256 else mprefill_cands_le128
+                for group_head in (1, 2, 4, 8):
+                    if kv_dt == "f32" and group_head == 8:
+                        continue
+                    for has_mask in (False, True):
+                        mask_dts = ("f16", "f32") if (has_mask and kv_dt != "bf16") else (("f16",) if has_mask else (kv_dt,))
+                        for m_dt in mask_dts:
+                            m_tag = f"m{m_dt}" if has_mask else "nomask"
+                            dtype_src = ["f32", kv_dt, kv_dt, m_dt] if has_mask else ["f32", kv_dt, kv_dt]
+                            do_bench_this = (
+                                kv_dt == "f16"
+                                and head_dim == 128
+                                and group_head in (2, 4, 8)
+                                and m_dt == "f16"
+                            )
+
+                            def _make_mprefill_bench(kdt=kv_dt, mdt=m_dt, hd=head_dim, gh=group_head, hm=has_mask):
+                                def _bench(compiled, cand):
+                                    import torch
+                                    hq = 32 if gh in (4, 8) else 16
+                                    hkv = hq // gh
+                                    q_ctx = 512
+                                    kv = 4096
+                                    bm = cand.tile_m
+                                    q = torch.randn((1, hq, q_ctx, hd), dtype=torch.float32, device="cuda")
+                                    k = torch.randn((1, hkv, kv, hd), dtype=torch_dt(kdt), device="cuda")
+                                    v = torch.randn((1, hkv, kv, hd), dtype=torch_dt(kdt), device="cuda")
+                                    out = torch.empty((1, q_ctx, hq, hd), dtype=torch.float32, device="cuda")
+                                    if hm:
+                                        # Causal mask over trailing q_ctx positions (50% masked tail)
+                                        mask_t = torch.full((1, 1, q_ctx, kv), float("-inf"), dtype=torch_dt(mdt), device="cuda")
+                                        for qi in range(q_ctx):
+                                            mask_t[0, 0, qi, : kv - q_ctx + qi + 1] = 0.0
+                                    else:
+                                        mask_t = torch.empty((1,), dtype=torch_dt(mdt), device="cuda")
+                                    sm = 1.0 / math.sqrt(hd)
+                                    gx = (q_ctx + bm - 1) // bm
+                                    return float(do_bench_ns(lambda: compiled[(gx, hq, 1)](
+                                        q, k, v, mask_t, sm, out,
+                                        hq * q_ctx * hd, q_ctx * hd, hd,
+                                        hkv * kv * hd, kv * hd, hd,
+                                        hkv * kv * hd, kv * hd, hd,
+                                        0, 0, kv if hm else 0, 1 if hm else 0,
+                                        q_ctx * hq * hd, hd, hq * hd,
+                                        1, hq, q_ctx, kv,
+                                    )))
+                                return _bench
+
+                            specs.append(KernelSpec(
+                                base_id=f"attn_masked_prefill_{kv_dt}_{m_tag}_d{head_dim}_g{group_head}",
+                                op="FLASH_ATTN_EXT",
+                                kernel_source="experimental.masked_attn_decode_splitk::masked_attn_prefill_kernel",
+                                loader=load_masked_attn_prefill_jit,
+                                signature_builder=(lambda _c, kdt=kv_dt, mdt=m_dt: {
+                                    "Q": "*fp32",
+                                    "K": GGML_TO_TRITON_PTR[kdt],
+                                    "V": GGML_TO_TRITON_PTR[kdt],
+                                    "Mask": GGML_TO_TRITON_PTR[mdt],
+                                    "sm_scale": "fp32",
+                                    "Out": "*fp32",
+                                    "stride_q_b": "i64",
+                                    "stride_q_h": "i64",
+                                    "stride_q_s": "i64",
+                                    "stride_k_b": "i64",
+                                    "stride_k_h": "i64",
+                                    "stride_k_s": "i64",
+                                    "stride_v_b": "i64",
+                                    "stride_v_h": "i64",
+                                    "stride_v_s": "i64",
+                                    "stride_m_b": "i64",
+                                    "stride_m_h": "i64",
+                                    "stride_m_q": "i64",
+                                    "stride_m_kv": "i64",
+                                    "stride_o_b": "i64",
+                                    "stride_o_h": "i64",
+                                    "stride_o_s": "i64",
+                                    "Z": "i32",
+                                    "q_head_num": "i32",
+                                    "Q_CTX": "i32",
+                                    "KV_CTX": "i32",
+                                }),
+                                constexpr_builder=(lambda c, gh=group_head, hd=head_dim, hm=has_mask: {
+                                    "GROUP_HEAD": gh,
+                                    "HEAD_DIM": hd,
+                                    "BLOCK_M": c.constexprs["BLOCK_M"],
+                                    "BLOCK_N": c.constexprs["BLOCK_N"],
+                                    "HAS_ATTN_MASK": hm,
+                                }),
+                                role_map={
+                                    "Q": ("src0", ("ptr",)),
+                                    "K": ("src1", ("ptr",)),
+                                    "V": ("src2", ("ptr",)),
+                                    "Mask": ("src3", ("ptr",)),
+                                    "sm_scale": ("attn_sm_scale", ("f32",)),
+                                    "Out": ("dst", ("ptr",)),
+                                    "stride_q_b": ("src0_s3", ("i64", "i32")),
+                                    "stride_q_h": ("src0_s2", ("i64", "i32")),
+                                    "stride_q_s": ("src0_s1", ("i64", "i32")),
+                                    "stride_k_b": ("src1_s3", ("i64", "i32")),
+                                    "stride_k_h": ("src1_s2", ("i64", "i32")),
+                                    "stride_k_s": ("src1_s1", ("i64", "i32")),
+                                    "stride_v_b": ("src2_s3", ("i64", "i32")),
+                                    "stride_v_h": ("src2_s2", ("i64", "i32")),
+                                    "stride_v_s": ("src2_s1", ("i64", "i32")),
+                                    "stride_m_b": ("src3_s3", ("i64", "i32")),
+                                    "stride_m_h": ("src3_s2", ("i64", "i32")),
+                                    "stride_m_q": ("src3_s1", ("i64", "i32")),
+                                    "stride_m_kv": ("src3_s0", ("i64", "i32")),
+                                    "stride_o_b": ("dst_s3", ("i64", "i32")),
+                                    "stride_o_h": ("dst_s1", ("i64", "i32")),
+                                    "stride_o_s": ("dst_s2", ("i64", "i32")),
+                                    "Z": ("attn_z", ("i32", "i64")),
+                                    "q_head_num": ("attn_q_heads", ("i32", "i64")),
+                                    "Q_CTX": ("attn_q_ctx", ("i32", "i64")),
+                                    "KV_CTX": ("attn_kv_ctx", ("i32", "i64")),
+                                },
+                                grid_mode="attn_fwd_2d",
+                                contract={
+                                    "dtype_dst": "f32",
+                                    "dtype_src": dtype_src,
+                                    "contiguous": False,
+                                    "same_shape": False,
+                                    "max_ne": 2147483647,
+                                    "head_dim": head_dim,
+                                    "group_head": group_head,
+                                    "has_mask": 1 if has_mask else 0,
+                                    "variant": "masked_prefill",
+                                },
+                                tune_group=f"attn_masked_prefill_{kv_dt}_{m_tag}_d{head_dim}_g{group_head}",
+                                candidates=mprefill_cands,
+                                bench_fn=_make_mprefill_bench() if do_bench_this else None,
+                                optional_dropped_params=() if has_mask else (
+                                    "Mask", "stride_m_b", "stride_m_h", "stride_m_q", "stride_m_kv",
+                                ),
+                            ))
 
     # 16. GET_ROWS: flag_gems.ops.index::generate_index_kernel(2, 1, 1)
     idx_cands = index_2d_candidates()

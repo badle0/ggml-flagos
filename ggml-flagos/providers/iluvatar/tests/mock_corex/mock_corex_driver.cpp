@@ -315,6 +315,7 @@ size_t mock_symbol_nparams(const std::string & sym) {
     if (starts_with(sym, "masked_attn_decode_splitk_"))            return 27;
     if (starts_with(sym, "masked_attn_decode_gqa_splitk_"))        return 26;
     if (starts_with(sym, "masked_attn_decode_reduce_"))            return 12;
+    if (starts_with(sym, "masked_attn_prefill_"))                  return 28;
     // Phase 1: W4A16/W8A16 + MoE + router ops
     if (sym == "true_div_func_kernel_rank_4_f32")                  return 23;
     if (sym == "clamp_func_kernel_rank_4_f32")                     return 20;
@@ -1741,6 +1742,129 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
                 const float out_v = (l_sum > 0.0f) ? (acc[static_cast<size_t>(d)] / l_sum) : 0.0f;
                 if (!store_elem_locked(Out, out_base + d, mock_dt::f32, out_v)) {
                     return CUDA_ERROR_INVALID_VALUE;
+                }
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 26d. masked_attn_prefill_<kv_dt>_<m_dt|nomask>_d<hd>_g<gh>
+    if (starts_with(sym, "masked_attn_prefill_")) {
+        char kdt_buf[16] = {}, mtag[16] = {};
+        int  hd = 0, gh = 0;
+        if (std::sscanf(sym.c_str(), "masked_attn_prefill_%15[^_]_%15[^_]_d%d_g%d",
+                        kdt_buf, mtag, &hd, &gh) != 4 ||
+            hd <= 0 || gh <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        mock_dt kdt, mdt = mock_dt::f16;
+        if (!parse_dt_tok(kdt_buf, &kdt)) return CUDA_ERROR_NOT_FOUND;
+        const bool has_mask = (std::strcmp(mtag, "nomask") != 0);
+        if (has_mask) {
+            const std::string mtok = (mtag[0] == 'm') ? std::string(mtag + 1) : std::string(mtag);
+            if (!parse_dt_tok(mtok, &mdt)) return CUDA_ERROR_NOT_FOUND;
+        }
+
+        const CUdeviceptr Q      = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr K      = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr V      = arg_as<CUdeviceptr>(p, 2);
+        const CUdeviceptr mask   = arg_as<CUdeviceptr>(p, 3);
+        const float       sm     = arg_as<float>(p, 4);
+        const CUdeviceptr Out    = arg_as<CUdeviceptr>(p, 5);
+        const int64_t     sq_b   = arg_as<int64_t>(p, 6),  sq_h = arg_as<int64_t>(p, 7),  sq_s = arg_as<int64_t>(p, 8);
+        const int64_t     sk_b   = arg_as<int64_t>(p, 9),  sk_h = arg_as<int64_t>(p, 10), sk_s = arg_as<int64_t>(p, 11);
+        const int64_t     sv_b   = arg_as<int64_t>(p, 12), sv_h = arg_as<int64_t>(p, 13), sv_s = arg_as<int64_t>(p, 14);
+        const int64_t     sm_b   = arg_as<int64_t>(p, 15), sm_h = arg_as<int64_t>(p, 16), sm_q = arg_as<int64_t>(p, 17), sm_kv = arg_as<int64_t>(p, 18);
+        const int64_t     so_b   = arg_as<int64_t>(p, 19), so_h = arg_as<int64_t>(p, 20), so_s = arg_as<int64_t>(p, 21);
+        const int32_t     Z      = arg_as<int32_t>(p, 22);
+        const int32_t     hq     = arg_as<int32_t>(p, 23);
+        const int32_t     q_ctx  = arg_as<int32_t>(p, 24);
+        const int32_t     kv_ctx = arg_as<int32_t>(p, 25);
+
+        if (Z <= 0 || hq <= 0 || q_ctx <= 0 || kv_ctx <= 0 || (hq % gh) != 0) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        const unsigned int exp_gx = static_cast<unsigned int>((q_ctx + 63) / 64);
+        const unsigned int exp_gy = static_cast<unsigned int>(Z * hq);
+        if (gx != exp_gx || gy != exp_gy || gz != 1u) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+
+        std::vector<float> qv(static_cast<size_t>(hd));
+        std::vector<float> acc(static_cast<size_t>(hd));
+        std::vector<float> scores(static_cast<size_t>(kv_ctx));
+
+        for (int32_t b = 0; b < Z; ++b) {
+            for (int32_t h = 0; h < hq; ++h) {
+                const int32_t hkv  = h / gh;
+                const int64_t q_bh = static_cast<int64_t>(b) * sq_b + static_cast<int64_t>(h) * sq_h;
+                const int64_t k_bh = static_cast<int64_t>(b) * sk_b + static_cast<int64_t>(hkv) * sk_h;
+                const int64_t v_bh = static_cast<int64_t>(b) * sv_b + static_cast<int64_t>(hkv) * sv_h;
+                const int64_t m_bh = static_cast<int64_t>(b) * sm_b + static_cast<int64_t>(h) * sm_h;
+                const int64_t o_bh = static_cast<int64_t>(b) * so_b + static_cast<int64_t>(h) * so_h;
+
+                for (int32_t qi = 0; qi < q_ctx; ++qi) {
+                    const int64_t q_base = q_bh + static_cast<int64_t>(qi) * sq_s;
+                    for (int d = 0; d < hd; ++d) {
+                        if (!load_elem_locked(Q, q_base + d, mock_dt::f32, &qv[static_cast<size_t>(d)])) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                    }
+
+                    float row_max = -std::numeric_limits<float>::infinity();
+                    for (int32_t ki = 0; ki < kv_ctx; ++ki) {
+                        float mv = 0.0f;
+                        if (has_mask) {
+                            if (!load_elem_locked(mask, m_bh + static_cast<int64_t>(qi) * sm_q + static_cast<int64_t>(ki) * sm_kv,
+                                                  mdt, &mv)) {
+                                return CUDA_ERROR_INVALID_VALUE;
+                            }
+                            if (!(mv > -1e30f)) {
+                                scores[static_cast<size_t>(ki)] = -std::numeric_limits<float>::infinity();
+                                continue;
+                            }
+                        }
+                        double dot = 0.0;
+                        for (int d = 0; d < hd; ++d) {
+                            float kv = 0.0f;
+                            if (!load_elem_locked(K, k_bh + static_cast<int64_t>(ki) * sk_s + d, kdt, &kv)) {
+                                return CUDA_ERROR_INVALID_VALUE;
+                            }
+                            dot += static_cast<double>(qv[static_cast<size_t>(d)]) * static_cast<double>(kv);
+                        }
+                        const float s = static_cast<float>(dot) * sm + mv;
+                        scores[static_cast<size_t>(ki)] = s;
+                        if (s > row_max) {
+                            row_max = s;
+                        }
+                    }
+
+                    std::fill(acc.begin(), acc.end(), 0.0f);
+                    float l_sum = 0.0f;
+                    if (row_max > -1e30f) {
+                        for (int32_t ki = 0; ki < kv_ctx; ++ki) {
+                            const float s = scores[static_cast<size_t>(ki)];
+                            if (!(s > -1e30f)) {
+                                continue;
+                            }
+                            const float pv = std::exp(s - row_max);
+                            l_sum += pv;
+                            for (int d = 0; d < hd; ++d) {
+                                float vv = 0.0f;
+                                if (!load_elem_locked(V, v_bh + static_cast<int64_t>(ki) * sv_s + d, kdt, &vv)) {
+                                    return CUDA_ERROR_INVALID_VALUE;
+                                }
+                                acc[static_cast<size_t>(d)] += pv * vv;
+                            }
+                        }
+                    }
+                    const float   inv_l  = l_sum > 0.0f ? (1.0f / l_sum) : 0.0f;
+                    const int64_t o_base = o_bh + static_cast<int64_t>(qi) * so_s;
+                    for (int d = 0; d < hd; ++d) {
+                        if (!store_elem_locked(Out, o_base + d, mock_dt::f32, acc[static_cast<size_t>(d)] * inv_l)) {
+                            return CUDA_ERROR_INVALID_VALUE;
+                        }
+                    }
                 }
             }
         }

@@ -379,3 +379,139 @@ def masked_attn_decode_reduce_kernel(
             + q_idx.to(tl.int64) * stride_o_s
         )
         tl.store(Out + out_base + d_offs, out)
+
+
+@triton.jit
+def masked_attn_prefill_kernel(
+    Q,
+    K,
+    V,
+    Mask,
+    sm_scale,
+    Out,
+    stride_q_b,
+    stride_q_h,
+    stride_q_s,
+    stride_k_b,
+    stride_k_h,
+    stride_k_s,
+    stride_v_b,
+    stride_v_h,
+    stride_v_s,
+    stride_m_b,
+    stride_m_h,
+    stride_m_q,
+    stride_m_kv,
+    stride_o_b,
+    stride_o_h,
+    stride_o_s,
+    Z,
+    q_head_num,
+    Q_CTX,
+    KV_CTX,
+    GROUP_HEAD: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HAS_ATTN_MASK: tl.constexpr,
+):
+    """NaN-safe, tile-skipping prefill FlashAttention kernel (grid_mode = 'attn_fwd_2d').
+
+    Grid: (cdiv(Q_CTX, BLOCK_M), Z * q_head_num, 1).
+    - Accepts FP32 Q directly, casts to K/V dtype in registers, writes FP32 Out directly.
+    - Accepts arbitrary K/V strides and F16/F32 Mask without LOG2E pre-scaling or row padding.
+    - Skips any [BLOCK_M, BLOCK_N] KV tile whose mask entries are all <= -1e30 before loading K/V.
+    - Guards all-'-inf' leading/partial/full query rows against (-inf) - (-inf) = NaN on BI-V150.
+    """
+    pid_m = tl.program_id(0)
+    pid_bh = tl.program_id(1)
+
+    batch_id = pid_bh // q_head_num
+    head_id = pid_bh % q_head_num
+    kv_head_id = head_id // GROUP_HEAD
+
+    if batch_id < Z:
+        kv_dtype = K.dtype.element_ty
+        q_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        q_mask = q_offs < Q_CTX
+        d_offs = tl.arange(0, HEAD_DIM)
+
+        q_base = batch_id.to(tl.int64) * stride_q_b + head_id.to(tl.int64) * stride_q_h
+        q_ptrs = Q + q_base + q_offs[:, None].to(tl.int64) * stride_q_s + d_offs[None, :]
+        q_low = tl.load(q_ptrs, mask=q_mask[:, None], other=0.0).to(kv_dtype)
+
+        k_base = batch_id.to(tl.int64) * stride_k_b + kv_head_id.to(tl.int64) * stride_k_h
+        v_base = batch_id.to(tl.int64) * stride_v_b + kv_head_id.to(tl.int64) * stride_v_h
+        if HAS_ATTN_MASK:
+            m_base = batch_id.to(tl.int64) * stride_m_b + head_id.to(tl.int64) * stride_m_h
+
+        m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
+        l_i = tl.full((BLOCK_M,), 0.0, dtype=tl.float32)
+        acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+
+        for kv_start in range(0, KV_CTX, BLOCK_N):
+            kv_offs = kv_start + tl.arange(0, BLOCK_N)
+            kv_mask = kv_offs < KV_CTX
+            if HAS_ATTN_MASK:
+                m_ptrs = (
+                    Mask
+                    + m_base
+                    + q_offs[:, None].to(tl.int64) * stride_m_q
+                    + kv_offs[None, :].to(tl.int64) * stride_m_kv
+                )
+                m_val = tl.load(
+                    m_ptrs,
+                    mask=q_mask[:, None] & kv_mask[None, :],
+                    other=-float("inf"),
+                ).to(tl.float32)
+                if tl.max(tl.max(m_val, axis=1), axis=0) > -1e30:
+                    k_ptrs = K + k_base + kv_offs[:, None].to(tl.int64) * stride_k_s + d_offs[None, :]
+                    k = tl.load(k_ptrs, mask=kv_mask[:, None], other=0.0).to(kv_dtype)
+                    scores = tl.dot(q_low, tl.trans(k)).to(tl.float32) * sm_scale + m_val
+                    scores = tl.where(q_mask[:, None] & kv_mask[None, :], scores, -float("inf"))
+                    tile_max = tl.max(scores, axis=1)
+                    has_valid = tile_max > -1e30
+                    m_new = tl.maximum(m_i, tile_max)
+                    m_diff = tl.where((m_i > -1e30) & has_valid, m_i - m_new, 0.0)
+                    alpha = tl.where(
+                        (m_i > -1e30) & has_valid,
+                        tl.exp(m_diff),
+                        tl.where(has_valid, 0.0, 1.0),
+                    )
+                    s_diff = tl.where((scores > -1e30) & has_valid[:, None], scores - m_new[:, None], 0.0)
+                    p = tl.where((scores > -1e30) & has_valid[:, None], tl.exp(s_diff), 0.0)
+                    v_ptrs = V + v_base + kv_offs[:, None].to(tl.int64) * stride_v_s + d_offs[None, :]
+                    v = tl.load(v_ptrs, mask=kv_mask[:, None], other=0.0).to(kv_dtype)
+                    pv = tl.dot(p.to(kv_dtype), v).to(tl.float32)
+                    acc = acc * alpha[:, None] + pv
+                    l_i = l_i * alpha + tl.sum(p, axis=1)
+                    m_i = tl.where(has_valid, m_new, m_i)
+            else:
+                k_ptrs = K + k_base + kv_offs[:, None].to(tl.int64) * stride_k_s + d_offs[None, :]
+                k = tl.load(k_ptrs, mask=kv_mask[:, None], other=0.0).to(kv_dtype)
+                scores = tl.dot(q_low, tl.trans(k)).to(tl.float32) * sm_scale
+                scores = tl.where(q_mask[:, None] & kv_mask[None, :], scores, -float("inf"))
+                tile_max = tl.max(scores, axis=1)
+                has_valid = tile_max > -1e30
+                m_new = tl.maximum(m_i, tile_max)
+                m_diff = tl.where((m_i > -1e30) & has_valid, m_i - m_new, 0.0)
+                alpha = tl.where(
+                    (m_i > -1e30) & has_valid,
+                    tl.exp(m_diff),
+                    tl.where(has_valid, 0.0, 1.0),
+                )
+                s_diff = tl.where((scores > -1e30) & has_valid[:, None], scores - m_new[:, None], 0.0)
+                p = tl.where((scores > -1e30) & has_valid[:, None], tl.exp(s_diff), 0.0)
+                v_ptrs = V + v_base + kv_offs[:, None].to(tl.int64) * stride_v_s + d_offs[None, :]
+                v = tl.load(v_ptrs, mask=kv_mask[:, None], other=0.0).to(kv_dtype)
+                pv = tl.dot(p.to(kv_dtype), v).to(tl.float32)
+                acc = acc * alpha[:, None] + pv
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                m_i = tl.where(has_valid, m_new, m_i)
+
+        inv_l = tl.where(l_i > 0.0, 1.0 / tl.where(l_i > 0.0, l_i, 1.0), 0.0)
+        out = acc * inv_l[:, None]
+
+        o_base = batch_id.to(tl.int64) * stride_o_b + head_id.to(tl.int64) * stride_o_h
+        o_ptrs = Out + o_base + q_offs[:, None].to(tl.int64) * stride_o_s + d_offs[None, :]
+        tl.store(o_ptrs, out, mask=q_mask[:, None])

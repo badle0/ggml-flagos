@@ -1663,11 +1663,14 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         const std::string saved_max_q  = prev_max_q != nullptr ? std::string(prev_max_q) : std::string();
         const char *      prev_sk_frc  = std::getenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
         const std::string saved_sk_frc = prev_sk_frc != nullptr ? std::string(prev_sk_frc) : std::string();
-        const char *      prev_gqa     = std::getenv("FLAGOS_ILUVATAR_ATTN_GQA");
-        const std::string saved_gqa    = prev_gqa != nullptr ? std::string(prev_gqa) : std::string();
+        const char *      prev_gqa      = std::getenv("FLAGOS_ILUVATAR_ATTN_GQA");
+        const std::string saved_gqa     = prev_gqa != nullptr ? std::string(prev_gqa) : std::string();
+        const char *      prev_prefill  = std::getenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM");
+        const std::string saved_prefill = prev_prefill != nullptr ? std::string(prev_prefill) : std::string();
         unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
         unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
         unsetenv("FLAGOS_ILUVATAR_ATTN_GQA");
+        unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM");
 
         auto run_fa_check = [&](int n_q, int n_kv, const std::vector<ggml_fp16_t> * hMask,
                                 float tol, int all_masked_q_slot) {
@@ -1960,6 +1963,138 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             ggml_free(ctx_in);
         }
 
+        // 13g. Custom NaN-safe tile-skipping prefill FlashAttention (masked_attn_prefill_kernel):
+        //      - Leading 128x64 all--inf block at column 0 (exact failure mode of test-backend-ops on upstream _attn_fwd)
+        //        plus a full-row all--inf query row (must output exact 0.0f with zero NaNs), g=8, Q_CTX=128, KV=1024
+        //      - Causal upper-triangular mask (50% tile-skip) on Q_CTX=128, KV=256, g=4
+        //      - FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM=0 fallback toggle on causal Q_CTX=16, KV=128
+        {
+            constexpr int n_q_p  = 128;
+            constexpr int n_kv_p = 1024;
+            constexpr int hq_p   = 16;
+            constexpr int hkv_p  = 2;  // g = 8
+
+            ggml_init_params pin{ ctx_mem, ctx_in_buf.data(), true };
+            ggml_init_params p{ ctx_mem, ctx_buf.data(), true };
+            ggml_context *   ctx_in = ggml_init(pin);
+            ggml_context *   ctx    = ggml_init(p);
+
+            ggml_tensor * q_dev = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, D, n_q_p, hq_p);
+            ggml_tensor * k_dev = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D, n_kv_p, hkv_p);
+            ggml_tensor * v_dev = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D, n_kv_p, hkv_p);
+            ggml_tensor * m_dev = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F16, n_kv_p, n_q_p);
+            ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+            CHECK(in_buf != nullptr);
+
+            std::vector<float>       hQ(static_cast<size_t>(D * n_q_p * hq_p));
+            std::vector<ggml_fp16_t> hK(static_cast<size_t>(D * n_kv_p * hkv_p));
+            std::vector<ggml_fp16_t> hV(static_cast<size_t>(D * n_kv_p * hkv_p));
+            std::vector<ggml_fp16_t> hM(static_cast<size_t>(n_kv_p * n_q_p));
+            for (size_t i = 0; i < hQ.size(); ++i) hQ[i] = std::sin(static_cast<float>(i + 1) * 0.17f) * 0.5f;
+            for (size_t i = 0; i < hK.size(); ++i) hK[i] = ggml_fp32_to_fp16(std::cos(static_cast<float>(i + 3) * 0.13f) * 0.5f);
+            for (size_t i = 0; i < hV.size(); ++i) hV[i] = ggml_fp32_to_fp16(std::sin(static_cast<float>(i + 7) * 0.11f) * 0.4f);
+            for (int qi = 0; qi < n_q_p; ++qi) {
+                for (int ki = 0; ki < n_kv_p; ++ki) {
+                    const float bias = 0.125f * static_cast<float>((qi + ki) % 7 - 3);
+                    hM[static_cast<size_t>(qi * n_kv_p + ki)] = ggml_fp32_to_fp16(bias);
+                }
+            }
+            // Stamp deterministic 128x64 leading -inf block on rows [0, 64), cols [0, 128),
+            // plus a mid-row 128x64 -inf block on rows [32, 96), cols [256, 384),
+            // plus a full-row all--inf row at qi = 127.
+            for (int qi = 0; qi < 64; ++qi) {
+                for (int ki = 0; ki < 128; ++ki) {
+                    hM[static_cast<size_t>(qi * n_kv_p + ki)] = neg_inf_f16;
+                }
+            }
+            for (int qi = 32; qi < 96; ++qi) {
+                for (int ki = 256; ki < 384; ++ki) {
+                    hM[static_cast<size_t>(qi * n_kv_p + ki)] = neg_inf_f16;
+                }
+            }
+            for (int ki = 0; ki < n_kv_p; ++ki) {
+                hM[static_cast<size_t>((n_q_p - 1) * n_kv_p + ki)] = neg_inf_f16;
+            }
+
+            ggml_backend_tensor_set(q_dev, hQ.data(), 0, hQ.size() * sizeof(float));
+            ggml_backend_tensor_set(k_dev, hK.data(), 0, hK.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(v_dev, hV.data(), 0, hV.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(m_dev, hM.data(), 0, hM.size() * sizeof(ggml_fp16_t));
+
+            ggml_tensor * out_dev = ggml_flash_attn_ext(ctx, q_dev, k_dev, v_dev, m_dev, sc, 0.0f, 0.0f);
+            ggml_set_output(out_dev);
+            CHECK(ggml_backend_dev_supports_op(dev_iluv, out_dev));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out_dev);
+            ggml_backend_sched_reset(sched);
+            CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+            CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
+            CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> got(static_cast<size_t>(D * hq_p * n_q_p), -1.0f);
+            ggml_backend_tensor_get(out_dev, got.data(), 0, got.size() * sizeof(float));
+            for (float v : got) { CHECK(!std::isnan(v) && !std::isinf(v)); }
+
+            std::vector<uint8_t>  cpu_mem(2 * 1024 * 1024);
+            ggml_init_params      pc{ cpu_mem.size(), cpu_mem.data(), true };
+            ggml_context *        ctx_c = ggml_init(pc);
+            ggml_tensor *         qc    = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F32, D, n_q_p, hq_p);
+            ggml_tensor *         kc    = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F16, D, n_kv_p, hkv_p);
+            ggml_tensor *         vc    = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F16, D, n_kv_p, hkv_p);
+            ggml_tensor *         mc    = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F16, n_kv_p, n_q_p);
+            ggml_tensor *         oc    = ggml_flash_attn_ext(ctx_c, qc, kc, vc, mc, sc, 0.0f, 0.0f);
+            ggml_backend_buffer_t cbuf  = ggml_backend_alloc_ctx_tensors(ctx_c, be_cpu);
+            CHECK(cbuf != nullptr);
+            ggml_backend_tensor_set(qc, hQ.data(), 0, hQ.size() * sizeof(float));
+            ggml_backend_tensor_set(kc, hK.data(), 0, hK.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(vc, hV.data(), 0, hV.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(mc, hM.data(), 0, hM.size() * sizeof(ggml_fp16_t));
+            ggml_cgraph * gfc = ggml_new_graph(ctx_c);
+            ggml_build_forward_expand(gfc, oc);
+            const std::vector<float> ref = run_cpu_graph(gfc, oc);
+
+            const size_t row_elems = static_cast<size_t>(D * hq_p);
+            for (int qi = 0; qi < n_q_p; ++qi) {
+                const size_t base = static_cast<size_t>(qi) * row_elems;
+                if (qi == n_q_p - 1) {
+                    for (size_t i = 0; i < row_elems; ++i) {
+                        CHECK(got[base + i] == 0.0f);
+                    }
+                } else {
+                    for (size_t i = 0; i < row_elems; ++i) {
+                        CHECK(std::fabs(got[base + i] - ref[base + i]) < 2e-3f);
+                    }
+                }
+            }
+
+            ggml_backend_buffer_free(cbuf);
+            ggml_free(ctx_c);
+            ggml_backend_buffer_free(in_buf);
+            ggml_free(ctx);
+            ggml_free(ctx_in);
+
+            // Causal mask (50% tile-skip) on Q_CTX=128, KV=256, plus PREFILL_CUSTOM=0 fallback toggle
+            std::vector<ggml_fp16_t> hCausal(static_cast<size_t>(128 * 256), neg_inf_f16);
+            for (int qi = 0; qi < 128; ++qi) {
+                const int limit = 256 - 128 + qi + 1;
+                for (int ki = 0; ki < limit; ++ki) {
+                    hCausal[static_cast<size_t>(qi * 256 + ki)] = zero_f16;
+                }
+            }
+            run_fa_check(128, 256, &hCausal, 2e-3f, -1);
+
+            std::vector<ggml_fp16_t> hSmall(static_cast<size_t>(16 * 128), neg_inf_f16);
+            for (int qi = 0; qi < 16; ++qi) {
+                const int limit = 128 - 16 + qi + 1;
+                for (int ki = 0; ki < limit; ++ki) {
+                    hSmall[static_cast<size_t>(qi * 128 + ki)] = zero_f16;
+                }
+            }
+            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM", "0", 1);
+            run_fa_check(16, 128, &hSmall, 5e-3f, -1);
+            unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM");
+        }
+
         if (prev_max_q != nullptr) {
             setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q", saved_max_q.c_str(), 1);
         } else {
@@ -1974,6 +2109,11 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             setenv("FLAGOS_ILUVATAR_ATTN_GQA", saved_gqa.c_str(), 1);
         } else {
             unsetenv("FLAGOS_ILUVATAR_ATTN_GQA");
+        }
+        if (prev_prefill != nullptr) {
+            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM", saved_prefill.c_str(), 1);
+        } else {
+            unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM");
         }
     }
 

@@ -1150,6 +1150,76 @@ bool get_attn_gqa_enabled() {
     return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
 }
 
+bool get_attn_prefill_custom_enabled() {
+    const char * v = std::getenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM");
+    if (v == nullptr || v[0] == '\0') {
+        return true;
+    }
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+}
+
+kernel_selection select_masked_prefill_attn(const std::vector<iluvatar_bound_kernel> & kernels,
+                                            const iluvatar_runtime_resources * res,
+                                            const ggml_tensor * node, bool use_autotune_cache = true) {
+    kernel_selection out;
+    if (!get_attn_prefill_custom_enabled()) {
+        return out;
+    }
+    const ggml_tensor * q    = node->src[0];
+    const ggml_tensor * k    = node->src[1];
+    const ggml_tensor * v    = node->src[2];
+    const ggml_tensor * mask = node->src[3];
+    if (q == nullptr || k == nullptr || v == nullptr || q->type != GGML_TYPE_F32 || k->type != v->type) {
+        return out;
+    }
+    const int64_t head_dim = q->ne[0];
+    const int64_t n_q      = q->ne[1];
+    const int64_t n_head   = q->ne[2];
+    const int64_t n_batch  = q->ne[3];
+    const int64_t n_kv     = k->ne[1];
+    const int64_t n_hkv    = k->ne[2];
+    if (n_q <= 0 || n_kv <= 0 || n_head <= 0 || n_batch <= 0 || n_hkv <= 0 || n_head % n_hkv != 0) {
+        return out;
+    }
+    const int32_t group_head = static_cast<int32_t>(n_head / n_hkv);
+    if (head_dim != 64 && head_dim != 128 && head_dim != 256) {
+        return out;
+    }
+    if (group_head != 1 && group_head != 2 && group_head != 4 && group_head != 8) {
+        return out;
+    }
+    int64_t qs[4], ks[4], vs[4], ds[4];
+    get_elem_strides(q, qs);
+    get_elem_strides(k, ks);
+    get_elem_strides(v, vs);
+    get_elem_strides(node, ds);
+    if (qs[0] != 1 || ks[0] != 1 || vs[0] != 1 || ds[0] != 1) {
+        return out;
+    }
+    if (mask != nullptr) {
+        int64_t ms[4];
+        get_elem_strides(mask, ms);
+        if (ms[0] != 1) {
+            return out;
+        }
+    }
+
+    kernel_query qp;
+    qp.op         = GGML_OP_FLASH_ATTN_EXT;
+    qp.dtype_dst  = GGML_TYPE_F32;
+    qp.dtype_src  = mask != nullptr
+                        ? std::vector<enum ggml_type>{ GGML_TYPE_F32, k->type, k->type, mask->type }
+                        : std::vector<enum ggml_type>{ GGML_TYPE_F32, k->type, k->type };
+    qp.head_dim   = static_cast<int32_t>(head_dim);
+    qp.group_head = group_head;
+    qp.has_mask   = mask != nullptr ? 1 : 0;
+    qp.variant    = "masked_prefill";
+    qp.m          = n_q;
+    qp.k          = n_kv;
+    qp.ne         = ggml_nelements(node);
+    return select_kernels(kernels, res, qp, use_autotune_cache);
+}
+
 struct masked_decode_attn_match {
     kernel_selection splitk;
     kernel_selection reduce;
@@ -1406,6 +1476,11 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels,
                 return true;
             }
         }
+    }
+
+    // Custom NaN-safe tile-skipping prefill FlashAttention (zero workspace copies)
+    if (select_masked_prefill_attn(kernels, res, op, /*use_autotune_cache=*/false).chosen != nullptr) {
+        return true;
     }
 
     // Route 2: Prefill / masked decode -> _attn_fwd_prefill (master) or ops.attention::_attn_fwd (5.4.0, prefill_log2e)
@@ -5285,6 +5360,44 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                         *out_node_ws = ws;
                         return true;
                     }
+                }
+            }
+
+            // Custom NaN-safe tile-skipping prefill FlashAttention (direct FP32 Q/Out, zero workspace copies)
+            {
+                const kernel_selection mp_sel = select_masked_prefill_attn(kernels, res, node);
+                if (mp_sel.chosen != nullptr) {
+                    int64_t mask_s[4] = { 0, 0, 0, 0 };
+                    if (mask != nullptr) {
+                        get_elem_strides(mask, mask_s);
+                        if (mask->ne[2] == 1 && n_head > 1) { mask_s[2] = 0; }
+                        if (mask->ne[3] == 1 && n_batch > 1) { mask_s[3] = 0; }
+                    }
+                    iluvatar_step_ctx ctx;
+                    ctx.src0          = tensor_addr(q);
+                    ctx.src1          = tensor_addr(k);
+                    ctx.src2          = tensor_addr(v);
+                    ctx.src3          = mask != nullptr ? tensor_addr(mask) : tensor_addr(q);
+                    ctx.dst           = tensor_addr(node);
+                    ctx.attn_sm_scale = sm_scale;
+                    ctx.attn_z        = n_batch;
+                    ctx.attn_q_heads  = n_head;
+                    ctx.attn_kv_heads = n_hkv;
+                    ctx.attn_q_ctx    = n_q;
+                    ctx.attn_kv_ctx   = n_kv;
+                    for (int ax = 0; ax < 4; ++ax) {
+                        ctx.src0_s[ax] = qs[ax];
+                        ctx.src1_s[ax] = ks[ax];
+                        ctx.src2_s[ax] = vs[ax];
+                        ctx.src3_s[ax] = mask_s[ax];
+                        ctx.dst_s[ax]  = ds[ax];
+                    }
+                    if (!emit_step_from_selection(mp_sel, ctx, node, can_tune_op, &ws, buffer_alignment,
+                                                  out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                    *out_node_ws = ws;
+                    return true;
                 }
             }
 
