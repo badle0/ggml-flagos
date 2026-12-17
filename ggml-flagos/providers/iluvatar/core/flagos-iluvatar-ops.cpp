@@ -1046,6 +1046,55 @@ bool get_contig_elemwise_enabled() {
     return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
 }
 
+bool get_plan_cache_reuse_enabled() {
+    const char * v = std::getenv("FLAGOS_ILUVATAR_PLAN_CACHE_REUSE");
+    if (v == nullptr || v[0] == '\0') {
+        return true;
+    }
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+}
+
+size_t tensor_span_bytes(const ggml_tensor * t) {
+    if (t == nullptr || t->data == nullptr) {
+        return 0;
+    }
+    if (ggml_is_contiguous(t) || ggml_blck_size(t->type) != 1) {
+        return ggml_nbytes(t);
+    }
+    size_t span = ggml_type_size(t->type);
+    for (int k = 0; k < 4; ++k) {
+        if (t->ne[k] > 1) {
+            span += static_cast<size_t>(t->ne[k] - 1) * t->nb[k];
+        }
+    }
+    return std::max(span, ggml_nbytes(t));
+}
+
+bool addr_ranges_overlap(uint64_t a0, size_t a_bytes, uint64_t b0, size_t b_bytes) {
+    if (a0 == 0 || b0 == 0 || a_bytes == 0 || b_bytes == 0) {
+        return false;
+    }
+    const uint64_t a1 = a0 + static_cast<uint64_t>(a_bytes);
+    const uint64_t b1 = b0 + static_cast<uint64_t>(b_bytes);
+    return a0 < b1 && b0 < a1;
+}
+
+void invalidate_plan_state_on_write(iluvatar_plan_build_state * state, const ggml_tensor * node) {
+    if (state == nullptr || node == nullptr || node->data == nullptr) {
+        return;
+    }
+    const uint64_t dst_addr  = tensor_addr(node);
+    const size_t   dst_bytes = tensor_span_bytes(node);
+    if (state->has_cast &&
+        addr_ranges_overlap(dst_addr, dst_bytes, state->cast_src_addr, state->cast_src_bytes)) {
+        state->has_cast = false;
+    }
+    if (state->has_mask_sched &&
+        addr_ranges_overlap(dst_addr, dst_bytes, state->mask_addr, state->mask_bytes)) {
+        state->has_mask_sched = false;
+    }
+}
+
 // Helper: emit FlagGems _copy_kernel (rank4) or contiguous 1D flat copy/cast step.
 bool emit_copy_step(const std::vector<iluvatar_bound_kernel> & kernels, iluvatar_runtime_resources * res,
                     const ggml_tensor * node,
@@ -1121,6 +1170,79 @@ void make_contig_strides(const int64_t shape[4], int64_t out[4]) {
     out[1] = shape[0];
     out[2] = shape[0] * shape[1];
     out[3] = shape[0] * shape[1] * shape[2];
+}
+
+// Stages `x` to `target_dt` in workspace (reusing cached contiguous F32->F16/BF16 slices across
+// shared MUL_MAT inputs when `plan_state` and FLAGOS_ILUVATAR_PLAN_CACHE_REUSE are enabled).
+bool stage_activation_to_dtype(const std::vector<iluvatar_bound_kernel> & kernels, iluvatar_runtime_resources * res,
+                               const ggml_tensor * node, const ggml_tensor * x, enum ggml_type target_dt,
+                               bool require_contig, iluvatar_plan_build_state * plan_state,
+                               size_t * io_ws, size_t buffer_alignment,
+                               std::vector<iluvatar_plan_step> & out_steps,
+                               std::vector<iluvatar_launch_arg> & out_args,
+                               std::vector<iluvatar_plan_step_meta> & out_meta,
+                               std::vector<iluvatar_pending_tune> & out_pending_tunes,
+                               uint64_t * out_addr, bool * out_is_ws, int64_t out_s[4]) {
+    get_elem_strides(x, out_s);
+    const bool x_contig = ggml_is_contiguous(x);
+    if (x->type == target_dt && (!require_contig || x_contig)) {
+        *out_addr  = tensor_addr(x);
+        *out_is_ws = false;
+        return true;
+    }
+
+    const int64_t x_ne       = ggml_nelements(x);
+    const size_t  cast_bytes = static_cast<size_t>(x_ne) * ggml_type_size(target_dt);
+    const bool    can_cache  = (plan_state != nullptr && get_plan_cache_reuse_enabled() && x_contig);
+    make_contig_strides(x->ne, out_s);
+
+    if (can_cache && plan_state->has_cast &&
+        plan_state->cast_src_addr == tensor_addr(x) &&
+        plan_state->cast_src_dt == x->type &&
+        plan_state->cast_dst_dt == target_dt &&
+        plan_state->cast_ne == x_ne) {
+        *out_addr  = plan_state->cast_ws_off;
+        *out_is_ws = true;
+        return true;
+    }
+
+    int64_t raw_x_s[4];
+    get_elem_strides(x, raw_x_s);
+    size_t x_off = 0;
+    if (can_cache) {
+        if (plan_state->cast_ws_cap >= cast_bytes) {
+            x_off = plan_state->cast_ws_off;
+        } else {
+            x_off                         = plan_state->persistent_ws_end;
+            plan_state->cast_ws_off       = x_off;
+            plan_state->cast_ws_cap       = cast_bytes;
+            plan_state->persistent_ws_end = align_up(x_off + cast_bytes, buffer_alignment);
+            if (*io_ws < plan_state->persistent_ws_end) {
+                *io_ws = plan_state->persistent_ws_end;
+            }
+        }
+    } else {
+        x_off  = *io_ws;
+        *io_ws = align_up(x_off + cast_bytes, buffer_alignment);
+    }
+
+    if (!emit_copy_step(kernels, res, node, x->type, tensor_addr(x), false, raw_x_s,
+                        target_dt, x_off, true, out_s, x->ne, x_contig,
+                        io_ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+        return false;
+    }
+
+    if (can_cache) {
+        plan_state->has_cast       = true;
+        plan_state->cast_src_addr  = tensor_addr(x);
+        plan_state->cast_src_bytes = ggml_nbytes(x);
+        plan_state->cast_src_dt    = x->type;
+        plan_state->cast_dst_dt    = target_dt;
+        plan_state->cast_ne        = x_ne;
+    }
+    *out_addr  = x_off;
+    *out_is_ws = true;
+    return true;
 }
 
 //
@@ -3348,7 +3470,7 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
                     return true;
                 }
             }
-            const bool row_bcast = (op->op == GGML_OP_MUL) && !contig_same && get_contig_elemwise_enabled() &&
+            const bool row_bcast = !contig_same && get_contig_elemwise_enabled() &&
                                    ggml_is_contiguous(s0) && ggml_is_contiguous(s1) && ggml_is_contiguous(op) &&
                                    s1->ne[0] == op->ne[0] && s1->ne[1] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 &&
                                    ne > 0 && ne <= INT32_MAX && op->ne[0] > 0 && op->ne[0] <= INT32_MAX;
@@ -3704,13 +3826,14 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
 // Public iluvatar_plan_append_node
 //
 
-bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernels,
-                               iluvatar_runtime_resources * res, ggml_backend_buffer_type_t own_buft,
-                               const ggml_tensor * node, size_t buffer_alignment,
-                               std::vector<iluvatar_plan_step> & out_steps,
-                               std::vector<iluvatar_launch_arg> & out_args,
-                               std::vector<iluvatar_plan_step_meta> & out_meta,
-                               std::vector<iluvatar_pending_tune> & out_pending_tunes, size_t * out_node_ws) {
+bool iluvatar_plan_append_node_impl(const std::vector<iluvatar_bound_kernel> & kernels,
+                                    iluvatar_runtime_resources * res, ggml_backend_buffer_type_t own_buft,
+                                    const ggml_tensor * node, size_t buffer_alignment,
+                                    std::vector<iluvatar_plan_step> & out_steps,
+                                    std::vector<iluvatar_launch_arg> & out_args,
+                                    std::vector<iluvatar_plan_step_meta> & out_meta,
+                                    std::vector<iluvatar_pending_tune> & out_pending_tunes, size_t * out_node_ws,
+                                    iluvatar_plan_build_state * plan_state) {
     *out_node_ws = 0;
     if (!iluvatar_supports_op(kernels, own_buft, node, res)) {
         return false;
@@ -3719,7 +3842,7 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
         return true;
     }
 
-    size_t        ws           = 0;
+    size_t        ws           = plan_state != nullptr ? plan_state->persistent_ws_end : 0;
     const int64_t ne           = ggml_nelements(node);
     const bool    can_tune_op  = !node_is_inplace(node);
 
@@ -3730,7 +3853,7 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             const ggml_tensor * s1 = node->src[1];
             const bool contig_same = ggml_is_contiguous(s0) && ggml_is_contiguous(s1) && ggml_is_contiguous(node) &&
                                      ggml_are_same_shape(s1, node);
-            const bool row_bcast = (node->op == GGML_OP_MUL) && !contig_same && get_contig_elemwise_enabled() &&
+            const bool row_bcast = !contig_same && get_contig_elemwise_enabled() &&
                                    ggml_is_contiguous(s0) && ggml_is_contiguous(s1) && ggml_is_contiguous(node) &&
                                    s1->ne[0] == node->ne[0] && s1->ne[1] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 &&
                                    ne > 0 && ne <= INT32_MAX && node->ne[0] > 0 && node->ne[0] <= INT32_MAX &&
@@ -5142,7 +5265,17 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                                                                                &need_out_cast)
                                                    : kernel_selection{};
                     if (dq_sel.chosen != nullptr && lin_sel.chosen != nullptr) {
-                        // Step 1: Dequantize repacked Q4_0 W -> contiguous F16 [M_w, K] in workspace.
+                        // Stage X to contiguous F16 first so any persistent cast slot is allocated before ephemeral W_f16.
+                        uint64_t x_addr  = 0;
+                        bool     x_is_ws = false;
+                        int64_t  x_s[4];
+                        if (!stage_activation_to_dtype(kernels, res, node, x, GGML_TYPE_F16, /*require_contig=*/true,
+                                                       plan_state, &ws, buffer_alignment, out_steps, out_args,
+                                                       out_meta, out_pending_tunes, &x_addr, &x_is_ws, x_s)) {
+                            return false;
+                        }
+
+                        // Step 1: Dequantize repacked Q4_0 W -> contiguous F16 [M_w, K] in ephemeral workspace.
                         const size_t w_f16_off = ws;
                         ws = align_up(ws + static_cast<size_t>(M_w) * static_cast<size_t>(K) * sizeof(uint16_t),
                                       buffer_alignment);
@@ -5161,28 +5294,6 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                         if (!emit_step_from_selection(dq_sel, dq_ctx, node, can_tune_op, &ws, buffer_alignment,
                                                       out_steps, out_args, out_meta, out_pending_tunes)) {
                             return false;
-                        }
-
-                        // Step 2: Stage X to contiguous F16 in workspace if needed.
-                        uint64_t x_addr  = tensor_addr(x);
-                        bool     x_is_ws = false;
-                        int64_t  x_s[4];
-                        get_elem_strides(x, x_s);
-                        if (x->type != GGML_TYPE_F16 || !ggml_is_contiguous(x)) {
-                            const size_t x_off = ws;
-                            ws = align_up(ws + static_cast<size_t>(ggml_nelements(x)) * sizeof(uint16_t), buffer_alignment);
-                            int64_t cs[4];
-                            make_contig_strides(x->ne, cs);
-                            if (!emit_copy_step(kernels, res, node, x->type, tensor_addr(x), false, x_s,
-                                                GGML_TYPE_F16, x_off, true, cs, x->ne, ggml_is_contiguous(x),
-                                                &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
-                                return false;
-                            }
-                            x_addr  = x_off;
-                            x_is_ws = true;
-                            for (int ax = 0; ax < 4; ++ax) {
-                                x_s[ax] = cs[ax];
-                            }
                         }
 
                         // Step 3: Emit FlagGems F16 linear GEMM (+ optional F16 -> F32 cast).
@@ -5268,25 +5379,13 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                     return false;
                 }
 
-                uint64_t x_addr  = tensor_addr(x);
+                uint64_t x_addr  = 0;
                 bool     x_is_ws = false;
                 int64_t  x_s[4];
-                get_elem_strides(x, x_s);
-                if (x->type != GGML_TYPE_F16 || !ggml_is_contiguous(x)) {
-                    const size_t x_off = ws;
-                    ws = align_up(ws + static_cast<size_t>(ggml_nelements(x)) * sizeof(uint16_t), buffer_alignment);
-                    int64_t cs[4];
-                    make_contig_strides(x->ne, cs);
-                    if (!emit_copy_step(kernels, res, node, x->type, tensor_addr(x), false, x_s,
-                                        GGML_TYPE_F16, x_off, true, cs, x->ne, ggml_is_contiguous(x),
-                                        &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
-                        return false;
-                    }
-                    x_addr  = x_off;
-                    x_is_ws = true;
-                    for (int ax = 0; ax < 4; ++ax) {
-                        x_s[ax] = cs[ax];
-                    }
+                if (!stage_activation_to_dtype(kernels, res, node, x, GGML_TYPE_F16, /*require_contig=*/true,
+                                               plan_state, &ws, buffer_alignment, out_steps, out_args,
+                                               out_meta, out_pending_tunes, &x_addr, &x_is_ws, x_s)) {
+                    return false;
                 }
 
                 const bool need_out_cast = (out_dt != GGML_TYPE_F32);
@@ -5429,24 +5528,13 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             }
 
             // Stage X to W's dtype in workspace if mixed-dtype (e.g. F16 weight x F32 activation)
-            uint64_t x_addr  = tensor_addr(x);
+            uint64_t x_addr  = 0;
             bool     x_is_ws = false;
             int64_t  x_eff_s[4];
-            for (int k = 0; k < 4; ++k) {
-                x_eff_s[k] = x_s[k];
-            }
-            if (x->type != w->type) {
-                const size_t x_off = ws;
-                ws                 = align_up(ws + static_cast<size_t>(ggml_nelements(x)) * ggml_type_size(w->type),
-                                              buffer_alignment);
-                make_contig_strides(x->ne, x_eff_s);
-                if (!emit_copy_step(kernels, res, node, x->type, tensor_addr(x), false, x_s,
-                                    w->type, x_off, true, x_eff_s, x->ne, ggml_is_contiguous(x),
-                                    &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
-                    return false;
-                }
-                x_addr  = x_off;
-                x_is_ws = true;
+            if (!stage_activation_to_dtype(kernels, res, node, x, w->type, /*require_contig=*/false,
+                                           plan_state, &ws, buffer_alignment, out_steps, out_args,
+                                           out_meta, out_pending_tunes, &x_addr, &x_is_ws, x_eff_s)) {
+                return false;
             }
 
             // Default Case B: 2D Prefill GEMM -> _iluvatar/ops/linear.py::linear_kernel
@@ -6157,15 +6245,59 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                     const int64_t  nqb    = static_cast<int64_t>(cdiv_u32(n_q, tile_m));
                     const int64_t  nkb    = static_cast<int64_t>(cdiv_u32(n_kv, tile_n));
 
-                    const size_t tile_type_off   = ws;
-                    ws = align_up(ws + static_cast<size_t>(nqb * nkb) * sizeof(uint8_t), buffer_alignment);
-                    const size_t zero_range_off  = ws;
-                    ws = align_up(ws + static_cast<size_t>(nqb * 3) * sizeof(int32_t), buffer_alignment);
-                    const size_t partial_idx_off = ws;
-                    ws = align_up(ws + static_cast<size_t>(nqb * nkb) * sizeof(int32_t), buffer_alignment);
-
                     int64_t mask_s[4] = { 0, 0, 0, 0 };
                     get_elem_strides(mask, mask_s);
+
+                    const size_t zr_bytes = static_cast<size_t>(nqb * 3) * sizeof(int32_t);
+                    const size_t pi_bytes = static_cast<size_t>(nqb * nkb) * sizeof(int32_t);
+                    const size_t tt_bytes = static_cast<size_t>(nqb * nkb) * sizeof(uint8_t);
+
+                    const bool can_cache_sched = (plan_state != nullptr && get_plan_cache_reuse_enabled() && mask != nullptr);
+                    const bool sched_hit = can_cache_sched &&
+                                           plan_state->has_mask_sched &&
+                                           plan_state->mask_addr == tensor_addr(mask) &&
+                                           plan_state->mask_dt == mask->type &&
+                                           plan_state->mask_s1 == mask_s[1] &&
+                                           plan_state->mask_q_ctx == n_q &&
+                                           plan_state->mask_kv_ctx == n_kv &&
+                                           plan_state->mask_tile_m == tile_m &&
+                                           plan_state->mask_tile_n == tile_n;
+
+                    size_t tile_type_off   = 0;
+                    size_t zero_range_off  = 0;
+                    size_t partial_idx_off = 0;
+
+                    if (sched_hit) {
+                        zero_range_off  = plan_state->mask_zero_range_off;
+                        partial_idx_off = plan_state->mask_partial_idx_off;
+                    } else if (can_cache_sched) {
+                        if (plan_state->mask_zero_range_cap >= zr_bytes &&
+                            plan_state->mask_partial_idx_cap >= pi_bytes) {
+                            zero_range_off  = plan_state->mask_zero_range_off;
+                            partial_idx_off = plan_state->mask_partial_idx_off;
+                        } else {
+                            zero_range_off                 = plan_state->persistent_ws_end;
+                            plan_state->persistent_ws_end  = align_up(zero_range_off + zr_bytes, buffer_alignment);
+                            partial_idx_off                = plan_state->persistent_ws_end;
+                            plan_state->persistent_ws_end  = align_up(partial_idx_off + pi_bytes, buffer_alignment);
+                            plan_state->mask_zero_range_off  = zero_range_off;
+                            plan_state->mask_zero_range_cap  = zr_bytes;
+                            plan_state->mask_partial_idx_off = partial_idx_off;
+                            plan_state->mask_partial_idx_cap = pi_bytes;
+                            if (ws < plan_state->persistent_ws_end) {
+                                ws = plan_state->persistent_ws_end;
+                            }
+                        }
+                        tile_type_off = ws;
+                        ws            = align_up(ws + tt_bytes, buffer_alignment);
+                    } else {
+                        tile_type_off   = ws;
+                        ws              = align_up(ws + tt_bytes, buffer_alignment);
+                        zero_range_off  = ws;
+                        ws              = align_up(ws + zr_bytes, buffer_alignment);
+                        partial_idx_off = ws;
+                        ws              = align_up(ws + pi_bytes, buffer_alignment);
+                    }
 
                     iluvatar_step_ctx ctx;
                     ctx.src0             = tensor_addr(q);
@@ -6192,13 +6324,26 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                         ctx.dst_s[ax]  = ds[ax];
                     }
 
-                    if (!emit_step_from_selection(v2_match.classify, ctx, node, false, &ws, buffer_alignment,
-                                                  out_steps, out_args, out_meta, out_pending_tunes)) {
-                        return false;
-                    }
-                    if (!emit_step_from_selection(v2_match.schedule, ctx, node, false, &ws, buffer_alignment,
-                                                  out_steps, out_args, out_meta, out_pending_tunes)) {
-                        return false;
+                    if (!sched_hit) {
+                        if (!emit_step_from_selection(v2_match.classify, ctx, node, false, &ws, buffer_alignment,
+                                                      out_steps, out_args, out_meta, out_pending_tunes)) {
+                            return false;
+                        }
+                        if (!emit_step_from_selection(v2_match.schedule, ctx, node, false, &ws, buffer_alignment,
+                                                      out_steps, out_args, out_meta, out_pending_tunes)) {
+                            return false;
+                        }
+                        if (can_cache_sched) {
+                            plan_state->has_mask_sched = true;
+                            plan_state->mask_addr      = tensor_addr(mask);
+                            plan_state->mask_bytes     = tensor_span_bytes(mask);
+                            plan_state->mask_dt        = mask->type;
+                            plan_state->mask_s1        = mask_s[1];
+                            plan_state->mask_q_ctx     = n_q;
+                            plan_state->mask_kv_ctx    = n_kv;
+                            plan_state->mask_tile_m    = tile_m;
+                            plan_state->mask_tile_n    = tile_n;
+                        }
                     }
                     if (!emit_step_from_selection(v2_match.prefill, ctx, node, can_tune_op, &ws, buffer_alignment,
                                                   out_steps, out_args, out_meta, out_pending_tunes)) {
@@ -6825,4 +6970,21 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
         default:
             return false;
     }
+}
+
+bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernels,
+                               iluvatar_runtime_resources * res, ggml_backend_buffer_type_t own_buft,
+                               const ggml_tensor * node, size_t buffer_alignment,
+                               std::vector<iluvatar_plan_step> & out_steps,
+                               std::vector<iluvatar_launch_arg> & out_args,
+                               std::vector<iluvatar_plan_step_meta> & out_meta,
+                               std::vector<iluvatar_pending_tune> & out_pending_tunes, size_t * out_node_ws,
+                               iluvatar_plan_build_state * plan_state) {
+    const bool ok = iluvatar_plan_append_node_impl(kernels, res, own_buft, node, buffer_alignment,
+                                                   out_steps, out_args, out_meta, out_pending_tunes,
+                                                   out_node_ws, plan_state);
+    if (ok && plan_state != nullptr) {
+        invalidate_plan_state_on_write(plan_state, node);
+    }
+    return ok;
 }

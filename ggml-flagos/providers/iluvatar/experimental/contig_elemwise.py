@@ -48,6 +48,23 @@ def mul_rowbcast_1d_kernel(
 
 
 @triton.jit
+def add_rowbcast_1d_kernel(
+    a_ptr,
+    b_ptr,
+    out_ptr,
+    ne0,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Contiguous 1D row-broadcast add kernel: out[i] = a[i] + b[i % ne0]."""
+    offs = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    m = offs < n_elements
+    a = tl.load(a_ptr + offs, mask=m)
+    b = tl.load(b_ptr + (offs % ne0), mask=m)
+    tl.store(out_ptr + offs, a + b, mask=m)
+
+
+@triton.jit
 def swiglu_split_flat_1d_kernel(
     gate_ptr,
     up_ptr,

@@ -167,6 +167,35 @@ struct iluvatar_pending_tune {
     std::vector<iluvatar_tune_candidate_plan>  candidates;
 };
 
+// Graph-level plan-build state for persistent workspace slicing and cross-node cache reuse
+// (activation dtype casts and prefill_v2 mask schedules) with strict write-overlap invalidation.
+struct iluvatar_plan_build_state {
+    size_t         persistent_ws_end = 0;
+
+    bool           has_cast       = false;
+    uint64_t       cast_src_addr  = 0;
+    size_t         cast_src_bytes = 0;
+    enum ggml_type cast_src_dt    = GGML_TYPE_COUNT;
+    enum ggml_type cast_dst_dt    = GGML_TYPE_COUNT;
+    int64_t        cast_ne        = 0;
+    size_t         cast_ws_off    = 0;
+    size_t         cast_ws_cap    = 0;
+
+    bool           has_mask_sched       = false;
+    uint64_t       mask_addr            = 0;
+    size_t         mask_bytes           = 0;
+    enum ggml_type mask_dt              = GGML_TYPE_COUNT;
+    int64_t        mask_s1              = 0;
+    int64_t        mask_q_ctx           = 0;
+    int64_t        mask_kv_ctx          = 0;
+    uint32_t       mask_tile_m          = 0;
+    uint32_t       mask_tile_n          = 0;
+    size_t         mask_zero_range_off  = 0;
+    size_t         mask_partial_idx_off = 0;
+    size_t         mask_zero_range_cap  = 0;
+    size_t         mask_partial_idx_cap = 0;
+};
+
 // Returns true iff `op` is supported by the bound FlagGems AOT kernels.
 bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
                           ggml_backend_buffer_type_t own_buft, const ggml_tensor * op,
@@ -179,4 +208,5 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                                std::vector<iluvatar_plan_step> & out_steps,
                                std::vector<iluvatar_launch_arg> & out_args,
                                std::vector<iluvatar_plan_step_meta> & out_meta,
-                               std::vector<iluvatar_pending_tune> & out_pending_tunes, size_t * out_node_ws);
+                               std::vector<iluvatar_pending_tune> & out_pending_tunes, size_t * out_node_ws,
+                               iluvatar_plan_build_state * plan_state = nullptr);

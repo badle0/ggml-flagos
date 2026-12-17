@@ -89,13 +89,20 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
     set(_args_pw_bin_r4
         "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"nelements\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"tiles_per_cta\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
 
-    # 1. ADD (f32/f16/bf16 rank1 & rank4)
+    # 1. ADD (f32/f16/bf16 rank1, rowbcast & rank4)
+    set(_args_rowbcast
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"nelements\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
     foreach (_dt f32 f16 bf16)
         flagos_iluvatar_add_mock_kernel("add_${_dt}_rank1" "ADD" "add_func_kernel_rank_1_${_dt}"
             "flag_gems.ops.add::add_func" "tiles_1d" 512 1 1 1
             "\"dtype_dst\": \"${_dt}\", \"dtype_src\": [\"${_dt}\", \"${_dt}\"], \"contiguous\": true, \"same_shape\": true, \"max_ne\": 2147483647, \"variant\": \"rank1\""
             "\"group\": \"add_${_dt}_rank1\", \"config_id\": \"t512_w4\", \"num_stages\": 1, \"bench_ns\": 10000, \"is_default\": true"
             "${_args_pw_add_r1}")
+        flagos_iluvatar_add_mock_kernel("add_${_dt}_rowbcast" "ADD" "add_rowbcast_1d_kernel_${_dt}"
+            "experimental.contig_elemwise::add_rowbcast_1d_kernel" "flat_1d" 1024 1 1 1
+            "\"dtype_dst\": \"${_dt}\", \"dtype_src\": [\"${_dt}\", \"${_dt}\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"rowbcast\""
+            "\"group\": \"add_${_dt}_rowbcast\", \"config_id\": \"bs1024_w8\", \"num_stages\": 1, \"bench_ns\": 4000, \"is_default\": true"
+            "${_args_rowbcast}")
         flagos_iluvatar_add_mock_kernel("add_${_dt}_rank4" "ADD" "add_func_kernel_rank_4_${_dt}"
             "flag_gems.ops.add::add_func" "tiles_1d" 512 1 1 1
             "\"dtype_dst\": \"${_dt}\", \"dtype_src\": [\"${_dt}\", \"${_dt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"rank4\""
@@ -106,8 +113,6 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
     # 2. MUL (contig mul_kernel + rowbcast mul_rowbcast_1d_kernel + rank4 _addcmul_kernel)
     set(_args_mul_contig
         "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"nelements\", \"kind\": \"i64\", \"bytes\": 8 }, ${_scratch_args}")
-    set(_args_mul_rowbcast
-        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"nelements\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
     foreach (_dt f32 f16 bf16)
         flagos_iluvatar_add_mock_kernel("mul_${_dt}_contig" "MUL" "mul_kernel_${_dt}"
             "flag_gems.ops.mul::mul_kernel" "flat_1d" 1024 1 1 1
@@ -118,7 +123,7 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
             "experimental.contig_elemwise::mul_rowbcast_1d_kernel" "flat_1d" 1024 1 1 1
             "\"dtype_dst\": \"${_dt}\", \"dtype_src\": [\"${_dt}\", \"${_dt}\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"rowbcast\""
             "\"group\": \"mul_${_dt}_rowbcast\", \"config_id\": \"bs1024_w8\", \"num_stages\": 1, \"bench_ns\": 4000, \"is_default\": true"
-            "${_args_mul_rowbcast}")
+            "${_args_rowbcast}")
         flagos_iluvatar_add_mock_kernel("mul_${_dt}_rank4" "MUL" "_addcmul_kernel_rank_4_${_dt}"
             "flag_gems.ops.addcmul::_addcmul_kernel" "tiles_1d" 512 1 1 1
             "\"dtype_dst\": \"${_dt}\", \"dtype_src\": [\"${_dt}\", \"${_dt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"rank4\""

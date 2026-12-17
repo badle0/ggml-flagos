@@ -291,6 +291,7 @@ bool ends_with(const std::string & s, const char * suffix) {
 
 size_t mock_symbol_nparams(const std::string & sym) {
     if (starts_with(sym, "add_func_kernel_rank_1_"))               return 12;
+    if (starts_with(sym, "add_rowbcast_1d_kernel_"))               return 7;
     if (starts_with(sym, "add_func_kernel_rank_4_"))               return 24;
     if (starts_with(sym, "_addcmul_kernel_rank_4_"))               return 29;
     if (starts_with(sym, "mul_kernel_"))                           return 6;
@@ -410,6 +411,29 @@ int64_t dot4(const int64_t idx[4], const int64_t st[4]) {
     return idx[0] * st[0] + idx[1] * st[1] + idx[2] * st[2] + idx[3] * st[3];
 }
 
+CUresult exec_rowbcast_1d_locked(const std::string & sym, const char * prefix, bool is_add, void ** p) {
+    mock_dt dt;
+    if (!parse_dt_tok(sym.substr(std::strlen(prefix)), &dt)) {
+        return CUDA_ERROR_NOT_FOUND;
+    }
+    const CUdeviceptr in0 = arg_as<CUdeviceptr>(p, 0);
+    const CUdeviceptr in1 = arg_as<CUdeviceptr>(p, 1);
+    const CUdeviceptr out = arg_as<CUdeviceptr>(p, 2);
+    const int32_t     ne0 = arg_as<int32_t>(p, 3);
+    const int32_t     n   = arg_as<int32_t>(p, 4);
+    if (ne0 <= 0 || n < 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        float a = 0.0f, b = 0.0f;
+        if (!load_elem_locked(in0, i, dt, &a) || !load_elem_locked(in1, i % ne0, dt, &b) ||
+            !store_elem_locked(out, i, dt, is_add ? (a + b) : (a * b))) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
 CUresult dispatch_mock_kernel_locked(const std::string & sym,
                                      unsigned int gx, unsigned int gy, unsigned int gz,
                                      void ** p) {
@@ -444,6 +468,11 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
             }
         }
         return CUDA_SUCCESS;
+    }
+
+    // 1b. add_rowbcast_1d_kernel_<dt>
+    if (starts_with(sym, "add_rowbcast_1d_kernel_")) {
+        return exec_rowbcast_1d_locked(sym, "add_rowbcast_1d_kernel_", true, p);
     }
 
     // 2. add_func_kernel_rank_4_<dt>
@@ -527,24 +556,7 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
 
     // 4b. mul_rowbcast_1d_kernel_<dt>
     if (starts_with(sym, "mul_rowbcast_1d_kernel_")) {
-        mock_dt dt;
-        if (!parse_dt_tok(sym.substr(std::strlen("mul_rowbcast_1d_kernel_")), &dt)) return CUDA_ERROR_NOT_FOUND;
-        const CUdeviceptr in0 = arg_as<CUdeviceptr>(p, 0);
-        const CUdeviceptr in1 = arg_as<CUdeviceptr>(p, 1);
-        const CUdeviceptr out = arg_as<CUdeviceptr>(p, 2);
-        const int32_t     ne0 = arg_as<int32_t>(p, 3);
-        const int32_t     n   = arg_as<int32_t>(p, 4);
-        if (ne0 <= 0 || n < 0) {
-            return CUDA_ERROR_INVALID_VALUE;
-        }
-        for (int32_t i = 0; i < n; ++i) {
-            float a = 0.0f, b = 0.0f;
-            if (!load_elem_locked(in0, i, dt, &a) || !load_elem_locked(in1, i % ne0, dt, &b) ||
-                !store_elem_locked(out, i, dt, a * b)) {
-                return CUDA_ERROR_INVALID_VALUE;
-            }
-        }
-        return CUDA_SUCCESS;
+        return exec_rowbcast_1d_locked(sym, "mul_rowbcast_1d_kernel_", false, p);
     }
 
     // 5. mul_scalar_kernel_<dt>

@@ -2514,7 +2514,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
     }
 
     // Case 14: Contiguous 1D / row-broadcast elementwise fast paths (FLAGOS_ILUVATAR_CONTIG_ELEMWISE=1 vs =0):
-    //          cpy_f32_to_f16_flat, cpy_f32_to_f32_flat, mul_f32_rowbcast (odd ne0=131, nrows=17),
+    //          cpy_f32_to_f16_flat, cpy_f32_to_f32_flat, add_f32_rowbcast, mul_f32_rowbcast (odd ne0=131, nrows=17),
     //          swiglu_f32_split_flat (odd ne=197), and single-tensor ggml_glu(..., swapped=true) vs CPU parity.
     {
         const char *      prev_ce  = std::getenv("FLAGOS_ILUVATAR_CONTIG_ELEMWISE");
@@ -2542,11 +2542,13 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         auto build_ce_graph = [&](ggml_context * c, ggml_tensor * a, ggml_tensor * b,
                                   ggml_tensor * g, ggml_tensor * u, ggml_tensor * gu,
                                   ggml_tensor ** out_cpy16, ggml_tensor ** out_cpy32,
-                                  ggml_tensor ** out_mul, ggml_tensor ** out_glu0, ggml_tensor ** out_glu1) {
+                                  ggml_tensor ** out_add, ggml_tensor ** out_mul,
+                                  ggml_tensor ** out_glu0, ggml_tensor ** out_glu1) {
             ggml_tensor * d_f16 = ggml_new_tensor_2d(c, GGML_TYPE_F16, NE0, NROWS);
             ggml_tensor * d_f32 = ggml_new_tensor_2d(c, GGML_TYPE_F32, NE0, NROWS);
             *out_cpy16          = ggml_cpy(c, a, d_f16);
             *out_cpy32          = ggml_cpy(c, a, d_f32);
+            *out_add            = ggml_add(c, a, b);
             *out_mul            = ggml_mul(c, a, b);
             *out_glu0           = ggml_swiglu_split(c, g, u);
             *out_glu1           = ggml_glu(c, gu, GGML_GLU_OP_SWIGLU, true);
@@ -2561,8 +2563,9 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_tensor *         cg    = ggml_new_tensor_1d(ctx_c, GGML_TYPE_F32, NE_GLU);
         ggml_tensor *         cu    = ggml_new_tensor_1d(ctx_c, GGML_TYPE_F32, NE_GLU);
         ggml_tensor *         cgu   = ggml_new_tensor_1d(ctx_c, GGML_TYPE_F32, 2 * NE_GLU);
-        ggml_tensor *         rc16  = nullptr, * rc32 = nullptr, * rmul = nullptr, * rglu0 = nullptr, * rglu1 = nullptr;
-        build_ce_graph(ctx_c, ca, cb, cg, cu, cgu, &rc16, &rc32, &rmul, &rglu0, &rglu1);
+        ggml_tensor *         rc16  = nullptr, * rc32 = nullptr, * radd = nullptr, * rmul = nullptr, * rglu0 = nullptr,
+                      * rglu1       = nullptr;
+        build_ce_graph(ctx_c, ca, cb, cg, cu, cgu, &rc16, &rc32, &radd, &rmul, &rglu0, &rglu1);
         ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(ctx_c, be_cpu);
         CHECK(cbuf != nullptr);
         ggml_backend_tensor_set(ca,  hA.data(),  0, hA.size()  * sizeof(float));
@@ -2573,15 +2576,17 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_cgraph * gfc = ggml_new_graph(ctx_c);
         ggml_build_forward_expand(gfc, rc16);
         ggml_build_forward_expand(gfc, rc32);
+        ggml_build_forward_expand(gfc, radd);
         ggml_build_forward_expand(gfc, rmul);
         ggml_build_forward_expand(gfc, rglu0);
         ggml_build_forward_expand(gfc, rglu1);
         CHECK(ggml_backend_graph_compute(be_cpu, gfc) == GGML_STATUS_SUCCESS);
 
         std::vector<ggml_fp16_t> ref_c16(N);
-        std::vector<float>       ref_c32(N), ref_mul(N), ref_glu0(NE_GLU), ref_glu1(NE_GLU);
+        std::vector<float>       ref_c32(N), ref_add(N), ref_mul(N), ref_glu0(NE_GLU), ref_glu1(NE_GLU);
         ggml_backend_tensor_get(rc16,  ref_c16.data(),  0, ref_c16.size()  * sizeof(ggml_fp16_t));
         ggml_backend_tensor_get(rc32,  ref_c32.data(),  0, ref_c32.size()  * sizeof(float));
+        ggml_backend_tensor_get(radd,  ref_add.data(),  0, ref_add.size()  * sizeof(float));
         ggml_backend_tensor_get(rmul,  ref_mul.data(),  0, ref_mul.size()  * sizeof(float));
         ggml_backend_tensor_get(rglu0, ref_glu0.data(), 0, ref_glu0.size() * sizeof(float));
         ggml_backend_tensor_get(rglu1, ref_glu1.data(), 0, ref_glu1.size() * sizeof(float));
@@ -2601,15 +2606,18 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
             CHECK(in_buf != nullptr);
 
-            ggml_tensor * oc16 = nullptr, * oc32 = nullptr, * omul = nullptr, * oglu0 = nullptr, * oglu1 = nullptr;
-            build_ce_graph(ctx, da, db, dg, du, dgu, &oc16, &oc32, &omul, &oglu0, &oglu1);
+            ggml_tensor * oc16 = nullptr, * oc32 = nullptr, * oadd = nullptr, * omul = nullptr, * oglu0 = nullptr,
+                          * oglu1 = nullptr;
+            build_ce_graph(ctx, da, db, dg, du, dgu, &oc16, &oc32, &oadd, &omul, &oglu0, &oglu1);
             ggml_set_output(oc16);
             ggml_set_output(oc32);
+            ggml_set_output(oadd);
             ggml_set_output(omul);
             ggml_set_output(oglu0);
             ggml_set_output(oglu1);
             CHECK(ggml_backend_dev_supports_op(dev_iluv, oc16));
             CHECK(ggml_backend_dev_supports_op(dev_iluv, oc32));
+            CHECK(ggml_backend_dev_supports_op(dev_iluv, oadd));
             CHECK(ggml_backend_dev_supports_op(dev_iluv, omul));
             CHECK(ggml_backend_dev_supports_op(dev_iluv, oglu0));
             CHECK(ggml_backend_dev_supports_op(dev_iluv, oglu1));
@@ -2617,6 +2625,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             ggml_cgraph * gf = ggml_new_graph(ctx);
             ggml_build_forward_expand(gf, oc16);
             ggml_build_forward_expand(gf, oc32);
+            ggml_build_forward_expand(gf, oadd);
             ggml_build_forward_expand(gf, omul);
             ggml_build_forward_expand(gf, oglu0);
             ggml_build_forward_expand(gf, oglu1);
@@ -2625,6 +2634,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
             CHECK(ggml_backend_sched_get_tensor_backend(sched, oc16) == be_iluv);
             CHECK(ggml_backend_sched_get_tensor_backend(sched, oc32) == be_iluv);
+            CHECK(ggml_backend_sched_get_tensor_backend(sched, oadd) == be_iluv);
             CHECK(ggml_backend_sched_get_tensor_backend(sched, omul) == be_iluv);
             CHECK(ggml_backend_sched_get_tensor_backend(sched, oglu0) == be_iluv);
             CHECK(ggml_backend_sched_get_tensor_backend(sched, oglu1) == be_iluv);
@@ -2637,9 +2647,10 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
 
             std::vector<ggml_fp16_t> got_c16(N);
-            std::vector<float>       got_c32(N), got_mul(N), got_glu0(NE_GLU), got_glu1(NE_GLU);
+            std::vector<float>       got_c32(N), got_add(N), got_mul(N), got_glu0(NE_GLU), got_glu1(NE_GLU);
             ggml_backend_tensor_get(oc16,  got_c16.data(),  0, got_c16.size()  * sizeof(ggml_fp16_t));
             ggml_backend_tensor_get(oc32,  got_c32.data(),  0, got_c32.size()  * sizeof(float));
+            ggml_backend_tensor_get(oadd,  got_add.data(),  0, got_add.size()  * sizeof(float));
             ggml_backend_tensor_get(omul,  got_mul.data(),  0, got_mul.size()  * sizeof(float));
             ggml_backend_tensor_get(oglu0, got_glu0.data(), 0, got_glu0.size() * sizeof(float));
             ggml_backend_tensor_get(oglu1, got_glu1.data(), 0, got_glu1.size() * sizeof(float));
@@ -2650,6 +2661,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                 CHECK(std::fabs(g16 - r16) <= 1e-3f);
             }
             CHECK(max_abs_diff(got_c32,  ref_c32)  == 0.0f);
+            CHECK(max_abs_diff(got_add,  ref_add)  < 1e-5f);
             CHECK(max_abs_diff(got_mul,  ref_mul)  < 1e-5f);
             CHECK(max_abs_diff(got_glu0, ref_glu0) < 1e-5f);
             CHECK(max_abs_diff(got_glu1, ref_glu1) < 1e-5f);
@@ -2666,6 +2678,165 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             setenv("FLAGOS_ILUVATAR_CONTIG_ELEMWISE", saved_ce.c_str(), 1);
         } else {
             unsetenv("FLAGOS_ILUVATAR_CONTIG_ELEMWISE");
+        }
+    }
+
+    // Case 14b: Multi-node plan cache reuse (FLAGOS_ILUVATAR_PLAN_CACHE_REUSE=1 vs =0):
+    //           - Two F16 MUL_MAT nodes (gate & up, M=32, K=128, N=16) sharing the same F32 input X
+    //             (deduplicating F32->F16 activation cast in persistent workspace)
+    //           - Two FLASH_ATTN_EXT nodes (Q=130, KV=257, D=128, Hq=8, Hkv=2) sharing the same KQ_mask
+    //             (deduplicating mask_classify_v2 + mask_schedule_v2 in persistent workspace)
+    {
+        const char *      prev_pcr  = std::getenv("FLAGOS_ILUVATAR_PLAN_CACHE_REUSE");
+        const std::string saved_pcr = prev_pcr != nullptr ? std::string(prev_pcr) : std::string();
+
+        constexpr int M_MM = 32, K_MM = 128, N_MM = 16;
+        constexpr int D_FA = 128, Hq_FA = 8, Hkv_FA = 2, Q_FA = 130, KV_FA = 257;
+        const float   sc_fa = 1.0f / std::sqrt(static_cast<float>(D_FA));
+        const ggml_fp16_t neg_inf_f16 = ggml_fp32_to_fp16(-INFINITY);
+        const ggml_fp16_t zero_f16    = ggml_fp32_to_fp16(0.0f);
+
+        std::vector<ggml_fp16_t> hWg(K_MM * N_MM), hWu(K_MM * N_MM);
+        std::vector<float>       hX(K_MM * M_MM);
+        for (int i = 0; i < K_MM * N_MM; ++i) {
+            hWg[static_cast<size_t>(i)] = ggml_fp32_to_fp16(std::sin(static_cast<float>(i + 1) * 0.13f) * 0.25f);
+            hWu[static_cast<size_t>(i)] = ggml_fp32_to_fp16(std::cos(static_cast<float>(i + 3) * 0.11f) * 0.25f);
+        }
+        for (int i = 0; i < K_MM * M_MM; ++i) {
+            hX[static_cast<size_t>(i)] = std::sin(static_cast<float>(i + 5) * 0.17f) * 0.4f;
+        }
+
+        std::vector<float>       hQ1(D_FA * Q_FA * Hq_FA), hQ2(D_FA * Q_FA * Hq_FA);
+        std::vector<ggml_fp16_t> hK1(D_FA * KV_FA * Hkv_FA), hV1(D_FA * KV_FA * Hkv_FA);
+        std::vector<ggml_fp16_t> hK2(D_FA * KV_FA * Hkv_FA), hV2(D_FA * KV_FA * Hkv_FA);
+        std::vector<ggml_fp16_t> hMask(Q_FA * KV_FA, neg_inf_f16);
+        for (size_t i = 0; i < hQ1.size(); ++i) {
+            hQ1[i] = std::sin(static_cast<float>(i + 1) * 0.17f) * 0.5f;
+            hQ2[i] = std::cos(static_cast<float>(i + 2) * 0.15f) * 0.5f;
+        }
+        for (size_t i = 0; i < hK1.size(); ++i) {
+            hK1[i] = ggml_fp32_to_fp16(std::cos(static_cast<float>(i + 3) * 0.13f) * 0.4f);
+            hV1[i] = ggml_fp32_to_fp16(std::sin(static_cast<float>(i + 7) * 0.11f) * 0.4f);
+            hK2[i] = ggml_fp32_to_fp16(std::sin(static_cast<float>(i + 5) * 0.19f) * 0.4f);
+            hV2[i] = ggml_fp32_to_fp16(std::cos(static_cast<float>(i + 9) * 0.07f) * 0.4f);
+        }
+        for (int qi = 0; qi < Q_FA; ++qi) {
+            const int limit = KV_FA - Q_FA + qi + 1;
+            for (int ki = 0; ki < limit; ++ki) {
+                hMask[static_cast<size_t>(qi * KV_FA + ki)] = zero_f16;
+            }
+        }
+
+        // CPU golden reference
+        std::vector<uint8_t>  cpu_mem(8 * 1024 * 1024);
+        ggml_init_params      pc{ cpu_mem.size(), cpu_mem.data(), true };
+        ggml_context *        ctx_c = ggml_init(pc);
+        ggml_tensor *         c_wg  = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F16, K_MM, N_MM);
+        ggml_tensor *         c_wu  = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F16, K_MM, N_MM);
+        ggml_tensor *         c_x   = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F32, K_MM, M_MM);
+        ggml_tensor *         c_q1  = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F32, D_FA, Q_FA, Hq_FA);
+        ggml_tensor *         c_k1  = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F16, D_FA, KV_FA, Hkv_FA);
+        ggml_tensor *         c_v1  = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F16, D_FA, KV_FA, Hkv_FA);
+        ggml_tensor *         c_q2  = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F32, D_FA, Q_FA, Hq_FA);
+        ggml_tensor *         c_k2  = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F16, D_FA, KV_FA, Hkv_FA);
+        ggml_tensor *         c_v2  = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F16, D_FA, KV_FA, Hkv_FA);
+        ggml_tensor *         c_m   = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F16, KV_FA, Q_FA);
+
+        ggml_tensor *         c_gate = ggml_mul_mat(ctx_c, c_wg, c_x);
+        ggml_tensor *         c_up   = ggml_mul_mat(ctx_c, c_wu, c_x);
+        ggml_tensor *         c_glu  = ggml_swiglu_split(ctx_c, c_gate, c_up);
+        ggml_tensor *         c_fa1  = ggml_flash_attn_ext(ctx_c, c_q1, c_k1, c_v1, c_m, sc_fa, 0.0f, 0.0f);
+        ggml_tensor *         c_fa2  = ggml_flash_attn_ext(ctx_c, c_q2, c_k2, c_v2, c_m, sc_fa, 0.0f, 0.0f);
+        ggml_tensor *         c_fas  = ggml_add(ctx_c, c_fa1, c_fa2);
+        ggml_backend_buffer_t cbuf   = ggml_backend_alloc_ctx_tensors(ctx_c, be_cpu);
+        CHECK(cbuf != nullptr);
+        ggml_backend_tensor_set(c_wg, hWg.data(),   0, hWg.size()   * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(c_wu, hWu.data(),   0, hWu.size()   * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(c_x,  hX.data(),    0, hX.size()    * sizeof(float));
+        ggml_backend_tensor_set(c_q1, hQ1.data(),   0, hQ1.size()   * sizeof(float));
+        ggml_backend_tensor_set(c_k1, hK1.data(),   0, hK1.size()   * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(c_v1, hV1.data(),   0, hV1.size()   * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(c_q2, hQ2.data(),   0, hQ2.size()   * sizeof(float));
+        ggml_backend_tensor_set(c_k2, hK2.data(),   0, hK2.size()   * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(c_v2, hV2.data(),   0, hV2.size()   * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(c_m,  hMask.data(), 0, hMask.size() * sizeof(ggml_fp16_t));
+        ggml_cgraph * gfc = ggml_new_graph(ctx_c);
+        ggml_build_forward_expand(gfc, c_glu);
+        ggml_build_forward_expand(gfc, c_fas);
+        CHECK(ggml_backend_graph_compute(be_cpu, gfc) == GGML_STATUS_SUCCESS);
+
+        std::vector<float> ref_glu(N_MM * M_MM), ref_fas(D_FA * Q_FA * Hq_FA);
+        ggml_backend_tensor_get(c_glu, ref_glu.data(), 0, ref_glu.size() * sizeof(float));
+        ggml_backend_tensor_get(c_fas, ref_fas.data(), 0, ref_fas.size() * sizeof(float));
+
+        for (const char * pcr_val : { "1", "0" }) {
+            setenv("FLAGOS_ILUVATAR_PLAN_CACHE_REUSE", pcr_val, 1);
+
+            ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
+            ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
+            ggml_context *        ctx_in = ggml_init(pin);
+            ggml_context *        ctx    = ggml_init(p);
+            ggml_tensor *         d_wg   = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F16, K_MM, N_MM);
+            ggml_tensor *         d_wu   = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F16, K_MM, N_MM);
+            ggml_tensor *         d_x    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K_MM, M_MM);
+            ggml_tensor *         d_q1   = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, D_FA, Q_FA, Hq_FA);
+            ggml_tensor *         d_k1   = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D_FA, KV_FA, Hkv_FA);
+            ggml_tensor *         d_v1   = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D_FA, KV_FA, Hkv_FA);
+            ggml_tensor *         d_q2   = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, D_FA, Q_FA, Hq_FA);
+            ggml_tensor *         d_k2   = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D_FA, KV_FA, Hkv_FA);
+            ggml_tensor *         d_v2   = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, D_FA, KV_FA, Hkv_FA);
+            ggml_tensor *         d_m    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F16, KV_FA, Q_FA);
+            ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+            CHECK(in_buf != nullptr);
+
+            ggml_tensor * d_gate = ggml_mul_mat(ctx, d_wg, d_x);
+            ggml_tensor * d_up   = ggml_mul_mat(ctx, d_wu, d_x);
+            ggml_tensor * d_glu  = ggml_swiglu_split(ctx, d_gate, d_up);
+            ggml_tensor * d_fa1  = ggml_flash_attn_ext(ctx, d_q1, d_k1, d_v1, d_m, sc_fa, 0.0f, 0.0f);
+            ggml_tensor * d_fa2  = ggml_flash_attn_ext(ctx, d_q2, d_k2, d_v2, d_m, sc_fa, 0.0f, 0.0f);
+            ggml_tensor * d_fas  = ggml_add(ctx, d_fa1, d_fa2);
+            ggml_set_output(d_glu);
+            ggml_set_output(d_fas);
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, d_glu);
+            ggml_build_forward_expand(gf, d_fas);
+            ggml_backend_sched_reset(sched);
+            CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+            CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
+            CHECK(ggml_backend_sched_get_tensor_backend(sched, d_glu) == be_iluv);
+            CHECK(ggml_backend_sched_get_tensor_backend(sched, d_fas) == be_iluv);
+
+            ggml_backend_tensor_set(d_wg, hWg.data(),   0, hWg.size()   * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(d_wu, hWu.data(),   0, hWu.size()   * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(d_x,  hX.data(),    0, hX.size()    * sizeof(float));
+            ggml_backend_tensor_set(d_q1, hQ1.data(),   0, hQ1.size()   * sizeof(float));
+            ggml_backend_tensor_set(d_k1, hK1.data(),   0, hK1.size()   * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(d_v1, hV1.data(),   0, hV1.size()   * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(d_q2, hQ2.data(),   0, hQ2.size()   * sizeof(float));
+            ggml_backend_tensor_set(d_k2, hK2.data(),   0, hK2.size()   * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(d_v2, hV2.data(),   0, hV2.size()   * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(d_m,  hMask.data(), 0, hMask.size() * sizeof(ggml_fp16_t));
+            CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+            std::vector<float> got_glu(N_MM * M_MM), got_fas(D_FA * Q_FA * Hq_FA);
+            ggml_backend_tensor_get(d_glu, got_glu.data(), 0, got_glu.size() * sizeof(float));
+            ggml_backend_tensor_get(d_fas, got_fas.data(), 0, got_fas.size() * sizeof(float));
+            CHECK(max_abs_diff(got_glu, ref_glu) < 1e-2f);
+            CHECK(max_abs_diff(got_fas, ref_fas) < 4e-3f);
+
+            ggml_backend_buffer_free(in_buf);
+            ggml_free(ctx);
+            ggml_free(ctx_in);
+        }
+
+        ggml_backend_buffer_free(cbuf);
+        ggml_free(ctx_c);
+
+        if (prev_pcr != nullptr) {
+            setenv("FLAGOS_ILUVATAR_PLAN_CACHE_REUSE", saved_pcr.c_str(), 1);
+        } else {
+            unsetenv("FLAGOS_ILUVATAR_PLAN_CACHE_REUSE");
         }
     }
 

@@ -448,6 +448,7 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool /*wa
     std::vector<iluvatar_launch_arg>     next_args;
     std::vector<iluvatar_plan_step_meta> next_meta;
     std::vector<iluvatar_pending_tune>   next_tunes;
+    iluvatar_plan_build_state            plan_state;
     size_t                               max_ws = 0;
 
     next_steps.reserve(static_cast<size_t>(n_nodes));
@@ -466,7 +467,7 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool /*wa
         }
         size_t node_ws = 0;
         if (!iluvatar_plan_append_node(d->kernels, &d->resources, own_buft, node, ILUVATAR_BUFFER_ALIGNMENT,
-                                       next_steps, next_args, next_meta, next_tunes, &node_ws)) {
+                                       next_steps, next_args, next_meta, next_tunes, &node_ws, &plan_state)) {
             return false;
         }
         if (node_ws > max_ws) {

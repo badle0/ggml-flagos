@@ -914,6 +914,11 @@ def load_mul_rowbcast_1d_jit():
     return unwrap_jit(_load_contig_elemwise_mod().mul_rowbcast_1d_kernel)
 
 
+def load_add_rowbcast_1d_jit():
+    """Load experimental/contig_elemwise.py::add_rowbcast_1d_kernel."""
+    return unwrap_jit(_load_contig_elemwise_mod().add_rowbcast_1d_kernel)
+
+
 def load_swiglu_split_flat_1d_jit():
     """Load experimental/contig_elemwise.py::swiglu_split_flat_1d_kernel."""
     return unwrap_jit(_load_contig_elemwise_mod().swiglu_split_flat_1d_kernel)
@@ -1485,6 +1490,40 @@ def build_all_kernel_specs(
                     bench_fn=make_pw_bench([dt, dt], [("fp32", 1.0)], dt, ndim,
                                            [("tensor", 0), ("tensor", 1), ("scalar", 0)], b["bench_ne"]),
                 ))
+
+        if os.path.isfile(_contig_elemwise_path()):
+            specs.append(KernelSpec(
+                base_id=f"add_{dt}_rowbcast",
+                op="ADD",
+                kernel_source="experimental.contig_elemwise::add_rowbcast_1d_kernel",
+                loader=load_add_rowbcast_1d_jit,
+                signature_builder=(lambda _c, d=dt: {
+                    "a_ptr": GGML_TO_TRITON_PTR[d],
+                    "b_ptr": GGML_TO_TRITON_PTR[d],
+                    "out_ptr": GGML_TO_TRITON_PTR[d],
+                    "ne0": "i32",
+                    "n_elements": "i32",
+                }),
+                constexpr_builder=lambda c: dict(c.constexprs),
+                role_map={
+                    "a_ptr": ("src0", ("ptr",)),
+                    "b_ptr": ("src1", ("ptr",)),
+                    "out_ptr": ("dst", ("ptr",)),
+                    "ne0": ("ne0", ("i32", "i64")),
+                    "n_elements": ("nelements", ("i32", "i64")),
+                },
+                grid_mode="flat_1d",
+                contract={
+                    "dtype_dst": dt, "dtype_src": [dt, dt],
+                    "contiguous": True, "same_shape": False,
+                    "max_ne": 2147483647, "variant": "rowbcast",
+                },
+                tune_group=f"add_{dt}_rowbcast",
+                candidates=[
+                    TuneCandidate("bs1024_w8", {"BLOCK_SIZE": 1024}, 8, 1, 1, 1, 1, 1024),
+                ],
+                attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]], (2,): [["tt.divisibility", 16]]},
+            ))
 
     # 2. MUL: contiguous ops/mul.py::mul_kernel + 4D strided/broadcast ops/addcmul.py::_addcmul_kernel
     mul_cands = mul_contig_candidates()
