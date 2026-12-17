@@ -31,6 +31,7 @@ Usage on BI-V150 host (inside the FlagTree / CoreX + FlagGems Python venv):
 
 import argparse
 import ast
+import copy
 import hashlib
 import importlib
 import importlib.metadata as md
@@ -46,7 +47,7 @@ import tempfile
 import textwrap
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 
 SCHEMA_VERSION = 2
@@ -4407,6 +4408,250 @@ def verify_flaggems_gpu_parity():
     print("FlagGems _iluvatar --verify PASSED (ADD, MUL, UNARY, LINEAR, MV, RMS_NORM, SOFT_MAX, ROPE, FLASH_ATTN_EXT).", flush=True)
 
 
+# ---------------------------------------------------------------------------
+# Spec Filtering & Incremental Bundle Update Helpers
+# ---------------------------------------------------------------------------
+
+
+def filter_kernel_specs(
+    specs: Sequence[KernelSpec],
+    *,
+    only: Optional[str] = None,
+    filter_id: Optional[str] = None,
+) -> List[KernelSpec]:
+    """Filter kernel specs by optional --only op list and --filter-id base_id prefixes."""
+    filtered = list(specs)
+    if only is not None:
+        want = {s.strip().upper() for s in only.split(",") if s.strip()}
+        if not want:
+            raise RuntimeError(f"--only specified no valid ops: {only!r}")
+        filtered = [s for s in filtered if s.op in want]
+        if not filtered:
+            raise RuntimeError(f"--only matched zero specs: {only}")
+    if filter_id is not None:
+        prefixes = tuple(p.strip() for p in filter_id.split(",") if p.strip())
+        if not prefixes:
+            raise RuntimeError(f"--filter-id specified no valid prefixes: {filter_id!r}")
+        filtered = [s for s in filtered if s.base_id.startswith(prefixes)]
+        if not filtered:
+            suffix = f" (after --only {only})" if only is not None else ""
+            raise RuntimeError(f"--filter-id matched zero specs: {filter_id}{suffix}")
+    return filtered
+
+
+def _manifest_entry_tune_group(entry: Dict[str, Any]) -> str:
+    tune = entry.get("tune")
+    if isinstance(tune, dict):
+        group = tune.get("group")
+        if isinstance(group, str) and group:
+            return group
+    entry_id = entry.get("id")
+    return entry_id if isinstance(entry_id, str) else ""
+
+
+def compute_replaced_tune_groups(
+    specs: Sequence[KernelSpec],
+    new_kernels: Sequence[Dict[str, Any]] = (),
+) -> Set[str]:
+    """Compute tune groups replaced by compiled specs and newly emitted manifest entries."""
+    groups: Set[str] = set()
+    for spec in specs:
+        grp = spec.tune_group or spec.base_id
+        if grp:
+            groups.add(grp)
+    for entry in new_kernels:
+        if isinstance(entry, dict):
+            grp = _manifest_entry_tune_group(entry)
+            if grp:
+                groups.add(grp)
+    return groups
+
+
+def _validate_manifest_dict(data: Any, manifest_path: str, expected_arch: str) -> Dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError(f"--update-bundle expected JSON object in {manifest_path}")
+
+    schema_ver = data.get("schema_version")
+    if type(schema_ver) is not int or schema_ver != SCHEMA_VERSION:
+        raise ValueError(
+            f"--update-bundle schema_version mismatch in {manifest_path}: "
+            f"existing={schema_ver!r}, expected={SCHEMA_VERSION!r}"
+        )
+
+    target = data.get("target")
+    if not isinstance(target, dict):
+        raise ValueError(f"--update-bundle missing 'target' object in {manifest_path}")
+    existing_arch = target.get("arch")
+    if existing_arch != expected_arch:
+        raise ValueError(
+            f"--update-bundle target.arch mismatch in {manifest_path}: "
+            f"existing={existing_arch!r}, expected={expected_arch!r}"
+        )
+
+    kernels = data.get("kernels")
+    if not isinstance(kernels, list):
+        raise ValueError(f"--update-bundle invalid 'kernels' list in {manifest_path}")
+    return data
+
+
+def load_and_validate_existing_manifest(manifest_path: str, expected_arch: str) -> Dict[str, Any]:
+    """Load and validate an existing bundle manifest.json before incremental update."""
+    if not os.path.isfile(manifest_path):
+        raise FileNotFoundError(f"--update-bundle requires an existing manifest: {manifest_path}")
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"--update-bundle failed to parse existing manifest {manifest_path}: {exc}") from exc
+    return _validate_manifest_dict(data, manifest_path, expected_arch)
+
+
+def _resolve_bundle_cubin_path(bundle_dir: str, artifact: Any) -> Optional[str]:
+    """Return safe normalized path for a .cubin artifact strictly inside bundle_dir, else None."""
+    if not isinstance(artifact, str) or not artifact or not artifact.endswith(".cubin"):
+        return None
+    if os.path.isabs(artifact):
+        return None
+    bundle_real = os.path.realpath(bundle_dir)
+    raw_path = os.path.normpath(os.path.join(bundle_real, artifact))
+    try:
+        if os.path.commonpath([bundle_real, raw_path]) != bundle_real or raw_path == bundle_real:
+            return None
+        cand_real = os.path.realpath(raw_path)
+        if os.path.commonpath([bundle_real, cand_real]) != bundle_real or cand_real == bundle_real:
+            return None
+    except ValueError:
+        return None
+    return raw_path
+
+
+def merge_manifest_for_update(
+    existing_manifest: Dict[str, Any],
+    new_kernels: Sequence[Dict[str, Any]],
+    replaced_groups: Set[str],
+    *,
+    new_flaggems_meta: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Merge newly compiled kernels into an existing manifest, replacing only replaced_groups.
+
+    Returns (merged_manifest, kept_kernels, replaced_kernels).
+    """
+    kept_kernels: List[Dict[str, Any]] = []
+    replaced_kernels: List[Dict[str, Any]] = []
+    for entry in existing_manifest.get("kernels", []):
+        if isinstance(entry, dict) and _manifest_entry_tune_group(entry) in replaced_groups:
+            replaced_kernels.append(entry)
+        else:
+            kept_kernels.append(entry)
+
+    merged: Dict[str, Any] = {}
+    for key, val in existing_manifest.items():
+        if key == "kernels":
+            continue
+        merged[key] = copy.deepcopy(val)
+
+    if new_flaggems_meta:
+        if isinstance(merged.get("flaggems"), dict):
+            for fk, fv in new_flaggems_meta.items():
+                if fk not in merged["flaggems"] and fv:
+                    merged["flaggems"][fk] = fv
+        elif "flaggems" not in merged:
+            merged["flaggems"] = copy.deepcopy(new_flaggems_meta)
+
+    merged["kernels"] = kept_kernels + list(new_kernels)
+    return merged, kept_kernels, replaced_kernels
+
+
+def prune_orphaned_cubins(
+    bundle_dir: str,
+    replaced_kernels: Sequence[Dict[str, Any]],
+    active_kernels: Sequence[Dict[str, Any]],
+) -> List[str]:
+    """Delete .cubin files inside bundle_dir owned by replaced_kernels and not referenced by active_kernels."""
+    referenced_paths: Set[str] = set()
+    for entry in active_kernels:
+        if isinstance(entry, dict):
+            resolved = _resolve_bundle_cubin_path(bundle_dir, entry.get("artifact"))
+            if resolved is not None:
+                referenced_paths.add(resolved)
+
+    candidate_paths: Dict[str, str] = {}
+    for entry in replaced_kernels:
+        if isinstance(entry, dict):
+            artifact = entry.get("artifact")
+            resolved = _resolve_bundle_cubin_path(bundle_dir, artifact)
+            if resolved is not None and resolved not in referenced_paths and resolved not in candidate_paths:
+                candidate_paths[resolved] = str(artifact)
+
+    deleted: List[str] = []
+    for abs_path, art_name in candidate_paths.items():
+        if os.path.isfile(abs_path):
+            os.unlink(abs_path)
+            deleted.append(art_name)
+    return deleted
+
+
+def write_manifest_atomic(manifest_path: str, manifest: Dict[str, Any]) -> None:
+    """Write manifest.json atomically via a temp file in bundle_dir + os.replace."""
+    bundle_dir = os.path.dirname(os.path.abspath(manifest_path))
+    os.makedirs(bundle_dir, exist_ok=True)
+    mode = (os.stat(manifest_path).st_mode & 0o777) if os.path.exists(manifest_path) else 0o644
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=bundle_dir,
+            prefix=".manifest.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump(manifest, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, manifest_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def update_bundle_on_disk(
+    *,
+    bundle_dir: str,
+    expected_arch: str,
+    new_kernels: Sequence[Dict[str, Any]],
+    replaced_groups: Set[str],
+    existing_manifest: Optional[Dict[str, Any]] = None,
+    new_flaggems_meta: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+    """Validate, merge, atomically write manifest.json, and prune orphaned .cubin files.
+
+    Returns (merged_manifest, kept_kernels, replaced_kernels, deleted_cubins).
+    """
+    manifest_path = os.path.join(bundle_dir, "manifest.json")
+    if existing_manifest is None:
+        manifest_data = load_and_validate_existing_manifest(manifest_path, expected_arch)
+    else:
+        manifest_data = _validate_manifest_dict(existing_manifest, manifest_path, expected_arch)
+
+    merged_manifest, kept_kernels, replaced_kernels = merge_manifest_for_update(
+        manifest_data,
+        new_kernels,
+        replaced_groups,
+        new_flaggems_meta=new_flaggems_meta,
+    )
+    write_manifest_atomic(manifest_path, merged_manifest)
+    deleted_cubins = prune_orphaned_cubins(bundle_dir, replaced_kernels, merged_manifest["kernels"])
+    return merged_manifest, kept_kernels, replaced_kernels, deleted_cubins
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Compile unmodified FlagGems (_iluvatar) kernels via triton.compile + autotune for BI-V150."
@@ -4440,6 +4685,16 @@ def main():
     )
     ap.add_argument("--arch", default=None, help="Override target arch (e.g. 71 or ivcore11) for GPU-less cross-compile")
     ap.add_argument("--only", default=None, help="Comma-separated op filter (e.g. ADD,MUL_MAT,MUL_MAT_ID,GATED_DELTA_NET)")
+    ap.add_argument(
+        "--filter-id",
+        default=None,
+        help="Comma-separated base_id prefix filter applied after --only (e.g. moe_wna16_words,mv_f16)",
+    )
+    ap.add_argument(
+        "--update-bundle",
+        action="store_true",
+        help="Incrementally update existing <bundle_dir>/manifest.json, replacing compiled tune groups and pruning orphaned cubins",
+    )
     ap.add_argument("--dry-run-specs", action="store_true", help="Print the FlagGems kernel catalog and exit without compiling")
     ap.add_argument("--verify", action="store_true", help="Run live FlagGems _iluvatar GPU parity checks after compile")
     args = ap.parse_args()
@@ -4447,9 +4702,7 @@ def main():
     use_rdim = not args.no_runtime_dim_shim
     if args.dry_run_specs:
         specs = build_all_kernel_specs(fg_loaded=False, ext_loaded=True, use_runtime_dim_shim=use_rdim)
-        if args.only:
-            want = {s.strip().upper() for s in args.only.split(",") if s.strip()}
-            specs = [s for s in specs if s.op in want]
+        specs = filter_kernel_specs(specs, only=args.only, filter_id=args.filter_id)
         ops = sorted({s.op for s in specs})
         print(
             f"FlagGems _iluvatar AOT catalog: {len(specs)} kernel specs across {len(ops)} ops "
@@ -4496,7 +4749,10 @@ def main():
         if args.flat
         else os.path.join(os.path.abspath(args.out_dir), "iluvatar", arch_name)
     )
-    os.makedirs(bundle_dir, exist_ok=True)
+    manifest_path = os.path.join(bundle_dir, "manifest.json")
+    existing_manifest: Optional[Dict[str, Any]] = None
+    if args.update_bundle:
+        existing_manifest = load_and_validate_existing_manifest(manifest_path, arch_name)
 
     try:
         flagtree_ver = md.version("flagtree")
@@ -4504,11 +4760,10 @@ def main():
         flagtree_ver = "unknown"
 
     specs = build_all_kernel_specs(fg_loaded=True, ext_loaded=ext_loaded, use_runtime_dim_shim=use_rdim)
-    if args.only:
-        want = {s.strip().upper() for s in args.only.split(",") if s.strip()}
-        specs = [s for s in specs if s.op in want]
-        if not specs:
-            raise RuntimeError(f"--only matched zero specs: {args.only}")
+    specs = filter_kernel_specs(specs, only=args.only, filter_id=args.filter_id)
+
+    if not args.update_bundle:
+        os.makedirs(bundle_dir, exist_ok=True)
 
     eff_autotune = args.autotune_mode if has_gpu else "off"
     print(
@@ -4551,35 +4806,47 @@ def main():
     if use_rdim:
         flaggems_meta["runtime_dim_shim"] = RUNTIME_DIM_SHIM_TAG
 
-    manifest = {
-        "schema_version": SCHEMA_VERSION,
-        "target": {
-            "backend": TARGET_BACKEND,
-            "arch": arch_name,
-            "cc_major": cc_major,
-            "cc_minor": cc_minor,
-            "warp_size": warp_size,
-        },
-        "compiler": {
-            "name": "flagtree-triton",
-            "version": flagtree_ver,
-            "triton_version": getattr(triton, "__version__", "unknown"),
-            "api": "triton.compile",
-        },
-        "flaggems": flaggems_meta,
-        "kernels": kernels,
-    }
-
-    manifest_path = os.path.join(bundle_dir, "manifest.json")
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
-        f.write("\n")
-
-    print(
-        f"Wrote {len(kernels)} FlagGems _iluvatar AOT kernel(s) to {manifest_path} "
-        f"in {time.monotonic() - t_start:.1f}s.",
-        flush=True,
-    )
+    if args.update_bundle:
+        replaced_groups = compute_replaced_tune_groups(specs, kernels)
+        merged_manifest, kept_kernels, replaced_kernels, deleted_cubins = update_bundle_on_disk(
+            bundle_dir=bundle_dir,
+            expected_arch=arch_name,
+            new_kernels=kernels,
+            replaced_groups=replaced_groups,
+            existing_manifest=existing_manifest,
+            new_flaggems_meta=flaggems_meta,
+        )
+        print(
+            f"Updated {manifest_path}: kept {len(kept_kernels)}, replaced {len(replaced_kernels)}, "
+            f"added {len(kernels)}, total {len(merged_manifest['kernels'])} kernel(s), "
+            f"deleted {len(deleted_cubins)} orphaned cubin(s) in {time.monotonic() - t_start:.1f}s.",
+            flush=True,
+        )
+    else:
+        manifest = {
+            "schema_version": SCHEMA_VERSION,
+            "target": {
+                "backend": TARGET_BACKEND,
+                "arch": arch_name,
+                "cc_major": cc_major,
+                "cc_minor": cc_minor,
+                "warp_size": warp_size,
+            },
+            "compiler": {
+                "name": "flagtree-triton",
+                "version": flagtree_ver,
+                "triton_version": getattr(triton, "__version__", "unknown"),
+                "api": "triton.compile",
+            },
+            "flaggems": flaggems_meta,
+            "kernels": kernels,
+        }
+        write_manifest_atomic(manifest_path, manifest)
+        print(
+            f"Wrote {len(kernels)} FlagGems _iluvatar AOT kernel(s) to {manifest_path} "
+            f"in {time.monotonic() - t_start:.1f}s.",
+            flush=True,
+        )
 
     if args.verify:
         if not has_gpu:
