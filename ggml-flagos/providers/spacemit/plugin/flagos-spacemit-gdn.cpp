@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -589,6 +590,141 @@ __attribute__((noinline)) void gdn_recurrent_transposed(float *       state,
     }
 }
 
+// FLAGOS_SPACEMIT_GDN_DELAYED: on, unset or empty (default) uses the bit-exact delayed rank-one update and
+// stride-H_k head pairing in gdn_recurrent_transposed; off keeps the original two-pass transposed kernel for A/B tests.
+bool gdn_delayed_from_env() {
+    static std::atomic<bool>     cached{ true };
+    static std::atomic<uint32_t> seen{ 0 };
+    return spacemit_cached_switch(cached, seen, []() {
+        const char * v = std::getenv("FLAGOS_SPACEMIT_GDN_DELAYED");
+        if (v == nullptr || v[0] == '\0' || std::strcmp(v, "on") == 0 || std::strcmp(v, "1") == 0) {
+            return true;
+        }
+        if (std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0) {
+            return false;
+        }
+        return true;
+    });
+}
+
+// Bit-exact delayed rank-one update for transposed state in TCM: folds token (t - 1)'s decay + rank-one update into
+// token t's single pass over `state`, cutting TCM state traffic from 3 to 2 transfers/token plus one final flush.
+// Uses identical instruction sequence (vfmul_vf + vfmacc_vf for update; vfadd(vfmul_vf) for sk/sq) as
+// gdn_recurrent_transposed so output and state are bit-identical (NMSE = 0.0). `prev_delta` is read before the i-loop
+// and overwritten in place with the new `delta` after it.
+__attribute__((noinline)) void gdn_recurrent_transposed_delayed_step(float *       state,
+                                                                     const float * k,
+                                                                     const float * q,
+                                                                     float         decay_scalar,
+                                                                     const float * v,
+                                                                     float         beta,
+                                                                     float         kq,
+                                                                     float         scale,
+                                                                     float *       out,
+                                                                     float *       prev_delta,
+                                                                     const float * prev_k,
+                                                                     float         prev_decay,
+                                                                     bool          has_prev,
+                                                                     int64_t       d) {
+    for (int64_t j = 0; j < d;) {
+        const size_t vl = __riscv_vsetvl_e32m2(d - j);
+        auto         k0 = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+        auto         k1 = k0, k2 = k0, k3 = k0, q0 = k0, q1 = k0, q2 = k0, q3 = k0;
+        if (has_prev) {
+            const auto pd = __riscv_vle32_v_f32m2(prev_delta + j, vl);
+            for (int64_t i = 0; i < d; i += 4) {
+                auto s0 = __riscv_vle32_v_f32m2(state + (i + 0) * d + j, vl);
+                auto s1 = __riscv_vle32_v_f32m2(state + (i + 1) * d + j, vl);
+                auto s2 = __riscv_vle32_v_f32m2(state + (i + 2) * d + j, vl);
+                auto s3 = __riscv_vle32_v_f32m2(state + (i + 3) * d + j, vl);
+                s0      = __riscv_vfmul_vf_f32m2(s0, prev_decay, vl);
+                s1      = __riscv_vfmul_vf_f32m2(s1, prev_decay, vl);
+                s2      = __riscv_vfmul_vf_f32m2(s2, prev_decay, vl);
+                s3      = __riscv_vfmul_vf_f32m2(s3, prev_decay, vl);
+                s0      = __riscv_vfmacc_vf_f32m2(s0, prev_k[i + 0], pd, vl);
+                s1      = __riscv_vfmacc_vf_f32m2(s1, prev_k[i + 1], pd, vl);
+                s2      = __riscv_vfmacc_vf_f32m2(s2, prev_k[i + 2], pd, vl);
+                s3      = __riscv_vfmacc_vf_f32m2(s3, prev_k[i + 3], pd, vl);
+                __riscv_vse32_v_f32m2(state + (i + 0) * d + j, s0, vl);
+                __riscv_vse32_v_f32m2(state + (i + 1) * d + j, s1, vl);
+                __riscv_vse32_v_f32m2(state + (i + 2) * d + j, s2, vl);
+                __riscv_vse32_v_f32m2(state + (i + 3) * d + j, s3, vl);
+                s0 = __riscv_vfmul_vf_f32m2(s0, decay_scalar, vl);
+                s1 = __riscv_vfmul_vf_f32m2(s1, decay_scalar, vl);
+                s2 = __riscv_vfmul_vf_f32m2(s2, decay_scalar, vl);
+                s3 = __riscv_vfmul_vf_f32m2(s3, decay_scalar, vl);
+                k0 = __riscv_vfadd_vv_f32m2(k0, __riscv_vfmul_vf_f32m2(s0, k[i + 0], vl), vl);
+                k1 = __riscv_vfadd_vv_f32m2(k1, __riscv_vfmul_vf_f32m2(s1, k[i + 1], vl), vl);
+                k2 = __riscv_vfadd_vv_f32m2(k2, __riscv_vfmul_vf_f32m2(s2, k[i + 2], vl), vl);
+                k3 = __riscv_vfadd_vv_f32m2(k3, __riscv_vfmul_vf_f32m2(s3, k[i + 3], vl), vl);
+                q0 = __riscv_vfadd_vv_f32m2(q0, __riscv_vfmul_vf_f32m2(s0, q[i + 0], vl), vl);
+                q1 = __riscv_vfadd_vv_f32m2(q1, __riscv_vfmul_vf_f32m2(s1, q[i + 1], vl), vl);
+                q2 = __riscv_vfadd_vv_f32m2(q2, __riscv_vfmul_vf_f32m2(s2, q[i + 2], vl), vl);
+                q3 = __riscv_vfadd_vv_f32m2(q3, __riscv_vfmul_vf_f32m2(s3, q[i + 3], vl), vl);
+            }
+        } else {
+            for (int64_t i = 0; i < d; i += 4) {
+                auto s0 = __riscv_vle32_v_f32m2(state + (i + 0) * d + j, vl);
+                auto s1 = __riscv_vle32_v_f32m2(state + (i + 1) * d + j, vl);
+                auto s2 = __riscv_vle32_v_f32m2(state + (i + 2) * d + j, vl);
+                auto s3 = __riscv_vle32_v_f32m2(state + (i + 3) * d + j, vl);
+                s0      = __riscv_vfmul_vf_f32m2(s0, decay_scalar, vl);
+                s1      = __riscv_vfmul_vf_f32m2(s1, decay_scalar, vl);
+                s2      = __riscv_vfmul_vf_f32m2(s2, decay_scalar, vl);
+                s3      = __riscv_vfmul_vf_f32m2(s3, decay_scalar, vl);
+                k0      = __riscv_vfadd_vv_f32m2(k0, __riscv_vfmul_vf_f32m2(s0, k[i + 0], vl), vl);
+                k1      = __riscv_vfadd_vv_f32m2(k1, __riscv_vfmul_vf_f32m2(s1, k[i + 1], vl), vl);
+                k2      = __riscv_vfadd_vv_f32m2(k2, __riscv_vfmul_vf_f32m2(s2, k[i + 2], vl), vl);
+                k3      = __riscv_vfadd_vv_f32m2(k3, __riscv_vfmul_vf_f32m2(s3, k[i + 3], vl), vl);
+                q0      = __riscv_vfadd_vv_f32m2(q0, __riscv_vfmul_vf_f32m2(s0, q[i + 0], vl), vl);
+                q1      = __riscv_vfadd_vv_f32m2(q1, __riscv_vfmul_vf_f32m2(s1, q[i + 1], vl), vl);
+                q2      = __riscv_vfadd_vv_f32m2(q2, __riscv_vfmul_vf_f32m2(s2, q[i + 2], vl), vl);
+                q3      = __riscv_vfadd_vv_f32m2(q3, __riscv_vfmul_vf_f32m2(s3, q[i + 3], vl), vl);
+            }
+        }
+        const auto sk =
+            __riscv_vfadd_vv_f32m2(__riscv_vfadd_vv_f32m2(k0, k1, vl), __riscv_vfadd_vv_f32m2(k2, k3, vl), vl);
+        const auto sq =
+            __riscv_vfadd_vv_f32m2(__riscv_vfadd_vv_f32m2(q0, q1, vl), __riscv_vfadd_vv_f32m2(q2, q3, vl), vl);
+        auto delta = __riscv_vfsub_vv_f32m2(__riscv_vle32_v_f32m2(v + j, vl), sk, vl);
+        delta      = __riscv_vfmul_vf_f32m2(delta, beta, vl);
+        __riscv_vse32_v_f32m2(out + j, __riscv_vfmul_vf_f32m2(__riscv_vfmacc_vf_f32m2(sq, kq, delta, vl), scale, vl),
+                              vl);
+        __riscv_vse32_v_f32m2(prev_delta + j, delta, vl);
+        j += vl;
+    }
+}
+
+__attribute__((noinline)) void gdn_recurrent_transposed_flush(float *       state,
+                                                              const float * prev_k,
+                                                              const float * prev_delta,
+                                                              float         prev_decay,
+                                                              int64_t       d) {
+    for (int64_t j = 0; j < d;) {
+        const size_t vl = __riscv_vsetvl_e32m2(d - j);
+        const auto   pd = __riscv_vle32_v_f32m2(prev_delta + j, vl);
+        for (int64_t i = 0; i < d; i += 4) {
+            auto s0 = __riscv_vle32_v_f32m2(state + (i + 0) * d + j, vl);
+            auto s1 = __riscv_vle32_v_f32m2(state + (i + 1) * d + j, vl);
+            auto s2 = __riscv_vle32_v_f32m2(state + (i + 2) * d + j, vl);
+            auto s3 = __riscv_vle32_v_f32m2(state + (i + 3) * d + j, vl);
+            s0      = __riscv_vfmul_vf_f32m2(s0, prev_decay, vl);
+            s1      = __riscv_vfmul_vf_f32m2(s1, prev_decay, vl);
+            s2      = __riscv_vfmul_vf_f32m2(s2, prev_decay, vl);
+            s3      = __riscv_vfmul_vf_f32m2(s3, prev_decay, vl);
+            s0      = __riscv_vfmacc_vf_f32m2(s0, prev_k[i + 0], pd, vl);
+            s1      = __riscv_vfmacc_vf_f32m2(s1, prev_k[i + 1], pd, vl);
+            s2      = __riscv_vfmacc_vf_f32m2(s2, prev_k[i + 2], pd, vl);
+            s3      = __riscv_vfmacc_vf_f32m2(s3, prev_k[i + 3], pd, vl);
+            __riscv_vse32_v_f32m2(state + (i + 0) * d + j, s0, vl);
+            __riscv_vse32_v_f32m2(state + (i + 1) * d + j, s1, vl);
+            __riscv_vse32_v_f32m2(state + (i + 2) * d + j, s2, vl);
+            __riscv_vse32_v_f32m2(state + (i + 3) * d + j, s3, vl);
+        }
+        j += vl;
+    }
+}
+
 // SpacemiT's gdn_recurrent_rows_lookahead, copied: one token, a row of exactly one m4 register group, two rows at a
 // time with the next two loaded before this pair is updated; d even
 __attribute__((noinline)) void gdn_recurrent_rows_lookahead(float *       dst,
@@ -687,12 +823,34 @@ void gdn_rvv(ggml_tensor * dst,
     // flagos: the tile's TCM for the fork's ctx.shared, GGML_PAD for its align_up
     const uintptr_t shared_begin = reinterpret_cast<uintptr_t>(tcm);
     const size_t    tcm_offset   = GGML_PAD(shared_begin, GDN_TCM_ALIGNMENT) - shared_begin;
+    const size_t    tcm_avail    = (tcm != nullptr && tcm_offset <= tcm_size) ? (tcm_size - tcm_offset) : 0;
     const size_t    tcm_bytes    = (S_v * S_v + 3 * S_v) * sizeof(float);
     const bool      transposed   = K == 1 && !kda && n_tokens >= GDN_CHUNK_SIZE && S_v % 4 == 0 &&
                             S_v >= (int64_t) __riscv_vsetvlmax_e32m2() && S_v <= (int64_t) __riscv_vsetvlmax_e32m4() &&
-                            tcm != nullptr && tcm_offset <= tcm_size && tcm_bytes <= tcm_size - tcm_offset;
+                            tcm_avail >= tcm_bytes;
     float * tcm_state = transposed ? reinterpret_cast<float *>(shared_begin + tcm_offset) : nullptr;
     float * staged    = transposed ? tcm_state + S_v * S_v : nullptr;
+
+    // Stride-H_k head pairing: when H = v_repeat * H_k (v_repeat in {2, 3, 4}, H_q == H_k), group modulo-shared
+    // heads h + m * H_k consecutively on the same tile so q/k stay hot in L1 and (in TCM delayed mode) are staged
+    // and dotted once per group.
+    const bool    use_delayed = gdn_delayed_from_env();
+    const int64_t H_k         = src_k->ne[1];
+    const int64_t H_q         = src_q->ne[1];
+    const int64_t v_repeat    = (use_delayed && H_k > 0 && H_q == H_k && H % H_k == 0 && H / H_k >= 2 && H / H_k <= 4) ?
+                                    (H / H_k) :
+                                    1;
+    const auto    map_ir      = [&](int64_t ir, int64_t & iv1, int64_t & iv3) {
+        iv3 = ir / H;
+        const int64_t h_idx = ir % H;
+        if (v_repeat > 1) {
+            const int64_t hk = h_idx / v_repeat;
+            const int64_t m  = h_idx % v_repeat;
+            iv1              = hk + m * H_k;
+        } else {
+            iv1 = h_idx;
+        }
+    };
 
     // prefill: chunkwise form (the token recurrence below handles the remaining cases)
     if (!transposed && K == 1 && !kda && n_tokens >= GDN_CHUNK_SIZE && S_v <= (int64_t) __riscv_vsetvlmax_e32m4() &&
@@ -705,8 +863,8 @@ void gdn_rvv(ggml_tensor * dst,
         const int64_t        rk3c = n_seqs / src_k->ne[3];
         const gdn_chunk_args args = { src_q, src_k, src_v, src_g, src_beta, S_v, H, n_tokens, scale };
         for (int64_t ir = ir0; ir < ir1; ++ir) {
-            const int64_t iv1 = ir % H;
-            const int64_t iv3 = ir / H;
+            int64_t iv1 = 0, iv3 = 0;
+            map_ir(ir, iv1, iv3);
             gdn_chunked_head(args, iv1 % src_q->ne[1], iv1 % src_k->ne[1], iv1, iv3 / rq3c, iv3 / rk3c, iv3,
                              state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v,
                              state_out_base + (iv3 * H + iv1) * S_v * S_v,
@@ -725,9 +883,93 @@ void gdn_rvv(ggml_tensor * dst,
     const int64_t rq3 = src_v->ne[3] / src_q->ne[3];
     const int64_t rk3 = src_v->ne[3] / src_k->ne[3];
 
+    if (transposed && use_delayed && tcm_avail >= (size_t) (S_v * S_v + 5 * S_v) * sizeof(float)) {
+        // Delayed rank-one update + modulo-shared q/k head grouping in TCM.
+        // Layout for a group of g heads (1 <= g <= 4):
+        //   g * S_v * S_v  (states) + 2 * S_v (k ping-pong) + S_v (q) + S_v (v) + g * S_v (prev_delta[0..g-1])
+        int64_t max_g = 1;
+        while (max_g < v_repeat &&
+               (size_t) ((max_g + 1) * S_v * S_v + (4 + (max_g + 1)) * S_v) * sizeof(float) <= tcm_avail) {
+            ++max_g;
+        }
+        for (int64_t ir = ir0; ir < ir1;) {
+            int64_t iv1_g[4], iv3_0 = 0;
+            map_ir(ir, iv1_g[0], iv3_0);
+            const int64_t iq1 = iv1_g[0] % H_q;
+            const int64_t ik1 = iv1_g[0] % H_k;
+            const int64_t iq3 = iv3_0 / rq3;
+            const int64_t ik3 = iv3_0 / rk3;
+
+            int64_t g = 1;
+            while (g < max_g && ir + g < ir1) {
+                int64_t nv1 = 0, nv3 = 0;
+                map_ir(ir + g, nv1, nv3);
+                if (nv3 != iv3_0 || (nv1 % H_q) != iq1 || (nv1 % H_k) != ik1) {
+                    break;
+                }
+                iv1_g[g++] = nv1;
+            }
+
+            float * states[4];
+            for (int64_t mi = 0; mi < g; ++mi) {
+                states[mi] = tcm_state + mi * S_v * S_v;
+                const float * s_in = state_in_base + iv3_0 * state_seq_stride + iv1_g[mi] * S_v * S_v;
+                gdn_transpose(S_v, S_v, s_in, S_v, states[mi], S_v);
+            }
+            float * k_buf[2] = { tcm_state + g * S_v * S_v, tcm_state + g * S_v * S_v + S_v };
+            float * q_buf    = k_buf[1] + S_v;
+            float * v_buf    = q_buf + S_v;
+            float * pdel[4];
+            float   pdec[4] = {};
+            for (int64_t mi = 0; mi < g; ++mi) {
+                pdel[mi] = v_buf + (1 + mi) * S_v;
+            }
+            float * attn_g[4];
+            for (int64_t mi = 0; mi < g; ++mi) {
+                attn_g[mi] = attn_out_base + (iv3_0 * n_tokens * H + iv1_g[mi]) * S_v;
+            }
+
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                const float * q_src = (const float *) ((const char *) src_q->data + iq3 * src_q->nb[3] +
+                                                       t * src_q->nb[2] + iq1 * src_q->nb[1]);
+                const float * k_src = (const float *) ((const char *) src_k->data + ik3 * src_k->nb[3] +
+                                                       t * src_k->nb[2] + ik1 * src_k->nb[1]);
+                float *       k_cur = k_buf[t & 1];
+                const float * k_prv = k_buf[(t - 1) & 1];
+                std::memcpy(k_cur, k_src, (size_t) S_v * sizeof(float));
+                std::memcpy(q_buf, q_src, (size_t) S_v * sizeof(float));
+                const float kq = rvv_gdn_dot_f32(k_cur, q_buf, S_v);
+
+                for (int64_t mi = 0; mi < g; ++mi) {
+                    const int64_t iv1   = iv1_g[mi];
+                    const float * v_src = (const float *) ((const char *) src_v->data + iv3_0 * src_v->nb[3] +
+                                                           t * src_v->nb[2] + iv1 * src_v->nb[1]);
+                    const float   beta  = *(const float *) ((const char *) src_beta->data + iv3_0 * src_beta->nb[3] +
+                                                           t * src_beta->nb[2] + iv1 * src_beta->nb[1]);
+                    const float * g_src = (const float *) ((const char *) src_g->data + iv3_0 * src_g->nb[3] +
+                                                           t * src_g->nb[2] + iv1 * src_g->nb[1]);
+                    const float   dec   = expf(g_src[0]);
+                    std::memcpy(v_buf, v_src, (size_t) S_v * sizeof(float));
+                    gdn_recurrent_transposed_delayed_step(states[mi], k_cur, q_buf, dec, v_buf, beta, kq, scale,
+                                                          attn_g[mi], pdel[mi], k_prv, pdec[mi], t > 0, S_v);
+                    pdec[mi] = dec;
+                    attn_g[mi] += S_v * H;
+                }
+            }
+
+            const float * k_last = k_buf[(n_tokens - 1) & 1];
+            for (int64_t mi = 0; mi < g; ++mi) {
+                gdn_recurrent_transposed_flush(states[mi], k_last, pdel[mi], pdec[mi], S_v);
+                gdn_transpose(S_v, S_v, states[mi], S_v, state_out_base + (iv3_0 * H + iv1_g[mi]) * S_v * S_v, S_v);
+            }
+            ir += g;
+        }
+        return;
+    }
+
     for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t iv1 = ir % H;
-        const int64_t iv3 = ir / H;
+        int64_t iv1 = 0, iv3 = 0;
+        map_ir(ir, iv1, iv3);
         const int64_t iq1 = iv1 % src_q->ne[1];
         const int64_t ik1 = iv1 % src_k->ne[1];
         const int64_t iq3 = iv3 / rq3;

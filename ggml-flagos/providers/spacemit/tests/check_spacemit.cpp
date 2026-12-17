@@ -11660,6 +11660,82 @@ static int check_gdn(ggml_backend_dev_t dev) {
         }
     }
 
+    // Stage 2D.1: bit-exactness (memcmp == 0, NMSE = 0.0) of delayed rank-one update + stride-H_k head pairing
+    // across v_repeat in {1, 2, 3, 4} (including Qwen4's S_v=128, H=32, H_k=16, v_repeat=2).
+    {
+        const struct {
+            const char * what;
+            int64_t      S_v;
+            int64_t      H_k;
+            int64_t      v_repeat;
+            int64_t      n_tokens;
+            int64_t      n_seqs;
+        } d21_cases[] = {
+            { "v_repeat=1", 128, 4, 1, 24, 1 },
+            { "v_repeat=2", 128, 16, 2, 24, 1 },
+            { "v_repeat=3", 128, 4, 3, 20, 2 },
+            { "v_repeat=4", 128, 4, 4, 20, 1 },
+        };
+        uint32_t seed_d21 = 0x2d010001u;
+        for (const auto & dc : d21_cases) {
+            const int64_t H   = dc.H_k * dc.v_repeat;
+            const int64_t n_q = dc.S_v * dc.H_k * dc.n_tokens * dc.n_seqs;
+            const int64_t n_v = dc.S_v * H * dc.n_tokens * dc.n_seqs;
+            const int64_t n_g = H * dc.n_tokens * dc.n_seqs;
+            const int64_t n_s = dc.S_v * dc.S_v * H * dc.n_seqs;
+            const auto    qf  = random_values(n_q, seed_d21++, 0.25f);
+            const auto    kf  = random_values(n_q, seed_d21++, 0.25f);
+            const auto    vf  = random_values(n_v, seed_d21++, 0.25f);
+            std::vector<float> gf((size_t) n_g), bf((size_t) n_g);
+            const auto    gr  = random_values(n_g, seed_d21++, 1.0f);
+            const auto    br  = random_values(n_g, seed_d21++, 1.0f);
+            for (int64_t i = 0; i < n_g; ++i) {
+                gf[(size_t) i] = -0.25f * std::fabs(gr[(size_t) i]);
+                bf[(size_t) i] = 0.05f + 0.4f * std::fabs(br[(size_t) i]);
+            }
+            const auto sf = random_values(n_s, seed_d21++, 0.1f);
+
+            auto run_mode = [&](const char * mode, std::vector<float> & out) {
+                env_override     env("FLAGOS_SPACEMIT_GDN_DELAYED", mode);
+                ggml_init_params p   = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+                ggml_context *   ctx = ggml_init(p);
+                REQUIRE(ctx != nullptr);
+                ggml_tensor * qt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dc.S_v, dc.H_k, dc.n_tokens, dc.n_seqs);
+                ggml_tensor * kt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dc.S_v, dc.H_k, dc.n_tokens, dc.n_seqs);
+                ggml_tensor * vt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dc.S_v, H, dc.n_tokens, dc.n_seqs);
+                ggml_tensor * gt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, dc.n_tokens, dc.n_seqs);
+                ggml_tensor * bt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, dc.n_tokens, dc.n_seqs);
+                ggml_tensor * st = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dc.S_v, dc.S_v, H, dc.n_seqs);
+                ggml_tensor * y  = ggml_gated_delta_net(ctx, qt, kt, vt, gt, bt, st, 1);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+                REQUIRE(buf != nullptr);
+                ggml_backend_tensor_set(qt, qf.data(), 0, qf.size() * sizeof(float));
+                ggml_backend_tensor_set(kt, kf.data(), 0, kf.size() * sizeof(float));
+                ggml_backend_tensor_set(vt, vf.data(), 0, vf.size() * sizeof(float));
+                ggml_backend_tensor_set(gt, gf.data(), 0, gf.size() * sizeof(float));
+                ggml_backend_tensor_set(bt, bf.data(), 0, bf.size() * sizeof(float));
+                ggml_backend_tensor_set(st, sf.data(), 0, sf.size() * sizeof(float));
+                ggml_cgraph * gf_g = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf_g, y);
+                CHECK(ggml_backend_graph_compute(backend, gf_g) == GGML_STATUS_SUCCESS);
+                out.resize((size_t) ggml_nelements(y));
+                ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(float));
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return 0;
+            };
+            std::vector<float> out_on, out_off;
+            run_mode("on", out_on);
+            run_mode("off", out_off);
+            const bool exact = out_on.size() == out_off.size() &&
+                               std::memcmp(out_on.data(), out_off.data(), out_on.size() * sizeof(float)) == 0;
+            if (!exact) {
+                std::fprintf(stderr, "FAIL: GATED_DELTA_NET delayed %s: not bit-identical to baseline\n", dc.what);
+                g_failures++;
+            }
+        }
+    }
+
     // what the contract takes and what it refuses
     {
         ggml_init_params p   = { ggml_tensor_overhead() * 64, nullptr, true };
