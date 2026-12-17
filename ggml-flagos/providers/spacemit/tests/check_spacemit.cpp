@@ -17574,6 +17574,70 @@ static int check_qwen4(ggml_backend_dev_t dev, bool host) {
                 }
                 n_op_cases++;
             }
+
+            // Stage 2F: RVV e32m8 ordered-i32 quickselect in TCM (N=2176 k=512, all-equal, ties, +-0, +-inf, +-NaN,
+            // k=0, and N=65536 TCM-overflow fallback). Compare sorted selected indices directly against
+            // FLAGOS_SPACEMIT_TOP_K=ref (exact smaller-index tie-breaking) and value multiset against CPU.
+            auto check_topk_case = [&](int64_t n_col, int64_t n_row, int64_t k_top, const std::vector<float> & vals) {
+                auto run_mode = [&](const char * mode) {
+                    env_override env("FLAGOS_SPACEMIT_TOP_K", mode);
+                    return run_pair(
+                        [&](ggml_context * ctx, std::vector<ggml_tensor *> & in) {
+                            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_col, n_row);
+                            in              = { a };
+                            return ggml_top_k(ctx, a, (int) k_top);
+                        },
+                        [&](const std::vector<ggml_tensor *> & in) {
+                            ggml_backend_tensor_set(in[0], vals.data(), 0, vals.size() * sizeof(float));
+                        });
+                };
+                const auto r_opt = run_mode(nullptr);
+                const auto r_ref = run_mode("ref");
+                if (k_top == 0) {
+                    n_op_cases++;
+                    return;
+                }
+                const auto * do_i = reinterpret_cast<const int32_t *>(r_opt.dev_bytes.data());
+                const auto * dr_i = reinterpret_cast<const int32_t *>(r_ref.dev_bytes.data());
+                for (int64_t row = 0; row < n_row; ++row) {
+                    std::vector<int32_t> so(do_i + row * k_top, do_i + (row + 1) * k_top);
+                    std::vector<int32_t> sr(dr_i + row * k_top, dr_i + (row + 1) * k_top);
+                    std::sort(so.begin(), so.end());
+                    std::sort(sr.begin(), sr.end());
+                    CHECK(so == sr);  // exact same top-k index set (including tie-breaking and NaN-last)
+                }
+                n_op_cases++;
+            };
+
+            // 1. N=2176, k=512 (Qwen4 d=8192 shape)
+            check_topk_case(2176, 4, 512, random_values(2176 * 4, 611, 3.0f));
+            // 2. Special values: all-equal, +-0 ties, +-inf, +-NaN (N=512, k=64)
+            {
+                std::vector<float> sp(512 * 4, 0.0f);
+                // row 0: all equal
+                std::fill(sp.begin(), sp.begin() + 512, 1.25f);
+                // row 1: alternating +0.0f / -0.0f (must tie-break by smaller index: 0..63)
+                for (int i = 0; i < 512; ++i) {
+                    sp[512 + i] = (i & 1) ? -0.0f : +0.0f;
+                }
+                // row 2: +-inf, finite, +NaN, -NaN (NaN must sort strictly below -inf)
+                for (int i = 0; i < 512; ++i) {
+                    sp[2 * 512 + i] = -INFINITY;
+                }
+                sp[2 * 512 + 10]  = +INFINITY;
+                sp[2 * 512 + 20]  = NAN;
+                sp[2 * 512 + 30]  = -NAN;
+                sp[2 * 512 + 100] = -1000.0f;
+                sp[2 * 512 + 200] = +1000.0f;
+                // row 3: many ties around the pivot
+                for (int i = 0; i < 512; ++i) {
+                    sp[3 * 512 + i] = (float) (i % 7);
+                }
+                check_topk_case(512, 4, 64, sp);
+                check_topk_case(512, 1, 0, std::vector<float>(512, 1.0f));
+            }
+            // 3. N=65536 (> 49,152 TCM limit -> fallback)
+            check_topk_case(65536, 1, 32, random_values(65536, 619, 2.0f));
         }
 
         // TOP_K_MASK: F16 (1-D broadcast keep mask + blocks + score + extra + sentinels) and F32 direct

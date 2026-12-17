@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 
 namespace {
 
@@ -994,6 +995,152 @@ struct top_k_cmp {
         return a < b;
     }
 };
+
+#if defined(GGML_FLAGOS_SPACEMIT_RVV)
+bool top_k_rvv_from_env() {
+    static std::atomic<bool>     cached{ true };
+    static std::atomic<uint32_t> seen{ 0 };
+    return spacemit_cached_switch(cached, seen, []() {
+        const char * v = std::getenv("FLAGOS_SPACEMIT_TOP_K");
+        if (v == nullptr || v[0] == '\0' || std::strcmp(v, "rvv") == 0 || std::strcmp(v, "on") == 0) {
+            return true;
+        }
+        if (std::strcmp(v, "ref") == 0 || std::strcmp(v, "off") == 0) {
+            return false;
+        }
+        return true;
+    });
+}
+
+// Order-preserving float -> int32_t mapping:
+//   -0.0f -> +0.0f (key 0), finite/inf -> u ^ (-(u >> 31) & 0x7fffffff), NaN -> INT32_MIN (< -inf = -2139095041).
+inline vint32m8_t top_k_f32_to_key_i32m8(const float * src, size_t vl) {
+    const vuint32m8_t raw   = __riscv_vle32_v_u32m8(reinterpret_cast<const uint32_t *>(src), vl);
+    const vuint32m8_t abs_u = __riscv_vand_vx_u32m8(raw, 0x7fffffffu, vl);
+    const vbool4_t    m_z   = __riscv_vmseq_vx_u32m8_b4(abs_u, 0u, vl);
+    const vbool4_t    m_nan = __riscv_vmsgtu_vx_u32m8_b4(abs_u, 0x7f800000u, vl);
+    const vuint32m8_t u     = __riscv_vmerge_vxm_u32m8(raw, 0u, m_z, vl);
+    const vuint32m8_t smask = __riscv_vand_vx_u32m8(
+        __riscv_vreinterpret_v_i32m8_u32m8(__riscv_vsra_vx_i32m8(__riscv_vreinterpret_v_u32m8_i32m8(u), 31, vl)),
+        0x7fffffffu, vl);
+    const vint32m8_t key = __riscv_vreinterpret_v_u32m8_i32m8(__riscv_vxor_vv_u32m8(u, smask, vl));
+    return __riscv_vmerge_vxm_i32m8(key, INT32_MIN, m_nan, vl);
+}
+
+inline int32_t median3_i32(int32_t a, int32_t b, int32_t c) {
+    if (a < b) {
+        std::swap(a, b);
+    }
+    if (b < c) {
+        std::swap(b, c);
+        if (a < b) {
+            std::swap(a, b);
+        }
+    }
+    return b;
+}
+
+// Single-tile RVV e32m8 ordered-i32 quickselect on keys in TCM + in-order rescan (smaller index wins ties).
+void top_k_row_rvv_tcm(const float * src_data, int32_t * dst_data, int64_t n, int64_t top_k, int32_t * buf_a,
+                       int32_t * buf_b) {
+    for (int64_t j = 0; j < n;) {
+        const size_t vl = __riscv_vsetvl_e32m8((size_t) (n - j));
+        __riscv_vse32_v_i32m8(buf_a + j, top_k_f32_to_key_i32m8(src_data + j, vl), vl);
+        j += (int64_t) vl;
+    }
+
+    int32_t * cur   = buf_a;
+    int32_t * nxt   = buf_b;
+    int64_t   len   = n;
+    int64_t   rem_k = top_k;  // 1-indexed kth largest
+    int32_t   pivot = 0;
+    bool      found = false;
+
+    for (int round = 0; round < 8; ++round) {
+        if (len <= 64) {
+            std::nth_element(cur, cur + (rem_k - 1), cur + len, std::greater<int32_t>());
+            pivot = cur[rem_k - 1];
+            found = true;
+            break;
+        }
+        const int32_t cand = median3_i32(cur[0], cur[len / 2], cur[len - 1]);
+        int64_t       n_gt = 0;
+        int64_t       n_eq = 0;
+        for (int64_t j = 0; j < len;) {
+            const size_t     vl   = __riscv_vsetvl_e32m8((size_t) (len - j));
+            const vint32m8_t vk   = __riscv_vle32_v_i32m8(cur + j, vl);
+            const vbool4_t   m_gt = __riscv_vmsgt_vx_i32m8_b4(vk, cand, vl);
+            const vbool4_t   m_eq = __riscv_vmseq_vx_i32m8_b4(vk, cand, vl);
+            const size_t     c_gt = __riscv_vcpop_m_b4(m_gt, vl);
+            const size_t     c_eq = __riscv_vcpop_m_b4(m_eq, vl);
+            if (c_gt > 0) {
+                __riscv_vse32_v_i32m8(nxt + n_gt, __riscv_vcompress_vm_i32m8(vk, m_gt, vl), c_gt);
+                n_gt += (int64_t) c_gt;
+            }
+            n_eq += (int64_t) c_eq;
+            j += (int64_t) vl;
+        }
+        if (n_gt >= rem_k) {
+            std::swap(cur, nxt);
+            len = n_gt;
+        } else if (n_gt + n_eq >= rem_k) {
+            pivot = cand;
+            found = true;
+            break;
+        } else {
+            int64_t n_lt = 0;
+            for (int64_t j = 0; j < len;) {
+                const size_t     vl   = __riscv_vsetvl_e32m8((size_t) (len - j));
+                const vint32m8_t vk   = __riscv_vle32_v_i32m8(cur + j, vl);
+                const vbool4_t   m_lt = __riscv_vmslt_vx_i32m8_b4(vk, cand, vl);
+                const size_t     c_lt = __riscv_vcpop_m_b4(m_lt, vl);
+                if (c_lt > 0) {
+                    __riscv_vse32_v_i32m8(nxt + n_lt, __riscv_vcompress_vm_i32m8(vk, m_lt, vl), c_lt);
+                    n_lt += (int64_t) c_lt;
+                }
+                j += (int64_t) vl;
+            }
+            rem_k -= (n_gt + n_eq);
+            std::swap(cur, nxt);
+            len = n_lt;
+        }
+    }
+    if (!found) {
+        std::nth_element(cur, cur + (rem_k - 1), cur + len, std::greater<int32_t>());
+        pivot = cur[rem_k - 1];
+    }
+
+    // In-order rescan over 0..n-1: emit key > pivot directly to dst_data, collect key == pivot into buf_a.
+    int64_t out_pos = 0;
+    int64_t eq_pos  = 0;
+    for (int64_t j = 0; j < n;) {
+        const size_t      vl   = __riscv_vsetvl_e32m8((size_t) (n - j));
+        const vint32m8_t  vkey = top_k_f32_to_key_i32m8(src_data + j, vl);
+        const vint32m8_t  vids =
+            __riscv_vreinterpret_v_u32m8_i32m8(__riscv_vadd_vx_u32m8(__riscv_vid_v_u32m8(vl), (uint32_t) j, vl));
+        const vbool4_t    m_gt = __riscv_vmsgt_vx_i32m8_b4(vkey, pivot, vl);
+        const size_t      c_gt = __riscv_vcpop_m_b4(m_gt, vl);
+        if (c_gt > 0) {
+            __riscv_vse32_v_i32m8(dst_data + out_pos, __riscv_vcompress_vm_i32m8(vids, m_gt, vl), c_gt);
+            out_pos += (int64_t) c_gt;
+        }
+        if (eq_pos < top_k) {
+            const vbool4_t m_eq = __riscv_vmseq_vx_i32m8_b4(vkey, pivot, vl);
+            const size_t   c_eq = __riscv_vcpop_m_b4(m_eq, vl);
+            if (c_eq > 0) {
+                const size_t take = std::min<size_t>(c_eq, (size_t) (top_k - eq_pos));
+                __riscv_vse32_v_i32m8(buf_a + eq_pos, __riscv_vcompress_vm_i32m8(vids, m_eq, vl), take);
+                eq_pos += (int64_t) take;
+            }
+        }
+        j += (int64_t) vl;
+    }
+    const int64_t need_eq = top_k - out_pos;
+    if (need_eq > 0) {
+        std::memcpy(dst_data + out_pos, buf_a, (size_t) need_eq * sizeof(int32_t));
+    }
+}
+#endif
 
 // ============================================================================
 // 8. MUL_MAT BF16 (lossless K8 N32 bf16_32x8 + IME2/RVV + plain BF16)
@@ -2372,6 +2519,19 @@ bool spacemit_kernel_top_k_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
     const size_t per_tile = GGML_PAD((size_t) ne00 * sizeof(int32_t), 64);
     int32_t *    tmp      = reinterpret_cast<int32_t *>(static_cast<char *>(tile.workspace) + tile.ith * per_tile);
 
+#if defined(GGML_FLAGOS_SPACEMIT_RVV)
+    constexpr int64_t k_topk_max_tcm_n = 49152;
+    const uintptr_t   tcm_raw          = reinterpret_cast<uintptr_t>(tile.tcm);
+    const uintptr_t   tcm_aligned      = GGML_PAD(tcm_raw, 64);
+    const size_t      tcm_slack        = (size_t) (tcm_aligned - tcm_raw);
+    const size_t      tcm_avail        = (tile.tcm != nullptr && tile.tcm_size > tcm_slack) ? (tile.tcm_size - tcm_slack) : 0;
+    const size_t      need_tcm_bytes   = ne00 <= k_topk_max_tcm_n ? 2 * GGML_PAD((size_t) ne00 * sizeof(int32_t), 64) : SIZE_MAX;
+    const bool        use_rvv_tcm      = !spacemit_use_reference() && top_k_rvv_from_env() && ne00 > 64 &&
+                                  ne00 <= k_topk_max_tcm_n && tcm_avail >= need_tcm_bytes;
+    int32_t * tcm_buf_a = use_rvv_tcm ? reinterpret_cast<int32_t *>(tcm_aligned) : nullptr;
+    int32_t * tcm_buf_b = use_rvv_tcm ? reinterpret_cast<int32_t *>(tcm_aligned + GGML_PAD((size_t) ne00 * sizeof(int32_t), 64)) : nullptr;
+#endif
+
     for (int64_t ir = tile.ith; ir < nr; ir += tile.nth) {
         const int64_t i3 = ir / (ne02 * ne01);
         const int64_t i2 = (ir / ne01) % ne02;
@@ -2390,6 +2550,10 @@ bool spacemit_kernel_top_k_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
         }
 
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
+        if (use_rvv_tcm) {
+            top_k_row_rvv_tcm(src_data, dst_data, ne00, top_k, tcm_buf_a, tcm_buf_b);
+            continue;
+        }
         if (!spacemit_use_reference()) {
             for (int64_t j = 0; j < ne00;) {
                 const size_t      vl  = __riscv_vsetvl_e32m4((size_t) (ne00 - j));
