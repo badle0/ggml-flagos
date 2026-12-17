@@ -410,3 +410,100 @@ Flags: `-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv q
 - **KV-scaling slope (`p=1024 → 32768`):**
   - `c=1`: `0.587 ms/1k` on both `F16` and `Q4_0` (`257.4 GB/s` = `43.7%` of `588.8 GB/s`; `3.44x` flatter than Commit 2's `2.02 ms/1k` and `30.6x` flatter than `offline`'s `17.95 ms/1k`).
   - `c=2`: `1.108 ms/1k` on `F16` (`272.5 GB/s` = `46.3%`) and `1.119 ms/1k` on `Q4_0` (`270.0 GB/s` = `45.8%`; `3.40x–3.43x` flatter than Commit 2's `3.80 ms/1k`).
+
+---
+
+## 8. Round 2 GEMM/GEMV Kernels & CoreX SME AOT Fix (2026-12-17)
+
+Commits on `exp/iluvatar-mentor-w4a16`:
+- `5f8f7b4` (`feat(iluvatar): add --filter-id and --update-bundle incremental AOT bundle updates`)
+- `5ee3c7a` (`feat(iluvatar): wire FP16-VALU Q4_0 decode, 2-step Q4_0 prefill, and F16 small-M GEMV`)
+- `711992e` (`fix(iluvatar): guard optional _iluvatar.utils.pointwise_dynamic import in compile_kernels.py`)
+- `285c579` (`perf(iluvatar): enable CoreX SME and constexpr unit strides for AOT linear_evenk`)
+- **Bundle:** `/root/flagos-iluvatar-kernels-r2-mc` (`2,760` kernels, `autotune=multi-config`, `top-k=3`, `commit=pkg-5.3.5`).
+- **BI-V150 correctness gates:**
+  - `flagos-check-iluvatar --expect-device`: PASS
+  - `test-backend-ops -b FlagOS:Iluvatar:0 -o MUL_MAT`: `1184/1184` PASS
+  - `test-backend-ops -b FlagOS:Iluvatar:0 -o MUL_MAT_ID`: `468/468` PASS
+
+### 8.1 CoreX SME AOT Fix Root Cause & Isolated Microbenchmark (`M=1024, N=9728, K=2560`)
+
+- Original `compile_kernels.py` compiled `linear_*_evenk_*` via `ASTSource` with runtime `i64` `stride_ik/wk/on`, `i64` outer strides, `attrs=None`, and `use_sme=0` (`7544.5 us`, `shared=32768 B` on `bm256_bn256_bk32_w16_s2`).
+- Moving `stride_ik=1, stride_wk=1, stride_on=1` into `constexprs` (`16 → 13` LLIR params) reduced latency to `1735.4 us` (`4.35x`). Adding `tt.divisibility=4` on `(0,1,2,3,6,7,9)` reduced it to `1511.1 us` (`4.99x`). Switching outer strides (`stride_im`, `stride_wn`, `stride_om`, `stride_bn`) to `i32` with `options={"use_sme": 3}` enabled CoreX SME (`shared=65536 B`), reaching `606.3 us` (`12.44x`, `84.1 TFLOPS` = `88.9%` of measured `94.6 TFLOPS` peak; odd `M=37, N=130, K=640` parity `rel_l2 = 4.86e-7`).
+- Runtime dispatch guards `even_k=1` in `flagos-iluvatar-ops.cpp` (`linear_even_k_sme_ok`) with unit inner strides, `K % 32 == 0`, 4-divisible `i32` outer strides, and `INT32_MAX` product checks, falling back to `even_k=0` (`genk`, `i64` strides, `use_sme=0`) otherwise.
+
+### 8.2 `llama-bench` Warm Results (`2,760` Kernels, `-ngl 999 -fa 1 -ub 1024 -r 1`)
+
+Comparison is against Section 7.2 (`2,712` kernels, GQA + tile-skip, `-ub 1024`).
+
+| Model | Test | Section 7.2 (`2,712k`) | Round 2 + SME (`2,760k`) | Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| `Qwen3-4B Q4_0` | `pp1024` | `461.38 t/s` | `2349.01 t/s` | `5.09x` |
+| `Qwen3-4B Q4_0` | `pp4096` | `445.82 t/s` | `1612.27 t/s` | `3.62x` |
+| `Qwen3-4B Q4_0` | `pp16384` | `333.67 t/s` | `755.30 t/s` | `2.26x` |
+| `Qwen3-4B Q4_0` | `tg32` (`d=0`) | `52.27 t/s` | `79.39 t/s` | `1.52x` |
+| `Qwen3-4B Q4_0` | `tg32 @ d1024` | `49.58 t/s` | `73.50 t/s` | `1.48x` |
+| `Qwen3-4B Q4_0` | `tg32 @ d4096` | `45.92 t/s` | `65.39 t/s` | `1.42x` |
+| `Qwen3-4B Q4_0` | `tg32 @ d16384` | `33.89 t/s` | `43.50 t/s` | `1.28x` |
+| `Qwen3-4B Q4_0` | `tg32 @ d32768` | `25.84 t/s` | `30.95 t/s` | `1.20x` |
+| `Qwen3-4B F16` | `pp1024` | `792.70 t/s` | `2448.22 t/s` | `3.09x` |
+| `Qwen3-4B F16` | `pp4096` | `732.82 t/s` | `1686.59 t/s` | `2.30x` |
+| `Qwen3-4B F16` | `pp16384` | `480.21 t/s` | `768.50 t/s` | `1.60x` |
+| `Qwen3-4B F16` | `tg32` (`d=0`) | `40.19 t/s` | `49.01 t/s` | `1.22x` |
+| `Qwen3-4B F16` | `tg32 @ d1024` | `38.80 t/s` | `46.85 t/s` | `1.21x` |
+| `Qwen3-4B F16` | `tg32 @ d4096` | `36.22 t/s` | `43.28 t/s` | `1.19x` |
+| `Qwen3-4B F16` | `tg32 @ d16384` | `28.29 t/s` | `32.36 t/s` | `1.14x` |
+| `Qwen3-4B F16` | `tg32 @ d32768` | `22.49 t/s` | `24.85 t/s` | `1.10x` |
+
+### 8.3 Live Per-Op Breakdown (`GGML_FLAGOS_OP_STATS`, `-p 1024 -n 32 -ub 1024`)
+
+- **`Q4_0` decode (`rows=1`, `32` steady-state graphs, `n=1013` ops):** total `14.96 ms` (`-6.67 ms` vs. `21.63 ms`, `1.45x`).
+  - `w4a16_dense_fp16` (`253` matmuls): `9.50 ms` (`5.10 ms` `bn16_w64_nw4` + `2.76 ms` `bn8_w128_nw4` + `0.92 ms` `k1024` + `0.73 ms` `lm_head`; down from `15.98 ms`, `1.68x`, `238.2 GB/s` = `40.5%` of `588.8 GB/s`).
+- **`F16` decode (`rows=1`, `32` steady-state graphs, `n=1013` ops):** total `22.46 ms`.
+  - `mv_ws_f16_f32_m1_evenk` (`253` matmuls): `16.96 ms` (`14.05 ms` `bn1_bk256_w2_s2` + `2.91 ms` `bn2_bk512_w4_s2`; `474.3 GB/s` = `80.6%` of `588.8 GB/s`).
+- **`Q4_0` prefill (`rows=1024`, `n=1475` ops):** total `419.37 ms` (down from `1224.61 ms` pre-SME, `2.92x`).
+  - `linear_f16_out_f32_evenk_m_large` (`n=249`): `92.25 ms` (`51.03 ms` `bm256_bn256_bk32_w16_s2` + `41.22 ms` `bm256_bn256_bk64_w16_s2`; down from `895.83 ms`, `9.71x`).
+  - `dequant_q4_0_f16_evenk` (`n=249`): `19.72 ms`.
+  - Remaining top prefill ops: `attn_masked_prefill_f16_mf16_d128_g4` (`104.89 ms`, `n=36`), `cpy_f32_to_f16_rank4` (`89.70 ms`, `n=321`), `mul_f32_rank4` (`43.37 ms`, `n=143`), `swiglu_f32_split_rank4` (`35.80 ms`, `n=35`), `cpy_f32_to_f32_rank4` (`16.25 ms`, `n=72`).
+- **`F16` prefill (`rows=1024`, `n=1226` ops):** total `402.12 ms` (down from `1205.4 ms` pre-SME, `3.00x`).
+  - `linear_f16_out_f32_evenk_m_large` (`n=249`): `92.37 ms` (`51.17 ms` + `41.20 ms`).
+  - Remaining top prefill ops: `attn_masked_prefill` (`106.23 ms`), `cpy_f32_to_f16_rank4` (`89.79 ms`), `mul_f32_rank4` (`43.39 ms`), `swiglu_f32_split_rank4` (`35.81 ms`), `cpy_f32_to_f32_rank4` (`16.26 ms`).
+
+### 8.4 End-to-End `llama-server` (`long-ctx-4b`, `--server-ub 1024`, `p = 1k..32k`, `g = 1024`, `c = 1, 2`)
+
+Flags: `-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`, `cache_prompt=false`, `ignore_eos=true`, `temperature=0`, `stream=true`. All `24/24` runs: `Cold OK = PASS`, `37/37` layers offloaded, `Graph Splits = [2]`. Deltas are vs. Section 7.3 (`2,712` kernels, GQA + tile-skip).
+
+- **Startup & Peak VRAM (vs. Section 7.3):**
+  - `Qwen3-4B-f16`: `c1` `12898 MiB` (`0 MiB`), `4.5 s`; `c2` `17690 MiB` (`+4 MiB`), `5.0 s`
+  - `Qwen3-4B-Q4_0-pure`: `c1` `7452 MiB` (`+68 MiB`), `4.0 s`; `c2` `12240 MiB` (`+68 MiB`), `4.0 s` (reusable `<= 47.5 MiB` `dequant_q4_0_f16` workspace + kernel table growth)
+
+| Model | `c` | Prompt | Rep | TTFT p50 / p95 (ms) | TTFT Δ vs S7 | TPOT p50 (ms) | TPOT vs S7 | ITL p50 / p95 / p99 (ms) | E2E p50 (ms) | Per-Req (`t/s`) | Total Out (`t/s`) | Out Δ vs S7 | Decode BW (`%` of `588.8 GB/s`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3-4B-f16` | 1 | 1024 | 3 | `609.5 / 687.5` | `-52.5%` | `21.63` | `1.21x` | `21.61 / 21.79 / 22.03` | `22762.4` | `46.24` | `44.98` | `+22.9%` | `382.1 GB/s` (`64.9%`) |
+| `Qwen3-4B-f16` | 1 | 2048 | 3 | `1170.9 / 1226.2` | `-54.9%` | `22.27` | `1.20x` | `22.23 / 22.44 / 22.61` | `23868.7` | `44.90` | `42.89` | `+25.3%` | `377.9 GB/s` (`64.2%`) |
+| `Qwen3-4B-f16` | 1 | 4096 | 2 | `2776.8 / 3283.1` | `-52.4%` | `23.42` | `1.19x` | `23.41 / 23.62 / 23.77` | `26734.7` | `42.58` | `37.49` | `+26.2%` | `372.3 GB/s` (`63.2%`) |
+| `Qwen3-4B-f16` | 1 | 8192 | 2 | `6819.6 / 7209.3` | `-49.2%` | `25.73` | `1.17x` | `25.67 / 25.91 / 26.14` | `33143.2` | `38.86` | `30.54` | `+33.1%` | `362.3 GB/s` (`61.5%`) |
+| `Qwen3-4B-f16` | 1 | 16384 | 1 | `21688.3 / 21688.3` | `-37.2%` | `31.34` | `1.13x` | `31.30 / 31.50 / 31.67` | `53752.5` | `31.90` | `19.05` | `+32.0%` | `336.0 GB/s` (`57.1%`) |
+| `Qwen3-4B-f16` | 1 | 32768 | 1 | `76496.3 / 76496.3` | `-24.3%` | `40.50` | `1.10x` | `40.41 / 40.84 / 41.13` | `117924.3` | `24.69` | `8.68` | `+24.4%` | `319.7 GB/s` (`54.3%`) |
+| `Qwen3-4B-f16` | 2 | 1024 | 3 | `794.0 / 807.3` | `-67.0%` | `26.32` | `2.11x` | `26.32 / 26.70 / 26.97` | `27734.1` | `37.99` | `73.83` | `+113.6%` | `322.7 GB/s` (`54.8%`) |
+| `Qwen3-4B-f16` | 2 | 2048 | 3 | `1306.6 / 2372.9` | `-51.0%` | `27.50` | `2.06x` | `27.44 / 27.83 / 28.79` | `30279.9` | `35.17` | `67.48` | `+108.5%` | `319.8 GB/s` (`54.3%`) |
+| `Qwen3-4B-f16` | 2 | 4096 | 2 | `2743.9 / 5266.5` | `-53.8%` | `29.71` | `1.98x` | `29.65 / 30.04 / 31.30` | `35304.9` | `31.23` | `57.54` | `+102.4%` | `316.3 GB/s` (`53.7%`) |
+| `Qwen3-4B-f16` | 2 | 8192 | 2 | `7552.6 / 14874.1` | `-42.9%` | `34.20` | `1.85x` | `34.14 / 34.56 / 39.70` | `49391.8` | `24.37` | `41.06` | `+84.4%` | `310.1 GB/s` (`52.7%`) |
+| `Qwen3-4B-f16` | 2 | 16384 | 1 | `21782.4 / 43991.2` | `-36.9%` | `44.64` | `1.65x` | `44.73 / 45.33 / 53.66` | `89353.6` | `15.14` | `22.84` | `+63.8%` | `291.7 GB/s` (`49.5%`) |
+| `Qwen3-4B-f16` | 2 | 32768 | 1 | `75267.9 / 151210.8` | `-25.6%` | `62.26` | `1.46x` | `62.41 / 63.44 / 73.94` | `214191.7` | `7.36` | `9.53` | `+42.0%` | `286.8 GB/s` (`48.7%`) |
+| `Qwen3-4B-Q4_0-pure` | 1 | 1024 | 3 | `447.0 / 820.0` | `-79.0%` | `13.87` | `1.46x` | `13.82 / 14.11 / 14.95` | `14631.0` | `72.12` | `69.97` | `+56.1%` | `179.6 GB/s` (`30.5%`) |
+| `Qwen3-4B-Q4_0-pure` | 1 | 2048 | 3 | `1090.5 / 1314.1` | `-76.1%` | `14.41` | `1.44x` | `14.40 / 14.57 / 15.13` | `15845.3` | `69.38` | `64.61` | `+62.9%` | `183.4 GB/s` (`31.1%`) |
+| `Qwen3-4B-Q4_0-pure` | 1 | 4096 | 2 | `2479.5 / 2614.4` | `-73.0%` | `15.50` | `1.41x` | `15.49 / 15.67 / 15.83` | `18361.0` | `64.41` | `55.42` | `+71.2%` | `190.0 GB/s` (`32.3%`) |
+| `Qwen3-4B-Q4_0-pure` | 1 | 8192 | 2 | `6942.9 / 7057.7` | `-66.2%` | `17.73` | `1.36x` | `17.73 / 17.99 / 18.09` | `25079.6` | `56.22` | `40.54` | `+79.3%` | `200.1 GB/s` (`34.0%`) |
+| `Qwen3-4B-Q4_0-pure` | 1 | 16384 | 1 | `22246.9 / 22246.9` | `-54.5%` | `23.33` | `1.27x` | `23.28 / 23.49 / 23.63` | `46109.0` | `42.87` | `22.20` | `+72.0%` | `203.9 GB/s` (`34.6%`) |
+| `Qwen3-4B-Q4_0-pure` | 1 | 32768 | 1 | `77051.5 / 77051.5` | `-40.8%` | `32.66` | `1.19x` | `32.57 / 32.89 / 33.15` | `110465.6` | `30.62` | `9.27` | `+53.7%` | `219.6 GB/s` (`37.3%`) |
+| `Qwen3-4B-Q4_0-pure` | 2 | 1024 | 3 | `840.8 / 843.8` | `-80.0%` | `20.87` | `1.70x` | `20.92 / 21.23 / 21.45` | `22192.1` | `47.92` | `92.26` | `+82.7%` | `130.2 GB/s` (`22.1%`) |
+| `Qwen3-4B-Q4_0-pure` | 2 | 2048 | 3 | `1071.4 / 2146.6` | `-75.5%` | `22.02` | `1.66x` | `22.06 / 22.42 / 22.64` | `24582.6` | `43.48` | `83.25` | `+88.1%` | `137.1 GB/s` (`23.3%`) |
+| `Qwen3-4B-Q4_0-pure` | 2 | 4096 | 2 | `2643.2 / 5313.4` | `-72.5%` | `24.32` | `1.60x` | `24.33 / 24.71 / 25.85` | `29918.3` | `37.38` | `67.82` | `+94.4%` | `149.0 GB/s` (`25.3%`) |
+| `Qwen3-4B-Q4_0-pure` | 2 | 8192 | 2 | `7474.8 / 15069.4` | `-63.4%` | `28.78` | `1.50x` | `28.79 / 29.20 / 36.75` | `43551.2` | `28.11` | `46.00` | `+92.0%` | `167.9 GB/s` (`28.5%`) |
+| `Qwen3-4B-Q4_0-pure` | 2 | 16384 | 1 | `21650.7 / 44232.8` | `-55.8%` | `39.01` | `1.37x` | `39.14 / 39.53 / 47.61` | `83912.7` | `16.43` | `24.33` | `+81.8%` | `185.8 GB/s` (`31.6%`) |
+| `Qwen3-4B-Q4_0-pure` | 2 | 32768 | 1 | `76797.7 / 153457.0` | `-41.2%` | `56.83` | `1.25x` | `57.02 / 58.01 / 67.83` | `211013.7` | `7.62` | `9.68` | `+58.2%` | `212.6 GB/s` (`36.1%`) |
+
+- **KV-scaling slope (`p=1024 → 32768`):**
+  - `c=1`: `0.609 ms/1k` on `F16` (`248.1 GB/s` = `42.1%`), `0.606 ms/1k` on `Q4_0` (`249.1 GB/s` = `42.3%`).
+  - `c=2`: `1.159 ms/1k` on `F16` (`260.5 GB/s` = `44.2%`), `1.160 ms/1k` on `Q4_0` (`260.3 GB/s` = `44.2%`).
