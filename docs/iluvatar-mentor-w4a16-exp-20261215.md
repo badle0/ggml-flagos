@@ -507,3 +507,67 @@ Flags: `-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv q
 - **KV-scaling slope (`p=1024 → 32768`):**
   - `c=1`: `0.609 ms/1k` on `F16` (`248.1 GB/s` = `42.1%`), `0.606 ms/1k` on `Q4_0` (`249.1 GB/s` = `42.3%`).
   - `c=2`: `1.159 ms/1k` on `F16` (`260.5 GB/s` = `44.2%`), `1.160 ms/1k` on `Q4_0` (`260.3 GB/s` = `44.2%`).
+
+---
+
+## 9. Scheduled `dirKT` + CoreX SME Prefill FlashAttention v2 (2026-12-17)
+
+Commit on `exp/iluvatar-mentor-w4a16`:
+- `9c94de8` (`perf(iluvatar): add scheduled dirKT CoreX-SME prefill FlashAttention v2`)
+- **Bundle:** `/root/flagos-iluvatar-kernels-r2-mc` (`2,795` kernels, `+35` v2 prefill/scheduler cubins, `autotune=multi-config`, `top-k=3`, `commit=pkg-5.3.5`).
+- **Correctness gates:**
+  - Local macOS: C11 header check PASS; Release `ctest` `6/6` PASS; `test-backend-ops -o FLASH_ATTN_EXT` `477/477` PASS; ASan+UBSan `ctest` `6/6` PASS; `test_update_bundle.py` `9/9` PASS.
+  - BI-V150: `flagos-check-iluvatar --expect-device` (including Case 13h) PASS; `test-backend-ops -b FlagOS:Iluvatar:0 -o FLASH_ATTN_EXT` `456/456` PASS.
+
+### 9.1 Isolated Ablation Progression (`Q=1024, KV=16384`, `Hq=32, Hkv=8, D=128`, `F16` KV + `F16` Mask)
+
+Hardware context (`torch.cuda.get_device_properties(0)`): `16` SMs, warp size `64`, `131072 B` (`128 KiB`) shared memory per SM/block. PyTorch SDPA (`F16`) reference ceiling: `3647.9 us` (`131.32 ms/36L`, `73.00 TFLOPS`).
+
+| Variant | Latency / Layer | `36` Layers | Shared Mem | `use_sme` | Speedup vs. v1 AOT |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Prior v1 AOT (`tl.trans(k)`, `i64`, `attrs=None`, `use_sme=0`, `128x64 w8 s1`) | `54498.8 us` | `1961.96 ms` | `49152 B` | `0` | `1.00x` |
+| Prior v1 + `i32` + `use_sme=47` (still `tl.trans(k)` + per-tile mask) | `24234.8 us` | `872.45 ms` | `49152 B` | `47` | `2.25x` |
+| Direct `K^T` load (`dirKT`) unmasked `128x64 w8 s1` (`exp2`, `i32`, `sme=15`) | `7380.2 us` | `265.69 ms` | `49152 B` | `15` | `7.38x` |
+| `dirKT` `128x128 w8 s1` (2 CTAs/SM) + `h-first` grid + `l_ij = sum(p)` before `tl.dot(p,v,acc)` | `5693.1 us` | `204.95 ms` | `65536 B` | `79` | `9.57x` |
+| Scheduled v2 (`ZeroRange` + `PartialIdx`), fused `k_start` scalar base advance, AOT `attrs=div16, use_sme=7` | `5598.8 us` | `201.56 ms` | `65536 B` | `7` | `9.73x` |
+
+### 9.2 Same-Bundle `llama-bench` A/B (`FLAGOS_ILUVATAR_ATTN_PREFILL_V2=0` vs. `=1`, `-ngl 999 -fa 1 -ub 1024 -n 0 -r 1`)
+
+| Model | Test | Prior v1 (`V2=0`) | New v2 (`V2=1`) | Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| `Qwen3-4B Q4_0` | `pp1024` | `2339.72 t/s` | `2455.50 t/s` | `1.05x` |
+| `Qwen3-4B Q4_0` | `pp4096` | `1495.10 t/s` | `2694.36 t/s` | `1.80x` |
+| `Qwen3-4B Q4_0` | `pp16384` | `737.03 t/s` | `1831.51 t/s` | `2.49x` |
+| `Qwen3-4B Q4_0` | `pp32768` | `433.95 t/s` | `1780.02 t/s` | `4.10x` |
+| `Qwen3-4B F16` | `pp1024` | `2449.77 t/s` | `2567.49 t/s` | `1.05x` |
+| `Qwen3-4B F16` | `pp4096` | `1714.40 t/s` | `3004.17 t/s` | `1.75x` |
+| `Qwen3-4B F16` | `pp16384` | `770.21 t/s` | `2420.95 t/s` | `3.14x` |
+| `Qwen3-4B F16` | `pp32768` | `429.49 t/s` | `1854.33 t/s` | `4.32x` |
+
+### 9.3 Live Per-Op `GGML_FLAGOS_OP_STATS` (`Qwen3-4B Q4_0`, `rows=1024`, 36 layers)
+
+- `n_kv = 1024`: `attn_masked_prefill_v2` = `12.68 ms` (down from `104.89 ms`, `8.27x`); total chunk GPU time = `328.61 ms` (down from `419.37 ms`).
+- `n_kv = 16384` (final chunk of `pp16384`): `attn_masked_prefill_v2` = `202.37 ms` + `attn_mask_classify_v2_mf16` = `6.95 ms` (`209.32 ms` combined vs. `~1962 ms` v1 AOT, `9.37x`); total chunk GPU time = `562.03 ms`.
+
+### 9.4 Targeted `llama-server` TTFT Verification (`p=1k, 4k, 16k, 32k`, `g=128`, `c=1, 2`, `r=1`, `-ub 1024`)
+
+All `16/16` runs: `Cold OK = PASS`, `37/37` layers offloaded, `Graph Splits = [2]`. TTFT deltas are vs. Section 8.4 (`2,760` kernels).
+
+| Model | `c` | Prompt | Section 8.4 TTFT p50 / p95 (ms) | New v2 TTFT p50 / p95 (ms) | TTFT p50 Δ | TTFT Speedup | New TPOT p50 (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3-4B-f16` | 1 | 1024 | `609.5 / 687.5` | `369.5 / 369.5` | `-39.4%` | `1.65x` | `21.63` |
+| `Qwen3-4B-f16` | 1 | 4096 | `2776.8 / 3283.1` | `1376.9 / 1376.9` | `-50.4%` | `2.02x` | `23.31` |
+| `Qwen3-4B-f16` | 1 | 16384 | `21688.3 / 21688.3` | `6799.3 / 6799.3` | `-68.6%` | `3.19x` | `31.29` |
+| `Qwen3-4B-f16` | 1 | 32768 | `76496.3 / 76496.3` | `19404.8 / 19404.8` | `-74.6%` | `3.94x` | `40.36` |
+| `Qwen3-4B-f16` | 2 | 1024 | `794.0 / 807.3` | `413.5 / 907.7` | `-47.9%` | `1.92x` | `26.15` |
+| `Qwen3-4B-f16` | 2 | 4096 | `2743.9 / 5266.5` | `1391.6 / 2926.2` | `-49.3%` | `1.97x` | `29.54` |
+| `Qwen3-4B-f16` | 2 | 16384 | `21782.4 / 43991.2` | `7486.0 / 15223.2` | `-65.6%` | `2.91x` | `43.56` |
+| `Qwen3-4B-f16` | 2 | 32768 | `75267.9 / 151210.8` | `18286.7 / 37159.0` | `-75.7%` | `4.12x` | `59.76` |
+| `Qwen3-4B-Q4_0-pure` | 1 | 1024 | `447.0 / 820.0` | `568.8 / 568.8` | `+27.2%` (`r=1` cold) | `0.79x` | `13.75` |
+| `Qwen3-4B-Q4_0-pure` | 1 | 4096 | `2479.5 / 2614.4` | `1470.6 / 1470.6` | `-40.7%` | `1.69x` | `15.38` |
+| `Qwen3-4B-Q4_0-pure` | 1 | 16384 | `22246.9 / 22246.9` | `7296.2 / 7296.2` | `-67.2%` | `3.05x` | `23.15` |
+| `Qwen3-4B-Q4_0-pure` | 1 | 32768 | `77051.5 / 77051.5` | `18752.0 / 18752.0` | `-75.7%` | `4.11x` | `32.61` |
+| `Qwen3-4B-Q4_0-pure` | 2 | 1024 | `840.8 / 843.8` | `952.1 / 953.7` | `+13.2%` (`r=1` cold) | `0.88x` | `20.64` |
+| `Qwen3-4B-Q4_0-pure` | 2 | 4096 | `2643.2 / 5313.4` | `1474.6 / 3057.2` | `-44.2%` | `1.79x` | `24.08` |
+| `Qwen3-4B-Q4_0-pure` | 2 | 16384 | `21650.7 / 44232.8` | `7203.4 / 15216.7` | `-66.7%` | `3.01x` | `37.98` |
+| `Qwen3-4B-Q4_0-pure` | 2 | 32768 | `76797.7 / 153457.0` | `18574.0 / 37953.6` | `-75.8%` | `4.13x` | `53.96` |
