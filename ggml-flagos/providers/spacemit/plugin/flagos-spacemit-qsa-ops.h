@@ -5,10 +5,23 @@
 #include <cstddef>
 #include <cstdint>
 
-// Runtime toggle FLAGOS_SPACEMIT_QSA_KV_ROWS=on|off (default: on).
+// Policy for FLASH_ATTN_EXT with src[5] (kv_rows) and ggml_internal_top_k_rows:
+//   off       (or 0): refuse all kv_rows attention and ggml_internal_top_k_rows
+//   qsa             : allow QSA (non-input / custom) kv_rows; refuse upstream unified-KV input tensors
+//   supported (default, or on/1): also allow unified-KV input tensors when IME2 supports (DK, DV) and hkv_k == hkv_v
+//   all             : allow all kv_rows shapes, including shapes routed to the scalar reference
+enum class spacemit_kv_rows_mode : int {
+    off       = 0,
+    qsa       = 1,
+    supported = 2,
+    all       = 3,
+};
+
+// Runtime toggle FLAGOS_SPACEMIT_QSA_KV_ROWS=all|supported|qsa|off (default: supported; legacy on/1 -> supported, 0 -> off).
 // Read once at device open via spacemit_qsa_read_switch(); reset by spacemit_switches_reset().
-bool spacemit_qsa_kv_rows_enabled();
-void spacemit_qsa_read_switch();
+spacemit_kv_rows_mode spacemit_qsa_kv_rows_mode();
+bool                  spacemit_qsa_kv_rows_enabled();
+void                  spacemit_qsa_read_switch();
 
 // Index + 1 of the last entry in rows[0..n_rows) satisfying 0 <= rows[i] < n_cells, or 0 if none.
 // Scans backward with RVV 1.0 (e32m4) on K3 (VLEN 1024, !spacemit_use_reference()) and scalar otherwise.

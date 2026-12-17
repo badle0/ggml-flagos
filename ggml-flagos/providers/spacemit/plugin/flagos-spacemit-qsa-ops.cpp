@@ -38,21 +38,29 @@ inline int64_t wrap_around(int64_t coord, int64_t size) {
 
 int parse_qsa_kv_rows_setting() {
     const char * v = std::getenv("FLAGOS_SPACEMIT_QSA_KV_ROWS");
-    if (v == nullptr || *v == '\0' || std::strcmp(v, "on") == 0 || std::strcmp(v, "1") == 0) {
-        return 1;
+    if (v == nullptr || *v == '\0' || std::strcmp(v, "supported") == 0 || std::strcmp(v, "on") == 0 ||
+        std::strcmp(v, "1") == 0) {
+        return static_cast<int>(spacemit_kv_rows_mode::supported);
     }
     if (std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0) {
-        return 0;
+        return static_cast<int>(spacemit_kv_rows_mode::off);
+    }
+    if (std::strcmp(v, "qsa") == 0) {
+        return static_cast<int>(spacemit_kv_rows_mode::qsa);
+    }
+    if (std::strcmp(v, "all") == 0) {
+        return static_cast<int>(spacemit_kv_rows_mode::all);
     }
     static std::atomic<bool> warned{ false };
     if (!warned.exchange(true)) {
-        GGML_LOG_WARN("%s: FLAGOS_SPACEMIT_QSA_KV_ROWS=%s: not on/off/1/0, taken as on\n", __func__, v);
+        GGML_LOG_WARN("%s: FLAGOS_SPACEMIT_QSA_KV_ROWS=%s: not all/supported/qsa/off (or on/1/0), taken as supported\n",
+                      __func__, v);
     }
-    return 1;
+    return static_cast<int>(spacemit_kv_rows_mode::supported);
 }
 
 int qsa_kv_rows_setting_from_env() {
-    static std::atomic<int>      value{ 1 };
+    static std::atomic<int>      value{ static_cast<int>(spacemit_kv_rows_mode::supported) };
     static std::atomic<uint32_t> seen{ 0 };
     return spacemit_cached_switch(value, seen, parse_qsa_kv_rows_setting);
 }
@@ -625,8 +633,12 @@ bool kernel_top_k_rows_grouped(spacemit_tile * tile, ggml_tensor * dst) {
 
 }  // namespace
 
+spacemit_kv_rows_mode spacemit_qsa_kv_rows_mode() {
+    return static_cast<spacemit_kv_rows_mode>(qsa_kv_rows_setting_from_env());
+}
+
 bool spacemit_qsa_kv_rows_enabled() {
-    return qsa_kv_rows_setting_from_env() != 0;
+    return spacemit_qsa_kv_rows_mode() != spacemit_kv_rows_mode::off;
 }
 
 void spacemit_qsa_read_switch() {

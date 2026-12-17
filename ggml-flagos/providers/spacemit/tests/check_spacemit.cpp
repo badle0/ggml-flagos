@@ -17716,6 +17716,14 @@ static int check_qwen4_2a(ggml_backend_dev_t dev, bool host) {
               1 },
             { "R1 empty_slice+sinks", 128, 128, 1, 8, 2, 2, 1, 300, 256, 0, 0.0f, 0.0f, true, false, true, false, false,
               1 },
+            { "R2 hkv=8 n_res=256 (min_kv=512)", 128, 128, 1, 32, 8, 8, 1, 300, 256, 200, 0.0f, 0.0f, false, false,
+              false, false, false, 2 },
+            { "R2 hkv=4 n_res=256 (min_kv=512)", 128, 128, 1, 32, 4, 4, 1, 300, 256, 200, 0.0f, 0.0f, false, false,
+              false, false, false, 2 },
+            { "R1 hkv=4 DV=144 n_res=256 (non-IME2 split)", 128, 144, 1, 16, 4, 4, 1, 300, 256, 200, 0.0f, 0.0f, false,
+              false, false, false, false, 1 },
+            { "R1 hkv=8 n_res=512 (split)", 128, 128, 1, 32, 8, 8, 1, 600, 512, 400, 0.0f, 0.0f, false, false, false,
+              false, false, 1 },
             { "R2 pp128 [256,8,16,16]", 256, 256, 8, 16, 2, 2, 16, 400, 512, 200, 0.0f, 0.0f, false, false, false, false,
               true, 2 },
             { "R2 tile_rows=8 [256,1,16,16]", 256, 256, 1, 16, 2, 2, 16, 300, 256, 128, 0.0f, 0.0f, false, false, false,
@@ -17867,32 +17875,73 @@ static int check_qwen4_2a(ggml_backend_dev_t dev, bool host) {
         }
     }
 
-    // 4. FLAGOS_SPACEMIT_QSA_KV_ROWS=off & GGML_FLAGOS_DISABLE_OPS (PAD, CUSTOM, FLASH_ATTN_EXT)
+    // 4. FLAGOS_SPACEMIT_QSA_KV_ROWS policy modes & GGML_FLAGOS_DISABLE_OPS (PAD, CUSTOM, FLASH_ATTN_EXT)
     {
-        ggml_init_params p   = { ggml_tensor_overhead() * 32, nullptr, true };
+        ggml_init_params p   = { ggml_tensor_overhead() * 96, nullptr, true };
         ggml_context *   ctx = ggml_init(p);
         REQUIRE(ctx != nullptr);
         ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 4, 2);
         ggml_tensor * pad = ggml_pad(ctx, x, 0, 0, 2, 0);
-        ggml_tensor * tk  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, 2);
-        ggml_tensor * tkr = make_top_k_rows(ctx, tk, nullptr, nullptr, nullptr, 64, 64, 1, GGML_TYPE_I32);
-        ggml_tensor * q   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 64, 2, 4, 1);
-        ggml_tensor * k   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 64, 2, 1);
-        ggml_tensor * v   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 64, 2, 1);
-        ggml_tensor * m   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 2, 1, 1);
-        ggml_tensor * rw  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 64, 1);
-        ggml_tensor * fa  = ggml_flash_attn_ext_rows(ctx, q, k, v, m, rw, 1.0f / 8.0f, 0.0f, 0.0f);
-        ggml_prec_set_acc(fa, GGML_PREC_F32);
+        ggml_tensor * tk  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, 1);
+        ggml_tensor * blk = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 8);
+        ggml_tensor * ext = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, 1);
+        ggml_tensor * tkr = make_top_k_rows(ctx, tk, nullptr, blk, ext, 64, 64, 1, GGML_TYPE_I32);
 
-        CHECK(ggml_backend_dev_supports_op(dev, pad));
-        CHECK(ggml_backend_dev_supports_op(dev, tkr));
-        CHECK(ggml_backend_dev_supports_op(dev, fa));
+        auto make_fa = [&](int64_t dk, int64_t dv, int64_t hkv_k, int64_t hkv_v, ggml_tensor * rows_t) {
+            ggml_tensor * q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dk, 2, 4, 1);
+            ggml_tensor * k  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, dk, 64, hkv_k, 1);
+            ggml_tensor * v  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, dv, 64, hkv_v, 1);
+            ggml_tensor * m  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 2, 1, 1);
+            ggml_tensor * fa = ggml_flash_attn_ext_rows(ctx, q, k, v, m, rows_t, 1.0f / std::sqrt((float) dk), 0.0f, 0.0f);
+            ggml_prec_set_acc(fa, GGML_PREC_F32);
+            return fa;
+        };
 
-        {
-            env_override off("FLAGOS_SPACEMIT_QSA_KV_ROWS", "off");
+        ggml_tensor * rw_leaf = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 64, 1);
+        ggml_tensor * rw_inp  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 64, 1);
+        ggml_set_input(rw_inp);
+
+        ggml_tensor * fa_leaf_ok   = make_fa(64, 64, 2, 2, rw_leaf);   // non-input test leaf, supported shape
+        ggml_tensor * fa_leaf_dv   = make_fa(128, 144, 2, 2, rw_leaf); // non-input test leaf, DV % 32 != 0
+        ggml_tensor * fa_leaf_hkv  = make_fa(128, 128, 2, 4, rw_leaf); // non-input test leaf, hkv_k != hkv_v
+        ggml_tensor * fa_qsa_ok    = make_fa(256, 256, 2, 2, tkr);     // Qwen4 QSA (GGML_OP_CUSTOM)
+        ggml_tensor * fa_qsa_dv    = make_fa(128, 144, 2, 2, tkr);     // GGML_OP_CUSTOM, non-IME2 DV
+        ggml_tensor * fa_u_ok      = make_fa(128, 128, 2, 2, rw_inp);  // unified-KV input, supported shape
+        ggml_tensor * fa_u_dv      = make_fa(128, 144, 2, 2, rw_inp);  // unified-KV input, DV % 32 != 0
+        ggml_tensor * fa_u_dk      = make_fa(124, 128, 2, 2, rw_inp);  // unified-KV input, DK % 8 != 0
+        ggml_tensor * fa_u_hkv     = make_fa(128, 128, 2, 4, rw_inp);  // unified-KV input, hkv_k != hkv_v
+
+        auto check_mode = [&](bool want_qsa, bool want_u_ok, bool want_u_bad) {
             CHECK(ggml_backend_dev_supports_op(dev, pad));
-            CHECK(!ggml_backend_dev_supports_op(dev, tkr));
-            CHECK(!ggml_backend_dev_supports_op(dev, fa));
+            CHECK(ggml_backend_dev_supports_op(dev, tkr) == want_qsa);
+            CHECK(ggml_backend_dev_supports_op(dev, fa_leaf_ok) == want_qsa);
+            CHECK(ggml_backend_dev_supports_op(dev, fa_leaf_dv) == want_qsa);
+            CHECK(ggml_backend_dev_supports_op(dev, fa_leaf_hkv) == want_qsa);
+            CHECK(ggml_backend_dev_supports_op(dev, fa_qsa_ok) == want_qsa);
+            CHECK(ggml_backend_dev_supports_op(dev, fa_qsa_dv) == want_qsa);
+            CHECK(ggml_backend_dev_supports_op(dev, fa_u_ok) == want_u_ok);
+            CHECK(ggml_backend_dev_supports_op(dev, fa_u_dv) == want_u_bad);
+            CHECK(ggml_backend_dev_supports_op(dev, fa_u_dk) == want_u_bad);
+            CHECK(ggml_backend_dev_supports_op(dev, fa_u_hkv) == want_u_bad);
+        };
+
+        // Default (unset) == supported
+        check_mode(/*want_qsa=*/true, /*want_u_ok=*/true, /*want_u_bad=*/false);
+        for (const char * val : { "supported", "on", "1", "bogus_mode" }) {
+            env_override ov("FLAGOS_SPACEMIT_QSA_KV_ROWS", val);
+            check_mode(true, true, false);
+        }
+        {
+            env_override ov("FLAGOS_SPACEMIT_QSA_KV_ROWS", "all");
+            check_mode(true, true, true);
+        }
+        {
+            env_override ov("FLAGOS_SPACEMIT_QSA_KV_ROWS", "qsa");
+            check_mode(true, false, false);
+        }
+        for (const char * val : { "off", "0" }) {
+            env_override ov("FLAGOS_SPACEMIT_QSA_KV_ROWS", val);
+            check_mode(false, false, false);
         }
         {
             env_override dis("GGML_FLAGOS_DISABLE_OPS", "PAD");
@@ -17908,7 +17957,8 @@ static int check_qwen4_2a(ggml_backend_dev_t dev, bool host) {
             env_override dis("GGML_FLAGOS_DISABLE_OPS", "FLASH_ATTN_EXT");
             CHECK(ggml_backend_dev_supports_op(dev, pad));
             CHECK(ggml_backend_dev_supports_op(dev, tkr));
-            CHECK(!ggml_backend_dev_supports_op(dev, fa));
+            CHECK(!ggml_backend_dev_supports_op(dev, fa_leaf_ok));
+            CHECK(!ggml_backend_dev_supports_op(dev, fa_u_ok));
         }
         ggml_free(ctx);
     }

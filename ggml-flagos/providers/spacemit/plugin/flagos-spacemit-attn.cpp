@@ -224,8 +224,14 @@ bool split_shape(const ggml_tensor * op) {
     const auto          cells   = [](const ggml_tensor * t) {
         return t->nb[2] == (size_t) t->ne[0] * sizeof(ggml_fp16_t) && t->nb[1] == (size_t) t->ne[2] * t->nb[2];
     };
-    const int64_t n_kv   = kv_rows != nullptr ? kv_rows->ne[0] : k->ne[1];
-    const int64_t min_kv = kv_rows != nullptr ? 256 : split_min_kv;
+    const int64_t n_kv = kv_rows != nullptr ? kv_rows->ne[0] : k->ne[1];
+    // Lower the split threshold from 512 to 256 for narrow-KV-head kv_rows (e.g. hkv=2, where IME2 leaves cores idle
+    // and split wins on K3: 74.3 vs 94.4 us at d256 kv=256) and for non-IME2 shapes (keeping RVV split instead of the
+    // scalar fallback). For IME2-supported shapes with hkv >= 4, keep 512 so kv=256 stays on GQA-fused IME2 (measured
+    // 86.0 vs 170.2 us at d128 h32/8 and 72.3 vs 144.1 us at d128 h32/4).
+    const bool    kv_rows_has_ime2 =
+        kv_rows != nullptr && k->ne[2] == v->ne[2] && spacemit_ime_attn::supported_shape(k->ne[0], v->ne[0]);
+    const int64_t min_kv = (kv_rows != nullptr && (!kv_rows_has_ime2 || k->ne[2] < 4)) ? 256 : split_min_kv;
     return q->ne[1] == 1 && q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1 && n_kv >= min_kv &&
            k->ne[2] == v->ne[2] && cells(k) && cells(v) && ggml_get_op_params_f32(op, 1) == 0.0f &&
            ggml_get_op_params_f32(op, 2) == 0.0f && (mask == nullptr || (mask->ne[2] == 1 && mask->ne[3] == 1));
@@ -594,7 +600,8 @@ void kvh_partial_ref(const ggml_tensor * dst, int64_t n_chunks, int64_t ith, int
 // broadcast over heads and streams as ggml allows; sinks absent or F32, one per query head; dst as ggml_flash_attn_ext
 // makes it (the kernels write whole rows of it, permuted). ALiBi and softcap included: the kernels and the reference
 // handle them, and test-backend-ops passes their cases on the K3 (plan.md, M2e design). Not the K/V rows by index
-// (src[5], ggml_flash_attn_ext_rows) nor dense/indexed bias (src[6], src[7]). The accumulator precision
+// K/V rows by index (src[5], ggml_flash_attn_ext_rows) are gated by FLAGOS_SPACEMIT_QSA_KV_ROWS; dense/indexed bias
+// (src[6], src[7]) are refused. The accumulator precision
 // UNDEFINED, F32, BF16 or F16: the references, the split and the tiled kernels sum V in F32, which each admits (the
 // K3's one-chunk and KV-head-split kernels keep the sum in F16, as before this rule).
 // n_kv_max (op_params 4) is only a hint for a sparse mask: the kernels read the whole mask
@@ -620,10 +627,18 @@ bool spacemit_flash_attn_supported(const ggml_tensor * op) {
                      k->ne[1] == v->ne[1] && divides(k->ne[2], q->ne[2]) && divides(v->ne[2], q->ne[2]) && ne3_ok;
     const bool out = op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) && op->ne[0] == DV && op->ne[1] == q->ne[2] &&
                      op->ne[2] == q->ne[1] && op->ne[3] == q->ne[3];
+    const spacemit_kv_rows_mode kv_rows_mode = has_rows ? spacemit_qsa_kv_rows_mode() : spacemit_kv_rows_mode::off;
+    // Upstream unified-KV attention passes a graph-input leaf (GGML_OP_NONE with GGML_TENSOR_FLAG_INPUT), whereas
+    // Qwen4 QSA produces a GGML_OP_CUSTOM ("ggml_internal_top_k_rows") tensor and unit tests omit the input flag.
+    const bool is_unified_kv_input =
+        has_rows && kv_rows->op == GGML_OP_NONE && (kv_rows->flags & GGML_TENSOR_FLAG_INPUT) != 0;
+    const bool ime2_kv_rows_shape = k->ne[2] == v->ne[2] && spacemit_ime_attn::supported_shape(DK, DV);
+    const bool kv_rows_policy_ok  = !is_unified_kv_input || kv_rows_mode == spacemit_kv_rows_mode::all ||
+                                    (kv_rows_mode == spacemit_kv_rows_mode::supported && ime2_kv_rows_shape);
     const bool kv_rows_ok = !has_rows ||
-                            (spacemit_qsa_kv_rows_enabled() && kv_rows->type == GGML_TYPE_I32 &&
-                             ggml_is_contiguous(kv_rows) && kv_rows->ne[0] >= 0 && kv_rows->ne[1] == q->ne[3] &&
-                             kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
+                            (kv_rows_mode != spacemit_kv_rows_mode::off && kv_rows_policy_ok &&
+                             kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows) && kv_rows->ne[0] >= 0 &&
+                             kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
     const bool mask_ok =
         has_rows ? (mask != nullptr && mask->type == GGML_TYPE_F16 && ggml_is_contiguous(mask) &&
                     mask->ne[0] == kv_rows->ne[0] && mask->ne[1] >= q->ne[1] && divides(mask->ne[2], q->ne[2]) &&
