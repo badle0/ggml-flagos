@@ -187,7 +187,7 @@ python ggml-flagos/providers/iluvatar/tools/compile_kernels.py \
   --out-dir "$HOME/flagos-iluvatar-kernels" --verify
 ```
 
-Pass `--flaggems-src /path/to/FlagGems` if compiling from a local FlagGems source checkout rather than the installed package, `--flaggems-ext-src /path/to/FlagGems-vllm` to also compile extension kernels (`GATED_DELTA_NET` and MoE `moe_align_block_size`), `--no-runtime-dim-shim` to disable the trial runtime-dim AST adapter for dynamic non-tile dims, or `--autotune-mode multi-config --autotune-top-k 3` to emit top-K `.cubin` candidates per shape bucket for runtime `cuEvent` tie-breaking (`GGML_FLAGOS_AUTOTUNE=on`). This writes `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json` (`schema_version: 2`) and the verified SHA-256 `.cubin` artifacts (236 kernels on `flag_gems==5.4.0`; 342 kernels with `FlagGems` + `FlagGems-vllm` `release/mr100-w4a16-r2`).
+Pass `--flaggems-src /path/to/FlagGems` if compiling from a local FlagGems source checkout rather than the installed package, `--flaggems-ext-src /path/to/FlagGems-vllm` to also compile extension kernels (`GATED_DELTA_NET` and MoE `moe_align_block_size`), `--no-runtime-dim-shim` to disable the trial runtime-dim AST adapter for dynamic non-tile dims, `--autotune-mode multi-config --autotune-top-k 3` to emit top-K `.cubin` candidates per shape bucket for runtime `cuEvent` tie-breaking (`GGML_FLAGOS_AUTOTUNE=on`), or `--filter-id <prefix1,prefix2> --update-bundle` to incrementally rebuild selected kernel families in an existing bundle. This writes `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json` (`schema_version: 2`) and the verified SHA-256 `.cubin` artifacts (`236` kernels on `flag_gems==5.4.0`; `342` offline / `2,812` multi-config `top-k=3` kernels with the `providers/iluvatar/tools/kernels/` modules).
 
 **2. Build `ggml-flagos` with the Iluvatar provider:**
 
@@ -226,7 +226,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | Provider | Device name | Execution stack | `MUL_MAT` weight types | Validated model classes |
 | --- | --- | --- | --- | --- |
 | **SpacemiT K3** (A100 AI cores) | `FlagOS:SpacemiT:0` | `spine-runtime` (`libspert`) + RVV 1.0 / IME2 (INT8/INT4/INT5 + FP16 dense `Q4_0`/`Q4_1`/`Q4_K` + compact `Q6_K` LM-head, ABI v4) | `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_K`, `Q8_0`, `Q6_K`, `F32` (plus 3-D expert `MUL_MAT_ID` for MoE) | Dense `Q4_0` / `Q4_K_M` (Llama / Qwen3), Hybrid GDN (Qwen3.5), MoE (Qwen3.6-35B-A3B) |
-| **Iluvatar BI-V150** (`ivcore11`) | `FlagOS:Iluvatar:0` | CoreX Driver API (`libcuda.so` only) + FlagGems (`_iluvatar`) & `FlagGems-vllm` AOT `.cubin` (`triton.compile` + autotune) + CoreX graph capture | `F32`, `F16`, `BF16` (`linear_kernel`, `mv_kernel`, `bmm_kernel`), plus `Q4_0` (W4A16) & `Q8_0` (W8A16) via load-time lossless repacking + `fused_moe_kernel_gptq_awq` (and 3-D expert `MUL_MAT_ID` for MoE) | Dense FP16 (`Qwen3-0.6B/4B-F16`), Dense `Q4_0`/`Q8_0` (`Qwen3-0.6B/4B-Q4_0`, `Qwen3-0.6B-Q8_0`), MoE `Q4_0` (`OLMoE-1B-7B-Q4_0`), Hybrid GDN (`Qwen3.5-0.8B-Q8_0`) |
+| **Iluvatar BI-V150** (`ivcore11`) | `FlagOS:Iluvatar:0` | CoreX Driver API (`libcuda.so` only) + FlagGems (`_iluvatar`), `FlagGems-vllm` & `tools/kernels/` AOT `.cubin` (`triton.compile` + CoreX SME + autotune) + CoreX graph capture | `F32`, `F16`, `BF16` (`linear_kernel` with CoreX SME, `mv_ws` small-M GEMV, `mv_kernel`, `bmm_kernel`), plus `Q4_0` (W4A16 decode & 2-step dequant+linear prefill) & `Q8_0` (W8A16) via load-time lossless repacking (and 3-D expert `MUL_MAT_ID` for MoE) | Dense FP16 (`Qwen3-0.6B/4B-F16`), Dense `Q4_0`/`Q8_0` (`Qwen3-0.6B/4B-Q4_0`, `Qwen3-0.6B-Q8_0`), MoE `Q4_0` (`OLMoE-1B-7B-Q4_0`), Hybrid GDN (`Qwen3.5-0.8B-Q8_0`) |
 
 ### Operator coverage
 
@@ -234,7 +234,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | --- | --- | --- |
 | **Elementwise & activations** | `ADD`, `MUL`, `SCALE`, `FILL`, `CLAMP`, `DIV`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS` | `ADD`, `MUL`, `SCALE`, `FILL`, `CLAMP`, `DIV`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS`, `GELU`, `GELU_ERF`, `RELU` |
 | **Normalization & softmax** | `RMS_NORM` (+ fused `RMS_NORM+MUL`), `L2_NORM`, `SOFT_MAX`, `SUM_ROWS` | `RMS_NORM`, `NORM` (LayerNorm), `L2_NORM`, `SOFT_MAX`, `SUM_ROWS` |
-| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256, IME2 `vfwmadot` tiled prefill + `D=256` KV prepack & pipelined decode) | `ROPE` (`NORMAL`, `NEOX`, `MROPE`, `IMROPE`), `FLASH_ATTN_EXT` (`F16`/`F32` K/V `d=64, 128, 256`; `BF16` K/V `d=64, 128`; prefill on `5.4.0` + unmasked Split-K decode on `master`) |
+| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256, IME2 `vfwmadot` tiled prefill + `D=256` KV prepack & pipelined decode) | `ROPE` (`NORMAL`, `NEOX`, `MROPE`, `IMROPE`), `FLASH_ATTN_EXT` (`F16`/`F32` K/V `d=64, 128, 256`; `BF16` K/V `d=64, 128`; scheduled CoreX-SME prefill v2 + GQA-grouped masked Split-KV decode) |
 | **Recurrent / state-space** | `SSM_CONV`, `GATED_DELTA_NET` | `SSM_CONV`, `GATED_DELTA_NET` (via FlagGems `_iluvatar` + `FlagGems-vllm`) |
 | **Projections & MoE** | `MUL_MAT`, `MUL_MAT_ID`, `ARGSORT` | `MUL_MAT` (`F32`/`F16`/`BF16` + W4A16 `Q4_0` / W8A16 `Q8_0`), `MUL_MAT_ID` (dense + W4A16/W8A16 MoE), `ARGSORT` |
 | **Tensor & indexing** | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` (native or `_copy_kernel` fallback) |
@@ -274,6 +274,13 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | `GGML_FLAGOS_AUTOTUNE_CACHE` | Iluvatar | Optional file path to load/save runtime autotuner winners across runs. |
 | `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX graph capture mode: `auto` (default, hit-gated), `on`, or `off`. |
 | `FLAGOS_ILUVATAR_REPACK` | Iluvatar | Set to `0`/`off`/`false` to disable load-time `Q4_0`/`Q8_0` split weight repacking (falls back to CPU for quantized weights). |
+| `FLAGOS_ILUVATAR_W4_WORDS_V2` | Iluvatar | FP16-VALU dense `Q4_0` decode GEMV (`M <= FLAGOS_ILUVATAR_W4_WORDS_MAX_M`, default `4`): `1` (default) or `0`. |
+| `FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL` | Iluvatar | 2-step `dequant_q4_0_f16` + `linear_f16` prefill (`M >= FLAGOS_ILUVATAR_Q4_DEQUANT_MIN_M`): `1` (default) or `0`. |
+| `FLAGOS_ILUVATAR_MV_WS` | Iluvatar | Warp-specialized small-`M` (`M = 1, 2`) FP16/BF16 GEMV: `1` (default) or `0`. |
+| `FLAGOS_ILUVATAR_ATTN_GQA` | Iluvatar | GQA-grouped masked Split-KV decode FlashAttention (`FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE` overrides split count): `1` (default) or `0`. |
+| `FLAGOS_ILUVATAR_ATTN_PREFILL_V2` | Iluvatar | Scheduled `dirKT` CoreX-SME prefill FlashAttention v2: `1` (default) or `0`. |
+| `FLAGOS_ILUVATAR_CONTIG_ELEMWISE` | Iluvatar | Contiguous 1D flat / row-broadcast fast paths for `CPY`, `MUL`, `ADD`, and `SWIGLU`: `1` (default) or `0`. |
+| `FLAGOS_ILUVATAR_PLAN_CACHE_REUSE` | Iluvatar | Reuse `F32 -> F16` activation casts and `KQ_mask` prefill schedules across a compiled graph plan: `1` (default) or `0`. |
 
 ---
 

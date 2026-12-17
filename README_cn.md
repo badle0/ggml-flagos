@@ -171,7 +171,7 @@ python ggml-flagos/providers/iluvatar/tools/compile_kernels.py \
   --out-dir "$HOME/flagos-iluvatar-kernels" --verify
 ```
 
-如需从本地 FlagGems 源码树编译而非已安装包，可追加 `--flaggems-src /path/to/FlagGems`；如需同时编译扩展仓库中的 `GATED_DELTA_NET` 与 MoE `moe_align_block_size` 算子，可追加 `--flaggems-ext-src /path/to/FlagGems-vllm`；可传入 `--no-runtime-dim-shim` 关闭实验性动态维度 AST 适配层；若需运行时 `cuEvent` 多配置调优（`GGML_FLAGOS_AUTOTUNE=on`），可传入 `--autotune-mode multi-config --autotune-top-k 3`。该命令会生成 `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json`（`schema_version: 2`）及带 SHA-256 校验的 `.cubin` 产物（`flag_gems==5.4.0` 下共 236 个算子；`FlagGems` + `FlagGems-vllm` `release/mr100-w4a16-r2` 下共 342 个算子），并在真机 GPU 上比对 PyTorch 参考结果。
+如需从本地 FlagGems 源码树编译而非已安装包，可追加 `--flaggems-src /path/to/FlagGems`；如需同时编译扩展仓库中的 `GATED_DELTA_NET` 与 MoE `moe_align_block_size` 算子，可追加 `--flaggems-ext-src /path/to/FlagGems-vllm`；可传入 `--no-runtime-dim-shim` 关闭实验性动态维度 AST 适配层；若需运行时 `cuEvent` 多配置调优（`GGML_FLAGOS_AUTOTUNE=on`），可传入 `--autotune-mode multi-config --autotune-top-k 3`；若需在已有算子包上增量重编指定算子族，可传入 `--filter-id <前缀1,前缀2> --update-bundle`。该命令会生成 `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json`（`schema_version: 2`）及带 SHA-256 校验的 `.cubin` 产物（`flag_gems==5.4.0` 下共 `236` 个算子；配合 `providers/iluvatar/tools/kernels/` 模块时离线单配置 `342` 个、`multi-config top-k=3` 共 `2,812` 个算子），并在真机 GPU 上比对 PyTorch 参考结果。
 
 **2. 编译启用 Iluvatar provider 的 `ggml-flagos`：**
 
@@ -208,7 +208,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | Provider | 设备名 | 执行栈 | `MUL_MAT` 权重类型 | 已验证模型家族 |
 | --- | --- | --- | --- | --- |
 | **SpacemiT K3**（A100 AI 核） | `FlagOS:SpacemiT:0` | `spine-runtime`（`libspert`）+ RVV 1.0 / IME2（INT8/INT4/INT5 + FP16 稠密 `Q4_0`/`Q4_1`/`Q4_K` + 紧凑 `Q6_K` LM-head，ABI v4） | `Q4_0`、`Q4_1`、`Q4_K`、`Q5_0`、`Q5_K`、`Q8_0`、`Q6_K`、`F32`（含 MoE 3-D 专家 `MUL_MAT_ID`） | 稠密 `Q4_0` / `Q4_K_M`（Llama / Qwen3）、混合 GDN（Qwen3.5）、MoE（Qwen3.6-35B-A3B） |
-| **Iluvatar BI-V150**（`ivcore11`） | `FlagOS:Iluvatar:0` | CoreX Driver API（仅 `libcuda.so`）+ FlagGems（`_iluvatar`）与 `FlagGems-vllm` AOT `.cubin`（`triton.compile` + Autotune）+ CoreX Graph 捕获 | `F32`、`F16`、`BF16`（`linear_kernel`、`mv_kernel`、`bmm_kernel`），以及基于加载期无损重排 + `fused_moe_kernel_gptq_awq` 的 `Q4_0`（W4A16）与 `Q8_0`（W8A16）（含 MoE 3-D 专家 `MUL_MAT_ID`） | 稠密 FP16（`Qwen3-0.6B/4B-F16`）、稠密 `Q4_0`/`Q8_0`（`Qwen3-0.6B/4B-Q4_0`、`Qwen3-0.6B-Q8_0`）、MoE `Q4_0`（`OLMoE-1B-7B-Q4_0`）、混合 GDN（`Qwen3.5-0.8B-Q8_0`） |
+| **Iluvatar BI-V150**（`ivcore11`） | `FlagOS:Iluvatar:0` | CoreX Driver API（仅 `libcuda.so`）+ FlagGems（`_iluvatar`）、`FlagGems-vllm` 与 `tools/kernels/` AOT `.cubin`（`triton.compile` + CoreX SME + Autotune）+ CoreX Graph 捕获 | `F32`、`F16`、`BF16`（启用 CoreX SME 的 `linear_kernel`、`mv_ws` 小 `M` GEMV、`mv_kernel`、`bmm_kernel`），以及基于加载期无损重排的 `Q4_0`（W4A16 decode 与两步反量化+GEMM prefill）与 `Q8_0`（W8A16）（含 MoE 3-D 专家 `MUL_MAT_ID`） | 稠密 FP16（`Qwen3-0.6B/4B-F16`）、稠密 `Q4_0`/`Q8_0`（`Qwen3-0.6B/4B-Q4_0`、`Qwen3-0.6B-Q8_0`）、MoE `Q4_0`（`OLMoE-1B-7B-Q4_0`）、混合 GDN（`Qwen3.5-0.8B-Q8_0`） |
 
 ### 算子覆盖
 
@@ -216,7 +216,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | --- | --- | --- |
 | **逐元素与激活** | `ADD`、`MUL`、`SCALE`、`FILL`、`CLAMP`、`DIV`、`SWIGLU`、`SILU`、`SIGMOID`、`SOFTPLUS` | `ADD`、`MUL`、`SCALE`、`FILL`、`CLAMP`、`DIV`、`SWIGLU`、`SILU`、`SIGMOID`、`SOFTPLUS`、`GELU`、`GELU_ERF`、`RELU` |
 | **归一化与 Softmax** | `RMS_NORM`（含 `RMS_NORM+MUL` 融合）、`L2_NORM`、`SOFT_MAX`、`SUM_ROWS` | `RMS_NORM`、`NORM`（LayerNorm）、`L2_NORM`、`SOFT_MAX`、`SUM_ROWS` |
-| **位置编码与注意力** | `ROPE`、`FLASH_ATTN_EXT`（`F16` K/V，head dim 最高 256，IME2 `vfwmadot` 分块 prefill + `D=256` KV 预打包与流水线 decode） | `ROPE`（`NORMAL`、`NEOX`、`MROPE`、`IMROPE`）、`FLASH_ATTN_EXT`（`F16`/`F32` K/V `d=64, 128, 256`，`BF16` K/V `d=64, 128`；`5.4.0` 为 prefill，`master` 另含无掩码 Split-K decode） |
+| **位置编码与注意力** | `ROPE`、`FLASH_ATTN_EXT`（`F16` K/V，head dim 最高 256，IME2 `vfwmadot` 分块 prefill + `D=256` KV 预打包与流水线 decode） | `ROPE`（`NORMAL`、`NEOX`、`MROPE`、`IMROPE`）、`FLASH_ATTN_EXT`（`F16`/`F32` K/V `d=64, 128, 256`，`BF16` K/V `d=64, 128`；掩码调度 CoreX-SME prefill v2 + GQA 分组掩码 Split-KV decode） |
 | **线性注意力 / 状态空间** | `SSM_CONV`、`GATED_DELTA_NET` | `SSM_CONV`、`GATED_DELTA_NET`（FlagGems `_iluvatar` + `FlagGems-vllm`） |
 | **矩阵乘与 MoE** | `MUL_MAT`、`MUL_MAT_ID`、`ARGSORT` | `MUL_MAT`（`F32`/`F16`/`BF16` + W4A16 `Q4_0` / W8A16 `Q8_0`）、`MUL_MAT_ID`（稠密 + W4A16/W8A16 MoE）、`ARGSORT` |
 | **张量与索引** | `GET_ROWS`、`SET_ROWS`、`CPY`、`CONT`、`DUP`、`CONCAT` | `GET_ROWS`、`SET_ROWS`、`CPY`、`CONT`、`DUP`、`CONCAT`（原生或 `_copy_kernel` 回退） |
@@ -256,6 +256,13 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | `GGML_FLAGOS_AUTOTUNE_CACHE` | Iluvatar | 可选文件路径，用于在多次运行间持久化运行时调优胜出配置。 |
 | `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX Graph 捕获模式：`auto`（默认，命中后触发捕获）、`on` 或 `off`。 |
 | `FLAGOS_ILUVATAR_REPACK` | Iluvatar | 设为 `0`/`off`/`false` 可禁用加载期 `Q4_0`/`Q8_0` 权重无损重排（量化权重回退至 CPU）。 |
+| `FLAGOS_ILUVATAR_W4_WORDS_V2` | Iluvatar | FP16-VALU 稠密 `Q4_0` decode GEMV（`M <= FLAGOS_ILUVATAR_W4_WORDS_MAX_M`，默认 `4`）：`1`（默认）或 `0`。 |
+| `FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL` | Iluvatar | 两步 `dequant_q4_0_f16` + `linear_f16` prefill（`M >= FLAGOS_ILUVATAR_Q4_DEQUANT_MIN_M`）：`1`（默认）或 `0`。 |
+| `FLAGOS_ILUVATAR_MV_WS` | Iluvatar | Warp 专用小 `M`（`M = 1, 2`）FP16/BF16 GEMV：`1`（默认）或 `0`。 |
+| `FLAGOS_ILUVATAR_ATTN_GQA` | Iluvatar | GQA 分组掩码 Split-KV decode FlashAttention（`FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE` 可强制指定分块数）：`1`（默认）或 `0`。 |
+| `FLAGOS_ILUVATAR_ATTN_PREFILL_V2` | Iluvatar | 掩码调度 `dirKT` CoreX-SME prefill FlashAttention v2：`1`（默认）或 `0`。 |
+| `FLAGOS_ILUVATAR_CONTIG_ELEMWISE` | Iluvatar | `CPY`、`MUL`、`ADD`、`SWIGLU` 连续 1D 扁平与行广播快路径：`1`（默认）或 `0`。 |
+| `FLAGOS_ILUVATAR_PLAN_CACHE_REUSE` | Iluvatar | 图计划内复用 `F32 -> F16` 激活转换与 `KQ_mask` prefill 调度表：`1`（默认）或 `0`。 |
 
 ---
 

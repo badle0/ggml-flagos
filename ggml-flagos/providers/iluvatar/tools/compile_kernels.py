@@ -720,7 +720,7 @@ _F16_MV_SMALL_M_JIT_CACHE = None
 
 def _mentor_w4a16_words_path() -> str:
     return os.path.normpath(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "experimental", "mentor_w4a16_words.py")
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "mentor_w4a16_words.py")
     )
 
 
@@ -743,7 +743,7 @@ def _load_mentor_w4a16_words_mod():
 
 
 def load_mentor_w4a16_words_jit():
-    """Load experimental/mentor_w4a16_words.py::w4a16_words_kernel relative to compile_kernels.py."""
+    """Load tools/kernels/mentor_w4a16_words.py::w4a16_words_kernel relative to compile_kernels.py."""
     global _MENTOR_W4A16_WORDS_JIT_CACHE
     if _MENTOR_W4A16_WORDS_JIT_CACHE is not None:
         return _MENTOR_W4A16_WORDS_JIT_CACHE
@@ -752,7 +752,7 @@ def load_mentor_w4a16_words_jit():
 
 
 def load_mentor_w4a16_dense_fp16_jit():
-    """Load experimental/mentor_w4a16_words.py::w4a16_dense_fp16_valu_kernel relative to compile_kernels.py."""
+    """Load tools/kernels/mentor_w4a16_words.py::w4a16_dense_fp16_valu_kernel relative to compile_kernels.py."""
     global _MENTOR_W4A16_DENSE_FP16_JIT_CACHE
     if _MENTOR_W4A16_DENSE_FP16_JIT_CACHE is not None:
         return _MENTOR_W4A16_DENSE_FP16_JIT_CACHE
@@ -762,12 +762,12 @@ def load_mentor_w4a16_dense_fp16_jit():
 
 def _q4_0_dequant_f16_path() -> str:
     return os.path.normpath(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "experimental", "q4_0_dequant_f16.py")
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "q4_0_dequant_f16.py")
     )
 
 
 def load_q4_0_dequant_f16_jit():
-    """Load experimental/q4_0_dequant_f16.py::dequant_q4_0_to_f16_kernel relative to compile_kernels.py."""
+    """Load tools/kernels/q4_0_dequant_f16.py::dequant_q4_0_to_f16_kernel relative to compile_kernels.py."""
     global _Q4_0_DEQUANT_F16_JIT_CACHE
     if _Q4_0_DEQUANT_F16_JIT_CACHE is not None:
         return _Q4_0_DEQUANT_F16_JIT_CACHE
@@ -787,12 +787,12 @@ def load_q4_0_dequant_f16_jit():
 
 def _f16_mv_small_m_path() -> str:
     return os.path.normpath(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "experimental", "f16_mv_small_m.py")
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "f16_mv_small_m.py")
     )
 
 
 def load_f16_mv_small_m_jit():
-    """Load experimental/f16_mv_small_m.py::mv_ws_valu_kernel relative to compile_kernels.py."""
+    """Load tools/kernels/f16_mv_small_m.py::mv_ws_valu_kernel relative to compile_kernels.py."""
     global _F16_MV_SMALL_M_JIT_CACHE
     if _F16_MV_SMALL_M_JIT_CACHE is not None:
         return _F16_MV_SMALL_M_JIT_CACHE
@@ -817,8 +817,7 @@ def _masked_attn_decode_splitk_path() -> str:
     return os.path.normpath(
         os.path.join(
             os.path.dirname(os.path.abspath(__file__)),
-            "..",
-            "experimental",
+            "kernels",
             "masked_attn_decode_splitk.py",
         )
     )
@@ -843,37 +842,37 @@ def _load_masked_attn_decode_mod():
 
 
 def load_masked_attn_decode_splitk_jit():
-    """Load experimental/masked_attn_decode_splitk.py::masked_attn_decode_splitk_kernel."""
+    """Load tools/kernels/masked_attn_decode_splitk.py::masked_attn_decode_splitk_kernel."""
     return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_decode_splitk_kernel)
 
 
 def load_masked_attn_decode_gqa_splitk_jit():
-    """Load experimental/masked_attn_decode_splitk.py::masked_attn_decode_gqa_splitk_kernel."""
+    """Load tools/kernels/masked_attn_decode_splitk.py::masked_attn_decode_gqa_splitk_kernel."""
     return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_decode_gqa_splitk_kernel)
 
 
 def load_masked_attn_decode_reduce_jit():
-    """Load experimental/masked_attn_decode_splitk.py::masked_attn_decode_reduce_kernel."""
+    """Load tools/kernels/masked_attn_decode_splitk.py::masked_attn_decode_reduce_kernel."""
     return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_decode_reduce_kernel)
 
 
 def load_masked_attn_prefill_jit():
-    """Load experimental/masked_attn_decode_splitk.py::masked_attn_prefill_kernel."""
+    """Load tools/kernels/masked_attn_decode_splitk.py::masked_attn_prefill_kernel."""
     return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_prefill_kernel)
 
 
 def load_mask_tile_classify_v2_jit():
-    """Load experimental/masked_attn_decode_splitk.py::mask_tile_classify_v2_kernel."""
+    """Load tools/kernels/masked_attn_decode_splitk.py::mask_tile_classify_v2_kernel."""
     return unwrap_jit(_load_masked_attn_decode_mod().mask_tile_classify_v2_kernel)
 
 
 def load_mask_build_schedule_v2_jit():
-    """Load experimental/masked_attn_decode_splitk.py::mask_build_schedule_v2_kernel."""
+    """Load tools/kernels/masked_attn_decode_splitk.py::mask_build_schedule_v2_kernel."""
     return unwrap_jit(_load_masked_attn_decode_mod().mask_build_schedule_v2_kernel)
 
 
 def load_masked_attn_prefill_v2_jit():
-    """Load experimental/masked_attn_decode_splitk.py::masked_attn_prefill_v2_kernel."""
+    """Load tools/kernels/masked_attn_decode_splitk.py::masked_attn_prefill_v2_kernel."""
     return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_prefill_v2_kernel)
 
 
@@ -882,7 +881,7 @@ _CONTIG_ELEMWISE_MOD_CACHE = None
 
 def _contig_elemwise_path() -> str:
     return os.path.normpath(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "experimental", "contig_elemwise.py")
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "contig_elemwise.py")
     )
 
 
@@ -905,22 +904,22 @@ def _load_contig_elemwise_mod():
 
 
 def load_cpy_flat_1d_jit():
-    """Load experimental/contig_elemwise.py::cpy_flat_1d_kernel."""
+    """Load tools/kernels/contig_elemwise.py::cpy_flat_1d_kernel."""
     return unwrap_jit(_load_contig_elemwise_mod().cpy_flat_1d_kernel)
 
 
 def load_mul_rowbcast_1d_jit():
-    """Load experimental/contig_elemwise.py::mul_rowbcast_1d_kernel."""
+    """Load tools/kernels/contig_elemwise.py::mul_rowbcast_1d_kernel."""
     return unwrap_jit(_load_contig_elemwise_mod().mul_rowbcast_1d_kernel)
 
 
 def load_add_rowbcast_1d_jit():
-    """Load experimental/contig_elemwise.py::add_rowbcast_1d_kernel."""
+    """Load tools/kernels/contig_elemwise.py::add_rowbcast_1d_kernel."""
     return unwrap_jit(_load_contig_elemwise_mod().add_rowbcast_1d_kernel)
 
 
 def load_swiglu_split_flat_1d_jit():
-    """Load experimental/contig_elemwise.py::swiglu_split_flat_1d_kernel."""
+    """Load tools/kernels/contig_elemwise.py::swiglu_split_flat_1d_kernel."""
     return unwrap_jit(_load_contig_elemwise_mod().swiglu_split_flat_1d_kernel)
 
 
@@ -1495,7 +1494,7 @@ def build_all_kernel_specs(
             specs.append(KernelSpec(
                 base_id=f"add_{dt}_rowbcast",
                 op="ADD",
-                kernel_source="experimental.contig_elemwise::add_rowbcast_1d_kernel",
+                kernel_source="kernels.contig_elemwise::add_rowbcast_1d_kernel",
                 loader=load_add_rowbcast_1d_jit,
                 signature_builder=(lambda _c, d=dt: {
                     "a_ptr": GGML_TO_TRITON_PTR[d],
@@ -1606,7 +1605,7 @@ def build_all_kernel_specs(
             specs.append(KernelSpec(
                 base_id=f"mul_{dt}_rowbcast",
                 op="MUL",
-                kernel_source="experimental.contig_elemwise::mul_rowbcast_1d_kernel",
+                kernel_source="kernels.contig_elemwise::mul_rowbcast_1d_kernel",
                 loader=load_mul_rowbcast_1d_jit,
                 signature_builder=(lambda _c, d=dt: {
                     "a_ptr": GGML_TO_TRITON_PTR[d],
@@ -1749,7 +1748,7 @@ def build_all_kernel_specs(
             specs.append(KernelSpec(
                 base_id=f"cpy_{src_dt}_to_{dst_dt}_flat",
                 op="CPY",
-                kernel_source="experimental.contig_elemwise::cpy_flat_1d_kernel",
+                kernel_source="kernels.contig_elemwise::cpy_flat_1d_kernel",
                 loader=load_cpy_flat_1d_jit,
                 signature_builder=(lambda _c, sdt=src_dt, ddt=dst_dt: {
                     "src_ptr": GGML_TO_TRITON_PTR[sdt],
@@ -1973,7 +1972,7 @@ def build_all_kernel_specs(
         specs.append(KernelSpec(
             base_id="swiglu_f32_split_flat",
             op="GLU",
-            kernel_source="experimental.contig_elemwise::swiglu_split_flat_1d_kernel",
+            kernel_source="kernels.contig_elemwise::swiglu_split_flat_1d_kernel",
             loader=load_swiglu_split_flat_1d_jit,
             signature_builder=lambda _c: {
                 "gate_ptr": "*fp32",
@@ -2284,7 +2283,7 @@ def build_all_kernel_specs(
             ))
 
     # 12b. MUL_MAT (Q4_0 dense small-batch FP16-VALU decode, M=1..4):
-    #      experimental/mentor_w4a16_words.py::w4a16_dense_fp16_valu_kernel
+    #      tools/kernels/mentor_w4a16_words.py::w4a16_dense_fp16_valu_kernel
     if os.path.isfile(_mentor_w4a16_words_path()):
         dense_m_buckets = [
             ("m1", 1, {"min_m": 1, "max_m": 1}),
@@ -2352,7 +2351,7 @@ def build_all_kernel_specs(
                 specs.append(KernelSpec(
                     base_id=f"w4a16_dense_fp16_q4_0_{mtag}_{ktag}",
                     op="MUL_MAT",
-                    kernel_source="experimental.mentor_w4a16_words::w4a16_dense_fp16_valu_kernel",
+                    kernel_source="kernels.mentor_w4a16_words::w4a16_dense_fp16_valu_kernel",
                     loader=load_mentor_w4a16_dense_fp16_jit,
                     signature_builder=lambda _c: {
                         "X": "*fp32",
@@ -2405,7 +2404,7 @@ def build_all_kernel_specs(
                 ))
 
     # 12c. MUL_MAT (Q4_0 -> FP16 workspace dequant for 2-step prefill):
-    #      experimental/q4_0_dequant_f16.py::dequant_q4_0_to_f16_kernel
+    #      tools/kernels/q4_0_dequant_f16.py::dequant_q4_0_to_f16_kernel
     if os.path.isfile(_q4_0_dequant_f16_path()):
         deq_buckets = [
             (
@@ -2469,7 +2468,7 @@ def build_all_kernel_specs(
             specs.append(KernelSpec(
                 base_id=f"dequant_q4_0_f16_{ktag}",
                 op="MUL_MAT",
-                kernel_source="experimental.q4_0_dequant_f16::dequant_q4_0_to_f16_kernel",
+                kernel_source="kernels.q4_0_dequant_f16::dequant_q4_0_to_f16_kernel",
                 loader=load_q4_0_dequant_f16_jit,
                 signature_builder=lambda _c: {
                     "W_u8": "*u8",
@@ -2514,7 +2513,7 @@ def build_all_kernel_specs(
             ))
 
     # 12d. MUL_MAT (F16/BF16 small-batch weight-sharing decode GEMV, M=1..2):
-    #      experimental/f16_mv_small_m.py::mv_ws_valu_kernel
+    #      tools/kernels/f16_mv_small_m.py::mv_ws_valu_kernel
     if os.path.isfile(_f16_mv_small_m_path()):
         mv_ws_table = [
             (
@@ -2584,7 +2583,7 @@ def build_all_kernel_specs(
                 specs.append(KernelSpec(
                     base_id=f"mv_ws_{w_dt}_f32_m{batch_m}_{ktag}",
                     op="MUL_MAT",
-                    kernel_source="experimental.f16_mv_small_m::mv_ws_valu_kernel",
+                    kernel_source="kernels.f16_mv_small_m::mv_ws_valu_kernel",
                     loader=load_f16_mv_small_m_jit,
                     signature_builder=(lambda _c, dt_s=w_dt: {
                         "W": GGML_TO_TRITON_PTR[dt_s],
@@ -2956,7 +2955,7 @@ def build_all_kernel_specs(
                         ))
 
     # 15b. FLASH_ATTN_EXT (Masked Split-KV decode Q_CTX=1..8):
-    #      experimental/masked_attn_decode_splitk.py::{masked_attn_decode_splitk_kernel, masked_attn_decode_reduce_kernel}
+    #      tools/kernels/masked_attn_decode_splitk.py::{masked_attn_decode_splitk_kernel, masked_attn_decode_reduce_kernel}
     if os.path.isfile(_masked_attn_decode_splitk_path()):
         mdec_cands_le128 = [
             TuneCandidate("bkv64_w4_s1", {"BLOCK_KV": 64}, 4, 1, 1, 64, 1, 64),
@@ -3027,7 +3026,7 @@ def build_all_kernel_specs(
                                 specs.append(KernelSpec(
                                     base_id=f"attn_masked_decode_splitk_{kv_dt}_{m_tag}_d{head_dim}_g{group_head}_sk{split_k}",
                                     op="FLASH_ATTN_EXT",
-                                    kernel_source="experimental.masked_attn_decode_splitk::masked_attn_decode_splitk_kernel",
+                                    kernel_source="kernels.masked_attn_decode_splitk::masked_attn_decode_splitk_kernel",
                                     loader=load_masked_attn_decode_splitk_jit,
                                     signature_builder=(lambda _c, kdt=kv_dt, mdt=m_dt: {
                                         "Q": "*fp32",
@@ -3112,7 +3111,7 @@ def build_all_kernel_specs(
                                 ))
 
         # 15c. FLASH_ATTN_EXT GQA-grouped masked Split-KV decode (Q_CTX=1..8, GROUP_HEAD in {2,4,8}, F16/BF16 KV):
-        #      experimental/masked_attn_decode_splitk.py::masked_attn_decode_gqa_splitk_kernel
+        #      tools/kernels/masked_attn_decode_splitk.py::masked_attn_decode_gqa_splitk_kernel
         gqa_cands_le128 = [
             TuneCandidate("bkv32_w2_s1", {"BLOCK_KV": 32}, 2, 1, 1, 32, 1, 32),
             TuneCandidate("bkv32_w4_s1", {"BLOCK_KV": 32}, 4, 1, 1, 32, 1, 32),
@@ -3176,7 +3175,7 @@ def build_all_kernel_specs(
                                 specs.append(KernelSpec(
                                     base_id=f"attn_masked_decode_gqa_splitk_{kv_dt}_{m_tag}_d{head_dim}_g{group_head}_sk{split_k}",
                                     op="FLASH_ATTN_EXT",
-                                    kernel_source="experimental.masked_attn_decode_splitk::masked_attn_decode_gqa_splitk_kernel",
+                                    kernel_source="kernels.masked_attn_decode_splitk::masked_attn_decode_gqa_splitk_kernel",
                                     loader=load_masked_attn_decode_gqa_splitk_jit,
                                     signature_builder=(lambda _c, kdt=kv_dt, mdt=m_dt: {
                                         "Q": "*fp32",
@@ -3263,7 +3262,7 @@ def build_all_kernel_specs(
                 specs.append(KernelSpec(
                     base_id=f"attn_masked_decode_reduce_d{head_dim}_sk{split_k}",
                     op="FLASH_ATTN_EXT",
-                    kernel_source="experimental.masked_attn_decode_splitk::masked_attn_decode_reduce_kernel",
+                    kernel_source="kernels.masked_attn_decode_splitk::masked_attn_decode_reduce_kernel",
                     loader=load_masked_attn_decode_reduce_jit,
                     signature_builder=lambda _c: {
                         "Out_partial": "*fp32",
@@ -3310,7 +3309,7 @@ def build_all_kernel_specs(
                 ))
 
         # 15d. FLASH_ATTN_EXT NaN-safe, tile-skipping prefill FlashAttention:
-        #      experimental/masked_attn_decode_splitk.py::masked_attn_prefill_kernel
+        #      tools/kernels/masked_attn_decode_splitk.py::masked_attn_prefill_kernel
         mprefill_cands_le128 = [
             TuneCandidate("bm64_bn64_w4_s1", {"BLOCK_M": 64, "BLOCK_N": 64}, 4, 1, 64, 64, 1, 64),
             TuneCandidate("bm128_bn64_w4_s1", {"BLOCK_M": 128, "BLOCK_N": 64}, 4, 1, 128, 64, 1, 128),
@@ -3379,7 +3378,7 @@ def build_all_kernel_specs(
                             specs.append(KernelSpec(
                                 base_id=f"attn_masked_prefill_{kv_dt}_{m_tag}_d{head_dim}_g{group_head}",
                                 op="FLASH_ATTN_EXT",
-                                kernel_source="experimental.masked_attn_decode_splitk::masked_attn_prefill_kernel",
+                                kernel_source="kernels.masked_attn_decode_splitk::masked_attn_prefill_kernel",
                                 loader=load_masked_attn_prefill_jit,
                                 signature_builder=(lambda _c, kdt=kv_dt, mdt=m_dt: {
                                     "Q": "*fp32",
@@ -3465,13 +3464,13 @@ def build_all_kernel_specs(
                             ))
 
         # 15e. FLASH_ATTN_EXT scheduled dirKT + CoreX SME Prefill FlashAttention v2:
-        #      experimental/masked_attn_decode_splitk.py::{mask_tile_classify_v2_kernel,
+        #      tools/kernels/masked_attn_decode_splitk.py::{mask_tile_classify_v2_kernel,
         #      mask_build_schedule_v2_kernel, masked_attn_prefill_v2_kernel}
         for m_dt in ("f16", "f32"):
             specs.append(KernelSpec(
                 base_id=f"attn_mask_classify_v2_m{m_dt}",
                 op="FLASH_ATTN_EXT",
-                kernel_source="experimental.masked_attn_decode_splitk::mask_tile_classify_v2_kernel",
+                kernel_source="kernels.masked_attn_decode_splitk::mask_tile_classify_v2_kernel",
                 loader=load_mask_tile_classify_v2_jit,
                 signature_builder=(lambda _c, mdt=m_dt: {
                     "Mask": GGML_TO_TRITON_PTR[mdt],
@@ -3509,7 +3508,7 @@ def build_all_kernel_specs(
         specs.append(KernelSpec(
             base_id="attn_mask_schedule_v2",
             op="FLASH_ATTN_EXT",
-            kernel_source="experimental.masked_attn_decode_splitk::mask_build_schedule_v2_kernel",
+            kernel_source="kernels.masked_attn_decode_splitk::mask_build_schedule_v2_kernel",
             loader=load_mask_build_schedule_v2_jit,
             signature_builder=lambda _c: {
                 "TileType": "*u8",
@@ -3550,7 +3549,7 @@ def build_all_kernel_specs(
                         specs.append(KernelSpec(
                             base_id=f"attn_masked_prefill_v2_{kv_dt}_m{m_dt}_d{head_dim}_g{group_head}",
                             op="FLASH_ATTN_EXT",
-                            kernel_source="experimental.masked_attn_decode_splitk::masked_attn_prefill_v2_kernel",
+                            kernel_source="kernels.masked_attn_decode_splitk::masked_attn_prefill_v2_kernel",
                             loader=load_masked_attn_prefill_v2_jit,
                             signature_builder=(lambda _c, kdt=kv_dt, mdt=m_dt: {
                                 "Q": "*fp32",
@@ -4485,7 +4484,7 @@ def build_all_kernel_specs(
                 specs.append(KernelSpec(
                     base_id=f"moe_wna16_words_q4_0_tk{tk}_{btag}",
                     op="MUL_MAT_ID",
-                    kernel_source="experimental.mentor_w4a16_words::w4a16_words_kernel",
+                    kernel_source="kernels.mentor_w4a16_words::w4a16_words_kernel",
                     loader=load_mentor_w4a16_words_jit,
                     signature_builder=lambda _c: {
                         "X": "*fp32",
