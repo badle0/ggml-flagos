@@ -17248,6 +17248,103 @@ static int check_qwen4(ggml_backend_dev_t dev, bool host) {
                            1e-10);
             n_op_cases += 4;
         }
+        // Stage 2E: DSV4_HC_PRE gated NaN/subnormal/extreme sigmoid edge values & opt256 chunk mode.
+        {
+            const float edge_g[] = { -INFINITY, -1000.0f, -104.0f, -89.0f, -88.723f, -88.376f, -88.0f, -87.34f,
+                                     -87.0f,    -0.0f,    +0.0f,   +87.0f, +89.0f,   +1000.0f, +INFINITY, NAN };
+            const int64_t n_edge = (int64_t) (sizeof(edge_g) / sizeof(edge_g[0]));
+            const int64_t d_e    = 300;  // exercises 128/256 chunks + non-multiple tail
+            for (const int64_t hc_e : { int64_t(4), int64_t(3) }) {
+                std::vector<float> xe((size_t) (d_e * hc_e), 0.0f);
+                std::vector<float> ge((size_t) (d_e * hc_e), 0.0f);
+                // Put x=1 on stream 0 and x=0 on streams 1..hc_e-1 for the first n_edge lanes so each edge_g is
+                // isolated, and random finite values on remaining lanes.
+                const std::vector<float> xr = random_values(d_e * hc_e, 471 + (uint32_t) hc_e, 1.0f);
+                const std::vector<float> gr = random_values(d_e * hc_e, 472 + (uint32_t) hc_e, 4.0f);
+                for (int64_t ih = 0; ih < hc_e; ++ih) {
+                    for (int64_t i = 0; i < d_e; ++i) {
+                        if (i < n_edge) {
+                            xe[(size_t) (ih * d_e + i)] = (ih == 0) ? 1.0f : 0.0f;
+                            ge[(size_t) (ih * d_e + i)] = (ih == 0) ? edge_g[i] : 0.0f;
+                        } else {
+                            xe[(size_t) (ih * d_e + i)] = xr[(size_t) (ih * d_e + i)];
+                            ge[(size_t) (ih * d_e + i)] = gr[(size_t) (ih * d_e + i)];
+                        }
+                    }
+                }
+                for (const char * hc_m : { (const char *) nullptr, "opt256" }) {
+                    env_override hc_env("FLAGOS_SPACEMIT_HC", hc_m);
+                    const auto   r = run_pair(
+                        [&](ggml_context * ctx, std::vector<ggml_tensor *> & in) {
+                            ggml_tensor * xt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_e, hc_e, 1);
+                            ggml_tensor * gt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_e, hc_e, 1);
+                            in               = { xt, gt };
+                            return ggml_dsv4_hc_pre_gated(ctx, xt, gt, 1.0f);
+                        },
+                        [&](const std::vector<ggml_tensor *> & in) {
+                            ggml_backend_tensor_set(in[0], xe.data(), 0, xe.size() * sizeof(float));
+                            ggml_backend_tensor_set(in[1], ge.data(), 0, ge.size() * sizeof(float));
+                        });
+                    const auto * dv = reinterpret_cast<const float *>(r.dev_bytes.data());
+                    const auto * cv = reinterpret_cast<const float *>(r.cpu_bytes.data());
+                    std::vector<float> df, cf;
+                    for (int64_t i = 0; i < d_e; ++i) {
+                        if (std::isnan(cv[i])) {
+                            CHECK(std::isnan(dv[i]));
+                        } else {
+                            CHECK(std::isfinite(dv[i]));
+                            CHECK(std::fabs(dv[i] - cv[i]) <= 1e-6f);
+                            df.push_back(dv[i]);
+                            cf.push_back(cv[i]);
+                        }
+                    }
+                    CHECK(nmse(df.data(), cf.data(), (int64_t) cf.size()) <= 1e-10);
+                    n_op_cases++;
+                }
+            }
+            for (const char * hc_m : { "opt", "opt256" }) {
+                env_override hc_env("FLAGOS_SPACEMIT_HC", hc_m);
+                for (const int64_t hc_e : { int64_t(4), int64_t(3) }) {
+                    const std::vector<float> x1e = random_values(d_e * 3, 481 + (uint32_t) hc_e, 1.0f);
+                    const std::vector<float> re  = random_values(d_e * hc_e * 3, 482 + (uint32_t) hc_e, 1.0f);
+                    const std::vector<float> pe  = random_values(hc_e * 3, 483 + (uint32_t) hc_e, 1.0f);
+                    const std::vector<float> ce  = random_values(hc_e * hc_e * 3, 484 + (uint32_t) hc_e, 0.5f);
+                    check_f32_nmse("DSV4_HC_POST identity 2e",
+                                   run_pair(
+                                       [&](ggml_context * ctx, std::vector<ggml_tensor *> & in) {
+                                           ggml_tensor * xt = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_e, 3);
+                                           ggml_tensor * rt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_e, hc_e, 3);
+                                           ggml_tensor * pt = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc_e, 3);
+                                           in               = { xt, rt, pt };
+                                           return ggml_dsv4_hc_post(ctx, xt, rt, pt, nullptr);
+                                       },
+                                       [&](const std::vector<ggml_tensor *> & in) {
+                                           ggml_backend_tensor_set(in[0], x1e.data(), 0, x1e.size() * sizeof(float));
+                                           ggml_backend_tensor_set(in[1], re.data(), 0, re.size() * sizeof(float));
+                                           ggml_backend_tensor_set(in[2], pe.data(), 0, pe.size() * sizeof(float));
+                                       }),
+                                   1e-10);
+                    check_f32_nmse("DSV4_HC_POST comb 2e",
+                                   run_pair(
+                                       [&](ggml_context * ctx, std::vector<ggml_tensor *> & in) {
+                                           ggml_tensor * xt = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_e, 3);
+                                           ggml_tensor * rt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_e, hc_e, 3);
+                                           ggml_tensor * pt = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc_e, 3);
+                                           ggml_tensor * ct = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hc_e, hc_e, 3);
+                                           in               = { xt, rt, pt, ct };
+                                           return ggml_dsv4_hc_post(ctx, xt, rt, pt, ct);
+                                       },
+                                       [&](const std::vector<ggml_tensor *> & in) {
+                                           ggml_backend_tensor_set(in[0], x1e.data(), 0, x1e.size() * sizeof(float));
+                                           ggml_backend_tensor_set(in[1], re.data(), 0, re.size() * sizeof(float));
+                                           ggml_backend_tensor_set(in[2], pe.data(), 0, pe.size() * sizeof(float));
+                                           ggml_backend_tensor_set(in[3], ce.data(), 0, ce.size() * sizeof(float));
+                                       }),
+                                   1e-10);
+                    n_op_cases += 2;
+                }
+            }
+        }
 
         // LIGHTNING_INDEXER: F32/F16 K, T=1,2,3,5,16 (m8n32 + padded m16 + full m16), P=4,33,64, nh=4 and nh=64,
         // n_stream=2/nem3=1, finite additive & all-(-inf) masks, w[h]=+-inf, Q/K FP16 overflow fallback, D%8!=0, and

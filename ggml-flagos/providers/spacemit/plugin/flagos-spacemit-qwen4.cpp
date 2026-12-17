@@ -417,6 +417,44 @@ SPACEMIT_SCALAR_REF void dsv4_hc_pre_f32_ref(const spacemit_tile & tile, ggml_te
 }
 
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
+enum hc_exec_mode : int {
+    hc_mode_legacy = 0,
+    hc_mode_opt    = 1,  // chunk=128, e32m4 HC_POST, 4-stream unrolled HC_PRE + vfrec7 2-NR sigmoid
+    hc_mode_opt256 = 2,  // chunk=256, e32m8 HC_POST
+};
+
+int hc_mode_from_env() {
+    static std::atomic<int>      cached{ hc_mode_opt };
+    static std::atomic<uint32_t> seen{ 0 };
+    return spacemit_cached_switch(cached, seen, []() -> int {
+        const char * v = std::getenv("FLAGOS_SPACEMIT_HC");
+        if (v == nullptr || v[0] == '\0' || std::strcmp(v, "opt") == 0 || std::strcmp(v, "128") == 0) {
+            return hc_mode_opt;
+        }
+        if (std::strcmp(v, "opt256") == 0 || std::strcmp(v, "256") == 0) {
+            return hc_mode_opt256;
+        }
+        if (std::strcmp(v, "legacy") == 0 || std::strcmp(v, "64") == 0) {
+            return hc_mode_legacy;
+        }
+        return hc_mode_opt;
+    });
+}
+
+// NaN/subnormal-safe sigmoid: e = exp(-|g|) in [0, 1], denom = 1 + e in [1, 2], r = vfrec7 + 2 NR steps,
+// result = (g < 0) ? e * r : r. Avoids vfmax maxNum NaN-swallowing and overflow/subnormal reciprocal issues.
+static inline vfloat32m2_t rvv_sigmoid_f32m2(vfloat32m2_t g, size_t vl) {
+    const vfloat32m2_t neg_abs = __riscv_vfsgnjn_vf_f32m2(g, 0.0f, vl);
+    const vfloat32m2_t e       = rvv_expf_approx_f32m2(neg_abs, vl);
+    const vfloat32m2_t denom   = __riscv_vfadd_vf_f32m2(e, 1.0f, vl);
+    const vfloat32m2_t two     = __riscv_vfmv_v_f_f32m2(2.0f, vl);
+    vfloat32m2_t       r       = __riscv_vfrec7_v_f32m2(denom, vl);
+    r                          = __riscv_vfmul_vv_f32m2(r, __riscv_vfnmsac_vv_f32m2(two, denom, r, vl), vl);
+    r                          = __riscv_vfmul_vv_f32m2(r, __riscv_vfnmsac_vv_f32m2(two, denom, r, vl), vl);
+    const vbool16_t    neg_m   = __riscv_vmflt_vf_f32m2_b16(g, 0.0f, vl);
+    return __riscv_vfmul_vv_f32m2_mu(neg_m, r, r, e, vl);
+}
+
 void dsv4_hc_pre_f32_rvv(const spacemit_tile & tile, ggml_tensor * dst) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
@@ -430,49 +468,107 @@ void dsv4_hc_pre_f32_rvv(const spacemit_tile & tile, ggml_tensor * dst) {
     if (n_embd == 0 || n_tokens == 0) {
         return;
     }
-    const int64_t n_chunks = div_up(n_embd, k_hc_chunk);
+    const int     mode     = hc_mode_from_env();
+    const int64_t chunk    = mode == hc_mode_opt256 ? 256 : (mode == hc_mode_opt ? 128 : k_hc_chunk);
+    const int64_t n_chunks = div_up(n_embd, chunk);
     int64_t       t0 = 0, t1 = 0;
     tile_range(n_tokens * n_chunks, tile, t0, t1);
 
     for (int64_t task = t0; task < t1; ++task) {
         const int64_t it = task / n_chunks;
-        const int64_t d0 = (task % n_chunks) * k_hc_chunk;
-        const int64_t d1 = std::min(n_embd, d0 + k_hc_chunk);
+        const int64_t d0 = (task % n_chunks) * chunk;
+        const int64_t d1 = std::min(n_embd, d0 + chunk);
 
         const char * x_tok = static_cast<const char *>(x->data) + it * x->nb[2];
         float *      d_tok = reinterpret_cast<float *>(static_cast<char *>(dst->data) + it * dst->nb[1]);
 
         if (gated) {
             const char * w_tok = static_cast<const char *>(weights->data) + it * weights->nb[2];
-            for (int64_t d = d0; d < d1;) {
-                const size_t       vl  = __riscv_vsetvl_e32m2((size_t) (d1 - d));
-                const vfloat32m2_t one = __riscv_vfmv_v_f_f32m2(1.0f, vl);
-                vfloat32m2_t       acc = __riscv_vfmv_v_f_f32m2(0.0f, vl);
-                for (int64_t ih = 0; ih < hc; ++ih) {
-                    const float *      xp = reinterpret_cast<const float *>(x_tok + ih * x->nb[1]) + d;
-                    const float *      gp = reinterpret_cast<const float *>(w_tok + ih * weights->nb[1]) + d;
-                    const vfloat32m2_t vx = __riscv_vle32_v_f32m2(xp, vl);
-                    const vfloat32m2_t vg = __riscv_vle32_v_f32m2(gp, vl);
-                    const vfloat32m2_t ex = rvv_expf_approx_f32m2(__riscv_vfneg_v_f32m2(vg, vl), vl);
-                    const vfloat32m2_t sg = __riscv_vfdiv_vv_f32m2(one, __riscv_vfadd_vf_f32m2(ex, 1.0f, vl), vl);
-                    acc                   = __riscv_vfmacc_vv_f32m2(acc, vx, sg, vl);
+            if (mode == hc_mode_legacy) {
+                for (int64_t d = d0; d < d1;) {
+                    const size_t       vl  = __riscv_vsetvl_e32m2((size_t) (d1 - d));
+                    const vfloat32m2_t one = __riscv_vfmv_v_f_f32m2(1.0f, vl);
+                    vfloat32m2_t       acc = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+                    for (int64_t ih = 0; ih < hc; ++ih) {
+                        const float *      xp = reinterpret_cast<const float *>(x_tok + ih * x->nb[1]) + d;
+                        const float *      gp = reinterpret_cast<const float *>(w_tok + ih * weights->nb[1]) + d;
+                        const vfloat32m2_t vx = __riscv_vle32_v_f32m2(xp, vl);
+                        const vfloat32m2_t vg = __riscv_vle32_v_f32m2(gp, vl);
+                        const vfloat32m2_t ex = rvv_expf_approx_f32m2(__riscv_vfneg_v_f32m2(vg, vl), vl);
+                        const vfloat32m2_t sg = __riscv_vfdiv_vv_f32m2(one, __riscv_vfadd_vf_f32m2(ex, 1.0f, vl), vl);
+                        acc                   = __riscv_vfmacc_vv_f32m2(acc, vx, sg, vl);
+                    }
+                    __riscv_vse32_v_f32m2(d_tok + d, __riscv_vfmul_vf_f32m2(acc, scale, vl), vl);
+                    d += (int64_t) vl;
                 }
-                __riscv_vse32_v_f32m2(d_tok + d, __riscv_vfmul_vf_f32m2(acc, scale, vl), vl);
-                d += (int64_t) vl;
+            } else if (hc == 4) {
+                const float * xp0 = reinterpret_cast<const float *>(x_tok + 0 * x->nb[1]);
+                const float * xp1 = reinterpret_cast<const float *>(x_tok + 1 * x->nb[1]);
+                const float * xp2 = reinterpret_cast<const float *>(x_tok + 2 * x->nb[1]);
+                const float * xp3 = reinterpret_cast<const float *>(x_tok + 3 * x->nb[1]);
+                const float * gp0 = reinterpret_cast<const float *>(w_tok + 0 * weights->nb[1]);
+                const float * gp1 = reinterpret_cast<const float *>(w_tok + 1 * weights->nb[1]);
+                const float * gp2 = reinterpret_cast<const float *>(w_tok + 2 * weights->nb[1]);
+                const float * gp3 = reinterpret_cast<const float *>(w_tok + 3 * weights->nb[1]);
+                for (int64_t d = d0; d < d1;) {
+                    const size_t       vl   = __riscv_vsetvl_e32m2((size_t) (d1 - d));
+                    const vfloat32m2_t sg0  = rvv_sigmoid_f32m2(__riscv_vle32_v_f32m2(gp0 + d, vl), vl);
+                    vfloat32m2_t       acc0 = __riscv_vfmul_vv_f32m2(__riscv_vle32_v_f32m2(xp0 + d, vl), sg0, vl);
+                    const vfloat32m2_t sg1  = rvv_sigmoid_f32m2(__riscv_vle32_v_f32m2(gp1 + d, vl), vl);
+                    vfloat32m2_t       acc1 = __riscv_vfmul_vv_f32m2(__riscv_vle32_v_f32m2(xp1 + d, vl), sg1, vl);
+                    const vfloat32m2_t sg2  = rvv_sigmoid_f32m2(__riscv_vle32_v_f32m2(gp2 + d, vl), vl);
+                    acc0                    = __riscv_vfmacc_vv_f32m2(acc0, __riscv_vle32_v_f32m2(xp2 + d, vl), sg2, vl);
+                    const vfloat32m2_t sg3  = rvv_sigmoid_f32m2(__riscv_vle32_v_f32m2(gp3 + d, vl), vl);
+                    acc1                    = __riscv_vfmacc_vv_f32m2(acc1, __riscv_vle32_v_f32m2(xp3 + d, vl), sg3, vl);
+                    const vfloat32m2_t acc  = __riscv_vfadd_vv_f32m2(acc0, acc1, vl);
+                    __riscv_vse32_v_f32m2(d_tok + d, __riscv_vfmul_vf_f32m2(acc, scale, vl), vl);
+                    d += (int64_t) vl;
+                }
+            } else {
+                for (int64_t d = d0; d < d1;) {
+                    const size_t vl  = __riscv_vsetvl_e32m2((size_t) (d1 - d));
+                    vfloat32m2_t acc = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+                    for (int64_t ih = 0; ih < hc; ++ih) {
+                        const float *      xp = reinterpret_cast<const float *>(x_tok + ih * x->nb[1]) + d;
+                        const float *      gp = reinterpret_cast<const float *>(w_tok + ih * weights->nb[1]) + d;
+                        const vfloat32m2_t vx = __riscv_vle32_v_f32m2(xp, vl);
+                        const vfloat32m2_t sg = rvv_sigmoid_f32m2(__riscv_vle32_v_f32m2(gp, vl), vl);
+                        acc                   = __riscv_vfmacc_vv_f32m2(acc, vx, sg, vl);
+                    }
+                    __riscv_vse32_v_f32m2(d_tok + d, __riscv_vfmul_vf_f32m2(acc, scale, vl), vl);
+                    d += (int64_t) vl;
+                }
             }
         } else {
             const float * w_tok = reinterpret_cast<const float *>(static_cast<const char *>(weights->data) +
                                                                   it * weights->nb[1]);
-            for (int64_t d = d0; d < d1;) {
-                const size_t vl  = __riscv_vsetvl_e32m2((size_t) (d1 - d));
-                vfloat32m2_t acc = __riscv_vfmv_v_f_f32m2(0.0f, vl);
-                for (int64_t ih = 0; ih < hc; ++ih) {
-                    const float *      xp = reinterpret_cast<const float *>(x_tok + ih * x->nb[1]) + d;
-                    const vfloat32m2_t vx = __riscv_vle32_v_f32m2(xp, vl);
-                    acc                   = __riscv_vfmacc_vf_f32m2(acc, w_tok[ih], vx, vl);
+            if (mode != hc_mode_legacy && hc == 4) {
+                const float * xp0 = reinterpret_cast<const float *>(x_tok + 0 * x->nb[1]);
+                const float * xp1 = reinterpret_cast<const float *>(x_tok + 1 * x->nb[1]);
+                const float * xp2 = reinterpret_cast<const float *>(x_tok + 2 * x->nb[1]);
+                const float * xp3 = reinterpret_cast<const float *>(x_tok + 3 * x->nb[1]);
+                const float   w0 = w_tok[0], w1 = w_tok[1], w2 = w_tok[2], w3 = w_tok[3];
+                for (int64_t d = d0; d < d1;) {
+                    const size_t vl  = __riscv_vsetvl_e32m4((size_t) (d1 - d));
+                    vfloat32m4_t acc = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(xp0 + d, vl), w0, vl);
+                    acc              = __riscv_vfmacc_vf_f32m4(acc, w1, __riscv_vle32_v_f32m4(xp1 + d, vl), vl);
+                    acc              = __riscv_vfmacc_vf_f32m4(acc, w2, __riscv_vle32_v_f32m4(xp2 + d, vl), vl);
+                    acc              = __riscv_vfmacc_vf_f32m4(acc, w3, __riscv_vle32_v_f32m4(xp3 + d, vl), vl);
+                    __riscv_vse32_v_f32m4(d_tok + d, __riscv_vfmul_vf_f32m4(acc, scale, vl), vl);
+                    d += (int64_t) vl;
                 }
-                __riscv_vse32_v_f32m2(d_tok + d, __riscv_vfmul_vf_f32m2(acc, scale, vl), vl);
-                d += (int64_t) vl;
+            } else {
+                for (int64_t d = d0; d < d1;) {
+                    const size_t vl  = __riscv_vsetvl_e32m4((size_t) (d1 - d));
+                    vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                    for (int64_t ih = 0; ih < hc; ++ih) {
+                        const float *      xp = reinterpret_cast<const float *>(x_tok + ih * x->nb[1]) + d;
+                        const vfloat32m4_t vx = __riscv_vle32_v_f32m4(xp, vl);
+                        acc                   = __riscv_vfmacc_vf_f32m4(acc, w_tok[ih], vx, vl);
+                    }
+                    __riscv_vse32_v_f32m4(d_tok + d, __riscv_vfmul_vf_f32m4(acc, scale, vl), vl);
+                    d += (int64_t) vl;
+                }
             }
         }
     }
@@ -548,46 +644,184 @@ void dsv4_hc_post_f32_rvv(const spacemit_tile & tile, ggml_tensor * dst) {
     if (n_embd == 0 || n_tokens == 0 || hc == 0) {
         return;
     }
-    const int64_t n_chunks = div_up(n_embd, k_hc_chunk);
+    const int mode = hc_mode_from_env();
+    if (mode == hc_mode_legacy) {
+        const int64_t n_chunks = div_up(n_embd, k_hc_chunk);
+        int64_t       t0 = 0, t1 = 0;
+        tile_range(n_tokens * hc * n_chunks, tile, t0, t1);
+
+        for (int64_t task = t0; task < t1; ++task) {
+            const int64_t d0   = (task % n_chunks) * k_hc_chunk;
+            const int64_t d1   = std::min(n_embd, d0 + k_hc_chunk);
+            const int64_t rem  = task / n_chunks;
+            const int64_t idst = rem % hc;
+            const int64_t it   = rem / hc;
+
+            const float * xp = reinterpret_cast<const float *>(static_cast<const char *>(x->data) + it * x->nb[1]);
+            const float   pv =
+                reinterpret_cast<const float *>(static_cast<const char *>(post->data) + it * post->nb[1])[idst];
+            const char * r_tok = static_cast<const char *>(residual->data) + it * residual->nb[2];
+            float *      dp =
+                reinterpret_cast<float *>(static_cast<char *>(dst->data) + idst * dst->nb[1] + it * dst->nb[2]);
+
+            if (comb == nullptr) {
+                const float * rp = reinterpret_cast<const float *>(r_tok + idst * residual->nb[1]);
+                for (int64_t d = d0; d < d1;) {
+                    const size_t       vl = __riscv_vsetvl_e32m4((size_t) (d1 - d));
+                    const vfloat32m4_t vx = __riscv_vle32_v_f32m4(xp + d, vl);
+                    const vfloat32m4_t vr = __riscv_vle32_v_f32m4(rp + d, vl);
+                    __riscv_vse32_v_f32m4(dp + d, __riscv_vfmacc_vf_f32m4(vr, pv, vx, vl), vl);
+                    d += (int64_t) vl;
+                }
+            } else {
+                const char * c_tok = static_cast<const char *>(comb->data) + it * comb->nb[2];
+                for (int64_t d = d0; d < d1;) {
+                    const size_t vl  = __riscv_vsetvl_e32m4((size_t) (d1 - d));
+                    vfloat32m4_t acc = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(xp + d, vl), pv, vl);
+                    for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                        const float        cv = reinterpret_cast<const float *>(c_tok + isrc * comb->nb[1])[idst];
+                        const float *      rp = reinterpret_cast<const float *>(r_tok + isrc * residual->nb[1]) + d;
+                        const vfloat32m4_t vr = __riscv_vle32_v_f32m4(rp, vl);
+                        acc                   = __riscv_vfmacc_vf_f32m4(acc, cv, vr, vl);
+                    }
+                    __riscv_vse32_v_f32m4(dp + d, acc, vl);
+                    d += (int64_t) vl;
+                }
+            }
+        }
+        return;
+    }
+
+    // Decompose by (token, chunk) so block_out (x) is loaded once and reused across all hc streams.
+    const int64_t chunk    = mode == hc_mode_opt256 ? 256 : 128;
+    const int64_t n_chunks = div_up(n_embd, chunk);
     int64_t       t0 = 0, t1 = 0;
-    tile_range(n_tokens * hc * n_chunks, tile, t0, t1);
+    tile_range(n_tokens * n_chunks, tile, t0, t1);
 
     for (int64_t task = t0; task < t1; ++task) {
-        const int64_t d0   = (task % n_chunks) * k_hc_chunk;
-        const int64_t d1   = std::min(n_embd, d0 + k_hc_chunk);
-        const int64_t rem  = task / n_chunks;
-        const int64_t idst = rem % hc;
-        const int64_t it   = rem / hc;
-
-        const float * xp = reinterpret_cast<const float *>(static_cast<const char *>(x->data) + it * x->nb[1]);
-        const float   pv =
-            reinterpret_cast<const float *>(static_cast<const char *>(post->data) + it * post->nb[1])[idst];
-        const char * r_tok = static_cast<const char *>(residual->data) + it * residual->nb[2];
-        float *      dp =
-            reinterpret_cast<float *>(static_cast<char *>(dst->data) + idst * dst->nb[1] + it * dst->nb[2]);
+        const int64_t it    = task / n_chunks;
+        const int64_t d0    = (task % n_chunks) * chunk;
+        const int64_t d1    = std::min(n_embd, d0 + chunk);
+        const float * xp    = reinterpret_cast<const float *>(static_cast<const char *>(x->data) + it * x->nb[1]);
+        const float * p_tok = reinterpret_cast<const float *>(static_cast<const char *>(post->data) + it * post->nb[1]);
+        const char *  r_tok = static_cast<const char *>(residual->data) + it * residual->nb[2];
+        char *        d_tok = static_cast<char *>(dst->data) + it * dst->nb[2];
 
         if (comb == nullptr) {
-            const float * rp = reinterpret_cast<const float *>(r_tok + idst * residual->nb[1]);
-            for (int64_t d = d0; d < d1;) {
-                const size_t       vl = __riscv_vsetvl_e32m4((size_t) (d1 - d));
-                const vfloat32m4_t vx = __riscv_vle32_v_f32m4(xp + d, vl);
-                const vfloat32m4_t vr = __riscv_vle32_v_f32m4(rp + d, vl);
-                __riscv_vse32_v_f32m4(dp + d, __riscv_vfmacc_vf_f32m4(vr, pv, vx, vl), vl);
-                d += (int64_t) vl;
+            if (mode == hc_mode_opt256) {
+                if (hc == 4) {
+                    const float   p0 = p_tok[0], p1 = p_tok[1], p2 = p_tok[2], p3 = p_tok[3];
+                    const float * r0 = reinterpret_cast<const float *>(r_tok + 0 * residual->nb[1]);
+                    const float * r1 = reinterpret_cast<const float *>(r_tok + 1 * residual->nb[1]);
+                    const float * r2 = reinterpret_cast<const float *>(r_tok + 2 * residual->nb[1]);
+                    const float * r3 = reinterpret_cast<const float *>(r_tok + 3 * residual->nb[1]);
+                    float *       o0 = reinterpret_cast<float *>(d_tok + 0 * dst->nb[1]);
+                    float *       o1 = reinterpret_cast<float *>(d_tok + 1 * dst->nb[1]);
+                    float *       o2 = reinterpret_cast<float *>(d_tok + 2 * dst->nb[1]);
+                    float *       o3 = reinterpret_cast<float *>(d_tok + 3 * dst->nb[1]);
+                    for (int64_t d = d0; d < d1;) {
+                        const size_t       vl = __riscv_vsetvl_e32m8((size_t) (d1 - d));
+                        const vfloat32m8_t vx = __riscv_vle32_v_f32m8(xp + d, vl);
+                        __riscv_vse32_v_f32m8(o0 + d, __riscv_vfmacc_vf_f32m8(__riscv_vle32_v_f32m8(r0 + d, vl), p0, vx, vl), vl);
+                        __riscv_vse32_v_f32m8(o1 + d, __riscv_vfmacc_vf_f32m8(__riscv_vle32_v_f32m8(r1 + d, vl), p1, vx, vl), vl);
+                        __riscv_vse32_v_f32m8(o2 + d, __riscv_vfmacc_vf_f32m8(__riscv_vle32_v_f32m8(r2 + d, vl), p2, vx, vl), vl);
+                        __riscv_vse32_v_f32m8(o3 + d, __riscv_vfmacc_vf_f32m8(__riscv_vle32_v_f32m8(r3 + d, vl), p3, vx, vl), vl);
+                        d += (int64_t) vl;
+                    }
+                } else {
+                    for (int64_t d = d0; d < d1;) {
+                        const size_t       vl = __riscv_vsetvl_e32m8((size_t) (d1 - d));
+                        const vfloat32m8_t vx = __riscv_vle32_v_f32m8(xp + d, vl);
+                        for (int64_t idst = 0; idst < hc; ++idst) {
+                            const float * rp = reinterpret_cast<const float *>(r_tok + idst * residual->nb[1]) + d;
+                            float *       dp = reinterpret_cast<float *>(d_tok + idst * dst->nb[1]) + d;
+                            __riscv_vse32_v_f32m8(dp, __riscv_vfmacc_vf_f32m8(__riscv_vle32_v_f32m8(rp, vl), p_tok[idst], vx, vl), vl);
+                        }
+                        d += (int64_t) vl;
+                    }
+                }
+            } else {
+                if (hc == 4) {
+                    const float   p0 = p_tok[0], p1 = p_tok[1], p2 = p_tok[2], p3 = p_tok[3];
+                    const float * r0 = reinterpret_cast<const float *>(r_tok + 0 * residual->nb[1]);
+                    const float * r1 = reinterpret_cast<const float *>(r_tok + 1 * residual->nb[1]);
+                    const float * r2 = reinterpret_cast<const float *>(r_tok + 2 * residual->nb[1]);
+                    const float * r3 = reinterpret_cast<const float *>(r_tok + 3 * residual->nb[1]);
+                    float *       o0 = reinterpret_cast<float *>(d_tok + 0 * dst->nb[1]);
+                    float *       o1 = reinterpret_cast<float *>(d_tok + 1 * dst->nb[1]);
+                    float *       o2 = reinterpret_cast<float *>(d_tok + 2 * dst->nb[1]);
+                    float *       o3 = reinterpret_cast<float *>(d_tok + 3 * dst->nb[1]);
+                    for (int64_t d = d0; d < d1;) {
+                        const size_t       vl = __riscv_vsetvl_e32m4((size_t) (d1 - d));
+                        const vfloat32m4_t vx = __riscv_vle32_v_f32m4(xp + d, vl);
+                        __riscv_vse32_v_f32m4(o0 + d, __riscv_vfmacc_vf_f32m4(__riscv_vle32_v_f32m4(r0 + d, vl), p0, vx, vl), vl);
+                        __riscv_vse32_v_f32m4(o1 + d, __riscv_vfmacc_vf_f32m4(__riscv_vle32_v_f32m4(r1 + d, vl), p1, vx, vl), vl);
+                        __riscv_vse32_v_f32m4(o2 + d, __riscv_vfmacc_vf_f32m4(__riscv_vle32_v_f32m4(r2 + d, vl), p2, vx, vl), vl);
+                        __riscv_vse32_v_f32m4(o3 + d, __riscv_vfmacc_vf_f32m4(__riscv_vle32_v_f32m4(r3 + d, vl), p3, vx, vl), vl);
+                        d += (int64_t) vl;
+                    }
+                } else {
+                    for (int64_t d = d0; d < d1;) {
+                        const size_t       vl = __riscv_vsetvl_e32m4((size_t) (d1 - d));
+                        const vfloat32m4_t vx = __riscv_vle32_v_f32m4(xp + d, vl);
+                        for (int64_t idst = 0; idst < hc; ++idst) {
+                            const float * rp = reinterpret_cast<const float *>(r_tok + idst * residual->nb[1]) + d;
+                            float *       dp = reinterpret_cast<float *>(d_tok + idst * dst->nb[1]) + d;
+                            __riscv_vse32_v_f32m4(dp, __riscv_vfmacc_vf_f32m4(__riscv_vle32_v_f32m4(rp, vl), p_tok[idst], vx, vl), vl);
+                        }
+                        d += (int64_t) vl;
+                    }
+                }
             }
         } else {
             const char * c_tok = static_cast<const char *>(comb->data) + it * comb->nb[2];
-            for (int64_t d = d0; d < d1;) {
-                const size_t vl  = __riscv_vsetvl_e32m4((size_t) (d1 - d));
-                vfloat32m4_t acc = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(xp + d, vl), pv, vl);
-                for (int64_t isrc = 0; isrc < hc; ++isrc) {
-                    const float        cv = reinterpret_cast<const float *>(c_tok + isrc * comb->nb[1])[idst];
-                    const float *      rp = reinterpret_cast<const float *>(r_tok + isrc * residual->nb[1]) + d;
-                    const vfloat32m4_t vr = __riscv_vle32_v_f32m4(rp, vl);
-                    acc                   = __riscv_vfmacc_vf_f32m4(acc, cv, vr, vl);
+            if (hc == 4) {
+                const float * c0 = reinterpret_cast<const float *>(c_tok + 0 * comb->nb[1]);
+                const float * c1 = reinterpret_cast<const float *>(c_tok + 1 * comb->nb[1]);
+                const float * c2 = reinterpret_cast<const float *>(c_tok + 2 * comb->nb[1]);
+                const float * c3 = reinterpret_cast<const float *>(c_tok + 3 * comb->nb[1]);
+                const float * r0 = reinterpret_cast<const float *>(r_tok + 0 * residual->nb[1]);
+                const float * r1 = reinterpret_cast<const float *>(r_tok + 1 * residual->nb[1]);
+                const float * r2 = reinterpret_cast<const float *>(r_tok + 2 * residual->nb[1]);
+                const float * r3 = reinterpret_cast<const float *>(r_tok + 3 * residual->nb[1]);
+                float *       o0 = reinterpret_cast<float *>(d_tok + 0 * dst->nb[1]);
+                float *       o1 = reinterpret_cast<float *>(d_tok + 1 * dst->nb[1]);
+                float *       o2 = reinterpret_cast<float *>(d_tok + 2 * dst->nb[1]);
+                float *       o3 = reinterpret_cast<float *>(d_tok + 3 * dst->nb[1]);
+                for (int64_t d = d0; d < d1;) {
+                    const size_t       vl  = __riscv_vsetvl_e32m4((size_t) (d1 - d));
+                    const vfloat32m4_t vx  = __riscv_vle32_v_f32m4(xp + d, vl);
+                    const vfloat32m4_t vr0 = __riscv_vle32_v_f32m4(r0 + d, vl);
+                    const vfloat32m4_t vr1 = __riscv_vle32_v_f32m4(r1 + d, vl);
+                    const vfloat32m4_t vr2 = __riscv_vle32_v_f32m4(r2 + d, vl);
+                    const vfloat32m4_t vr3 = __riscv_vle32_v_f32m4(r3 + d, vl);
+                    float * const      outs[4] = { o0, o1, o2, o3 };
+                    for (int64_t idst = 0; idst < 4; ++idst) {
+                        vfloat32m4_t acc = __riscv_vfmul_vf_f32m4(vx, p_tok[idst], vl);
+                        acc              = __riscv_vfmacc_vf_f32m4(acc, c0[idst], vr0, vl);
+                        acc              = __riscv_vfmacc_vf_f32m4(acc, c1[idst], vr1, vl);
+                        acc              = __riscv_vfmacc_vf_f32m4(acc, c2[idst], vr2, vl);
+                        acc              = __riscv_vfmacc_vf_f32m4(acc, c3[idst], vr3, vl);
+                        __riscv_vse32_v_f32m4(outs[idst] + d, acc, vl);
+                    }
+                    d += (int64_t) vl;
                 }
-                __riscv_vse32_v_f32m4(dp + d, acc, vl);
-                d += (int64_t) vl;
+            } else {
+                for (int64_t d = d0; d < d1;) {
+                    const size_t       vl = __riscv_vsetvl_e32m4((size_t) (d1 - d));
+                    const vfloat32m4_t vx = __riscv_vle32_v_f32m4(xp + d, vl);
+                    for (int64_t idst = 0; idst < hc; ++idst) {
+                        vfloat32m4_t acc = __riscv_vfmul_vf_f32m4(vx, p_tok[idst], vl);
+                        for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                            const float        cv = reinterpret_cast<const float *>(c_tok + isrc * comb->nb[1])[idst];
+                            const float *      rp = reinterpret_cast<const float *>(r_tok + isrc * residual->nb[1]) + d;
+                            acc                   = __riscv_vfmacc_vf_f32m4(acc, cv, __riscv_vle32_v_f32m4(rp, vl), vl);
+                        }
+                        float * dp = reinterpret_cast<float *>(d_tok + idst * dst->nb[1]) + d;
+                        __riscv_vse32_v_f32m4(dp, acc, vl);
+                    }
+                    d += (int64_t) vl;
+                }
             }
         }
     }
