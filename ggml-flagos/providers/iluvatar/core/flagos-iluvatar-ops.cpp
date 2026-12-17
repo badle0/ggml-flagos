@@ -2402,6 +2402,26 @@ const iluvatar_bound_kernel * find_argsort_kernel(const std::vector<iluvatar_bou
     return best;
 }
 
+static bool mul_mat_src1_cast_allowed(const ggml_tensor * op, enum ggml_type target_dt) {
+    const ggml_tensor * x = op->src[1];
+    if (x == nullptr || x->type == target_dt) {
+        return true;
+    }
+    const enum ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
+    if (prec_src1 == GGML_PREC_UNDEFINED) {
+        return true;
+    }
+    // Ranks in decreasing precision order: F32 (10) < BF16 (15) < F16 (20).
+    int target_rank = GGML_PREC_UNDEFINED;
+    switch (target_dt) {
+        case GGML_TYPE_F32:  target_rank = GGML_PREC_F32;  break;
+        case GGML_TYPE_BF16: target_rank = GGML_PREC_BF16; break;
+        case GGML_TYPE_F16:  target_rank = GGML_PREC_F16;  break;
+        default:             return false;
+    }
+    return target_rank <= static_cast<int>(prec_src1);
+}
+
 bool supports_mul_mat_id(const std::vector<iluvatar_bound_kernel> & kernels,
                          const iluvatar_runtime_resources * res, const ggml_tensor * op) {
     const ggml_tensor * w   = op->src[0];
@@ -2468,6 +2488,9 @@ bool supports_mul_mat_id(const std::vector<iluvatar_bound_kernel> & kernels,
         }
     }
 
+    if (!mul_mat_src1_cast_allowed(op, act_dt)) {
+        return false;
+    }
     if ((x->type != act_dt || !ggml_is_contiguous(x)) &&
         !has_copy_kernel(kernels, res, x->type, act_dt, ggml_nelements(x))) {
         return false;
@@ -2558,7 +2581,9 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels,
         const int64_t ne          = ggml_nelements(op);
         const int64_t words_max_m = get_w4_words_max_m();
         // Q4_0 dense decode V2: FP16-VALU direct F32 -> w4a16_dense_fp16_valu_kernel -> F32 (M=1..4)
+        // (internally narrows x to F16 for FP16 VALU FMA, so respect src1 precision hint)
         if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && use_w4_words_v2() &&
+            mul_mat_src1_cast_allowed(op, GGML_TYPE_F16) &&
             x->ne[1] >= 1 && x->ne[1] <= 4 && x->ne[1] <= words_max_m) {
             const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
                               has_copy_kernel(kernels, res, x->type, GGML_TYPE_F32, ggml_nelements(x));
@@ -2582,6 +2607,7 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels,
         }
         // Q4_0 2-step prefill: dequant_q4_0_f16 -> linear F16 (does not need MoE align tables)
         if (w->type == GGML_TYPE_Q4_0 && use_q4_dequant_prefill() &&
+            mul_mat_src1_cast_allowed(op, GGML_TYPE_F16) &&
             x->ne[1] >= get_q4_dequant_min_m() && q4_dequant_fits_ws(w->ne[1], w->ne[0])) {
             const bool x_f16_ok = (x->type == GGML_TYPE_F16 && ggml_is_contiguous(x)) ||
                                   has_copy_kernel(kernels, res, x->type, GGML_TYPE_F16, ggml_nelements(x));
@@ -2602,7 +2628,7 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels,
             res == nullptr ? (x->ne[1] <= 65536)
                            : (res->dense_sorted_ids_addr != 0 && res->dense_expert_ids_addr != 0 &&
                               res->dense_num_padded_addr != 0 && x->ne[1] <= res->dense_max_tokens);
-        if (!dense_res_ok) {
+        if (!dense_res_ok || !mul_mat_src1_cast_allowed(op, GGML_TYPE_F16)) {
             return false;
         }
         if ((x->type != GGML_TYPE_F16 || !ggml_is_contiguous(x)) &&
@@ -2680,6 +2706,9 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels,
     }
 
     if (b2 == 1 && b3 == 1 && N_x > 1) {
+        if (!mul_mat_src1_cast_allowed(op, w->type)) {
+            return false;
+        }
         if (x->type != w->type && !has_copy_kernel(kernels, res, x->type, w->type, ggml_nelements(x))) {
             return false;
         }
@@ -2735,6 +2764,9 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels,
     }
 
     // Batched 3D/4D -> bmm_kernel
+    if (!mul_mat_src1_cast_allowed(op, w->type)) {
+        return false;
+    }
     if (x->type != w->type && !has_copy_kernel(kernels, res, x->type, w->type, ggml_nelements(x))) {
         return false;
     }
@@ -5139,6 +5171,7 @@ bool iluvatar_plan_append_node_impl(const std::vector<iluvatar_bound_kernel> & k
 
                 // Path 1: Q4_0 dense decode V2 FP16-VALU (M=1..4, zero F32<->F16 casts, no MoE align tables).
                 if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && use_w4_words_v2() &&
+                    mul_mat_src1_cast_allowed(node, GGML_TYPE_F16) &&
                     N_x >= 1 && N_x <= 4 && N_x <= words_max_m && dst_s_words[0] == 1 && b2 == 1 && b3 == 1) {
                     const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
                                       has_copy_kernel(kernels, res, x->type, GGML_TYPE_F32, ggml_nelements(x));
