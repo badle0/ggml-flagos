@@ -159,15 +159,18 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
   --repeats 3
 ```
 
-**实测记录（`2026-12-16`，SpacemiT K3，`FlagOS:SpacemiT:0`，插件 ABI v4，`llama.cpp` `b12828` / `2881150`，`Linux 6.18.3-generic riscv64`，GNU `15.2.0`，100% 全层 offload，`graph splits = 1`，`repeats = 3`）：**
-两个模型均通过 `grid` `239/239` 与 `decode` `9/9` 检查（`cache_n` / `prompt_n` 全部精确命中）。`pp` 速率按 `grid`（`d = 0`）服务端 `prompt_ms p50` 折算（`tail / prompt_s`）；`tg128` 与单步延迟取自 `decode`。
+**实测记录（SpacemiT K3，`FlagOS:SpacemiT:0`，插件 ABI v4，`Linux 6.18.3-generic riscv64`，GNU `15.2.0`，100% 全层 offload，`graph splits = 1`，`repeats = 3`）：**
+- `Q4_0` 两行：`2026-12-16`，`llama.cpp` `b12828` / `2881150`。
+- `Qwen3.6-35B-A3B-UD-Q4_K_M`：`2026-12-16`–`17`，`llama.cpp` `b13186` / `d3178706c`（`feat/spacemit-q5k`，`Q5_K` `nrow_block_q5_1<32>` + `i8i5` `m1`/`m4`）；另附 `llama-bench`（`pp128` `67.28 ± 0.49 t/s`、`tg128` `8.41 ± 0.01 t/s`，`-ngl 999 -t 8 -p 128 -n 128 -ub 128 -fa 1 -lm none -r 3`）、`test-backend-ops` `MUL_MAT,MUL_MAT_ID` `635/635` PASS，以及 `llama-perplexity`（`-c 512 --chunks 4 -t 8 -fa on`）PPL `5.8979` vs CPU `5.8686`（`+0.50%`）、Mean KLD `0.024311`（median `0.007420`，max `0.884186`）。
+所有模型均通过 `grid` `239/239` 与 `decode` `9/9` 检查（`cache_n` / `prompt_n` 全部精确命中）。`pp` 速率按 `grid`（`d = 0`）服务端 `prompt_ms p50` 折算（`tail / prompt_s`）；`tg128` 与单步延迟取自 `decode`。
 
 **吞吐与资源概览（`llama-server`，`c = 1`）：**
 
-| 模型 | Offload / Splits | 启动耗时 | KV Buffer | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | 峰值 SoC |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen3-4B-Q4_0` | `37/37` / `1` | `5.0–5.1 s` | `1,224.0 MiB` | `231.9 t/s` | `246.4 t/s` | `162.9 t/s` | `111.4 t/s` | `11.59 t/s` | `9.93 t/s` | `7.84 t/s` | `57.0 °C` |
-| `Qwen3.6-35B-A3B-Q4_0` | `42/42` / `1` | `63.1–109.4 s` | `170.0 MiB` | `84.8 t/s` | `119.5 t/s` | `121.0 t/s` | `117.3 t/s` | `9.86 t/s` | `9.68 t/s` | `9.38 t/s` | `56.0 °C` |
+| 模型 | `llama.cpp` | Offload / Splits | 启动耗时 | KV Buffer | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | 峰值 SoC |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3-4B-Q4_0` | `b12828` | `37/37` / `1` | `5.0–5.1 s` | `1,224.0 MiB` | `231.9 t/s` | `246.4 t/s` | `162.9 t/s` | `111.4 t/s` | `11.59 t/s` | `9.93 t/s` | `7.84 t/s` | `57.0 °C` |
+| `Qwen3.6-35B-A3B-Q4_0` | `b12828` | `42/42` / `1` | `63.1–109.4 s` | `170.0 MiB` | `84.8 t/s` | `119.5 t/s` | `121.0 t/s` | `117.3 t/s` | `9.86 t/s` | `9.68 t/s` | `9.38 t/s` | `56.0 °C` |
+| `Qwen3.6-35B-A3B-UD-Q4_K_M` | `b13186` | `41/41` / `1` | `74.7 s` *(reserve)* | `170.0 MiB` | `59.2 t/s` | `73.1 t/s` | `74.1 t/s` | `72.8 t/s` | `8.45 t/s` | `8.37 t/s` | `8.15 t/s` | `57.0 °C` |
 
 **单流 Decode 延迟明细（`decode`，`tail = 4`，`tg128`，`cache_prompt = True`，每深度 381 个汇总间隔）：**
 
@@ -179,6 +182,9 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 | `Qwen3.6-35B-A3B-Q4_0` | `0` | `206.6 / 223.2 ms` | `101.42 ms` | `99.8 / 108.4 / 110.0 ms` | `13.09 s` | `9.86 t/s` | `54.0 °C` |
 | `Qwen3.6-35B-A3B-Q4_0` | `1024` | `261.5 / 264.5 ms` | `103.27 ms` | `101.6 / 110.8 / 111.4 ms` | `13.38 s` | `9.68 t/s` | `55.0 °C` |
 | `Qwen3.6-35B-A3B-Q4_0` | `4096` | `294.1 / 300.1 ms` | `106.57 ms` | `104.9 / 114.1 / 115.6 ms` | `13.83 s` | `9.38 t/s` | `56.0 °C` |
+| `Qwen3.6-35B-A3B-UD-Q4_K_M` | `0` | `232.6 / 234.3 ms` | `118.29 ms` | `117.5 / 121.6 / 128.7 ms` | `15.26 s` | `8.45 t/s` | `54.0 °C` |
+| `Qwen3.6-35B-A3B-UD-Q4_K_M` | `1024` | `277.3 / 283.1 ms` | `119.53 ms` | `118.3 / 123.2 / 124.3 ms` | `15.46 s` | `8.37 t/s` | `55.0 °C` |
+| `Qwen3.6-35B-A3B-UD-Q4_K_M` | `4096` | `307.5 / 314.9 ms` | `122.66 ms` | `121.5 / 126.3 / 130.1 ms` | `15.89 s` | `8.15 t/s` | `57.0 °C` |
 
 **冷启动与缓存前缀 TTFT（`grid`，客户端 `p50` ms）：**
 
@@ -186,6 +192,7 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `Qwen3-4B-Q4_0` | `553.3 ms` | `2,079.9 ms` | `36,779.1 ms` | `152.1 ms` | `474.7 ms` | `827.8 ms` | `1,006.0 ms` | `1,754.1 ms` | `3,009.2 ms` |
 | `Qwen3.6-35B-A3B-Q4_0` | `1,510.0 ms` | `4,285.8 ms` | `34,919.6 ms` | `265.4 ms` | `1,172.5 ms` | `1,042.3 ms` | `1,301.4 ms` | `1,713.0 ms` | `1,968.5 ms` |
+| `Qwen3.6-35B-A3B-UD-Q4_K_M` | `2,163.1 ms` | `7,007.7 ms` | `56,224.6 ms` | `286.6 ms` | `1,372.3 ms` | `1,130.7 ms` | `1,497.5 ms` | `2,201.9 ms` | `2,433.0 ms` |
 
 ## 4. Iluvatar BI-V150 验收（手动）
 

@@ -149,20 +149,22 @@ All metrics below are measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v
 
 **K3 End-to-End `llama-server` Serving (`c = 1`, `FlagOS:SpacemiT:0`):**
 
-Measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, `llama.cpp` `b12828` / `2881150`, `-t 8 -np 1 -c 8704 --cache-ram 0`, 100% layer offload, `graph splits = 1`, `repeats = 3`) via `spacemit_ttft.py` (`grid` `239/239` PASS, `decode` `9/9` PASS). `pp` rates are computed from `grid` (`d = 0`) server `prompt_ms p50`; `tg128` and decode latencies are from `decode` (`tail = 4`, `n_predict = 128`, `cache_prompt = True`, `ignore_eos = True`). Full per-depth latency tables are in [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测):
+Measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, `-t 8 -np 1 -c 8704 --cache-ram 0`, 100% layer offload, `graph splits = 1`, `repeats = 3`) via `spacemit_ttft.py` (`grid` `239/239` PASS, `decode` `9/9` PASS). `Q4_0` rows are on `llama.cpp` `b12828` (`2881150`); `Qwen3.6-35B-A3B-UD-Q4_K_M` is on `llama.cpp` `b13186` (`d3178706c`, `feat/spacemit-q5k` with `Q5_K` `i8i5`). `pp` rates are computed from `grid` (`d = 0`) server `prompt_ms p50`; `tg128` and decode latencies are from `decode` (`tail = 4`, `n_predict = 128`, `cache_prompt = True`, `ignore_eos = True`). Full per-depth latency tables are in [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测):
 
-| Model | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | KV Buffer | Peak SoC |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen3-4B-Q4_0` | **231.9 t/s** | **246.4 t/s** | **162.9 t/s** | **111.4 t/s** | **11.59 t/s** | **9.93 t/s** | **7.84 t/s** | `1,224.0 MiB` | `57.0 °C` |
-| `Qwen3.6-35B-A3B-Q4_0` | **84.8 t/s** | **119.5 t/s** | **121.0 t/s** | **117.3 t/s** | **9.86 t/s** | **9.68 t/s** | **9.38 t/s** | `170.0 MiB` | `56.0 °C` |
+| Model | `llama.cpp` | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | KV Buffer | Peak SoC |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3-4B-Q4_0` | `b12828` | **231.9 t/s** | **246.4 t/s** | **162.9 t/s** | **111.4 t/s** | **11.59 t/s** | **9.93 t/s** | **7.84 t/s** | `1,224.0 MiB` | `57.0 °C` |
+| `Qwen3.6-35B-A3B-Q4_0` | `b12828` | **84.8 t/s** | **119.5 t/s** | **121.0 t/s** | **117.3 t/s** | **9.86 t/s** | **9.68 t/s** | **9.38 t/s** | `170.0 MiB` | `56.0 °C` |
+| `Qwen3.6-35B-A3B-UD-Q4_K_M` | `b13186` | **59.2 t/s** | **73.1 t/s** | **74.1 t/s** | **72.8 t/s** | **8.45 t/s** | **8.37 t/s** | **8.15 t/s** | `170.0 MiB` | `57.0 °C` |
 
 | Model | `TPOT p50 (d0 / d1k / d4k)` | `ITL p50 / p95 / p99 @ d4k` | `E2E p50 (d0 / d1k / d4k)` | `TTFT p50 (d4k t=38 / d8k t=110)` |
 | --- | ---: | ---: | ---: | ---: |
 | `Qwen3-4B-Q4_0` | `86.27 / 100.70 / 127.53 ms` | `127.1 / 134.1 / 136.8 ms` | `11.07 / 12.95 / 16.46 s` | `827.8 / 3,009.2 ms` |
 | `Qwen3.6-35B-A3B-Q4_0` | `101.42 / 103.27 / 106.57 ms` | `104.9 / 114.1 / 115.6 ms` | `13.09 / 13.38 / 13.83 s` | `1,042.3 / 1,968.5 ms` |
+| `Qwen3.6-35B-A3B-UD-Q4_K_M` | `118.29 / 119.53 / 122.66 ms` | `121.5 / 126.3 / 130.1 ms` | `15.26 / 15.46 / 15.89 s` | `1,130.7 / 2,433.0 ms` |
 
-- **Plugin ABI v4:** Whole-graph single-launch execution with intra-step `tile->sync()`, `n_tiles`-aware workspace sizing, and plugin-registered `PRIMARY_OP` dispatch so new kernels and weight layouts (`Q4_K`, compact `Q6_K` LM-head, direct FP16, `D=256` pipelined FlashAttention) live strictly inside `providers/spacemit/plugin/` with zero `core/` changes.
-- **Broad model offload:** All three dense models above pass `64/64` acceptance (`graph splits = 1`, peak SoC ≤ 56 °C), alongside Hybrid GDN (`Qwen3.5`) and 35B MoE (`Qwen3.6-35B-A3B-Q4_0`) validation.
+- **Plugin ABI v4:** Whole-graph single-launch execution with intra-step `tile->sync()`, `n_tiles`-aware workspace sizing, and plugin-registered `PRIMARY_OP` dispatch so new kernels and weight layouts (`Q4_K`, `Q5_K`, compact `Q6_K` LM-head, direct FP16, `D=256` pipelined FlashAttention) live strictly inside `providers/spacemit/plugin/` with zero `core/` changes.
+- **Broad model offload:** All three dense models above pass `64/64` acceptance (`graph splits = 1`, peak SoC ≤ 56 °C), alongside Hybrid GDN (`Qwen3.5`) and 35B MoE (`Qwen3.6-35B-A3B-Q4_0` and `Qwen3.6-35B-A3B-UD-Q4_K_M`) validation.
 
 > For our empirical evaluation comparing FlagGems AOT (`spine-triton`) against native RVV 1.0 + IME2 kernels on K3 (and why native RVV/IME2 remains the default for this release), see [`docs/spacemit-flaggems-aot-investigation.md`](docs/spacemit-flaggems-aot-investigation.md).
 
@@ -223,7 +225,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 
 | Provider | Device name | Execution stack | `MUL_MAT` weight types | Validated model classes |
 | --- | --- | --- | --- | --- |
-| **SpacemiT K3** (A100 AI cores) | `FlagOS:SpacemiT:0` | `spine-runtime` (`libspert`) + RVV 1.0 / IME2 (INT8/INT4 + FP16 dense `Q4_0`/`Q4_1`/`Q4_K` + compact `Q6_K` LM-head, ABI v4) | `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q8_0`, `Q6_K`, `F32` (plus 3-D expert `MUL_MAT_ID` for MoE) | Dense `Q4_0` / `Q4_K_M` (Llama / Qwen3), Hybrid GDN (Qwen3.5), MoE (Qwen3.6-35B-A3B) |
+| **SpacemiT K3** (A100 AI cores) | `FlagOS:SpacemiT:0` | `spine-runtime` (`libspert`) + RVV 1.0 / IME2 (INT8/INT4/INT5 + FP16 dense `Q4_0`/`Q4_1`/`Q4_K` + compact `Q6_K` LM-head, ABI v4) | `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_K`, `Q8_0`, `Q6_K`, `F32` (plus 3-D expert `MUL_MAT_ID` for MoE) | Dense `Q4_0` / `Q4_K_M` (Llama / Qwen3), Hybrid GDN (Qwen3.5), MoE (Qwen3.6-35B-A3B) |
 | **Iluvatar BI-V150** (`ivcore11`) | `FlagOS:Iluvatar:0` | CoreX Driver API (`libcuda.so` only) + FlagGems (`_iluvatar`) & `FlagGems-vllm` AOT `.cubin` (`triton.compile` + autotune) + CoreX graph capture | `F32`, `F16`, `BF16` (`linear_kernel`, `mv_kernel`, `bmm_kernel`), plus `Q4_0` (W4A16) & `Q8_0` (W8A16) via load-time lossless repacking + `fused_moe_kernel_gptq_awq` (and 3-D expert `MUL_MAT_ID` for MoE) | Dense FP16 (`Qwen3-0.6B/4B-F16`), Dense `Q4_0`/`Q8_0` (`Qwen3-0.6B/4B-Q4_0`, `Qwen3-0.6B-Q8_0`), MoE `Q4_0` (`OLMoE-1B-7B-Q4_0`), Hybrid GDN (`Qwen3.5-0.8B-Q8_0`) |
 
 ### Operator coverage

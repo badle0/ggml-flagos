@@ -135,20 +135,22 @@ GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
 
 **K3 端到端 `llama-server` 服务实测（`c = 1`，`FlagOS:SpacemiT:0`）：**
 
-在 SpacemiT K3 上通过 `spacemit_ttft.py` 测得（`FlagOS:SpacemiT:0`，插件 ABI v4，`llama.cpp` `b12828` / `2881150`，`-t 8 -np 1 -c 8704 --cache-ram 0`，100% 全层 offload，`graph splits = 1`，`repeats = 3`，`grid` `239/239` 与 `decode` `9/9` 均通过）。`pp` 速率由 `grid`（`d = 0`）服务端 `prompt_ms p50` 折算；`tg128` 与单步延迟取自 `decode`（`tail = 4`、`n_predict = 128`、`cache_prompt = True`、`ignore_eos = True`）。完整分深度延迟表见 [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测)：
+在 SpacemiT K3 上通过 `spacemit_ttft.py` 测得（`FlagOS:SpacemiT:0`，插件 ABI v4，`-t 8 -np 1 -c 8704 --cache-ram 0`，100% 全层 offload，`graph splits = 1`，`repeats = 3`，`grid` `239/239` 与 `decode` `9/9` 均通过）。`Q4_0` 两行为 `llama.cpp` `b12828` / `2881150`；`Qwen3.6-35B-A3B-UD-Q4_K_M` 为 `llama.cpp` `b13186` / `d3178706c`（`feat/spacemit-q5k`，启用 `Q5_K` `i8i5`）。`pp` 速率由 `grid`（`d = 0`）服务端 `prompt_ms p50` 折算；`tg128` 与单步延迟取自 `decode`（`tail = 4`、`n_predict = 128`、`cache_prompt = True`、`ignore_eos = True`）。完整分深度延迟表见 [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测)：
 
-| 模型 | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | KV Buffer | 峰值 SoC |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen3-4B-Q4_0` | **231.9 t/s** | **246.4 t/s** | **162.9 t/s** | **111.4 t/s** | **11.59 t/s** | **9.93 t/s** | **7.84 t/s** | `1,224.0 MiB` | `57.0 °C` |
-| `Qwen3.6-35B-A3B-Q4_0` | **84.8 t/s** | **119.5 t/s** | **121.0 t/s** | **117.3 t/s** | **9.86 t/s** | **9.68 t/s** | **9.38 t/s** | `170.0 MiB` | `56.0 °C` |
+| 模型 | `llama.cpp` | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | KV Buffer | 峰值 SoC |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3-4B-Q4_0` | `b12828` | **231.9 t/s** | **246.4 t/s** | **162.9 t/s** | **111.4 t/s** | **11.59 t/s** | **9.93 t/s** | **7.84 t/s** | `1,224.0 MiB` | `57.0 °C` |
+| `Qwen3.6-35B-A3B-Q4_0` | `b12828` | **84.8 t/s** | **119.5 t/s** | **121.0 t/s** | **117.3 t/s** | **9.86 t/s** | **9.68 t/s** | **9.38 t/s** | `170.0 MiB` | `56.0 °C` |
+| `Qwen3.6-35B-A3B-UD-Q4_K_M` | `b13186` | **59.2 t/s** | **73.1 t/s** | **74.1 t/s** | **72.8 t/s** | **8.45 t/s** | **8.37 t/s** | **8.15 t/s** | `170.0 MiB` | `57.0 °C` |
 
 | 模型 | `TPOT p50 (d0 / d1k / d4k)` | `ITL p50 / p95 / p99 @ d4k` | `E2E p50 (d0 / d1k / d4k)` | `TTFT p50 (d4k t=38 / d8k t=110)` |
 | --- | ---: | ---: | ---: | ---: |
 | `Qwen3-4B-Q4_0` | `86.27 / 100.70 / 127.53 ms` | `127.1 / 134.1 / 136.8 ms` | `11.07 / 12.95 / 16.46 s` | `827.8 / 3,009.2 ms` |
 | `Qwen3.6-35B-A3B-Q4_0` | `101.42 / 103.27 / 106.57 ms` | `104.9 / 114.1 / 115.6 ms` | `13.09 / 13.38 / 13.83 s` | `1,042.3 / 1,968.5 ms` |
+| `Qwen3.6-35B-A3B-UD-Q4_K_M` | `118.29 / 119.53 / 122.66 ms` | `121.5 / 126.3 / 130.1 ms` | `15.26 / 15.46 / 15.89 s` | `1,130.7 / 2,433.0 ms` |
 
-- **插件 ABI v4：** 在完整保留整图单次调度（`graph splits = 1`）的前提下支持步内核间同步 `tile->sync()`、按核数动态申请 workspace 以及插件动态注册 `PRIMARY_OP` 调度，新增算子与权重布局（`Q4_K`、紧凑 `Q6_K` LM-head、FP16 直算、`D=256` 流水线 FlashAttention）均可完全收敛在 `providers/spacemit/plugin/` 内（零修改 `core/`）。
-- **多模型全层 offload：** 上述三档稠密模型均通过 `64/64` 验收（SoC 峰值温度 ≤ 56 °C），并已覆盖混合 GDN（`Qwen3.5`）与 35B MoE（`Qwen3.6-35B-A3B-Q4_0`）。
+- **插件 ABI v4：** 在完整保留整图单次调度（`graph splits = 1`）的前提下支持步内核间同步 `tile->sync()`、按核数动态申请 workspace 以及插件动态注册 `PRIMARY_OP` 调度，新增算子与权重布局（`Q4_K`、`Q5_K`、紧凑 `Q6_K` LM-head、FP16 直算、`D=256` 流水线 FlashAttention）均可完全收敛在 `providers/spacemit/plugin/` 内（零修改 `core/`）。
+- **多模型全层 offload：** 上述三档稠密模型均通过 `64/64` 验收（SoC 峰值温度 ≤ 56 °C），并已覆盖混合 GDN（`Qwen3.5`）与 35B MoE（`Qwen3.6-35B-A3B-Q4_0` 与 `Qwen3.6-35B-A3B-UD-Q4_K_M`）。
 
 > 关于 SpacemiT K3 上 FlagGems AOT（`spine-triton`）与原生 RVV 1.0 + IME2 算子的实测对比（以及当前版本保留原生 RVV/IME2 作为默认实现的原因），详见 [`docs/spacemit-flaggems-aot-investigation.md`](docs/spacemit-flaggems-aot-investigation.md)。
 
@@ -205,7 +207,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 
 | Provider | 设备名 | 执行栈 | `MUL_MAT` 权重类型 | 已验证模型家族 |
 | --- | --- | --- | --- | --- |
-| **SpacemiT K3**（A100 AI 核） | `FlagOS:SpacemiT:0` | `spine-runtime`（`libspert`）+ RVV 1.0 / IME2（INT8/INT4 + FP16 稠密 `Q4_0`/`Q4_1`/`Q4_K` + 紧凑 `Q6_K` LM-head，ABI v4） | `Q4_0`、`Q4_1`、`Q4_K`、`Q5_0`、`Q8_0`、`Q6_K`、`F32`（含 MoE 3-D 专家 `MUL_MAT_ID`） | 稠密 `Q4_0` / `Q4_K_M`（Llama / Qwen3）、混合 GDN（Qwen3.5）、MoE（Qwen3.6-35B-A3B） |
+| **SpacemiT K3**（A100 AI 核） | `FlagOS:SpacemiT:0` | `spine-runtime`（`libspert`）+ RVV 1.0 / IME2（INT8/INT4/INT5 + FP16 稠密 `Q4_0`/`Q4_1`/`Q4_K` + 紧凑 `Q6_K` LM-head，ABI v4） | `Q4_0`、`Q4_1`、`Q4_K`、`Q5_0`、`Q5_K`、`Q8_0`、`Q6_K`、`F32`（含 MoE 3-D 专家 `MUL_MAT_ID`） | 稠密 `Q4_0` / `Q4_K_M`（Llama / Qwen3）、混合 GDN（Qwen3.5）、MoE（Qwen3.6-35B-A3B） |
 | **Iluvatar BI-V150**（`ivcore11`） | `FlagOS:Iluvatar:0` | CoreX Driver API（仅 `libcuda.so`）+ FlagGems（`_iluvatar`）与 `FlagGems-vllm` AOT `.cubin`（`triton.compile` + Autotune）+ CoreX Graph 捕获 | `F32`、`F16`、`BF16`（`linear_kernel`、`mv_kernel`、`bmm_kernel`），以及基于加载期无损重排 + `fused_moe_kernel_gptq_awq` 的 `Q4_0`（W4A16）与 `Q8_0`（W8A16）（含 MoE 3-D 专家 `MUL_MAT_ID`） | 稠密 FP16（`Qwen3-0.6B/4B-F16`）、稠密 `Q4_0`/`Q8_0`（`Qwen3-0.6B/4B-Q4_0`、`Qwen3-0.6B-Q8_0`）、MoE `Q4_0`（`OLMoE-1B-7B-Q4_0`）、混合 GDN（`Qwen3.5-0.8B-Q8_0`） |
 
 ### 算子覆盖
