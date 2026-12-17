@@ -135,7 +135,7 @@ GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
 
 **K3 端到端 `llama-server` 服务实测（`c = 1`，`FlagOS:SpacemiT:0`）：**
 
-在 SpacemiT K3 上通过 `spacemit_ttft.py` 测得（`FlagOS:SpacemiT:0`，插件 ABI v4，`-t 8 -np 1 -c 8704 --cache-ram 0`，100% 全层 offload，`graph splits = 1`，`repeats = 3`，`grid` `239/239` 与 `decode` `9/9` 均通过）。`Q4_0` 两行为 `llama.cpp` `b12828` / `2881150`；`Qwen3.6-35B-A3B-UD-Q4_K_M` 为 `llama.cpp` `b13186` / `d3178706c`（`feat/spacemit-q5k`，启用 `Q5_K` `i8i5`）。`pp` 速率由 `grid`（`d = 0`）服务端 `prompt_ms p50` 折算；`tg128` 与单步延迟取自 `decode`（`tail = 4`、`n_predict = 128`、`cache_prompt = True`、`ignore_eos = True`）。完整分深度延迟表见 [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测)：
+在 SpacemiT K3 上通过 `spacemit_ttft.py` 测得（`FlagOS:SpacemiT:0`，插件 ABI v4，`-t 8 -np 1 -c 8704 --cache-ram 0`，100% 全层 offload，`graph splits = 1`，`repeats = 3`，`grid` `239/239` 与 `decode` `9/9` 均通过）。`Q4_0` 两行为 `llama.cpp` `b12828` / `2881150`；`Qwen3.6-35B-A3B-UD-Q4_K_M` 为 `llama.cpp` `b13186` / `d3178706c`（启用 `Q5_K` `i8i5`）。`pp` 速率由 `grid`（`d = 0`）服务端 `prompt_ms p50` 折算；`tg128` 与单步延迟取自 `decode`（`tail = 4`、`n_predict = 128`、`cache_prompt = True`、`ignore_eos = True`）。完整分深度延迟表见 [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测)：
 
 | 模型 | `llama.cpp` | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | KV Buffer | 峰值 SoC |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

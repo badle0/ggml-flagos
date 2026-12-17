@@ -149,7 +149,7 @@ All metrics below are measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v
 
 **K3 End-to-End `llama-server` Serving (`c = 1`, `FlagOS:SpacemiT:0`):**
 
-Measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, `-t 8 -np 1 -c 8704 --cache-ram 0`, 100% layer offload, `graph splits = 1`, `repeats = 3`) via `spacemit_ttft.py` (`grid` `239/239` PASS, `decode` `9/9` PASS). `Q4_0` rows are on `llama.cpp` `b12828` (`2881150`); `Qwen3.6-35B-A3B-UD-Q4_K_M` is on `llama.cpp` `b13186` (`d3178706c`, `feat/spacemit-q5k` with `Q5_K` `i8i5`). `pp` rates are computed from `grid` (`d = 0`) server `prompt_ms p50`; `tg128` and decode latencies are from `decode` (`tail = 4`, `n_predict = 128`, `cache_prompt = True`, `ignore_eos = True`). Full per-depth latency tables are in [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测):
+Measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, `-t 8 -np 1 -c 8704 --cache-ram 0`, 100% layer offload, `graph splits = 1`, `repeats = 3`) via `spacemit_ttft.py` (`grid` `239/239` PASS, `decode` `9/9` PASS). `Q4_0` rows are on `llama.cpp` `b12828` (`2881150`); `Qwen3.6-35B-A3B-UD-Q4_K_M` is on `llama.cpp` `b13186` (`d3178706c`, `Q5_K` `i8i5`). `pp` rates are computed from `grid` (`d = 0`) server `prompt_ms p50`; `tg128` and decode latencies are from `decode` (`tail = 4`, `n_predict = 128`, `cache_prompt = True`, `ignore_eos = True`). Full per-depth latency tables are in [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测):
 
 | Model | `llama.cpp` | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | KV Buffer | Peak SoC |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -161,7 +161,7 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 
 **实测记录（SpacemiT K3，`FlagOS:SpacemiT:0`，插件 ABI v4，`Linux 6.18.3-generic riscv64`，GNU `15.2.0`，100% 全层 offload，`graph splits = 1`，`repeats = 3`）：**
 - `Q4_0` 两行：`2026-12-16`，`llama.cpp` `b12828` / `2881150`。
-- `Qwen3.6-35B-A3B-UD-Q4_K_M`：`2026-12-16`–`17`，`llama.cpp` `b13186` / `d3178706c`（`feat/spacemit-q5k`，`Q5_K` `nrow_block_q5_1<32>` + `i8i5` `m1`/`m4`）；另附 `llama-bench`（`pp128` `67.28 ± 0.49 t/s`、`tg128` `8.41 ± 0.01 t/s`，`-ngl 999 -t 8 -p 128 -n 128 -ub 128 -fa 1 -lm none -r 3`）、`test-backend-ops` `MUL_MAT,MUL_MAT_ID` `635/635` PASS，以及 `llama-perplexity`（`-c 512 --chunks 4 -t 8 -fa on`）PPL `5.8979` vs CPU `5.8686`（`+0.50%`）、Mean KLD `0.024311`（median `0.007420`，max `0.884186`）。
+- `Qwen3.6-35B-A3B-UD-Q4_K_M`：`2026-12-16`–`17`，`llama.cpp` `b13186` / `d3178706c`（`Q5_K` `nrow_block_q5_1<32>` + `i8i5` `m1`/`m4`）；另附 `llama-bench`（`pp128` `67.28 ± 0.49 t/s`、`tg128` `8.41 ± 0.01 t/s`，`-ngl 999 -t 8 -p 128 -n 128 -ub 128 -fa 1 -lm none -r 3`）、`test-backend-ops` `MUL_MAT,MUL_MAT_ID` `635/635` PASS，以及 `llama-perplexity`（`-c 512 --chunks 4 -t 8 -fa on`）PPL `5.8979` vs CPU `5.8686`（`+0.50%`）、Mean KLD `0.024311`（median `0.007420`，max `0.884186`）。
 所有模型均通过 `grid` `239/239` 与 `decode` `9/9` 检查（`cache_n` / `prompt_n` 全部精确命中）。`pp` 速率按 `grid`（`d = 0`）服务端 `prompt_ms p50` 折算（`tail / prompt_s`）；`tg128` 与单步延迟取自 `decode`。
 
 **吞吐与资源概览（`llama-server`，`c = 1`）：**
