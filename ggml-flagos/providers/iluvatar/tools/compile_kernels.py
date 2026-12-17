@@ -877,6 +877,48 @@ def load_masked_attn_prefill_v2_jit():
     return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_prefill_v2_kernel)
 
 
+_CONTIG_ELEMWISE_MOD_CACHE = None
+
+
+def _contig_elemwise_path() -> str:
+    return os.path.normpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "experimental", "contig_elemwise.py")
+    )
+
+
+def _load_contig_elemwise_mod():
+    global _CONTIG_ELEMWISE_MOD_CACHE
+    if _CONTIG_ELEMWISE_MOD_CACHE is not None:
+        return _CONTIG_ELEMWISE_MOD_CACHE
+
+    kernel_path = _contig_elemwise_path()
+    if not os.path.isfile(kernel_path):
+        raise FileNotFoundError(f"contig_elemwise.py not found at {kernel_path}")
+    spec = importlib.util.spec_from_file_location("_flagos_contig_elemwise", kernel_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to create module spec for {kernel_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    _CONTIG_ELEMWISE_MOD_CACHE = mod
+    return mod
+
+
+def load_cpy_flat_1d_jit():
+    """Load experimental/contig_elemwise.py::cpy_flat_1d_kernel."""
+    return unwrap_jit(_load_contig_elemwise_mod().cpy_flat_1d_kernel)
+
+
+def load_mul_rowbcast_1d_jit():
+    """Load experimental/contig_elemwise.py::mul_rowbcast_1d_kernel."""
+    return unwrap_jit(_load_contig_elemwise_mod().mul_rowbcast_1d_kernel)
+
+
+def load_swiglu_split_flat_1d_jit():
+    """Load experimental/contig_elemwise.py::swiglu_split_flat_1d_kernel."""
+    return unwrap_jit(_load_contig_elemwise_mod().swiglu_split_flat_1d_kernel)
+
+
 def make_ast_source(
     jit_fn,
     signature: Dict[str, str],
@@ -1521,6 +1563,40 @@ def build_all_kernel_specs(
                                    262144, is_zero_in0=True),
         ))
 
+        if os.path.isfile(_contig_elemwise_path()):
+            specs.append(KernelSpec(
+                base_id=f"mul_{dt}_rowbcast",
+                op="MUL",
+                kernel_source="experimental.contig_elemwise::mul_rowbcast_1d_kernel",
+                loader=load_mul_rowbcast_1d_jit,
+                signature_builder=(lambda _c, d=dt: {
+                    "a_ptr": GGML_TO_TRITON_PTR[d],
+                    "b_ptr": GGML_TO_TRITON_PTR[d],
+                    "out_ptr": GGML_TO_TRITON_PTR[d],
+                    "ne0": "i32",
+                    "n_elements": "i32",
+                }),
+                constexpr_builder=lambda c: dict(c.constexprs),
+                role_map={
+                    "a_ptr": ("src0", ("ptr",)),
+                    "b_ptr": ("src1", ("ptr",)),
+                    "out_ptr": ("dst", ("ptr",)),
+                    "ne0": ("ne0", ("i32", "i64")),
+                    "n_elements": ("nelements", ("i32", "i64")),
+                },
+                grid_mode="flat_1d",
+                contract={
+                    "dtype_dst": dt, "dtype_src": [dt, dt],
+                    "contiguous": True, "same_shape": False,
+                    "max_ne": 2147483647, "variant": "rowbcast",
+                },
+                tune_group=f"mul_{dt}_rowbcast",
+                candidates=[
+                    TuneCandidate("bs1024_w8", {"BLOCK_SIZE": 1024}, 8, 1, 1, 1, 1, 1024),
+                ],
+                attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]], (2,): [["tt.divisibility", 16]]},
+            ))
+
     # 3. SCALE: contiguous zero-bias ops/mul.py::mul_scalar_kernel + general ops/add.py::add_func_scalar_tensor
     for dt in ("f32", "f16", "bf16"):
         dt_const = GGML_TO_TORCH_DTYPE_NAME[dt]
@@ -1624,55 +1700,39 @@ def build_all_kernel_specs(
             bench_fn=make_pw_bench([dt], fill_vspec, dt, 4, [("tensor", 0), ("scalar", 0)], 262144),
         ))
 
-    # 5. CPY / CONT / DUP: _flat_copy_kernel (when present in FlagGems) + _copy_kernel (rank4 all float pairs + i32)
-    flat_copy_cands = [
-        TuneCandidate("bs1024_w4", {"BLOCK_SIZE": 1024, "NEED_MASK": True}, 4, 1, 1, 1, 1, 1024),
-        TuneCandidate("bs2048_w4", {"BLOCK_SIZE": 2048, "NEED_MASK": True}, 4, 1, 1, 1, 1, 2048),
-        TuneCandidate("bs4096_w4", {"BLOCK_SIZE": 4096, "NEED_MASK": True}, 4, 1, 1, 1, 1, 4096),
-        TuneCandidate("bs4096_w8", {"BLOCK_SIZE": 4096, "NEED_MASK": True}, 8, 1, 1, 1, 1, 4096),
-    ]
-    if (not fg_loaded) or has_module_attr("flag_gems.ops.copy", "_flat_copy_kernel"):
-        for dt in ("f32", "f16", "bf16", "i32"):
-            def _make_fc_bench(dt_s=dt):
-                def _bench(compiled, cand):
-                    import torch
-                    ne = 524288
-                    if dt_s == "i32":
-                        a = torch.zeros(ne, dtype=torch.int32, device="cuda")
-                    else:
-                        a = torch.randn(ne, dtype=torch_dt(dt_s), device="cuda")
-                    o = torch.empty(ne, dtype=torch_dt(dt_s), device="cuda")
-                    gx = (ne + cand.block_elems - 1) // cand.block_elems
-                    return float(do_bench_ns(lambda: compiled[(gx, 1, 1)](a, o, ne)))
-                return _bench
-
+    # 5. CPY / CONT / DUP: flat_1d copy+cast (contig_elemwise.py) + _copy_kernel (rank4 all float pairs + i32)
+    copy_pairs = [(s, d) for s in ("f32", "f16", "bf16") for d in ("f32", "f16", "bf16")] + [("i32", "i32")]
+    if os.path.isfile(_contig_elemwise_path()):
+        flat_1d_cands = [
+            TuneCandidate("bs1024_w8", {"BLOCK_SIZE": 1024}, 8, 1, 1, 1, 1, 1024),
+        ]
+        for src_dt, dst_dt in copy_pairs:
             specs.append(KernelSpec(
-                base_id=f"cpy_{dt}_to_{dt}_flat",
+                base_id=f"cpy_{src_dt}_to_{dst_dt}_flat",
                 op="CPY",
-                kernel_source="flag_gems.ops.copy::_flat_copy_kernel",
-                loader=lambda: unwrap_jit(importlib.import_module("flag_gems.ops.copy")._flat_copy_kernel),
-                signature_builder=(lambda _c, d=dt: {
-                    "src_ptr": GGML_TO_TRITON_PTR[d],
-                    "dst_ptr": GGML_TO_TRITON_PTR[d],
-                    "n_elements": "i64",
+                kernel_source="experimental.contig_elemwise::cpy_flat_1d_kernel",
+                loader=load_cpy_flat_1d_jit,
+                signature_builder=(lambda _c, sdt=src_dt, ddt=dst_dt: {
+                    "src_ptr": GGML_TO_TRITON_PTR[sdt],
+                    "dst_ptr": GGML_TO_TRITON_PTR[ddt],
+                    "n_elements": "i32",
                 }),
-                constexpr_builder=(lambda c: dict(c.constexprs)),
+                constexpr_builder=lambda c: dict(c.constexprs),
                 role_map={
                     "src_ptr": ("src0", ("ptr",)),
                     "dst_ptr": ("dst", ("ptr",)),
-                    "n_elements": ("nelements", ("i64", "i32")),
+                    "n_elements": ("nelements", ("i32", "i64")),
                 },
                 grid_mode="flat_1d",
                 contract={
-                    "dtype_dst": dt, "dtype_src": [dt],
+                    "dtype_dst": dst_dt, "dtype_src": [src_dt],
                     "contiguous": True, "same_shape": False, "max_ne": 2147483647, "variant": "flat",
                 },
-                tune_group=f"cpy_{dt}_flat",
-                candidates=flat_copy_cands,
-                bench_fn=_make_fc_bench(),
+                tune_group=f"cpy_{src_dt}_to_{dst_dt}_flat",
+                candidates=flat_1d_cands,
+                attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
             ))
 
-    copy_pairs = [(s, d) for s in ("f32", "f16", "bf16") for d in ("f32", "f16", "bf16")] + [("i32", "i32")]
     for src_dt, dst_dt in copy_pairs:
         sig_cp, roles_cp = build_pointwise_sig_and_roles(
             in_dtypes=[src_dt], val_specs=[], out_dtype=dst_dt, ndim=4,
@@ -1869,6 +1929,38 @@ def build_all_kernel_specs(
         candidates=pw_cands,
         bench_fn=make_pw_bench(["f32", "f32"], [], "f32", 4, [("tensor", 0), ("tensor", 1)], 262144),
     ))
+
+    if os.path.isfile(_contig_elemwise_path()):
+        specs.append(KernelSpec(
+            base_id="swiglu_f32_split_flat",
+            op="GLU",
+            kernel_source="experimental.contig_elemwise::swiglu_split_flat_1d_kernel",
+            loader=load_swiglu_split_flat_1d_jit,
+            signature_builder=lambda _c: {
+                "gate_ptr": "*fp32",
+                "up_ptr": "*fp32",
+                "out_ptr": "*fp32",
+                "n_elements": "i32",
+            },
+            constexpr_builder=lambda c: dict(c.constexprs),
+            role_map={
+                "gate_ptr": ("src0", ("ptr",)),
+                "up_ptr": ("src1", ("ptr",)),
+                "out_ptr": ("dst", ("ptr",)),
+                "n_elements": ("nelements", ("i32", "i64")),
+            },
+            grid_mode="flat_1d",
+            contract={
+                "dtype_dst": "f32", "dtype_src": ["f32", "f32"],
+                "contiguous": True, "same_shape": True, "max_ne": 2147483647,
+                "glu_op": "SWIGLU", "variant": "split_flat",
+            },
+            tune_group="swiglu_f32_split_flat",
+            candidates=[
+                TuneCandidate("bs1024_w8", {"BLOCK_SIZE": 1024}, 8, 1, 1, 1, 1, 1024),
+            ],
+            attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]], (2,): [["tt.divisibility", 16]]},
+        ))
 
     swiglu_cands = [
         TuneCandidate("bm16_bh128_w4", {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_H": 128}, 4, 1, 16, 128, 1, 128),

@@ -294,16 +294,19 @@ size_t mock_symbol_nparams(const std::string & sym) {
     if (starts_with(sym, "add_func_kernel_rank_4_"))               return 24;
     if (starts_with(sym, "_addcmul_kernel_rank_4_"))               return 29;
     if (starts_with(sym, "mul_kernel_"))                           return 6;
+    if (starts_with(sym, "mul_rowbcast_1d_kernel_"))               return 7;
     if (starts_with(sym, "mul_scalar_kernel_"))                    return 6;
     if (starts_with(sym, "add_func_scalar_tensor_kernel_rank_4_")) return 20;
     if (starts_with(sym, "fill_scalar_func_kernel_rank_4_"))       return 19;
     if (starts_with(sym, "_flat_copy_kernel_"))                    return 5;
+    if (starts_with(sym, "cpy_flat_1d_kernel_"))                   return 5;
     if (starts_with(sym, "_copy_kernel_rank_4_"))                  return 18;
     if (starts_with(sym, "unary_"))                                return 18;
     if (sym == "softplus_forward_kernel_rank_4_f32")               return 20;
     if (sym == "_fused_rms_norm_kernel_no_weight")                 return 11;
     if (sym == "layer_norm_persistent_kernel")                     return 9;
     if (sym == "silu_and_mul_kernel_rank_4_f32")                   return 23;
+    if (sym == "swiglu_split_flat_1d_kernel_f32")                  return 6;
     if (sym == "swiglu_kernel")                                    return 10;
     if (sym == "softmax_kernel_inner")                             return 6;
     if (starts_with(sym, "linear_kernel_"))                        return 16;
@@ -522,6 +525,28 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
         return CUDA_SUCCESS;
     }
 
+    // 4b. mul_rowbcast_1d_kernel_<dt>
+    if (starts_with(sym, "mul_rowbcast_1d_kernel_")) {
+        mock_dt dt;
+        if (!parse_dt_tok(sym.substr(std::strlen("mul_rowbcast_1d_kernel_")), &dt)) return CUDA_ERROR_NOT_FOUND;
+        const CUdeviceptr in0 = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr in1 = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr out = arg_as<CUdeviceptr>(p, 2);
+        const int32_t     ne0 = arg_as<int32_t>(p, 3);
+        const int32_t     n   = arg_as<int32_t>(p, 4);
+        if (ne0 <= 0 || n < 0) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        for (int32_t i = 0; i < n; ++i) {
+            float a = 0.0f, b = 0.0f;
+            if (!load_elem_locked(in0, i, dt, &a) || !load_elem_locked(in1, i % ne0, dt, &b) ||
+                !store_elem_locked(out, i, dt, a * b)) {
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
     // 5. mul_scalar_kernel_<dt>
     if (starts_with(sym, "mul_scalar_kernel_")) {
         mock_dt dt;
@@ -620,6 +645,53 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
             uint8_t * pd = resolve_shadow_locked(dst, nb);
             if (ps == nullptr || pd == nullptr) return CUDA_ERROR_INVALID_VALUE;
             std::memmove(pd, ps, nb);
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 8b. cpy_flat_1d_kernel_<sdt>_to_<ddt>
+    if (starts_with(sym, "cpy_flat_1d_kernel_")) {
+        const std::string rest = sym.substr(std::strlen("cpy_flat_1d_kernel_"));
+        const size_t      sep  = rest.find("_to_");
+        if (sep == std::string::npos) return CUDA_ERROR_NOT_FOUND;
+        const std::string stok = rest.substr(0, sep);
+        const std::string dtok = rest.substr(sep + 4);
+        const CUdeviceptr src  = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr dst  = arg_as<CUdeviceptr>(p, 1);
+        const int32_t     n    = arg_as<int32_t>(p, 2);
+        if (n < 0) return CUDA_ERROR_INVALID_VALUE;
+        if (stok == "i32" && dtok == "i32") {
+            const size_t nb = static_cast<size_t>(n) * sizeof(int32_t);
+            if (nb > 0) {
+                uint8_t * ps = resolve_shadow_locked(src, nb);
+                uint8_t * pd = resolve_shadow_locked(dst, nb);
+                if (ps == nullptr || pd == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                std::memmove(pd, ps, nb);
+            }
+            return CUDA_SUCCESS;
+        }
+        mock_dt sdt, ddt;
+        if (!parse_dt_tok(stok, &sdt) || !parse_dt_tok(dtok, &ddt)) return CUDA_ERROR_NOT_FOUND;
+        if (sdt == ddt) {
+            const size_t nb = static_cast<size_t>(n) * dt_bytes(sdt);
+            if (nb > 0) {
+                uint8_t * ps = resolve_shadow_locked(src, nb);
+                uint8_t * pd = resolve_shadow_locked(dst, nb);
+                if (ps == nullptr || pd == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                std::memmove(pd, ps, nb);
+            }
+            return CUDA_SUCCESS;
+        }
+        std::vector<float> tmp(static_cast<size_t>(n));
+        for (int32_t i = 0; i < n; ++i) {
+            if (!load_elem_locked(src, i, sdt, &tmp[static_cast<size_t>(i)])) {
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+        }
+        for (int32_t i = 0; i < n; ++i) {
+            if (!store_elem_locked(dst, i, ddt, tmp[static_cast<size_t>(i)])) {
+                return CUDA_ERROR_INVALID_VALUE;
+            }
         }
         return CUDA_SUCCESS;
     }
@@ -811,6 +883,24 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
             if (!load_elem_locked(in0, dot4(idx, st0), mock_dt::f32, &a) ||
                 !load_elem_locked(in1, dot4(idx, st1), mock_dt::f32, &b) ||
                 !store_elem_locked(out, dot4(idx, sto), mock_dt::f32, (a / (1.0f + std::exp(-a))) * b)) {
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 13b. swiglu_split_flat_1d_kernel_f32
+    if (sym == "swiglu_split_flat_1d_kernel_f32") {
+        const CUdeviceptr gate = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr up   = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr out  = arg_as<CUdeviceptr>(p, 2);
+        const int32_t     n    = arg_as<int32_t>(p, 3);
+        if (n < 0) return CUDA_ERROR_INVALID_VALUE;
+        for (int32_t i = 0; i < n; ++i) {
+            float g = 0.0f, u = 0.0f;
+            if (!load_elem_locked(gate, i, mock_dt::f32, &g) ||
+                !load_elem_locked(up, i, mock_dt::f32, &u) ||
+                !store_elem_locked(out, i, mock_dt::f32, (g / (1.0f + std::exp(-g))) * u)) {
                 return CUDA_ERROR_INVALID_VALUE;
             }
         }

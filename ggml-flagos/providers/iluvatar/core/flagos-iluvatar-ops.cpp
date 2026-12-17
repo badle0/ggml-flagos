@@ -1038,7 +1038,15 @@ bool emit_step_from_selection(const kernel_selection & sel, const iluvatar_step_
     return true;
 }
 
-// Helper: emit FlagGems _copy_kernel (rank4) or _flat_copy_kernel step.
+bool get_contig_elemwise_enabled() {
+    const char * v = std::getenv("FLAGOS_ILUVATAR_CONTIG_ELEMWISE");
+    if (v == nullptr || v[0] == '\0') {
+        return true;
+    }
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+}
+
+// Helper: emit FlagGems _copy_kernel (rank4) or contiguous 1D flat copy/cast step.
 bool emit_copy_step(const std::vector<iluvatar_bound_kernel> & kernels, iluvatar_runtime_resources * res,
                     const ggml_tensor * node,
                     enum ggml_type src_dt, uint64_t src_addr, bool src_is_ws, const int64_t src_s[4],
@@ -1050,7 +1058,8 @@ bool emit_copy_step(const std::vector<iluvatar_bound_kernel> & kernels, iluvatar
                     std::vector<iluvatar_plan_step_meta> & out_meta,
                     std::vector<iluvatar_pending_tune> & out_pending_tunes) {
     const int64_t ne = shape[0] * shape[1] * shape[2] * shape[3];
-    if (both_contig && src_dt == dst_dt) {
+    const bool    ptrs_aligned16 = (src_is_ws || (src_addr & 15) == 0) && (dst_is_ws || (dst_addr & 15) == 0);
+    if (both_contig && ptrs_aligned16 && ne > 0 && ne <= INT32_MAX && get_contig_elemwise_enabled()) {
         kernel_query q;
         q.op        = GGML_OP_CPY;
         q.dtype_dst = dst_dt;
@@ -3339,6 +3348,16 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
                     return true;
                 }
             }
+            const bool row_bcast = (op->op == GGML_OP_MUL) && !contig_same && get_contig_elemwise_enabled() &&
+                                   ggml_is_contiguous(s0) && ggml_is_contiguous(s1) && ggml_is_contiguous(op) &&
+                                   s1->ne[0] == op->ne[0] && s1->ne[1] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 &&
+                                   ne > 0 && ne <= INT32_MAX && op->ne[0] > 0 && op->ne[0] <= INT32_MAX;
+            if (row_bcast) {
+                q.variant = "rowbcast";
+                if (find_any_kernel(kernels, res, q) != nullptr) {
+                    return true;
+                }
+            }
             q.variant = "rank4";
             return find_any_kernel(kernels, res, q) != nullptr;
         }
@@ -3537,6 +3556,19 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
                     !elem_strides_valid(s1)) {
                     return false;
                 }
+                if (get_contig_elemwise_enabled() && ggml_is_contiguous(s0) && ggml_is_contiguous(s1) &&
+                    ggml_is_contiguous(op) && ne > 0 && ne <= INT32_MAX) {
+                    kernel_query qf;
+                    qf.op        = GGML_OP_GLU;
+                    qf.dtype_dst = GGML_TYPE_F32;
+                    qf.dtype_src = { GGML_TYPE_F32, GGML_TYPE_F32 };
+                    qf.glu_op    = static_cast<int32_t>(GGML_GLU_OP_SWIGLU);
+                    qf.variant   = "split_flat";
+                    qf.ne        = ne;
+                    if (find_any_kernel(kernels, res, qf) != nullptr) {
+                        return true;
+                    }
+                }
                 kernel_query q;
                 q.op        = GGML_OP_GLU;
                 q.dtype_dst = GGML_TYPE_F32;
@@ -3698,14 +3730,26 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             const ggml_tensor * s1 = node->src[1];
             const bool contig_same = ggml_is_contiguous(s0) && ggml_is_contiguous(s1) && ggml_is_contiguous(node) &&
                                      ggml_are_same_shape(s1, node);
+            const bool row_bcast = (node->op == GGML_OP_MUL) && !contig_same && get_contig_elemwise_enabled() &&
+                                   ggml_is_contiguous(s0) && ggml_is_contiguous(s1) && ggml_is_contiguous(node) &&
+                                   s1->ne[0] == node->ne[0] && s1->ne[1] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 &&
+                                   ne > 0 && ne <= INT32_MAX && node->ne[0] > 0 && node->ne[0] <= INT32_MAX &&
+                                   (tensor_addr(s0) & 15) == 0 && (tensor_addr(s1) & 15) == 0 &&
+                                   (tensor_addr(node) & 15) == 0;
             kernel_query q;
             q.op        = node->op;
             q.dtype_dst = node->type;
             q.dtype_src = { node->type, node->type };
             q.ne        = ne;
-            q.variant   = contig_same ? ((node->op == GGML_OP_ADD) ? "rank1" : "contig") : "rank4";
-            kernel_selection sel = select_kernels(kernels, res, q);
-            if (sel.chosen == nullptr && contig_same) {
+            kernel_selection sel;
+            if (contig_same) {
+                q.variant = (node->op == GGML_OP_ADD) ? "rank1" : "contig";
+                sel       = select_kernels(kernels, res, q);
+            } else if (row_bcast) {
+                q.variant = "rowbcast";
+                sel       = select_kernels(kernels, res, q);
+            }
+            if (sel.chosen == nullptr) {
                 q.variant = "rank4";
                 sel       = select_kernels(kernels, res, q);
             }
@@ -4232,6 +4276,32 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                 }
             }
 
+            if (s1 != nullptr && get_contig_elemwise_enabled() && ggml_is_contiguous(s0) &&
+                ggml_is_contiguous(s1) && ggml_is_contiguous(node) && ne > 0 && ne <= INT32_MAX &&
+                (tensor_addr(s0) & 15) == 0 && (tensor_addr(s1) & 15) == 0 && (tensor_addr(node) & 15) == 0) {
+                kernel_query qf;
+                qf.op        = GGML_OP_GLU;
+                qf.dtype_dst = GGML_TYPE_F32;
+                qf.dtype_src = { GGML_TYPE_F32, GGML_TYPE_F32 };
+                qf.glu_op    = static_cast<int32_t>(GGML_GLU_OP_SWIGLU);
+                qf.variant   = "split_flat";
+                qf.ne        = ne;
+                kernel_selection sel = select_kernels(kernels, res, qf);
+                if (sel.chosen != nullptr) {
+                    iluvatar_step_ctx ctx;
+                    ctx.src0      = tensor_addr(s0);
+                    ctx.src1      = tensor_addr(s1);
+                    ctx.dst       = tensor_addr(node);
+                    ctx.nelements = ne;
+                    if (!emit_step_from_selection(sel, ctx, node, can_tune_op, &ws, buffer_alignment,
+                                                  out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                    *out_node_ws = ws;
+                    return true;
+                }
+            }
+
             // Split form (or single-concat with swapped=1 / arbitrary 4D strides) -> silu_and_mul_kernel
             kernel_query q;
             q.op        = GGML_OP_GLU;
@@ -4254,12 +4324,10 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             get_elem_strides(node, ctx.dst_s);
 
             if (s1 != nullptr) {
-                const ggml_tensor * gate = swapped ? s1 : s0;
-                const ggml_tensor * up   = swapped ? s0 : s1;
-                ctx.src0                 = tensor_addr(gate);
-                ctx.src1                 = tensor_addr(up);
-                get_elem_strides(gate, ctx.src0_s);
-                get_elem_strides(up, ctx.src1_s);
+                ctx.src0 = tensor_addr(s0);
+                ctx.src1 = tensor_addr(s1);
+                get_elem_strides(s0, ctx.src0_s);
+                get_elem_strides(s1, ctx.src1_s);
             } else {
                 const uint64_t half_bytes = static_cast<uint64_t>(node->ne[0]) * s0->nb[0];
                 ctx.src0                  = tensor_addr(s0) + (swapped ? half_bytes : 0);

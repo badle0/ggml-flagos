@@ -103,15 +103,22 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
             "${_args_pw_add_r4}")
     endforeach()
 
-    # 2. MUL (contig mul_kernel + rank4 _addcmul_kernel)
+    # 2. MUL (contig mul_kernel + rowbcast mul_rowbcast_1d_kernel + rank4 _addcmul_kernel)
     set(_args_mul_contig
         "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"nelements\", \"kind\": \"i64\", \"bytes\": 8 }, ${_scratch_args}")
+    set(_args_mul_rowbcast
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"nelements\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
     foreach (_dt f32 f16 bf16)
         flagos_iluvatar_add_mock_kernel("mul_${_dt}_contig" "MUL" "mul_kernel_${_dt}"
             "flag_gems.ops.mul::mul_kernel" "flat_1d" 1024 1 1 1
             "\"dtype_dst\": \"${_dt}\", \"dtype_src\": [\"${_dt}\", \"${_dt}\"], \"contiguous\": true, \"same_shape\": true, \"max_ne\": 2147483647, \"variant\": \"contig\""
             "\"group\": \"mul_${_dt}_contig\", \"config_id\": \"bs1024_w4_s3\", \"num_stages\": 3, \"bench_ns\": 9000, \"is_default\": true"
             "${_args_mul_contig}")
+        flagos_iluvatar_add_mock_kernel("mul_${_dt}_rowbcast" "MUL" "mul_rowbcast_1d_kernel_${_dt}"
+            "experimental.contig_elemwise::mul_rowbcast_1d_kernel" "flat_1d" 1024 1 1 1
+            "\"dtype_dst\": \"${_dt}\", \"dtype_src\": [\"${_dt}\", \"${_dt}\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"rowbcast\""
+            "\"group\": \"mul_${_dt}_rowbcast\", \"config_id\": \"bs1024_w8\", \"num_stages\": 1, \"bench_ns\": 4000, \"is_default\": true"
+            "${_args_mul_rowbcast}")
         flagos_iluvatar_add_mock_kernel("mul_${_dt}_rank4" "MUL" "_addcmul_kernel_rank_4_${_dt}"
             "flag_gems.ops.addcmul::_addcmul_kernel" "tiles_1d" 512 1 1 1
             "\"dtype_dst\": \"${_dt}\", \"dtype_src\": [\"${_dt}\", \"${_dt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"rank4\""
@@ -151,18 +158,16 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         "\"group\": \"fill_i32_rank4\", \"config_id\": \"t512_w4\", \"num_stages\": 1, \"bench_ns\": 7000, \"is_default\": true"
         "${_args_pw_fill_i32_r4}")
 
-    # 5. CPY / CONT / DUP (f32/f16/bf16 + i32)
+    # 5. CPY / CONT / DUP (f32/f16/bf16 cross-dtype flat_1d + i32 flat_1d + rank4)
     set(_args_flat_copy
-        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"nelements\", \"kind\": \"i64\", \"bytes\": 8 }, ${_scratch_args}")
-    foreach (_dt f32 f16 bf16 i32)
-        flagos_iluvatar_add_mock_kernel("cpy_${_dt}_to_${_dt}_flat" "CPY" "_flat_copy_kernel_${_dt}"
-            "flag_gems.ops.copy::_flat_copy_kernel" "flat_1d" 2048 1 1 1
-            "\"dtype_dst\": \"${_dt}\", \"dtype_src\": [\"${_dt}\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"flat\""
-            "\"group\": \"cpy_${_dt}_flat\", \"config_id\": \"bs2048_w4\", \"num_stages\": 1, \"bench_ns\": 6000, \"is_default\": true"
-            "${_args_flat_copy}")
-    endforeach()
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"nelements\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
     foreach (_sdt f32 f16 bf16)
         foreach (_ddt f32 f16 bf16)
+            flagos_iluvatar_add_mock_kernel("cpy_${_sdt}_to_${_ddt}_flat" "CPY" "cpy_flat_1d_kernel_${_sdt}_to_${_ddt}"
+                "experimental.contig_elemwise::cpy_flat_1d_kernel" "flat_1d" 1024 1 1 1
+                "\"dtype_dst\": \"${_ddt}\", \"dtype_src\": [\"${_sdt}\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"flat\""
+                "\"group\": \"cpy_${_sdt}_to_${_ddt}_flat\", \"config_id\": \"bs1024_w8\", \"num_stages\": 1, \"bench_ns\": 4000, \"is_default\": true"
+                "${_args_flat_copy}")
             flagos_iluvatar_add_mock_kernel("cpy_${_sdt}_to_${_ddt}_rank4" "CPY" "_copy_kernel_rank_4_${_sdt}_to_${_ddt}"
                 "flag_gems.ops.copy::_copy_kernel" "tiles_1d" 512 1 1 1
                 "\"dtype_dst\": \"${_ddt}\", \"dtype_src\": [\"${_sdt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"rank4\""
@@ -170,6 +175,11 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
                 "${_args_pw_unary1_r4}")
         endforeach()
     endforeach()
+    flagos_iluvatar_add_mock_kernel("cpy_i32_to_i32_flat" "CPY" "cpy_flat_1d_kernel_i32_to_i32"
+        "experimental.contig_elemwise::cpy_flat_1d_kernel" "flat_1d" 1024 1 1 1
+        "\"dtype_dst\": \"i32\", \"dtype_src\": [\"i32\"], \"contiguous\": true, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"flat\""
+        "\"group\": \"cpy_i32_to_i32_flat\", \"config_id\": \"bs1024_w8\", \"num_stages\": 1, \"bench_ns\": 4000, \"is_default\": true"
+        "${_args_flat_copy}")
     flagos_iluvatar_add_mock_kernel("cpy_i32_to_i32_rank4" "CPY" "_copy_kernel_rank_4_i32_to_i32"
         "flag_gems.ops.copy::_copy_kernel" "tiles_1d" 512 1 1 1
         "\"dtype_dst\": \"i32\", \"dtype_src\": [\"i32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"rank4\""
@@ -208,8 +218,15 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         "${_args_norm}")
 
     # 8. GLU (SWIGLU)
+    set(_args_swiglu_split_flat
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"nelements\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
     set(_args_swiglu_single
         "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"nrows\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"ne0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s0\", \"kind\": \"i64\", \"bytes\": 8 }, ${_scratch_args}")
+    flagos_iluvatar_add_mock_kernel("swiglu_f32_split_flat" "GLU" "swiglu_split_flat_1d_kernel_f32"
+        "experimental.contig_elemwise::swiglu_split_flat_1d_kernel" "flat_1d" 1024 1 1 1
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f32\"], \"contiguous\": true, \"same_shape\": true, \"max_ne\": 2147483647, \"glu_op\": \"SWIGLU\", \"variant\": \"split_flat\""
+        "\"group\": \"swiglu_f32_split_flat\", \"config_id\": \"bs1024_w8\", \"num_stages\": 1, \"bench_ns\": 4000, \"is_default\": true"
+        "${_args_swiglu_split_flat}")
     flagos_iluvatar_add_mock_kernel("swiglu_f32_split_rank4" "GLU" "silu_and_mul_kernel_rank_4_f32"
         "flag_gems.fused.silu_and_mul::silu_and_mul_kernel" "tiles_1d" 512 1 1 1
         "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f32\"], \"contiguous\": false, \"same_shape\": true, \"max_ne\": 2147483647, \"glu_op\": \"SWIGLU\", \"variant\": \"split\""
