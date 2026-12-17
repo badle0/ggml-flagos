@@ -276,6 +276,41 @@ void test_manifest_phase1_phase2_and_weight_repack() {
         "\"num_ctas\": 1, \"block_elems\": 128, \"tile_m\": 1, \"tile_n\": 128, \"tile_k\": 1, \"shared_mem_bytes\": 0, "
         "\"global_scratch_bytes\": 0, \"global_scratch_align\": 1, \"profile_scratch_bytes\": 0, \"profile_scratch_align\": 1 },\n"
         "      \"args\": [ { \"role\": \"attn_partial_out_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 } ]\n"
+        "    },\n"
+        "    {\n"
+        "      \"id\": \"w4a16_dense_fp16_q4_0_m1_k1024\", \"op\": \"MUL_MAT\", \"artifact\": \"k.cubin\", \"format\": \"cubin\", "
+        "\"sha256\": \"" + sha + "\", \"symbol\": \"w4a16_dense_fp16_valu_kernel_m1_bn8\", \"kernel_source\": \"exp::w4a16_dense_fp16\",\n"
+        "      \"contract\": { \"dtype_dst\": \"f32\", \"dtype_src\": [\"q4_0\", \"f32\"], \"contiguous\": false, "
+        "\"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"wna16_dense_fp16\", \"quant_bits\": 4, \"group_size\": 32, \"even_k\": 1, "
+        "\"shape_bucket\": { \"min_m\": 1, \"max_m\": 1 } },\n"
+        "      \"tune\": { \"group\": \"g6\", \"config_id\": \"bn8_w128_nw4_ef1\", \"num_stages\": 1, \"bench_ns\": 6000, \"is_default\": true },\n"
+        "      \"launch\": { \"grid_mode\": \"mv_1d\", \"block_x\": 256, \"block_y\": 1, \"block_z\": 1, \"num_warps\": 4, "
+        "\"num_ctas\": 1, \"block_elems\": 8, \"tile_m\": 1, \"tile_n\": 8, \"tile_k\": 1024, \"shared_mem_bytes\": 0, "
+        "\"global_scratch_bytes\": 0, \"global_scratch_align\": 1, \"profile_scratch_bytes\": 0, \"profile_scratch_align\": 1 },\n"
+        "      \"args\": [ { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 } ]\n"
+        "    },\n"
+        "    {\n"
+        "      \"id\": \"dequant_q4_0_f16_evenk\", \"op\": \"MUL_MAT\", \"artifact\": \"k.cubin\", \"format\": \"cubin\", "
+        "\"sha256\": \"" + sha + "\", \"symbol\": \"dequant_q4_0_to_f16_kernel_bn16_bk128\", \"kernel_source\": \"exp::dequant_q4_0_f16\",\n"
+        "      \"contract\": { \"dtype_dst\": \"f16\", \"dtype_src\": [\"q4_0\"], \"contiguous\": false, "
+        "\"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"dequant_q4_0_f16\", \"quant_bits\": 4, \"group_size\": 32, \"even_k\": 1 },\n"
+        "      \"tune\": { \"group\": \"g7\", \"config_id\": \"bn16_bk128_w4_s2_ev1\", \"num_stages\": 2, \"bench_ns\": 5000, \"is_default\": true },\n"
+        "      \"launch\": { \"grid_mode\": \"dequant_q4_2d\", \"block_x\": 256, \"block_y\": 1, \"block_z\": 1, \"num_warps\": 4, "
+        "\"num_ctas\": 1, \"block_elems\": 128, \"tile_m\": 1, \"tile_n\": 16, \"tile_k\": 128, \"shared_mem_bytes\": 0, "
+        "\"global_scratch_bytes\": 0, \"global_scratch_align\": 1, \"profile_scratch_bytes\": 0, \"profile_scratch_align\": 1 },\n"
+        "      \"args\": [ { \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_b_scale_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 } ]\n"
+        "    },\n"
+        "    {\n"
+        "      \"id\": \"mv_ws_f16_f32_m2_evenk\", \"op\": \"MUL_MAT\", \"artifact\": \"k.cubin\", \"format\": \"cubin\", "
+        "\"sha256\": \"" + sha + "\", \"symbol\": \"mv_ws_valu_kernel_f16_m2_bn16\", \"kernel_source\": \"exp::mv_ws\",\n"
+        "      \"contract\": { \"dtype_dst\": \"f32\", \"dtype_src\": [\"f16\", \"f32\"], \"contiguous\": false, "
+        "\"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"mv_ws\", \"even_k\": 1, "
+        "\"shape_bucket\": { \"min_m\": 2, \"max_m\": 2 } },\n"
+        "      \"tune\": { \"group\": \"g8\", \"config_id\": \"bn16_bk256_w8_s2\", \"num_stages\": 2, \"bench_ns\": 8500, \"is_default\": true },\n"
+        "      \"launch\": { \"grid_mode\": \"mv_1d\", \"block_x\": 512, \"block_y\": 1, \"block_z\": 1, \"num_warps\": 8, "
+        "\"num_ctas\": 1, \"block_elems\": 256, \"tile_m\": 2, \"tile_n\": 16, \"tile_k\": 256, \"shared_mem_bytes\": 0, "
+        "\"global_scratch_bytes\": 0, \"global_scratch_align\": 1, \"profile_scratch_bytes\": 0, \"profile_scratch_align\": 1 },\n"
+        "      \"args\": [ { \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 } ]\n"
         "    }\n"
         "  ]\n"
         "}\n";
@@ -286,7 +321,7 @@ void test_manifest_phase1_phase2_and_weight_repack() {
     CHECK(iluvatar_manifest_load(mpath, "ivcore11", 64, &m, &detail));
     CHECK(m.flaggems_ext_commit == "5cb76c6");
     CHECK(m.runtime_dim_shim == "ast_strip_non_tile_constexpr_v1_trial");
-    CHECK(m.kernels.size() == 5);
+    CHECK(m.kernels.size() == 8);
     CHECK(m.kernels[0].op == GGML_OP_MUL_MAT_ID && m.kernels[0].contract.dtype_src[0] == GGML_TYPE_Q4_0);
     CHECK(m.kernels[0].contract.top_k == 8 && m.kernels[0].contract.quant_bits == 4 && m.kernels[0].contract.group_size == 32);
     CHECK(m.kernels[1].op == GGML_OP_MUL_MAT_ID && m.kernels[1].launch.grid_mode == iluvatar_grid_mode::moe_words_2d);
@@ -300,6 +335,19 @@ void test_manifest_phase1_phase2_and_weight_repack() {
     CHECK(m.kernels[4].op == GGML_OP_FLASH_ATTN_EXT && m.kernels[4].launch.grid_mode == iluvatar_grid_mode::attn_masked_reduce_1d);
     CHECK(m.kernels[4].contract.variant == "masked_decode_reduce" && m.kernels[4].contract.head_dim == 128 &&
           m.kernels[4].contract.split_k == 8);
+    CHECK(m.kernels[5].op == GGML_OP_MUL_MAT && m.kernels[5].launch.grid_mode == iluvatar_grid_mode::mv_1d);
+    CHECK(m.kernels[5].contract.variant == "wna16_dense_fp16" && m.kernels[5].contract.quant_bits == 4 &&
+          m.kernels[5].contract.group_size == 32 && m.kernels[5].contract.even_k == 1 &&
+          m.kernels[5].contract.shape_bucket.min_m == 1 && m.kernels[5].contract.shape_bucket.max_m == 1);
+    CHECK(m.kernels[6].op == GGML_OP_MUL_MAT && m.kernels[6].launch.grid_mode == iluvatar_grid_mode::dequant_q4_2d);
+    CHECK(m.kernels[6].contract.variant == "dequant_q4_0_f16" && m.kernels[6].contract.dtype_dst == GGML_TYPE_F16 &&
+          m.kernels[6].contract.dtype_src.size() == 1 && m.kernels[6].contract.dtype_src[0] == GGML_TYPE_Q4_0 &&
+          m.kernels[6].contract.even_k == 1 && m.kernels[6].launch.tile_n == 16 && m.kernels[6].launch.tile_k == 128);
+    CHECK(m.kernels[7].op == GGML_OP_MUL_MAT && m.kernels[7].launch.grid_mode == iluvatar_grid_mode::mv_1d);
+    CHECK(m.kernels[7].contract.variant == "mv_ws" && m.kernels[7].contract.dtype_dst == GGML_TYPE_F32 &&
+          m.kernels[7].contract.dtype_src.size() == 2 && m.kernels[7].contract.dtype_src[0] == GGML_TYPE_F16 &&
+          m.kernels[7].contract.dtype_src[1] == GGML_TYPE_F32 && m.kernels[7].contract.even_k == 1 &&
+          m.kernels[7].contract.shape_bucket.min_m == 2 && m.kernels[7].contract.shape_bucket.max_m == 2);
 
     std::remove(mpath.c_str());
     std::remove(cpath.c_str());
@@ -1228,6 +1276,236 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             setenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M", saved_max_m.c_str(), 1);
         } else {
             unsetenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
+        }
+    }
+
+    // Case 10b: Phase 2.2 Q4_0 Dense Decode FP16-VALU (wna16_dense_fp16) & 2-Step Prefill (dequant_q4_0_f16 + linear)
+    // - Decode: M = 1, 2, 3, 4 across FLAGOS_ILUVATAR_W4_WORDS_V2 in {1, 0} on K=1024 (even_k=1) and K=640 (gen).
+    // - Prefill: M = 5, 37 across FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL in {1, 0} on K=256 (even_k=1) and K=160 (genk).
+    {
+        const char *      prev_v2     = std::getenv("FLAGOS_ILUVATAR_W4_WORDS_V2");
+        const std::string saved_v2    = prev_v2 != nullptr ? std::string(prev_v2) : std::string();
+        const char *      prev_max_m  = std::getenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
+        const std::string saved_max_m = prev_max_m != nullptr ? std::string(prev_max_m) : std::string();
+        const char *      prev_dq     = std::getenv("FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL");
+        const std::string saved_dq    = prev_dq != nullptr ? std::string(prev_dq) : std::string();
+        unsetenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
+
+        auto run_q4_dense_parity = [&](int K, int N, const std::vector<int> & ms,
+                                       const char * toggle_env, float w_amp, float x_amp, float tol) {
+            std::vector<uint8_t>  w_ctx_buf(256 * 1024);
+            ggml_init_params      pw{ w_ctx_buf.size(), w_ctx_buf.data(), true };
+            ggml_context *        ctx_w = ggml_init(pw);
+            ggml_tensor *         w_dev = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q4_0, K, N);
+            ggml_set_name(w_dev, "blk.0.ffn_gate.weight");
+            ggml_backend_buffer_t w_buf = ggml_backend_alloc_ctx_tensors(ctx_w, be_iluv);
+            CHECK(w_buf != nullptr);
+
+            std::vector<float> w_f32(static_cast<size_t>(K * N));
+            for (size_t i = 0; i < w_f32.size(); ++i) w_f32[i] = std::sin(float(i + 1) * 0.13f) * w_amp;
+            const size_t         qbytes = ggml_nbytes(w_dev);
+            std::vector<uint8_t> w_quant(qbytes, 0);
+            ggml_quantize_chunk(GGML_TYPE_Q4_0, w_f32.data(), w_quant.data(), 0, N, K, nullptr);
+            ggml_backend_tensor_set(w_dev, w_quant.data(), 0, qbytes);
+
+            for (int M_tok : ms) {
+                std::vector<float> x_f32(static_cast<size_t>(K * M_tok));
+                for (size_t i = 0; i < x_f32.size(); ++i) x_f32[i] = std::cos(float(i + 3) * 0.17f) * x_amp;
+
+                // CPU golden reference for this (K, N, M_tok)
+                std::vector<uint8_t>  cpu_mem(4 * 1024 * 1024);
+                ggml_init_params      pc{ cpu_mem.size(), cpu_mem.data(), true };
+                ggml_context *        ctx_c = ggml_init(pc);
+                ggml_tensor *         wc    = ggml_new_tensor_2d(ctx_c, GGML_TYPE_Q4_0, K, N);
+                ggml_tensor *         xc    = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F32, K, M_tok);
+                ggml_tensor *         oc    = ggml_mul_mat(ctx_c, wc, xc);
+                ggml_backend_buffer_t cbuf  = ggml_backend_alloc_ctx_tensors(ctx_c, be_cpu);
+                CHECK(cbuf != nullptr);
+                ggml_backend_tensor_set(wc, w_quant.data(), 0, qbytes);
+                ggml_backend_tensor_set(xc, x_f32.data(), 0, x_f32.size() * sizeof(float));
+                ggml_cgraph * gfc = ggml_new_graph(ctx_c);
+                ggml_build_forward_expand(gfc, oc);
+                const std::vector<float> ref = run_cpu_graph(gfc, oc);
+
+                for (const char * toggle_val : { "1", "0" }) {
+                    setenv(toggle_env, toggle_val, 1);
+
+                    ggml_init_params pin{ ctx_mem, ctx_in_buf.data(), true };
+                    ggml_init_params p{ ctx_mem, ctx_buf.data(), true };
+                    ggml_context *   ctx_in = ggml_init(pin);
+                    ggml_context *   ctx    = ggml_init(p);
+
+                    ggml_tensor *         x_dev  = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, M_tok);
+                    ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+                    CHECK(in_buf != nullptr);
+                    ggml_backend_tensor_set(x_dev, x_f32.data(), 0, x_f32.size() * sizeof(float));
+
+                    ggml_tensor * out_dev = ggml_mul_mat(ctx, w_dev, x_dev);
+                    ggml_set_output(out_dev);
+                    CHECK(ggml_backend_dev_supports_op(dev_iluv, out_dev));
+
+                    ggml_cgraph * gf = ggml_new_graph(ctx);
+                    ggml_build_forward_expand(gf, out_dev);
+                    ggml_backend_sched_reset(sched);
+                    CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+                    CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
+                    CHECK(ggml_backend_sched_get_tensor_backend(sched, out_dev) == be_iluv);
+                    CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+                    std::vector<float> got(static_cast<size_t>(N * M_tok), 0.0f);
+                    ggml_backend_tensor_get(out_dev, got.data(), 0, got.size() * sizeof(float));
+                    for (float v : got) {
+                        CHECK(!std::isnan(v) && !std::isinf(v));
+                    }
+                    CHECK(max_abs_diff(got, ref) < tol);
+
+                    ggml_backend_buffer_free(in_buf);
+                    ggml_free(ctx);
+                    ggml_free(ctx_in);
+                }
+
+                ggml_backend_buffer_free(cbuf);
+                ggml_free(ctx_c);
+            }
+
+            ggml_backend_buffer_free(w_buf);
+            ggml_free(ctx_w);
+        };
+
+        // Q4_0 decode (M = 1, 2, 3, 4): K=1024 (k1024 even_k=1) and K=640 (non-1024-multiple gen)
+        run_q4_dense_parity(1024, 20, { 1, 2, 3, 4 }, "FLAGOS_ILUVATAR_W4_WORDS_V2", 0.20f, 0.25f, 5e-2f);
+        run_q4_dense_parity(640,  13, { 1, 2, 3, 4 }, "FLAGOS_ILUVATAR_W4_WORDS_V2", 0.20f, 0.25f, 5e-2f);
+        unsetenv("FLAGOS_ILUVATAR_W4_WORDS_V2");
+
+        // Q4_0 prefill (M = 5, 37): K=256 (even_k=1) and K=160 (non-128-multiple genk)
+        run_q4_dense_parity(256, 20, { 5, 37 }, "FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL", 0.25f, 0.30f, 5e-2f);
+        run_q4_dense_parity(160, 13, { 5, 37 }, "FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL", 0.25f, 0.30f, 5e-2f);
+
+        if (prev_v2 != nullptr) {
+            setenv("FLAGOS_ILUVATAR_W4_WORDS_V2", saved_v2.c_str(), 1);
+        } else {
+            unsetenv("FLAGOS_ILUVATAR_W4_WORDS_V2");
+        }
+        if (prev_max_m != nullptr) {
+            setenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M", saved_max_m.c_str(), 1);
+        } else {
+            unsetenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
+        }
+        if (prev_dq != nullptr) {
+            setenv("FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL", saved_dq.c_str(), 1);
+        } else {
+            unsetenv("FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL");
+        }
+    }
+
+    // Case 10c: Phase 2.2 F16 & BF16 Dense Small-Batch MUL_MAT (mv_ws vs mv/linear fallback)
+    // - M = 1, 2 across FLAGOS_ILUVATAR_MV_WS in {1, 0} on K=512 (even_k=1, K % 256 == 0) and K=150 (non-multiple genk).
+    {
+        const char *      prev_mv_ws  = std::getenv("FLAGOS_ILUVATAR_MV_WS");
+        const std::string saved_mv_ws = prev_mv_ws != nullptr ? std::string(prev_mv_ws) : std::string();
+
+        struct float_mm_shape {
+            int K;
+            int N;
+        };
+        const float_mm_shape shapes[] = { { 512, 20 }, { 150, 13 } };
+
+        for (enum ggml_type wt : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+            const float tol = (wt == GGML_TYPE_BF16) ? 6e-2f : 1e-2f;
+            for (const float_mm_shape & sh : shapes) {
+                const int K = sh.K;
+                const int N = sh.N;
+
+                std::vector<uint8_t>  w_ctx_buf(256 * 1024);
+                ggml_init_params      pw{ w_ctx_buf.size(), w_ctx_buf.data(), true };
+                ggml_context *        ctx_w = ggml_init(pw);
+                ggml_tensor *         w_dev = ggml_new_tensor_2d(ctx_w, wt, K, N);
+                ggml_backend_buffer_t w_buf = ggml_backend_alloc_ctx_tensors(ctx_w, be_iluv);
+                CHECK(w_buf != nullptr);
+
+                const size_t         wbytes = ggml_nbytes(w_dev);
+                std::vector<uint8_t> w_raw(wbytes, 0);
+                for (int i = 0; i < K * N; ++i) {
+                    const float fv = std::sin(float(i + 1) * 0.13f) * 0.20f;
+                    if (wt == GGML_TYPE_F16) {
+                        const ggml_fp16_t hv = ggml_fp32_to_fp16(fv);
+                        std::memcpy(w_raw.data() + static_cast<size_t>(i) * sizeof(hv), &hv, sizeof(hv));
+                    } else {
+                        const ggml_bf16_t bv = ggml_fp32_to_bf16(fv);
+                        std::memcpy(w_raw.data() + static_cast<size_t>(i) * sizeof(bv), &bv, sizeof(bv));
+                    }
+                }
+                ggml_backend_tensor_set(w_dev, w_raw.data(), 0, wbytes);
+
+                for (int M_tok : { 1, 2 }) {
+                    std::vector<float> x_f32(static_cast<size_t>(K * M_tok));
+                    for (size_t i = 0; i < x_f32.size(); ++i) x_f32[i] = std::cos(float(i + 5) * 0.19f) * 0.25f;
+
+                    // CPU golden reference
+                    std::vector<uint8_t>  cpu_mem(2 * 1024 * 1024);
+                    ggml_init_params      pc{ cpu_mem.size(), cpu_mem.data(), true };
+                    ggml_context *        ctx_c = ggml_init(pc);
+                    ggml_tensor *         wc    = ggml_new_tensor_2d(ctx_c, wt, K, N);
+                    ggml_tensor *         xc    = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F32, K, M_tok);
+                    ggml_tensor *         oc    = ggml_mul_mat(ctx_c, wc, xc);
+                    ggml_backend_buffer_t cbuf  = ggml_backend_alloc_ctx_tensors(ctx_c, be_cpu);
+                    CHECK(cbuf != nullptr);
+                    ggml_backend_tensor_set(wc, w_raw.data(), 0, wbytes);
+                    ggml_backend_tensor_set(xc, x_f32.data(), 0, x_f32.size() * sizeof(float));
+                    ggml_cgraph * gfc = ggml_new_graph(ctx_c);
+                    ggml_build_forward_expand(gfc, oc);
+                    const std::vector<float> ref = run_cpu_graph(gfc, oc);
+
+                    for (const char * mv_ws_val : { "1", "0" }) {
+                        setenv("FLAGOS_ILUVATAR_MV_WS", mv_ws_val, 1);
+
+                        ggml_init_params pin{ ctx_mem, ctx_in_buf.data(), true };
+                        ggml_init_params p{ ctx_mem, ctx_buf.data(), true };
+                        ggml_context *   ctx_in = ggml_init(pin);
+                        ggml_context *   ctx    = ggml_init(p);
+
+                        ggml_tensor *         x_dev  = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, M_tok);
+                        ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+                        CHECK(in_buf != nullptr);
+                        ggml_backend_tensor_set(x_dev, x_f32.data(), 0, x_f32.size() * sizeof(float));
+
+                        ggml_tensor * out_dev = ggml_mul_mat(ctx, w_dev, x_dev);
+                        ggml_set_output(out_dev);
+                        CHECK(ggml_backend_dev_supports_op(dev_iluv, out_dev));
+
+                        ggml_cgraph * gf = ggml_new_graph(ctx);
+                        ggml_build_forward_expand(gf, out_dev);
+                        ggml_backend_sched_reset(sched);
+                        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+                        CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
+                        CHECK(ggml_backend_sched_get_tensor_backend(sched, out_dev) == be_iluv);
+                        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+
+                        std::vector<float> got(static_cast<size_t>(N * M_tok), 0.0f);
+                        ggml_backend_tensor_get(out_dev, got.data(), 0, got.size() * sizeof(float));
+                        for (float v : got) {
+                            CHECK(!std::isnan(v) && !std::isinf(v));
+                        }
+                        CHECK(max_abs_diff(got, ref) < tol);
+
+                        ggml_backend_buffer_free(in_buf);
+                        ggml_free(ctx);
+                        ggml_free(ctx_in);
+                    }
+
+                    ggml_backend_buffer_free(cbuf);
+                    ggml_free(ctx_c);
+                }
+
+                ggml_backend_buffer_free(w_buf);
+                ggml_free(ctx_w);
+            }
+        }
+
+        if (prev_mv_ws != nullptr) {
+            setenv("FLAGOS_ILUVATAR_MV_WS", saved_mv_ws.c_str(), 1);
+        } else {
+            unsetenv("FLAGOS_ILUVATAR_MV_WS");
         }
     }
 

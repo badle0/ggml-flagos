@@ -280,6 +280,11 @@ bool starts_with(const std::string & s, const char * prefix) {
     return s.size() >= n && s.compare(0, n, prefix) == 0;
 }
 
+bool ends_with(const std::string & s, const char * suffix) {
+    const size_t n = std::strlen(suffix);
+    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
 //
 // Symbol metadata: param counts & recognition for FlagGems (_iluvatar) mock symbols
 //
@@ -303,6 +308,22 @@ size_t mock_symbol_nparams(const std::string & sym) {
     if (sym == "softmax_kernel_inner")                             return 6;
     if (starts_with(sym, "linear_kernel_"))                        return 16;
     if (starts_with(sym, "mv_kernel_"))                            return 11;
+    if (starts_with(sym, "mv_ws_valu_kernel_")) {
+        char dt_buf[16] = {};
+        int  bm = 0, bn = 0;
+        if (std::sscanf(sym.c_str(), "mv_ws_valu_kernel_%15[^_]_m%d_bn%d", dt_buf, &bm, &bn) != 3 ||
+            bm <= 0 || bn <= 0) {
+            return 0;
+        }
+        mock_dt dt;
+        if (!parse_dt_tok(dt_buf, &dt) || (dt != mock_dt::f16 && dt != mock_dt::bf16)) {
+            return 0;
+        }
+        if (bm == 1) {
+            return ends_with(sym, "_full") ? 11 : 8;
+        }
+        return ends_with(sym, "_dropm") ? 10 : 11;
+    }
     if (starts_with(sym, "bmm_kernel_"))                           return 17;
     if (starts_with(sym, "index_2d_kernel_"))                      return 15;
     if (starts_with(sym, "_index_copy_row_kernel_"))               return 8;
@@ -328,6 +349,20 @@ size_t mock_symbol_nparams(const std::string & sym) {
     if (starts_with(sym, "moe_align_block_size_stage4_"))          return 9;
     if (starts_with(sym, "fused_moe_kernel_gptq_awq_"))            return 23;
     if (starts_with(sym, "w4a16_words_kernel_"))                   return 15;
+    if (starts_with(sym, "w4a16_dense_fp16_valu_kernel_")) {
+        int bm = 0, bn = 0;
+        if (std::sscanf(sym.c_str(), "w4a16_dense_fp16_valu_kernel_m%d_bn%d", &bm, &bn) != 2 || bm <= 0 || bn <= 0) {
+            return 0;
+        }
+        return (bm == 1 && !ends_with(sym, "_full")) ? 10 : 13;
+    }
+    if (starts_with(sym, "dequant_q4_0_to_f16_kernel_")) {
+        int bn = 0, bk = 0;
+        if (std::sscanf(sym.c_str(), "dequant_q4_0_to_f16_kernel_bn%d_bk%d", &bn, &bk) != 2 || bn <= 0 || bk <= 0) {
+            return 0;
+        }
+        return ends_with(sym, "_nok") ? 9 : 10;
+    }
     if (starts_with(sym, "fused_moe_kernel_"))                     return 19;
     // Phase 2: Qwen3.5 hybrid ops
     if (starts_with(sym, "_recurrent_gdn_kernel_"))                return 38;
@@ -886,6 +921,73 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
             }
             if (!store_elem_locked(C, n * s_cn, mock_dt::f32, static_cast<float>(acc))) {
                 return CUDA_ERROR_INVALID_VALUE;
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 17b. mv_ws_valu_kernel_<dt>_m<bm>_bn<bn>[_full|_dropm]
+    if (starts_with(sym, "mv_ws_valu_kernel_")) {
+        char dt_buf[16] = {};
+        int  bm = 0, bn = 0;
+        if (std::sscanf(sym.c_str(), "mv_ws_valu_kernel_%15[^_]_m%d_bn%d", dt_buf, &bm, &bn) != 3 ||
+            bm <= 0 || bn <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        mock_dt wdt;
+        if (!parse_dt_tok(dt_buf, &wdt) || (wdt != mock_dt::f16 && wdt != mock_dt::bf16)) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        const CUdeviceptr W = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr X = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr Y = arg_as<CUdeviceptr>(p, 2);
+        int32_t           M = 1, N = 0, K = 0;
+        int64_t           stride_wn = 0, stride_xm = 0, stride_ym = 0;
+        if (bm == 1 && !ends_with(sym, "_full")) {
+            // 6-arg dropped form (+ 2 scratch): W, X, Y, N, K, stride_wn
+            M         = 1;
+            N         = arg_as<int32_t>(p, 3);
+            K         = arg_as<int32_t>(p, 4);
+            stride_wn = arg_as<int64_t>(p, 5);
+        } else if (bm >= 2 && ends_with(sym, "_dropm")) {
+            // 8-arg dropped-M form (+ 2 scratch): W, X, Y, N, K, stride_wn, stride_xm, stride_ym
+            M         = bm;
+            N         = arg_as<int32_t>(p, 3);
+            K         = arg_as<int32_t>(p, 4);
+            stride_wn = arg_as<int64_t>(p, 5);
+            stride_xm = arg_as<int64_t>(p, 6);
+            stride_ym = arg_as<int64_t>(p, 7);
+        } else {
+            // Full 9-arg form (+ 2 scratch): W, X, Y, M, N, K, stride_wn, stride_xm, stride_ym
+            M         = arg_as<int32_t>(p, 3);
+            N         = arg_as<int32_t>(p, 4);
+            K         = arg_as<int32_t>(p, 5);
+            stride_wn = arg_as<int64_t>(p, 6);
+            stride_xm = arg_as<int64_t>(p, 7);
+            stride_ym = arg_as<int64_t>(p, 8);
+        }
+        if (M <= 0 || M > bm || N <= 0 || K <= 0) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        const unsigned int expected_gx = static_cast<unsigned int>((N + bn - 1) / bn);
+        if (gx != expected_gx || gy != 1u || gz != 1u) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        for (int32_t m = 0; m < M; ++m) {
+            for (int32_t n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int32_t k = 0; k < K; ++k) {
+                    float wv = 0.0f, xv = 0.0f;
+                    if (!load_elem_locked(W, static_cast<int64_t>(n) * stride_wn + k, wdt, &wv) ||
+                        !load_elem_locked(X, static_cast<int64_t>(m) * stride_xm + k, mock_dt::f32, &xv)) {
+                        return CUDA_ERROR_INVALID_VALUE;
+                    }
+                    acc += static_cast<double>(wv) * static_cast<double>(xv);
+                }
+                if (!store_elem_locked(Y, static_cast<int64_t>(m) * stride_ym + n, mock_dt::f32,
+                                       static_cast<float>(acc))) {
+                    return CUDA_ERROR_INVALID_VALUE;
+                }
             }
         }
         return CUDA_SUCCESS;
@@ -2310,6 +2412,144 @@ CUresult dispatch_mock_kernel_locked(const std::string & sym,
                     acc += part * scale;
                 }
                 if (!store_elem_locked(Y, route * stride_cm + n, mock_dt::f32, acc)) {
+                    return CUDA_ERROR_INVALID_VALUE;
+                }
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 36c. w4a16_dense_fp16_valu_kernel_m<bm>_bn<bn>[_full]
+    if (starts_with(sym, "w4a16_dense_fp16_valu_kernel_")) {
+        int bm = 0, bn = 0;
+        if (std::sscanf(sym.c_str(), "w4a16_dense_fp16_valu_kernel_m%d_bn%d", &bm, &bn) != 2 || bm <= 0 || bn <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        const CUdeviceptr X = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr W = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr S = arg_as<CUdeviceptr>(p, 2);
+        const CUdeviceptr Y = arg_as<CUdeviceptr>(p, 3);
+        int32_t           M = 1, N = 0, K = 0;
+        int64_t           stride_am = 0, stride_wn = 0, stride_sn = 0, stride_cm = 0;
+        if (bm == 1 && !ends_with(sym, "_full")) {
+            // 8-arg m1 dropped form (+ 2 scratch): X, W, S, Y, N, K, stride_wn, stride_sn
+            M         = 1;
+            N         = arg_as<int32_t>(p, 4);
+            K         = arg_as<int32_t>(p, 5);
+            stride_wn = arg_as<int64_t>(p, 6);
+            stride_sn = arg_as<int64_t>(p, 7);
+        } else {
+            // Full 11-arg form (+ 2 scratch): X, W, S, Y, M, N, K, stride_am, stride_wn, stride_sn, stride_cm
+            M         = arg_as<int32_t>(p, 4);
+            N         = arg_as<int32_t>(p, 5);
+            K         = arg_as<int32_t>(p, 6);
+            stride_am = arg_as<int64_t>(p, 7);
+            stride_wn = arg_as<int64_t>(p, 8);
+            stride_sn = arg_as<int64_t>(p, 9);
+            stride_cm = arg_as<int64_t>(p, 10);
+        }
+        if (M <= 0 || M > bm || N <= 0 || K <= 0 || (K % 32) != 0) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        const unsigned int expected_gx = static_cast<unsigned int>((N + bn - 1) / bn);
+        if (gx != expected_gx || gy != 1u || gz != 1u) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+
+        const int32_t k_groups = K / 32;
+        for (int32_t m = 0; m < M; ++m) {
+            for (int32_t n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (int32_t g = 0; g < k_groups; ++g) {
+                    uint8_t * ps = resolve_elem_locked(
+                        S, static_cast<int64_t>(n) * stride_sn + g, sizeof(uint16_t));
+                    if (ps == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                    uint16_t sh = 0;
+                    std::memcpy(&sh, ps, sizeof(uint16_t));
+                    const float scale   = fp16_to_fp32(sh);
+                    float       grp_sum = 0.0f;
+                    for (int w_idx = 0; w_idx < 4; ++w_idx) {
+                        const int32_t word = g * 4 + w_idx;
+                        uint8_t *     pw   = resolve_elem_locked(
+                            W, static_cast<int64_t>(n) * stride_wn + word, sizeof(uint32_t));
+                        if (pw == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                        uint32_t wq = 0;
+                        std::memcpy(&wq, pw, sizeof(uint32_t));
+                        float word_sum = 0.0f;
+                        for (int j = 0; j < 8; ++j) {
+                            float x_raw = 0.0f;
+                            if (!load_elem_locked(X,
+                                                  static_cast<int64_t>(m) * stride_am +
+                                                      static_cast<int64_t>(word) * 8 + j,
+                                                  mock_dt::f32, &x_raw)) {
+                                return CUDA_ERROR_INVALID_VALUE;
+                            }
+                            const float x_h = fp16_to_fp32(fp32_to_fp16(x_raw));
+                            const float qv  = static_cast<float>((wq >> (4 * j)) & 0xFu) - 8.0f;
+                            word_sum        = fp16_to_fp32(fp32_to_fp16(word_sum + qv * x_h));
+                        }
+                        grp_sum = fp16_to_fp32(fp32_to_fp16(grp_sum + word_sum));
+                    }
+                    acc += grp_sum * scale;
+                }
+                if (!store_elem_locked(Y, static_cast<int64_t>(m) * stride_cm + n, mock_dt::f32, acc)) {
+                    return CUDA_ERROR_INVALID_VALUE;
+                }
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    // 36d. dequant_q4_0_to_f16_kernel_bn<bn>_bk<bk>[_nok]
+    if (starts_with(sym, "dequant_q4_0_to_f16_kernel_")) {
+        int bn = 0, bk = 0;
+        if (std::sscanf(sym.c_str(), "dequant_q4_0_to_f16_kernel_bn%d_bk%d", &bn, &bk) != 2 || bn <= 0 || bk <= 0) {
+            return CUDA_ERROR_NOT_FOUND;
+        }
+        const CUdeviceptr W_u8    = arg_as<CUdeviceptr>(p, 0);
+        const CUdeviceptr S       = arg_as<CUdeviceptr>(p, 1);
+        const CUdeviceptr Out_f16 = arg_as<CUdeviceptr>(p, 2);
+        const int32_t     N       = arg_as<int32_t>(p, 3);
+        int32_t           K       = 0;
+        int64_t           stride_wn = 0, stride_sn = 0, stride_on = 0;
+        if (ends_with(sym, "_nok")) {
+            stride_wn = arg_as<int64_t>(p, 4);
+            stride_sn = arg_as<int64_t>(p, 5);
+            stride_on = arg_as<int64_t>(p, 6);
+            K         = static_cast<int32_t>(stride_on);
+        } else {
+            K         = arg_as<int32_t>(p, 4);
+            stride_wn = arg_as<int64_t>(p, 5);
+            stride_sn = arg_as<int64_t>(p, 6);
+            stride_on = arg_as<int64_t>(p, 7);
+        }
+        if (N <= 0 || K <= 0 || (K % 32) != 0) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        const unsigned int expected_gx = static_cast<unsigned int>((N + bn - 1) / bn);
+        const unsigned int expected_gy = static_cast<unsigned int>((K + bk - 1) / bk);
+        if (gx != expected_gx || gy != expected_gy || gz != 1u) {
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+
+        const int32_t k_half = K / 2;
+        for (int32_t n = 0; n < N; ++n) {
+            for (int32_t p_idx = 0; p_idx < k_half; ++p_idx) {
+                const int32_t g  = p_idx / 16;
+                uint8_t *     pw = resolve_elem_locked(W_u8, static_cast<int64_t>(n) * stride_wn + p_idx, 1);
+                uint8_t *     ps = resolve_elem_locked(S, static_cast<int64_t>(n) * stride_sn + g, sizeof(uint16_t));
+                if (pw == nullptr || ps == nullptr) return CUDA_ERROR_INVALID_VALUE;
+                const uint8_t byte = *pw;
+                uint16_t      sh   = 0;
+                std::memcpy(&sh, ps, sizeof(uint16_t));
+                const float scale = fp16_to_fp32(sh);
+                const float q_lo  = static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8);
+                const float q_hi  = static_cast<float>(static_cast<int>((byte >> 4) & 0x0Fu) - 8);
+                if (!store_elem_locked(Out_f16, static_cast<int64_t>(n) * stride_on + static_cast<int64_t>(p_idx) * 2,
+                                       mock_dt::f16, q_lo * scale) ||
+                    !store_elem_locked(Out_f16,
+                                       static_cast<int64_t>(n) * stride_on + static_cast<int64_t>(p_idx) * 2 + 1,
+                                       mock_dt::f16, q_hi * scale)) {
                     return CUDA_ERROR_INVALID_VALUE;
                 }
             }

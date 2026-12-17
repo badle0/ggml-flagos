@@ -645,6 +645,11 @@ bool compute_launch_grid(const iluvatar_manifest_kernel & spec, const iluvatar_s
             *gy = ctx.moe_num_valid_tokens > 0 ? static_cast<uint32_t>(ctx.moe_num_valid_tokens) : 0;
             *gz = 1;
             break;
+        case iluvatar_grid_mode::dequant_q4_2d:
+            *gx = cdiv_u32(ctx.mm_n, l.tile_n);
+            *gy = cdiv_u32(ctx.mm_k, l.tile_k);
+            *gz = 1;
+            break;
         case iluvatar_grid_mode::moe_align_experts_1d:
             *gx = ctx.moe_num_experts > 0 ? static_cast<uint32_t>(ctx.moe_num_experts) : 0;
             break;
@@ -1679,6 +1684,204 @@ kernel_selection select_w4_words_kernels(const std::vector<iluvatar_bound_kernel
     return select_kernels(kernels, res, q, use_autotune_cache);
 }
 
+bool use_w4_words_v2() {
+    const char * v = std::getenv("FLAGOS_ILUVATAR_W4_WORDS_V2");
+    if (v == nullptr || v[0] == '\0') {
+        return true;
+    }
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+}
+
+bool use_q4_dequant_prefill() {
+    const char * v = std::getenv("FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL");
+    if (v == nullptr || v[0] == '\0') {
+        return true;
+    }
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+}
+
+int64_t get_q4_dequant_min_m() {
+    const char * v = std::getenv("FLAGOS_ILUVATAR_Q4_DEQUANT_MIN_M");
+    if (v == nullptr || v[0] == '\0') {
+        return 5;
+    }
+    char *          end = nullptr;
+    const long long val = std::strtoll(v, &end, 10);
+    if (end == v || *end != '\0' || val < 1) {
+        return 5;
+    }
+    return val > 65536 ? 65536 : static_cast<int64_t>(val);
+}
+
+bool use_mv_ws() {
+    const char * v = std::getenv("FLAGOS_ILUVATAR_MV_WS");
+    if (v == nullptr || v[0] == '\0') {
+        return true;
+    }
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+}
+
+constexpr uint64_t k_q4_dequant_ws_cap = 256ULL << 20;
+
+bool q4_dequant_fits_ws(int64_t m_w, int64_t k) {
+    if (m_w <= 0 || k <= 0) {
+        return false;
+    }
+    return static_cast<uint64_t>(m_w) <= k_q4_dequant_ws_cap / (2ULL * static_cast<uint64_t>(k));
+}
+
+kernel_selection select_w4_dense_fp16_kernels(const std::vector<iluvatar_bound_kernel> & kernels,
+                                              const iluvatar_runtime_resources * res,
+                                              int64_t m, int64_t n, int64_t k, int64_t ne,
+                                              bool use_autotune_cache = true) {
+    kernel_query q;
+    q.op         = GGML_OP_MUL_MAT;
+    q.dtype_dst  = GGML_TYPE_F32;
+    q.dtype_src  = { GGML_TYPE_Q4_0, GGML_TYPE_F32 };
+    q.variant    = "wna16_dense_fp16";
+    q.quant_bits = 4;
+    q.group_size = 32;
+    q.m          = m;
+    q.n          = n;
+    q.k          = k;
+    q.ne         = ne;
+
+    if ((k % 1024) == 0) {
+        q.even_k             = 1;
+        kernel_selection sel = select_kernels(kernels, res, q, use_autotune_cache);
+        bool even_ok         = (sel.chosen != nullptr);
+        if (even_ok) {
+            for (const iluvatar_bound_kernel * sib : sel.siblings) {
+                if ((k % static_cast<int64_t>(sib->spec.launch.tile_k)) != 0) {
+                    even_ok = false;
+                    break;
+                }
+            }
+        }
+        if (even_ok) {
+            return sel;
+        }
+    }
+
+    q.even_k = 0;
+    return select_kernels(kernels, res, q, use_autotune_cache);
+}
+
+kernel_selection select_q4_dequant_f16_kernels(const std::vector<iluvatar_bound_kernel> & kernels,
+                                               const iluvatar_runtime_resources * res,
+                                               int64_t n, int64_t k,
+                                               bool use_autotune_cache = true) {
+    kernel_query q;
+    q.op         = GGML_OP_MUL_MAT;
+    q.dtype_dst  = GGML_TYPE_F16;
+    q.dtype_src  = { GGML_TYPE_Q4_0 };
+    q.variant    = "dequant_q4_0_f16";
+    q.quant_bits = 4;
+    q.group_size = 32;
+    q.m          = 1;
+    q.n          = n;
+    q.k          = k;
+    q.ne         = n * k;
+
+    q.even_k             = 1;
+    kernel_selection sel = select_kernels(kernels, res, q, use_autotune_cache);
+    bool even_ok         = (sel.chosen != nullptr);
+    if (even_ok) {
+        for (const iluvatar_bound_kernel * sib : sel.siblings) {
+            if ((k % static_cast<int64_t>(sib->spec.launch.tile_k)) != 0) {
+                even_ok = false;
+                break;
+            }
+        }
+    }
+    if (even_ok) {
+        return sel;
+    }
+
+    q.even_k = 0;
+    return select_kernels(kernels, res, q, use_autotune_cache);
+}
+
+kernel_selection select_linear_f16_kernels(const std::vector<iluvatar_bound_kernel> & kernels,
+                                           const iluvatar_runtime_resources * res,
+                                           int64_t m, int64_t n, int64_t k, int64_t ne,
+                                           bool * out_need_cast, bool use_autotune_cache = true) {
+    *out_need_cast = false;
+    kernel_query qe;
+    qe.op        = GGML_OP_MUL_MAT;
+    qe.dtype_dst = GGML_TYPE_F32;
+    qe.dtype_src = { GGML_TYPE_F16, GGML_TYPE_F16 };
+    qe.variant   = "linear";
+    qe.even_k    = 1;
+    qe.m         = m;
+    qe.n         = n;
+    qe.k         = k;
+    qe.ne        = ne;
+    kernel_selection sel = select_kernels(kernels, res, qe, use_autotune_cache);
+    bool even_ok         = (sel.chosen != nullptr);
+    if (even_ok) {
+        for (const iluvatar_bound_kernel * sib : sel.siblings) {
+            if ((k % static_cast<int64_t>(sib->spec.launch.tile_k)) != 0) {
+                even_ok = false;
+                break;
+            }
+        }
+    }
+    if (even_ok) {
+        return sel;
+    }
+
+    if (!has_copy_kernel(kernels, res, GGML_TYPE_F16, GGML_TYPE_F32, ne)) {
+        return kernel_selection{};
+    }
+    kernel_query qg;
+    qg.op        = GGML_OP_MUL_MAT;
+    qg.dtype_dst = GGML_TYPE_F16;
+    qg.dtype_src = { GGML_TYPE_F16, GGML_TYPE_F16 };
+    qg.variant   = "linear";
+    qg.even_k    = 0;
+    qg.m         = m;
+    qg.n         = n;
+    qg.k         = k;
+    qg.ne        = ne;
+    sel            = select_kernels(kernels, res, qg, use_autotune_cache);
+    *out_need_cast = (sel.chosen != nullptr);
+    return sel;
+}
+
+kernel_selection select_mv_ws_kernels(const std::vector<iluvatar_bound_kernel> & kernels,
+                                      const iluvatar_runtime_resources * res,
+                                      enum ggml_type w_type, int64_t m, int64_t n, int64_t k, int64_t ne,
+                                      bool use_autotune_cache = true) {
+    kernel_query q;
+    q.op        = GGML_OP_MUL_MAT;
+    q.dtype_dst = GGML_TYPE_F32;
+    q.dtype_src = { w_type, GGML_TYPE_F32 };
+    q.variant   = "mv_ws";
+    q.m         = m;
+    q.n         = n;
+    q.k         = k;
+    q.ne        = ne;
+
+    q.even_k             = 1;
+    kernel_selection sel = select_kernels(kernels, res, q, use_autotune_cache);
+    bool even_ok         = (sel.chosen != nullptr);
+    if (even_ok) {
+        for (const iluvatar_bound_kernel * sib : sel.siblings) {
+            if ((k % static_cast<int64_t>(sib->spec.launch.tile_k)) != 0) {
+                even_ok = false;
+                break;
+            }
+        }
+    }
+    if (even_ok) {
+        return sel;
+    }
+
+    q.even_k = 0;
+    return select_kernels(kernels, res, q, use_autotune_cache);
+}
+
 const iluvatar_bound_kernel * find_align_stage1(const std::vector<iluvatar_bound_kernel> & kernels,
                                                 const iluvatar_runtime_resources * res,
                                                 int64_t num_experts, int64_t num_routes, int64_t em,
@@ -1970,17 +2173,55 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels,
             return false;
         }
         if (w->ne[0] != x->ne[0] || w->ne[1] != op->ne[0] || x->ne[1] != op->ne[1] ||
-            (w->ne[0] % 32) != 0 || x->ne[1] <= 0 || x->ne[1] > 65536) {
+            (w->ne[0] % 32) != 0 || x->ne[1] <= 0) {
             return false;
         }
         const int64_t ne          = ggml_nelements(op);
         const int64_t words_max_m = get_w4_words_max_m();
-        if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && x->ne[1] <= words_max_m && x->ne[1] <= 4096) {
+        // Q4_0 dense decode V2: FP16-VALU direct F32 -> w4a16_dense_fp16_valu_kernel -> F32 (M=1..4)
+        if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && use_w4_words_v2() &&
+            x->ne[1] >= 1 && x->ne[1] <= 4 && x->ne[1] <= words_max_m) {
             const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
                               has_copy_kernel(kernels, res, x->type, GGML_TYPE_F32, ggml_nelements(x));
-            if (x_ok && select_w4_words_kernels(kernels, res, 1, x->ne[1], w->ne[1], w->ne[0], ne, /*use_autotune_cache=*/false).chosen != nullptr) {
+            if (x_ok && select_w4_dense_fp16_kernels(kernels, res, x->ne[1], w->ne[1], w->ne[0], ne,
+                                                     /*use_autotune_cache=*/false).chosen != nullptr) {
                 return true;
             }
+        }
+        // Q4_0 decode V1 fallback: direct F32 -> w4a16_words_kernel -> F32
+        const int64_t words_v1_cap =
+            (res != nullptr && res->dense_max_tokens > 0) ? (static_cast<int64_t>(res->dense_max_tokens) / 16) : 4096;
+        const bool words_v1_res_ok = (res == nullptr || res->dense_expert_ids_addr != 0);
+        if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && words_v1_res_ok &&
+            x->ne[1] <= words_max_m && x->ne[1] <= words_v1_cap) {
+            const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
+                              has_copy_kernel(kernels, res, x->type, GGML_TYPE_F32, ggml_nelements(x));
+            if (x_ok && select_w4_words_kernels(kernels, res, 1, x->ne[1], w->ne[1], w->ne[0], ne,
+                                                /*use_autotune_cache=*/false).chosen != nullptr) {
+                return true;
+            }
+        }
+        // Q4_0 2-step prefill: dequant_q4_0_f16 -> linear F16 (does not need MoE align tables)
+        if (w->type == GGML_TYPE_Q4_0 && use_q4_dequant_prefill() &&
+            x->ne[1] >= get_q4_dequant_min_m() && q4_dequant_fits_ws(w->ne[1], w->ne[0])) {
+            const bool x_f16_ok = (x->type == GGML_TYPE_F16 && ggml_is_contiguous(x)) ||
+                                  has_copy_kernel(kernels, res, x->type, GGML_TYPE_F16, ggml_nelements(x));
+            bool lin_need_cast = false;
+            if (x_f16_ok &&
+                select_q4_dequant_f16_kernels(kernels, res, w->ne[1], w->ne[0],
+                                              /*use_autotune_cache=*/false).chosen != nullptr &&
+                select_linear_f16_kernels(kernels, res, x->ne[1], w->ne[1], w->ne[0], ne,
+                                          &lin_need_cast, /*use_autotune_cache=*/false).chosen != nullptr) {
+                return true;
+            }
+        }
+        // Fallback: dense WNA16 via fused_moe_kernel_gptq_awq
+        const bool dense_res_ok =
+            res == nullptr ? (x->ne[1] <= 65536)
+                           : (res->dense_sorted_ids_addr != 0 && res->dense_expert_ids_addr != 0 &&
+                              res->dense_num_padded_addr != 0 && x->ne[1] <= res->dense_max_tokens);
+        if (!dense_res_ok) {
+            return false;
         }
         if ((x->type != GGML_TYPE_F16 || !ggml_is_contiguous(x)) &&
             !has_copy_kernel(kernels, res, x->type, GGML_TYPE_F16, ggml_nelements(x))) {
@@ -2032,6 +2273,15 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels,
     const int64_t N_x = x->ne[1];
     const int64_t b2  = x->ne[2];
     const int64_t b3  = x->ne[3];
+
+    // Small-batch F16/BF16 decode (M=1,2): direct W(F16/BF16) x X(F32) -> Y(F32) via mv_ws_valu_kernel
+    if (use_mv_ws() && b2 == 1 && b3 == 1 && (N_x == 1 || N_x == 2) &&
+        (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && x->type == GGML_TYPE_F32) {
+        if (select_mv_ws_kernels(kernels, res, w->type, N_x, M_w, K, ggml_nelements(op),
+                                 /*use_autotune_cache=*/false).chosen != nullptr) {
+            return true;
+        }
+    }
 
     // 100% FlagGems _iluvatar Triton path (mv_kernel / linear_kernel / bmm_kernel)
     if (b2 == 1 && b3 == 1 && N_x == 1 && x->type == GGML_TYPE_F32) {
@@ -4415,21 +4665,76 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             const int64_t       b2  = x->ne[2];
             const int64_t       b3  = x->ne[3];
 
-            // Quantized dense Q4_0 / Q8_0 via w4a16_words_kernel (Q4_0 small-M) or fused_moe_kernel_gptq_awq
+            // Quantized dense Q4_0 / Q8_0: V2 FP16-VALU decode, V1 words decode, 2-step prefill, or fused_moe_kernel_gptq_awq
             if (is_quant_wna16_type(w->type)) {
                 iluvatar_weight_geometry geom;
-                if (res == nullptr || res->dense_sorted_ids_addr == 0 || res->dense_expert_ids_addr == 0 ||
-                    res->dense_num_padded_addr == 0 || N_x > res->dense_max_tokens ||
-                    !iluvatar_tensor_weight_geometry(w, &geom)) {
+                if (!iluvatar_tensor_weight_geometry(w, &geom)) {
                     return false;
                 }
 
-                // Small-batch Q4_0 decode fast path: direct F32 -> w4a16_words_kernel -> F32 (zero F32<->F16 casts).
                 const int64_t words_max_m = get_w4_words_max_m();
                 int64_t       dst_s_words[4];
                 get_elem_strides(node, dst_s_words);
+
+                // Path 1: Q4_0 dense decode V2 FP16-VALU (M=1..4, zero F32<->F16 casts, no MoE align tables).
+                if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && use_w4_words_v2() &&
+                    N_x >= 1 && N_x <= 4 && N_x <= words_max_m && dst_s_words[0] == 1 && b2 == 1 && b3 == 1) {
+                    const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
+                                      has_copy_kernel(kernels, res, x->type, GGML_TYPE_F32, ggml_nelements(x));
+                    kernel_selection wsel_v2 =
+                        x_ok ? select_w4_dense_fp16_kernels(kernels, res, N_x, M_w, K, ne)
+                             : kernel_selection{};
+                    if (wsel_v2.chosen != nullptr) {
+                        uint64_t x_addr  = tensor_addr(x);
+                        bool     x_is_ws = false;
+                        int64_t  x_s[4];
+                        get_elem_strides(x, x_s);
+                        if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x)) {
+                            const size_t x_off = ws;
+                            ws = align_up(ws + static_cast<size_t>(ggml_nelements(x)) * sizeof(float), buffer_alignment);
+                            int64_t cs[4];
+                            make_contig_strides(x->ne, cs);
+                            if (!emit_copy_step(kernels, res, node, x->type, tensor_addr(x), false, x_s,
+                                                GGML_TYPE_F32, x_off, true, cs, x->ne, ggml_is_contiguous(x),
+                                                &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                                return false;
+                            }
+                            x_addr  = x_off;
+                            x_is_ws = true;
+                            for (int ax = 0; ax < 4; ++ax) {
+                                x_s[ax] = cs[ax];
+                            }
+                        }
+
+                        iluvatar_step_ctx ctx;
+                        ctx.src0            = tensor_addr(w);
+                        ctx.src1            = x_addr;
+                        ctx.src1_is_ws      = x_is_ws;
+                        ctx.dst             = tensor_addr(node);
+                        ctx.moe_b_scale_ptr = tensor_addr(w) + geom.scales_offset;
+                        ctx.mm_m            = N_x;
+                        ctx.mm_n            = M_w;
+                        ctx.mm_k            = K;
+                        ctx.src1_s[1]       = x_s[1];
+                        // Repacked Q4_0 W viewed as int32[N, K/8]: stride_wn = K/8
+                        ctx.src0_s[1]       = geom.k_pack / 4;
+                        // Repacked Q4_0 Scales [N, K/32]: stride_sn = K/32
+                        ctx.moe_b_scale_sn  = geom.k_groups;
+                        ctx.dst_s[1]        = dst_s_words[1];
+
+                        if (!emit_step_from_selection(wsel_v2, ctx, node, can_tune_op, &ws, buffer_alignment,
+                                                      out_steps, out_args, out_meta, out_pending_tunes)) {
+                            return false;
+                        }
+                        *out_node_ws = ws;
+                        return true;
+                    }
+                }
+
+                // Path 2: Small-batch Q4_0 decode V1 fallback: direct F32 -> w4a16_words_kernel -> F32.
                 if (w->type == GGML_TYPE_Q4_0 && words_max_m > 0 && N_x <= words_max_m &&
-                    N_x <= (res->dense_max_tokens / 16) && dst_s_words[0] == 1) {
+                    res != nullptr && res->dense_expert_ids_addr != 0 &&
+                    N_x <= (res->dense_max_tokens / 16) && dst_s_words[0] == 1 && b2 == 1 && b3 == 1) {
                     const bool x_ok = (x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) ||
                                       has_copy_kernel(kernels, res, x->type, GGML_TYPE_F32, ggml_nelements(x));
                     kernel_selection wsel =
@@ -4483,6 +4788,116 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                         *out_node_ws = ws;
                         return true;
                     }
+                }
+
+                // Path 3: Q4_0 2-step prefill (dequant_q4_0_f16 into workspace + FlagGems linear F16).
+                if (w->type == GGML_TYPE_Q4_0 && use_q4_dequant_prefill() && b2 == 1 && b3 == 1 &&
+                    N_x >= get_q4_dequant_min_m() && q4_dequant_fits_ws(M_w, K)) {
+                    const bool x_f16_ok = (x->type == GGML_TYPE_F16 && ggml_is_contiguous(x)) ||
+                                          has_copy_kernel(kernels, res, x->type, GGML_TYPE_F16, ggml_nelements(x));
+                    kernel_selection dq_sel  = x_f16_ok ? select_q4_dequant_f16_kernels(kernels, res, M_w, K)
+                                                        : kernel_selection{};
+                    bool need_out_cast       = false;
+                    kernel_selection lin_sel = (dq_sel.chosen != nullptr)
+                                                   ? select_linear_f16_kernels(kernels, res, N_x, M_w, K, ne, &need_out_cast)
+                                                   : kernel_selection{};
+                    if (dq_sel.chosen != nullptr && lin_sel.chosen != nullptr) {
+                        // Step 1: Dequantize repacked Q4_0 W -> contiguous F16 [M_w, K] in workspace.
+                        const size_t w_f16_off = ws;
+                        ws = align_up(ws + static_cast<size_t>(M_w) * static_cast<size_t>(K) * sizeof(uint16_t),
+                                      buffer_alignment);
+
+                        iluvatar_step_ctx dq_ctx;
+                        dq_ctx.src0           = tensor_addr(w);
+                        dq_ctx.moe_b_scale_ptr = tensor_addr(w) + geom.scales_offset;
+                        dq_ctx.dst            = w_f16_off;
+                        dq_ctx.dst_is_ws      = true;
+                        dq_ctx.mm_n           = M_w;
+                        dq_ctx.mm_k           = K;
+                        dq_ctx.src0_s[1]      = geom.k_pack;
+                        dq_ctx.moe_b_scale_sn = geom.k_groups;
+                        dq_ctx.dst_s[1]       = K;
+
+                        if (!emit_step_from_selection(dq_sel, dq_ctx, node, can_tune_op, &ws, buffer_alignment,
+                                                      out_steps, out_args, out_meta, out_pending_tunes)) {
+                            return false;
+                        }
+
+                        // Step 2: Stage X to contiguous F16 in workspace if needed.
+                        uint64_t x_addr  = tensor_addr(x);
+                        bool     x_is_ws = false;
+                        int64_t  x_s[4];
+                        get_elem_strides(x, x_s);
+                        if (x->type != GGML_TYPE_F16 || !ggml_is_contiguous(x)) {
+                            const size_t x_off = ws;
+                            ws = align_up(ws + static_cast<size_t>(ggml_nelements(x)) * sizeof(uint16_t), buffer_alignment);
+                            int64_t cs[4];
+                            make_contig_strides(x->ne, cs);
+                            if (!emit_copy_step(kernels, res, node, x->type, tensor_addr(x), false, x_s,
+                                                GGML_TYPE_F16, x_off, true, cs, x->ne, ggml_is_contiguous(x),
+                                                &ws, buffer_alignment, out_steps, out_args, out_meta, out_pending_tunes)) {
+                                return false;
+                            }
+                            x_addr  = x_off;
+                            x_is_ws = true;
+                            for (int ax = 0; ax < 4; ++ax) {
+                                x_s[ax] = cs[ax];
+                            }
+                        }
+
+                        // Step 3: Emit FlagGems F16 linear GEMM (+ optional F16 -> F32 cast).
+                        uint64_t out_addr  = tensor_addr(node);
+                        bool     out_is_ws = false;
+                        int64_t  out_s[4];
+                        if (need_out_cast) {
+                            out_addr  = ws;
+                            out_is_ws = true;
+                            ws        = align_up(ws + static_cast<size_t>(ne) * sizeof(uint16_t), buffer_alignment);
+                            make_contig_strides(node->ne, out_s);
+                        } else {
+                            for (int ax = 0; ax < 4; ++ax) {
+                                out_s[ax] = dst_s_words[ax];
+                            }
+                        }
+
+                        iluvatar_step_ctx lin_ctx;
+                        lin_ctx.src0       = w_f16_off;
+                        lin_ctx.src0_is_ws = true;
+                        lin_ctx.src1       = x_addr;
+                        lin_ctx.src1_is_ws = x_is_ws;
+                        lin_ctx.dst        = out_addr;
+                        lin_ctx.dst_is_ws  = out_is_ws;
+                        lin_ctx.mm_m       = N_x;
+                        lin_ctx.mm_n       = M_w;
+                        lin_ctx.mm_k       = K;
+                        lin_ctx.src0_s[0]  = 1;
+                        lin_ctx.src0_s[1]  = K;
+                        lin_ctx.src1_s[0]  = x_s[0];
+                        lin_ctx.src1_s[1]  = x_s[1];
+                        lin_ctx.dst_s[0]   = out_s[0];
+                        lin_ctx.dst_s[1]   = out_s[1];
+
+                        if (!emit_step_from_selection(lin_sel, lin_ctx, node, can_tune_op, &ws, buffer_alignment,
+                                                      out_steps, out_args, out_meta, out_pending_tunes)) {
+                            return false;
+                        }
+                        if (need_out_cast) {
+                            if (!emit_copy_step(kernels, res, node, GGML_TYPE_F16, out_addr, true, out_s,
+                                                GGML_TYPE_F32, tensor_addr(node), false, dst_s_words, node->ne,
+                                                ggml_is_contiguous(node), &ws, buffer_alignment,
+                                                out_steps, out_args, out_meta, out_pending_tunes)) {
+                                return false;
+                            }
+                        }
+                        *out_node_ws = ws;
+                        return true;
+                    }
+                }
+
+                // Path 4: Fallback to dense WNA16 via fused_moe_kernel_gptq_awq
+                if (res == nullptr || res->dense_sorted_ids_addr == 0 || res->dense_expert_ids_addr == 0 ||
+                    res->dense_num_padded_addr == 0 || N_x > res->dense_max_tokens) {
+                    return false;
                 }
 
                 kernel_selection sel;
@@ -4610,6 +5025,32 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
             get_elem_strides(w, w_s);
             get_elem_strides(x, x_s);
             get_elem_strides(node, d_s);
+
+            // Small-batch F16/BF16 decode (M=1,2): direct W(F16/BF16) x X(F32) -> Y(F32) via mv_ws_valu_kernel
+            if (use_mv_ws() && b2 == 1 && b3 == 1 && (N_x == 1 || N_x == 2) &&
+                (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) && x->type == GGML_TYPE_F32 &&
+                w_s[0] == 1 && x_s[0] == 1 && d_s[0] == 1) {
+                kernel_selection sel = select_mv_ws_kernels(kernels, res, w->type, N_x, M_w, K, ne);
+                if (sel.chosen != nullptr) {
+                    iluvatar_step_ctx ctx;
+                    ctx.src0      = tensor_addr(w);
+                    ctx.src1      = tensor_addr(x);
+                    ctx.dst       = tensor_addr(node);
+                    ctx.mm_m      = N_x;
+                    ctx.mm_n      = M_w;
+                    ctx.mm_k      = K;
+                    ctx.src0_s[1] = w_s[1];
+                    ctx.src1_s[1] = x_s[1];
+                    ctx.dst_s[1]  = d_s[1];
+
+                    if (!emit_step_from_selection(sel, ctx, node, can_tune_op, &ws, buffer_alignment,
+                                                  out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                    *out_node_ws = ws;
+                    return true;
+                }
+            }
 
             // Case A: 2D Decode GEMV (N_x == 1) -> flag_gems.ops.mv::mv_kernel (zero workspace!)
             if (b2 == 1 && b3 == 1 && N_x == 1 && x->type == GGML_TYPE_F32) {

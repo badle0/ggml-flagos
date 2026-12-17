@@ -32,6 +32,7 @@ enum class iluvatar_grid_mode {
     // Phase 1: MoE & quantized WNA16
     moe_gemm_1d,         // (ceil(EM / tile_m) * ceil(N / tile_n), 1, 1)
     moe_words_2d,        // (ceil(N / tile_n), num_valid_tokens, 1)
+    dequant_q4_2d,       // (ceil(N / tile_n), ceil(K / tile_k), 1)
     moe_align_experts_1d,// (num_experts, 1, 1)
     moe_align_routes_1d, // (num_valid_tokens, 1, 1)
     single_cta_1d,       // (1, 1, 1)

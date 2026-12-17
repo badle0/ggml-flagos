@@ -468,6 +468,7 @@ bool parse_grid_mode(const std::string & s, iluvatar_grid_mode * out) {
     if (s == "rope_1d")              { *out = iluvatar_grid_mode::rope_1d;              return true; }
     if (s == "moe_gemm_1d")          { *out = iluvatar_grid_mode::moe_gemm_1d;          return true; }
     if (s == "moe_words_2d")         { *out = iluvatar_grid_mode::moe_words_2d;         return true; }
+    if (s == "dequant_q4_2d")        { *out = iluvatar_grid_mode::dequant_q4_2d;        return true; }
     if (s == "moe_align_experts_1d") { *out = iluvatar_grid_mode::moe_align_experts_1d; return true; }
     if (s == "moe_align_routes_1d")  { *out = iluvatar_grid_mode::moe_align_routes_1d;  return true; }
     if (s == "single_cta_1d")        { *out = iluvatar_grid_mode::single_cta_1d;        return true; }

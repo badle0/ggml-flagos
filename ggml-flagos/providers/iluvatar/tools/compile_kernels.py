@@ -72,22 +72,22 @@ GGML_TO_TORCH_DTYPE_NAME = {
     "u8": "uint8",
 }
 
-# Canonical shape buckets tuned for FlagGems-covered dense LLMs (e.g. Qwen3-0.6B-F16).
+# Canonical shape buckets tuned for FlagGems-covered dense LLMs (e.g. Qwen3-4B).
 LINEAR_BUCKETS = [
     {
         "name": "m_small",
         "shape_bucket": {"min_m": 2, "max_m": 64},
-        "bench_shapes": [(16, 1024, 1024), (16, 3072, 1024), (16, 1024, 3072)],
+        "bench_shapes": [(4, 2560, 4096), (4, 9728, 2560), (16, 4096, 2560)],
     },
     {
         "name": "m_med",
         "shape_bucket": {"min_m": 65, "max_m": 512},
-        "bench_shapes": [(128, 1024, 1024), (128, 3072, 1024), (128, 1024, 3072)],
+        "bench_shapes": [(128, 4096, 2560), (128, 9728, 2560), (128, 2560, 9728)],
     },
     {
         "name": "m_large",
         "shape_bucket": {"min_m": 513, "max_m": 2147483647},
-        "bench_shapes": [(1024, 1024, 1024), (1024, 3072, 1024)],
+        "bench_shapes": [(1024, 4096, 2560), (1024, 9728, 2560), (1024, 2560, 9728)],
     },
 ]
 
@@ -706,7 +706,11 @@ def instantiate_index_put_2d_jit():
     return _INDEX_PUT_2D_JIT_CACHE
 
 
+_MENTOR_W4A16_WORDS_MOD_CACHE = None
 _MENTOR_W4A16_WORDS_JIT_CACHE = None
+_MENTOR_W4A16_DENSE_FP16_JIT_CACHE = None
+_Q4_0_DEQUANT_F16_JIT_CACHE = None
+_F16_MV_SMALL_M_JIT_CACHE = None
 
 
 def _mentor_w4a16_words_path() -> str:
@@ -715,11 +719,10 @@ def _mentor_w4a16_words_path() -> str:
     )
 
 
-def load_mentor_w4a16_words_jit():
-    """Load experimental/mentor_w4a16_words.py::w4a16_words_kernel relative to compile_kernels.py."""
-    global _MENTOR_W4A16_WORDS_JIT_CACHE
-    if _MENTOR_W4A16_WORDS_JIT_CACHE is not None:
-        return _MENTOR_W4A16_WORDS_JIT_CACHE
+def _load_mentor_w4a16_words_mod():
+    global _MENTOR_W4A16_WORDS_MOD_CACHE
+    if _MENTOR_W4A16_WORDS_MOD_CACHE is not None:
+        return _MENTOR_W4A16_WORDS_MOD_CACHE
 
     kernel_path = _mentor_w4a16_words_path()
     if not os.path.isfile(kernel_path):
@@ -730,8 +733,76 @@ def load_mentor_w4a16_words_jit():
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
-    _MENTOR_W4A16_WORDS_JIT_CACHE = unwrap_jit(mod.w4a16_words_kernel)
+    _MENTOR_W4A16_WORDS_MOD_CACHE = mod
+    return mod
+
+
+def load_mentor_w4a16_words_jit():
+    """Load experimental/mentor_w4a16_words.py::w4a16_words_kernel relative to compile_kernels.py."""
+    global _MENTOR_W4A16_WORDS_JIT_CACHE
+    if _MENTOR_W4A16_WORDS_JIT_CACHE is not None:
+        return _MENTOR_W4A16_WORDS_JIT_CACHE
+    _MENTOR_W4A16_WORDS_JIT_CACHE = unwrap_jit(_load_mentor_w4a16_words_mod().w4a16_words_kernel)
     return _MENTOR_W4A16_WORDS_JIT_CACHE
+
+
+def load_mentor_w4a16_dense_fp16_jit():
+    """Load experimental/mentor_w4a16_words.py::w4a16_dense_fp16_valu_kernel relative to compile_kernels.py."""
+    global _MENTOR_W4A16_DENSE_FP16_JIT_CACHE
+    if _MENTOR_W4A16_DENSE_FP16_JIT_CACHE is not None:
+        return _MENTOR_W4A16_DENSE_FP16_JIT_CACHE
+    _MENTOR_W4A16_DENSE_FP16_JIT_CACHE = unwrap_jit(_load_mentor_w4a16_words_mod().w4a16_dense_fp16_valu_kernel)
+    return _MENTOR_W4A16_DENSE_FP16_JIT_CACHE
+
+
+def _q4_0_dequant_f16_path() -> str:
+    return os.path.normpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "experimental", "q4_0_dequant_f16.py")
+    )
+
+
+def load_q4_0_dequant_f16_jit():
+    """Load experimental/q4_0_dequant_f16.py::dequant_q4_0_to_f16_kernel relative to compile_kernels.py."""
+    global _Q4_0_DEQUANT_F16_JIT_CACHE
+    if _Q4_0_DEQUANT_F16_JIT_CACHE is not None:
+        return _Q4_0_DEQUANT_F16_JIT_CACHE
+
+    kernel_path = _q4_0_dequant_f16_path()
+    if not os.path.isfile(kernel_path):
+        raise FileNotFoundError(f"q4_0_dequant_f16.py not found at {kernel_path}")
+    spec = importlib.util.spec_from_file_location("_flagos_q4_0_dequant_f16", kernel_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to create module spec for {kernel_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    _Q4_0_DEQUANT_F16_JIT_CACHE = unwrap_jit(mod.dequant_q4_0_to_f16_kernel)
+    return _Q4_0_DEQUANT_F16_JIT_CACHE
+
+
+def _f16_mv_small_m_path() -> str:
+    return os.path.normpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "experimental", "f16_mv_small_m.py")
+    )
+
+
+def load_f16_mv_small_m_jit():
+    """Load experimental/f16_mv_small_m.py::mv_ws_valu_kernel relative to compile_kernels.py."""
+    global _F16_MV_SMALL_M_JIT_CACHE
+    if _F16_MV_SMALL_M_JIT_CACHE is not None:
+        return _F16_MV_SMALL_M_JIT_CACHE
+
+    kernel_path = _f16_mv_small_m_path()
+    if not os.path.isfile(kernel_path):
+        raise FileNotFoundError(f"f16_mv_small_m.py not found at {kernel_path}")
+    spec = importlib.util.spec_from_file_location("_flagos_f16_mv_small_m", kernel_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to create module spec for {kernel_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    _F16_MV_SMALL_M_JIT_CACHE = unwrap_jit(mod.mv_ws_valu_kernel)
+    return _F16_MV_SMALL_M_JIT_CACHE
 
 
 _MASKED_ATTN_DECODE_MOD_CACHE = None
@@ -944,13 +1015,20 @@ def get_flaggems_tuned_configs(op_name: str, fallback: List[TuneCandidate],
 
 
 def linear_candidates() -> List[TuneCandidate]:
+    extra_winners = [
+        TuneCandidate("bm32_bn64_bk64_w4_s2", {"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 64}, 4, 2, 32, 64, 64, 32),
+        TuneCandidate("bm64_bn64_bk64_w4_s2", {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64}, 4, 2, 64, 64, 64, 64),
+        TuneCandidate("bm128_bn128_bk64_w8_s2", {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 64}, 8, 2, 128, 128, 64, 128),
+        TuneCandidate("bm256_bn256_bk32_w16_s2", {"BLOCK_M": 256, "BLOCK_N": 256, "BLOCK_K": 32}, 16, 2, 256, 256, 32, 256),
+        TuneCandidate("bm256_bn256_bk64_w16_s2", {"BLOCK_M": 256, "BLOCK_N": 256, "BLOCK_K": 64}, 16, 2, 256, 256, 64, 256),
+    ]
     fallback = [
         TuneCandidate("bm64_bn64_bk32_w4_s2", {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 32}, 4, 2, 64, 64, 32, 64),
         TuneCandidate("bm128_bn64_bk32_w4_s2", {"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 32}, 4, 2, 128, 64, 32, 128),
         TuneCandidate("bm64_bn128_bk32_w4_s2", {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 32}, 4, 2, 64, 128, 32, 64),
         TuneCandidate("bm128_bn128_bk32_w8_s2", {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32}, 8, 2, 128, 128, 32, 128),
         TuneCandidate("bm32_bn64_bk32_w4_s2", {"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 32}, 4, 2, 32, 64, 32, 32),
-    ]
+    ] + extra_winners
 
     def conv(cfg):
         kw = dict(getattr(cfg, "kwargs", {}))
@@ -967,7 +1045,13 @@ def linear_candidates() -> List[TuneCandidate]:
             w, s, tile_m=bm, tile_n=bn, tile_k=bk, block_elems=bm,
         )
 
-    return get_flaggems_tuned_configs("linear", fallback, conv)
+    cands = get_flaggems_tuned_configs("linear", fallback, conv)
+    seen = {c.config_id for c in cands}
+    for extra in extra_winners:
+        if extra.config_id not in seen:
+            seen.add(extra.config_id)
+            cands.append(extra)
+    return cands
 
 
 def mv_candidates() -> List[TuneCandidate]:
@@ -1974,6 +2058,353 @@ def build_all_kernel_specs(
                 candidates=mv_cands,
                 bench_fn=_make_mv_bench(),
             ))
+
+    # 12b. MUL_MAT (Q4_0 dense small-batch FP16-VALU decode, M=1..4):
+    #      experimental/mentor_w4a16_words.py::w4a16_dense_fp16_valu_kernel
+    if os.path.isfile(_mentor_w4a16_words_path()):
+        dense_m_buckets = [
+            ("m1", 1, {"min_m": 1, "max_m": 1}),
+            ("m2", 2, {"min_m": 2, "max_m": 2}),
+            ("m4", 4, {"min_m": 3, "max_m": 4}),
+        ]
+        dense_k_buckets = [
+            (
+                "k1024",
+                True,
+                1024,
+                [
+                    (8, 128, 32, 4, True),
+                    (8, 128, 32, 2, True),
+                    (16, 128, 32, 4, True),
+                ],
+                [(2560, 4096), (4096, 4096)],
+            ),
+            (
+                "gen",
+                False,
+                32,
+                [
+                    (8, 128, 32, 4, True),
+                    (8, 128, 32, 2, True),
+                    (16, 64, 16, 4, True),
+                ],
+                [(4096, 2560), (9728, 2560), (2560, 9728)],
+            ),
+        ]
+        for mtag, batch_m, sbucket in dense_m_buckets:
+            for ktag, k_div, tile_k, cfg_rows, bench_shapes in dense_k_buckets:
+                dense_cands = [
+                    TuneCandidate(
+                        f"bn{bn}_w{words}_nw{nw}_ef{1 if ef else 0}",
+                        {"BN": bn, "WORDS": words, "GROUPS": groups, "USE_EVICT_FIRST": ef},
+                        nw,
+                        1,
+                        tile_m=batch_m,
+                        tile_n=bn,
+                        tile_k=tile_k,
+                        block_elems=bn,
+                    )
+                    for bn, words, groups, nw, ef in cfg_rows
+                ]
+
+                def _make_dense_w4_bench(bm=batch_m, shapes=bench_shapes):
+                    def _bench(compiled, cand):
+                        import torch
+                        total_ns = 0
+                        for N, K in shapes:
+                            k_words = K // 8
+                            k_grp = K // 32
+                            x = torch.randn((bm, K), dtype=torch.float32, device="cuda")
+                            w = torch.randint(0, 0x7FFFFFFF, (N, k_words), dtype=torch.int32, device="cuda")
+                            s = torch.ones((N, k_grp), dtype=torch.float16, device="cuda")
+                            y = torch.empty((bm, N), dtype=torch.float32, device="cuda")
+                            gx = (N + cand.tile_n - 1) // cand.tile_n
+                            total_ns += do_bench_ns(lambda: compiled[(gx, 1, 1)](
+                                x, w, s, y, bm, N, K, K, k_words, k_grp, N,
+                            ))
+                        return float(total_ns // max(1, len(shapes)))
+                    return _bench
+
+                specs.append(KernelSpec(
+                    base_id=f"w4a16_dense_fp16_q4_0_{mtag}_{ktag}",
+                    op="MUL_MAT",
+                    kernel_source="experimental.mentor_w4a16_words::w4a16_dense_fp16_valu_kernel",
+                    loader=load_mentor_w4a16_dense_fp16_jit,
+                    signature_builder=lambda _c: {
+                        "X": "*fp32",
+                        "W": "*i32",
+                        "S": "*fp16",
+                        "Y": "*fp32",
+                        "M": "i32",
+                        "N": "i32",
+                        "K": "i32",
+                        "stride_am": "i64",
+                        "stride_wn": "i64",
+                        "stride_sn": "i64",
+                        "stride_cm": "i64",
+                    },
+                    constexpr_builder=(lambda c, bm=batch_m, kdiv=k_div: {
+                        **c.constexprs,
+                        "BATCH_M": bm,
+                        "K_DIVISIBLE": kdiv,
+                    }),
+                    role_map={
+                        "X": ("src1", ("ptr",)),
+                        "W": ("src0", ("ptr",)),
+                        "S": ("moe_b_scale_ptr", ("ptr",)),
+                        "Y": ("dst", ("ptr",)),
+                        "M": ("mm_m", ("i32", "i64")),
+                        "N": ("mm_n", ("i32", "i64")),
+                        "K": ("mm_k", ("i32", "i64")),
+                        "stride_am": ("src1_s1", ("i64", "i32")),
+                        "stride_wn": ("src0_s1", ("i64", "i32")),
+                        "stride_sn": ("moe_b_scale_sn", ("i64", "i32")),
+                        "stride_cm": ("dst_s1", ("i64", "i32")),
+                    },
+                    grid_mode="mv_1d",
+                    contract={
+                        "dtype_dst": "f32",
+                        "dtype_src": ["q4_0", "f32"],
+                        "contiguous": False,
+                        "same_shape": False,
+                        "max_ne": 2147483647,
+                        "variant": "wna16_dense_fp16",
+                        "quant_bits": 4,
+                        "group_size": 32,
+                        "even_k": 1 if k_div else 0,
+                        "shape_bucket": sbucket,
+                    },
+                    tune_group=f"w4a16_dense_fp16_q4_0_{mtag}_{ktag}",
+                    candidates=dense_cands,
+                    bench_fn=_make_dense_w4_bench(),
+                    optional_dropped_params=("M", "stride_am", "stride_cm"),
+                ))
+
+    # 12c. MUL_MAT (Q4_0 -> FP16 workspace dequant for 2-step prefill):
+    #      experimental/q4_0_dequant_f16.py::dequant_q4_0_to_f16_kernel
+    if os.path.isfile(_q4_0_dequant_f16_path()):
+        deq_buckets = [
+            (
+                "evenk",
+                True,
+                [
+                    (32, 128, 8, 2, True),
+                    (16, 128, 4, 2, True),
+                    (16, 128, 4, 1, True),
+                ],
+                [(1024, 2560), (4096, 2560), (2560, 4096), (9728, 2560), (2560, 9728)],
+            ),
+            (
+                "genk",
+                False,
+                [
+                    (32, 128, 8, 2, True),
+                    (16, 128, 4, 2, True),
+                    (16, 64, 4, 2, True),
+                ],
+                [(4096, 2560), (2560, 640)],
+            ),
+        ]
+        for ktag, even_k, cfg_rows, bench_shapes in deq_buckets:
+            deq_cands = [
+                TuneCandidate(
+                    f"bn{bn}_bk{bk}_w{nw}_s{ns}_ev{1 if ef else 0}",
+                    {
+                        "BN": bn,
+                        "BK": bk,
+                        "BK_HALF": bk // 2,
+                        "NUM_GROUPS": bk // 32,
+                        "USE_EVICT_FIRST": ef,
+                    },
+                    nw,
+                    ns,
+                    tile_m=1,
+                    tile_n=bn,
+                    tile_k=bk,
+                    block_elems=bn,
+                )
+                for bn, bk, nw, ns, ef in cfg_rows
+            ]
+
+            def _make_deq_bench(shapes=bench_shapes):
+                def _bench(compiled, cand):
+                    import torch
+                    total_ns = 0
+                    for N, K in shapes:
+                        w_u8 = torch.randint(0, 256, (N, K // 2), dtype=torch.uint8, device="cuda")
+                        s = torch.ones((N, K // 32), dtype=torch.float16, device="cuda")
+                        out_f16 = torch.empty((N, K), dtype=torch.float16, device="cuda")
+                        gx = (N + cand.tile_n - 1) // cand.tile_n
+                        gy = (K + cand.tile_k - 1) // cand.tile_k
+                        total_ns += do_bench_ns(lambda: compiled[(gx, gy, 1)](
+                            w_u8, s, out_f16, N, K, K // 2, K // 32, K,
+                        ))
+                    return float(total_ns // max(1, len(shapes)))
+                return _bench
+
+            specs.append(KernelSpec(
+                base_id=f"dequant_q4_0_f16_{ktag}",
+                op="MUL_MAT",
+                kernel_source="experimental.q4_0_dequant_f16::dequant_q4_0_to_f16_kernel",
+                loader=load_q4_0_dequant_f16_jit,
+                signature_builder=lambda _c: {
+                    "W_u8": "*u8",
+                    "S": "*fp16",
+                    "Out_f16": "*fp16",
+                    "N": "i32",
+                    "K": "i32",
+                    "stride_wn": "i64",
+                    "stride_sn": "i64",
+                    "stride_on": "i64",
+                },
+                constexpr_builder=(lambda c, ek=even_k: {
+                    **c.constexprs,
+                    "EVEN_K": ek,
+                }),
+                role_map={
+                    "W_u8": ("src0", ("ptr",)),
+                    "S": ("moe_b_scale_ptr", ("ptr",)),
+                    "Out_f16": ("dst", ("ptr",)),
+                    "N": ("mm_n", ("i32", "i64")),
+                    "K": ("mm_k", ("i32", "i64")),
+                    "stride_wn": ("src0_s1", ("i64", "i32")),
+                    "stride_sn": ("moe_b_scale_sn", ("i64", "i32")),
+                    "stride_on": ("dst_s1", ("i64", "i32")),
+                },
+                grid_mode="dequant_q4_2d",
+                contract={
+                    "dtype_dst": "f16",
+                    "dtype_src": ["q4_0"],
+                    "contiguous": False,
+                    "same_shape": False,
+                    "max_ne": 2147483647,
+                    "variant": "dequant_q4_0_f16",
+                    "quant_bits": 4,
+                    "group_size": 32,
+                    "even_k": 1 if even_k else 0,
+                },
+                tune_group=f"dequant_q4_0_f16_{ktag}",
+                candidates=deq_cands,
+                bench_fn=_make_deq_bench(),
+                optional_dropped_params=("K",),
+            ))
+
+    # 12d. MUL_MAT (F16/BF16 small-batch weight-sharing decode GEMV, M=1..2):
+    #      experimental/f16_mv_small_m.py::mv_ws_valu_kernel
+    if os.path.isfile(_f16_mv_small_m_path()):
+        mv_ws_table = [
+            (
+                1,
+                "evenk",
+                True,
+                [(2, 512, 4, 2), (1, 256, 2, 2), (16, 64, 4, 2)],
+                [(1024, 2560), (4096, 2560), (2560, 4096), (9728, 2560), (2560, 9728)],
+                ("M", "stride_xm", "stride_ym"),
+            ),
+            (
+                1,
+                "genk",
+                False,
+                [(2, 256, 4, 2), (1, 256, 2, 2), (16, 64, 4, 2)],
+                [(4096, 2560), (2560, 640)],
+                ("M", "stride_xm", "stride_ym"),
+            ),
+            (
+                2,
+                "evenk",
+                True,
+                [(16, 256, 8, 2), (8, 256, 8, 2), (8, 256, 8, 3)],
+                [(1024, 2560), (4096, 2560), (2560, 4096), (9728, 2560), (2560, 9728)],
+                ("M",),
+            ),
+            (
+                2,
+                "genk",
+                False,
+                [(16, 256, 8, 2), (8, 256, 8, 2), (8, 128, 4, 2)],
+                [(4096, 2560), (2560, 640)],
+                ("M",),
+            ),
+        ]
+        for w_dt in ("f16", "bf16"):
+            for batch_m, ktag, even_k, cfg_rows, bench_shapes, opt_drop in mv_ws_table:
+                mv_ws_cands = [
+                    TuneCandidate(
+                        f"bn{bn}_bk{bk}_w{nw}_s{ns}",
+                        {"BN": bn, "BK": bk, "USE_EVICT_FIRST": True},
+                        nw,
+                        ns,
+                        tile_m=batch_m,
+                        tile_n=bn,
+                        tile_k=bk,
+                        block_elems=bk,
+                    )
+                    for bn, bk, nw, ns in cfg_rows
+                ]
+
+                def _make_mv_ws_bench(dt_s=w_dt, bm=batch_m, shapes=bench_shapes):
+                    def _bench(compiled, cand):
+                        import torch
+                        total_ns = 0
+                        for N, K in shapes:
+                            w = torch.randn((N, K), dtype=torch_dt(dt_s), device="cuda")
+                            x = torch.randn((bm, K), dtype=torch.float32, device="cuda")
+                            y = torch.empty((bm, N), dtype=torch.float32, device="cuda")
+                            gx = (N + cand.tile_n - 1) // cand.tile_n
+                            total_ns += do_bench_ns(lambda: compiled[(gx, 1, 1)](
+                                w, x, y, bm, N, K, K, K, N,
+                            ))
+                        return float(total_ns // max(1, len(shapes)))
+                    return _bench
+
+                specs.append(KernelSpec(
+                    base_id=f"mv_ws_{w_dt}_f32_m{batch_m}_{ktag}",
+                    op="MUL_MAT",
+                    kernel_source="experimental.f16_mv_small_m::mv_ws_valu_kernel",
+                    loader=load_f16_mv_small_m_jit,
+                    signature_builder=(lambda _c, dt_s=w_dt: {
+                        "W": GGML_TO_TRITON_PTR[dt_s],
+                        "X": "*fp32",
+                        "Y": "*fp32",
+                        "M": "i32",
+                        "N": "i32",
+                        "K": "i32",
+                        "stride_wn": "i64",
+                        "stride_xm": "i64",
+                        "stride_ym": "i64",
+                    }),
+                    constexpr_builder=(lambda c, bm=batch_m, ek=even_k: {
+                        **c.constexprs,
+                        "BATCH_M": bm,
+                        "EVEN_K": ek,
+                    }),
+                    role_map={
+                        "W": ("src0", ("ptr",)),
+                        "X": ("src1", ("ptr",)),
+                        "Y": ("dst", ("ptr",)),
+                        "M": ("mm_m", ("i32", "i64")),
+                        "N": ("mm_n", ("i32", "i64")),
+                        "K": ("mm_k", ("i32", "i64")),
+                        "stride_wn": ("src0_s1", ("i64", "i32")),
+                        "stride_xm": ("src1_s1", ("i64", "i32")),
+                        "stride_ym": ("dst_s1", ("i64", "i32")),
+                    },
+                    grid_mode="mv_1d",
+                    contract={
+                        "dtype_dst": "f32",
+                        "dtype_src": [w_dt, "f32"],
+                        "contiguous": False,
+                        "same_shape": False,
+                        "max_ne": 2147483647,
+                        "variant": "mv_ws",
+                        "even_k": 1 if even_k else 0,
+                        "shape_bucket": {"min_m": batch_m, "max_m": batch_m},
+                    },
+                    tune_group=f"mv_ws_{w_dt}_f32_m{batch_m}_{ktag}",
+                    candidates=mv_ws_cands,
+                    bench_fn=_make_mv_ws_bench(),
+                    optional_dropped_params=opt_drop,
+                ))
 
     # 13. MUL_MAT (batched 3D): flag_gems.ops.bmm::bmm_kernel
     bmm_cands = bmm_candidates()
@@ -4095,6 +4526,78 @@ def build_all_kernel_specs(
 # ---------------------------------------------------------------------------
 
 
+def _triton_sig_type_to_llir_kind(sig_type: str) -> Optional[str]:
+    if sig_type.startswith("*"):
+        return "ptr"
+    if sig_type in ("i32", "u32"):
+        return "i32"
+    if sig_type in ("i64", "u64"):
+        return "i64"
+    if sig_type == "fp32":
+        return "f32"
+    if sig_type == "fp64":
+        return "f64"
+    return None
+
+
+def _llir_params_match_names(
+    cand_names: Sequence[str],
+    params: Sequence[Dict[str, Any]],
+    role_map: Dict[str, Tuple[str, Tuple[str, ...]]],
+    sig_dict: Optional[Dict[str, str]] = None,
+) -> bool:
+    trailing_n = len(params) - len(cand_names)
+    if trailing_n < 0 or trailing_n > 2:
+        return False
+    for idx, pname in enumerate(cand_names):
+        _, allowed_kinds = role_map[pname]
+        p_kind = params[idx]["kind"]
+        if p_kind not in allowed_kinds:
+            return False
+        if sig_dict is not None and pname in sig_dict:
+            exact_kind = _triton_sig_type_to_llir_kind(sig_dict[pname])
+            if exact_kind is not None and p_kind != exact_kind:
+                return False
+    for tp in params[len(cand_names) :]:
+        if tp["kind"] != "ptr":
+            return False
+    return True
+
+
+def _resolve_active_llir_names(
+    ordered_names: Sequence[str],
+    optional_dropped_params: Sequence[str],
+    params: Sequence[Dict[str, Any]],
+    role_map: Dict[str, Tuple[str, Tuple[str, ...]]],
+    sig_dict: Optional[Dict[str, str]] = None,
+) -> Optional[List[str]]:
+    full = list(ordered_names)
+    opt_drop = [a for a in optional_dropped_params if a in ordered_names]
+    full_reduced = [a for a in ordered_names if a not in opt_drop] if opt_drop else None
+
+    # Pass 1: enforce exact Triton signature kinds (prevents a dropped i32 param like K or M
+    # from falsely matching a shifted i64 stride when trailing scratch pointers are present).
+    # Pass 2: fall back to role_map allowed_kinds only if no exact match exists.
+    sig_passes = (sig_dict, None) if sig_dict is not None else (None,)
+    for use_sig in sig_passes:
+        if _llir_params_match_names(full, params, role_map, use_sig):
+            return full
+        if full_reduced is not None and _llir_params_match_names(full_reduced, params, role_map, use_sig):
+            return full_reduced
+        if opt_drop and len(opt_drop) <= 6:
+            matches: List[List[str]] = []
+            for mask in range(1, (1 << len(opt_drop)) - 1):
+                drop_set = {opt_drop[i] for i in range(len(opt_drop)) if (mask & (1 << i))}
+                cand_names = [a for a in ordered_names if a not in drop_set]
+                if _llir_params_match_names(cand_names, params, role_map, use_sig):
+                    matches.append(cand_names)
+            if len(matches) == 1:
+                return matches[0]
+            if matches:
+                break
+    return None
+
+
 def build_manifest_entry(
     *,
     bundle_dir: str,
@@ -4130,20 +4633,20 @@ def build_manifest_entry(
     ordered_names = [a for a in arg_names if a in sig_dict]
 
     # Map LLIR parameters to roles. If Triton DCE'd optional unused parameters
-    # (e.g. ok_ptr when NUM_K_HEADS=0), detect that cleanly by matching length.
+    # (e.g. ok_ptr when NUM_K_HEADS=0, or stride_xm/stride_ym when BATCH_M=1),
+    # detect that cleanly by verifying parameter kinds and trailing scratch ptrs.
     active_names = list(ordered_names)
-    # Count trailing hidden scratch pointers added by Triton (0, 1, or 2 trailing ptrs).
-    n_expected_full = len(active_names)
-    if len(params) < n_expected_full:
-        # Try dropping optional dead-code-eliminated params in declaration order.
-        reduced = [a for a in active_names if a not in spec.optional_dropped_params]
-        if len(params) >= len(reduced) and len(params) - len(reduced) <= 2:
-            active_names = reduced
-        else:
-            raise RuntimeError(
-                f"{kernel_id}: LLIR param count {len(params)} < expected {n_expected_full} "
-                f"(reduced={len(reduced)}), params={params}"
-            )
+    resolved_names = _resolve_active_llir_names(
+        ordered_names, spec.optional_dropped_params, params, spec.role_map, sig_dict
+    )
+    if resolved_names is not None:
+        active_names = resolved_names
+    elif len(params) < len(ordered_names):
+        reduced_len = len([a for a in ordered_names if a not in spec.optional_dropped_params])
+        raise RuntimeError(
+            f"{kernel_id}: LLIR param count {len(params)} < expected {len(ordered_names)} "
+            f"(reduced={reduced_len}), params={params}"
+        )
 
     args_spec: List[Dict[str, Any]] = []
     for idx, pname in enumerate(active_names):
