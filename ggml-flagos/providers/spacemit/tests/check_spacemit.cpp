@@ -16923,6 +16923,11 @@ static int check_qwen4(ggml_backend_dev_t dev, bool host) {
     }
 
     // 4. All new Qwen4 ops & extensions vs CPU (tested under both default and GGML_FLAGOS_KERNEL_VARIANTS=0).
+    // Note: spacemit_use_reference() caches GGML_FLAGOS_KERNEL_VARIANTS once per process.
+    const bool proc_ref = []() {
+        const char * v = std::getenv("GGML_FLAGOS_KERNEL_VARIANTS");
+        return v != nullptr && std::strcmp(v, "0") == 0;
+    }();
     int n_op_cases = 0;
     for (const char * variants : { (const char *) nullptr, "0" }) {
         env_override var_env("GGML_FLAGOS_KERNEL_VARIANTS", variants);
@@ -17168,26 +17173,58 @@ static int check_qwen4(ggml_backend_dev_t dev, bool host) {
             n_op_cases += 4;
         }
 
-        // LIGHTNING_INDEXER: F32 K and F16 K, short n_kv=4 and longer n_kv=64, with -inf mask entries
-        for (const ggml_type kt : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
-            for (const int64_t n_kv : { int64_t(4), int64_t(64) }) {
-                const int64_t            d = 128, nh = 4, nb = 5;
-                const std::vector<float> qf = random_values(d * nh * nb, 501 + (uint32_t) n_kv, 0.5f);
-                const std::vector<float> kf = random_values(d * n_kv, 502 + (uint32_t) n_kv, 0.5f);
-                const std::vector<float> wf = random_values(nh * nb, 503 + (uint32_t) n_kv, 0.5f);
-                std::vector<ggml_fp16_t> mf((size_t) (n_kv * nb));
-                for (int64_t t = 0; t < nb; ++t) {
-                    for (int64_t ik = 0; ik < n_kv; ++ik) {
-                        const bool hidden    = ik == n_kv - 1 && t == 0;
-                        mf[t * n_kv + ik] = ggml_fp32_to_fp16(hidden ? -INFINITY : 0.0f);
+        // LIGHTNING_INDEXER: F32/F16 K, T=1,2,3,5,16 (m8n32 + padded m16 + full m16), P=4,33,64, nh=4 and nh=64,
+        // n_stream=2/nem3=1, finite additive & all-(-inf) masks, w[h]=+-inf, Q/K FP16 overflow fallback, D%8!=0, and
+        // kernel-counter check confirming IME2 runs for both F32 K and F16 K on K3.
+        {
+            const auto take_idx = reinterpret_cast<spacemit_indexer_paths_take_fn>(
+                table->get_proc_address("spacemit_indexer_paths_take"));
+            REQUIRE(take_idx != nullptr);
+
+            const auto check_indexer_case = [&](const char * lbl, int64_t d, int64_t nh, int64_t n_kv, int64_t nb,
+                                                int64_t ns, int64_t nm, ggml_type kt, uint32_t seed, bool finite_mask,
+                                                bool all_ninf_row, bool q_ovf, bool k_ovf, bool w_inf,
+                                                bool expect_ime2) {
+                const std::vector<float> qf_raw = random_values(d * nh * nb * ns, seed, 0.5f);
+                std::vector<float>       qf     = qf_raw;
+                std::vector<float>       kf     = random_values(d * n_kv * ns, seed + 1, 0.5f);
+                std::vector<float>       wf     = random_values(nh * nb * ns, seed + 2, 0.5f);
+                if (q_ovf) {
+                    qf[0] = 1.0e5f;
+                }
+                if (k_ovf) {
+                    kf[0] = -1.0e5f;
+                }
+                if (w_inf) {
+                    wf[0] = INFINITY;
+                    if (nh > 1) {
+                        wf[1] = -INFINITY;
                     }
                 }
+                std::vector<ggml_fp16_t> mf((size_t) (n_kv * nb * nm));
+                for (int64_t s = 0; s < nm; ++s) {
+                    for (int64_t t = 0; t < nb; ++t) {
+                        for (int64_t ik = 0; ik < n_kv; ++ik) {
+                            float mv = 0.0f;
+                            if (all_ninf_row && t == nb - 1) {
+                                mv = -INFINITY;
+                            } else if (ik == n_kv - 1 && t == 0) {
+                                mv = -INFINITY;
+                            } else if (finite_mask) {
+                                mv = ((ik + t) & 1) ? -2.25f : 1.5f;
+                            }
+                            mf[(size_t) ((s * nb + t) * n_kv + ik)] = ggml_fp32_to_fp16(mv);
+                        }
+                    }
+                }
+                uint64_t c_ime2 = 0, c_rvv = 0, c_ref = 0;
+                take_idx(&c_ime2, &c_rvv, &c_ref);
                 const auto r = run_pair(
                     [&](ggml_context * ctx, std::vector<ggml_tensor *> & in) {
-                        ggml_tensor * qt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, nh, nb, 1);
-                        ggml_tensor * k_ = ggml_new_tensor_4d(ctx, kt, d, 1, n_kv, 1);
-                        ggml_tensor * wt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nh, nb, 1);
-                        ggml_tensor * mt = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, nb, 1, 1);
+                        ggml_tensor * qt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, nh, nb, ns);
+                        ggml_tensor * k_ = ggml_new_tensor_4d(ctx, kt, d, 1, n_kv, ns);
+                        ggml_tensor * wt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
+                        ggml_tensor * mt = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, nb, 1, nm);
                         in               = { qt, k_, wt, mt };
                         return ggml_lightning_indexer(ctx, qt, k_, wt, mt);
                     },
@@ -17205,20 +17242,55 @@ static int check_qwen4(ggml_backend_dev_t dev, bool host) {
                         ggml_backend_tensor_set(in[2], wf.data(), 0, wf.size() * sizeof(float));
                         ggml_backend_tensor_set(in[3], mf.data(), 0, mf.size() * sizeof(ggml_fp16_t));
                     });
-                // Compare finite entries (masked entries must both be -inf)
+                take_idx(&c_ime2, &c_rvv, &c_ref);
+                if (proc_ref) {
+                    CHECK(c_ime2 == 0 && c_ref > 0);
+                } else if (!host && variants == nullptr && expect_ime2) {
+                    CHECK(c_ime2 > 0);
+                }
                 const auto * dv = reinterpret_cast<const float *>(r.dev_bytes.data());
                 const auto * cv = reinterpret_cast<const float *>(r.cpu_bytes.data());
                 std::vector<float> df, cf;
                 for (int64_t i = 0; i < r.out_ne; ++i) {
-                    if (std::isinf(cv[i]) && cv[i] < 0.0f) {
-                        CHECK(std::isinf(dv[i]) && dv[i] < 0.0f);
+                    if (std::isnan(cv[i])) {
+                        CHECK(std::isnan(dv[i]));
+                    } else if (std::isinf(cv[i])) {
+                        CHECK(std::isinf(dv[i]) && std::signbit(dv[i]) == std::signbit(cv[i]));
                     } else {
                         df.push_back(dv[i]);
                         cf.push_back(cv[i]);
                     }
                 }
-                CHECK(!cf.empty() && nmse(df.data(), cf.data(), (int64_t) cf.size()) <= 1e-6);
+                if (!cf.empty()) {
+                    const double e = nmse(df.data(), cf.data(), (int64_t) cf.size());
+                    if (!(e <= 1e-6)) {
+                        std::fprintf(stderr, "FAIL: qwen4 %s: NMSE %.3e > 1e-6\n", lbl, e);
+                        g_failures++;
+                    }
+                }
                 n_op_cases++;
+            };
+
+            for (const ggml_type kt : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+                check_indexer_case("idx P=4 T=1", 128, 4, 4, 1, 1, 1, kt, 501, false, false, false, false, false, true);
+                check_indexer_case("idx P=33 T=2", 128, 4, 33, 2, 1, 1, kt, 511, true, true, false, false, false, true);
+                check_indexer_case("idx P=64 T=3", 128, 4, 64, 3, 1, 1, kt, 521, false, true, false, false, false, true);
+                check_indexer_case("idx P=64 T=5", 128, 4, 64, 5, 1, 1, kt, 531, true, true, false, false, false, true);
+                check_indexer_case("idx P=64 T=16 nh=4", 128, 4, 64, 16, 1, 1, kt, 541, false, true, false, false, false, true);
+                check_indexer_case("idx nh=64 ns=2 nm=1", 128, 64, 35, 3, 2, 1, kt, 551, true, true, false, false, false, true);
+            }
+            // Overflow / special / non-8-multiple / env-mode checks
+            check_indexer_case("idx q_ovf", 128, 4, 64, 5, 1, 1, GGML_TYPE_F32, 561, false, true, true, false, false, true);
+            check_indexer_case("idx k_ovf", 128, 4, 64, 5, 1, 1, GGML_TYPE_F32, 571, false, true, false, true, false, true);
+            check_indexer_case("idx w_inf", 128, 4, 32, 4, 1, 1, GGML_TYPE_F32, 581, false, true, false, false, true, true);
+            check_indexer_case("idx D=12", 12, 4, 33, 4, 1, 1, GGML_TYPE_F32, 591, true, false, false, false, false, false);
+            {
+                env_override idx_rvv("FLAGOS_SPACEMIT_INDEXER", "rvv");
+                check_indexer_case("idx mode=rvv", 128, 4, 64, 5, 1, 1, GGML_TYPE_F32, 595, true, true, false, false, false, false);
+            }
+            {
+                env_override idx_ref("FLAGOS_SPACEMIT_INDEXER", "ref");
+                check_indexer_case("idx mode=ref", 128, 4, 64, 5, 1, 1, GGML_TYPE_F32, 596, true, true, false, false, false, false);
             }
         }
 

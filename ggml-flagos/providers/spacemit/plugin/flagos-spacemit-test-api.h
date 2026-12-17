@@ -20,6 +20,8 @@ typedef void (*spacemit_embd_paths_take_fn)(uint64_t * calls);
 // recurrence, RVV two-pass recurrence, chunkwise prefill, TCM prefill)
 typedef void (*spacemit_gdn_paths_take_fn)(uint64_t * reference, uint64_t * fused, uint64_t * two_pass, uint64_t * chunk,
                                            uint64_t * tcm);
+// test-only: lightning_indexer.f32 tile calls since the last call by the path they ran (IME2, RVV, scalar reference)
+typedef void (*spacemit_indexer_paths_take_fn)(uint64_t * ime2, uint64_t * rvv, uint64_t * ref);
 typedef void (*spacemit_mm_tail_take_fn)(uint64_t * rows, uint64_t * calls, uint32_t n_tiles);
 // test-only: the weight repacks since the last take that ran on several ranges (threads or X100 tiles), and the most
 // ranges one of them used

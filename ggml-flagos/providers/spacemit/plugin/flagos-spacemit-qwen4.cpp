@@ -598,6 +598,113 @@ void dsv4_hc_post_f32_rvv(const spacemit_tile & tile, ggml_tensor * dst) {
 // 6. LIGHTNING_INDEXER (F32 q/w, F32/F16/quant K, F16 mask)
 // ============================================================================
 
+std::atomic<uint64_t> g_idx_path_ime2{ 0 };
+std::atomic<uint64_t> g_idx_path_rvv{ 0 };
+std::atomic<uint64_t> g_idx_path_ref{ 0 };
+
+#if defined(GGML_FLAGOS_SPACEMIT_IME2) && defined(GGML_FLAGOS_SPACEMIT_RVV)
+enum indexer_exec_mode : int {
+    indexer_mode_ref  = 0,
+    indexer_mode_rvv  = 1,
+    indexer_mode_ime2 = 2,
+};
+
+// FLAGOS_SPACEMIT_INDEXER: ime2 (unset/empty, default: head-folded F16 vfwmadot on F32/F16 K with RVV F32 overflow
+// fallback), rvv (RVV F32 dot), ref (portable scalar reference). Parsed once per switch generation.
+int parse_indexer_mode() {
+    const char * v = std::getenv("FLAGOS_SPACEMIT_INDEXER");
+    if (v == nullptr || *v == '\0' || std::strcmp(v, "ime2") == 0) {
+        return indexer_mode_ime2;
+    }
+    if (std::strcmp(v, "rvv") == 0) {
+        return indexer_mode_rvv;
+    }
+    if (std::strcmp(v, "ref") == 0) {
+        return indexer_mode_ref;
+    }
+    static std::atomic<uint32_t> warned_in{ 0 };
+    const uint32_t               generation = spacemit_switches_generation();
+    if (warned_in.exchange(generation) != generation) {
+        GGML_LOG_WARN("%s: FLAGOS_SPACEMIT_INDEXER=%s: not ime2, rvv or ref, the default (ime2) kept\n", __func__, v);
+    }
+    return indexer_mode_ime2;
+}
+
+int indexer_mode_from_env() {
+    static std::atomic<int>      value{ indexer_mode_ime2 };
+    static std::atomic<uint32_t> seen{ 0 };
+    return spacemit_cached_switch(value, seen, parse_indexer_mode);
+}
+
+// Pack one F32 row [0, depth) into IME2 [depth/8][panel_rows][8] at slot r_slot.
+// Returns true if any element has |x| >= 65520.0f or is non-finite (overflow/inf/NaN).
+inline bool pack_f32_row_to_f16_k8_rvv(uint16_t * GGML_RESTRICT dst, const float * GGML_RESTRICT src, int64_t depth,
+                                       int64_t r_slot, int64_t panel_rows) {
+    using rvv_u64_t        = unsigned long;
+    auto *            out  = reinterpret_cast<_Float16 *>(dst) + (size_t) r_slot * 8;
+    const auto *      su   = reinterpret_cast<const uint32_t *>(src);
+    const vuint64m1_t even = __riscv_vsll_vx_u64m1(__riscv_vid_v_u64m1(8), 1, 8);
+    const vuint64m1_t odd  = __riscv_vadd_vx_u64m1(even, 1, 8);
+    vuint32m2_t       mx   = __riscv_vmv_v_x_u32m2(0, 64);
+
+    for (int64_t k = 0; k < depth; k += 64) {
+        const size_t       vl    = __riscv_vsetvl_e32m2((size_t) std::min<int64_t>(64, depth - k));
+        const vuint32m2_t  u     = __riscv_vle32_v_u32m2(su + k, vl);
+        const vuint32m2_t  abs_u = __riscv_vand_vx_u32m2(u, 0x7fffffffu, vl);
+        mx                       = __riscv_vmaxu_vv_u32m2_tu(mx, mx, abs_u, vl);
+        const vfloat16m1_t h     = __riscv_vfncvt_f_f_w_f16m1(__riscv_vreinterpret_v_u32m2_f32m2(u), vl);
+        const vuint64m1_t  words = __riscv_vreinterpret_v_u16m1_u64m1(__riscv_vreinterpret_v_f16m1_u16m1(h));
+        const size_t       n8    = vl / 8;
+        const auto         pk    = __riscv_vcreate_v_u64m1x2(__riscv_vrgather_vv_u64m1(words, even, n8),
+                                                             __riscv_vrgather_vv_u64m1(words, odd, n8));
+        __riscv_vssseg2e64_v_u64m1x2(reinterpret_cast<rvv_u64_t *>(out + (size_t) k * (size_t) panel_rows),
+                                     (ptrdiff_t) ((size_t) panel_rows * 16), pk, n8);
+    }
+    const vuint32m1_t z0  = __riscv_vmv_s_x_u32m1(0, 1);
+    const uint32_t    max = __riscv_vmv_x_s_u32m1_u32(__riscv_vredmaxu_vs_u32m2_u32m1(mx, z0, 64));
+    return max >= 0x477ff000u;
+}
+
+// Pack one F16 row [0, depth) into IME2 [depth/8][panel_rows][8] at slot r_slot.
+// Returns true if any element is +-inf or NaN.
+inline bool pack_f16_row_to_f16_k8_rvv(uint16_t * GGML_RESTRICT dst, const uint16_t * GGML_RESTRICT src, int64_t depth,
+                                       int64_t r_slot, int64_t panel_rows) {
+    using rvv_u64_t        = unsigned long;
+    auto *            out  = reinterpret_cast<_Float16 *>(dst) + (size_t) r_slot * 8;
+    const vuint64m1_t even = __riscv_vsll_vx_u64m1(__riscv_vid_v_u64m1(8), 1, 8);
+    const vuint64m1_t odd  = __riscv_vadd_vx_u64m1(even, 1, 8);
+    vuint16m1_t       mx   = __riscv_vmv_v_x_u16m1(0, 64);
+
+    for (int64_t k = 0; k < depth; k += 64) {
+        const size_t      vl    = __riscv_vsetvl_e16m1((size_t) std::min<int64_t>(64, depth - k));
+        const vuint16m1_t hu    = __riscv_vle16_v_u16m1(src + k, vl);
+        mx                      = __riscv_vmaxu_vv_u16m1_tu(mx, mx, __riscv_vand_vx_u16m1(hu, 0x7fffu, vl), vl);
+        const vuint64m1_t words = __riscv_vreinterpret_v_u16m1_u64m1(hu);
+        const size_t      n8    = vl / 8;
+        const auto        pk    = __riscv_vcreate_v_u64m1x2(__riscv_vrgather_vv_u64m1(words, even, n8),
+                                                            __riscv_vrgather_vv_u64m1(words, odd, n8));
+        __riscv_vssseg2e64_v_u64m1x2(reinterpret_cast<rvv_u64_t *>(out + (size_t) k * (size_t) panel_rows),
+                                     (ptrdiff_t) ((size_t) panel_rows * 16), pk, n8);
+    }
+    const vuint16m1_t z0  = __riscv_vmv_s_x_u16m1(0, 1);
+    const uint16_t    max = __riscv_vmv_x_s_u16m1_u16(__riscv_vredmaxu_vs_u16m1_u16m1(mx, z0, 64));
+    return max >= 0x7c00u;
+}
+
+inline void zero_k8_trailing_rows_rvv(uint16_t * dst, int64_t depth, int64_t valid_rows, int64_t panel_rows) {
+    if (valid_rows >= panel_rows) {
+        return;
+    }
+    const vuint16m1_t z = __riscv_vmv_v_x_u16m1(0, 8);
+    for (int64_t k = 0; k < depth; k += 8) {
+        uint16_t * blk = dst + (size_t) k * (size_t) panel_rows;
+        for (int64_t r = valid_rows; r < panel_rows; ++r) {
+            __riscv_vse16_v_u16m1(blk + (size_t) r * 8, z, 8);
+        }
+    }
+}
+#endif
+
 SPACEMIT_SCALAR_REF float dot_f32_ref(const float * a, const float * b, int64_t n) {
     float s = 0.0f;
     for (int64_t i = 0; i < n; ++i) {
@@ -1592,6 +1699,18 @@ size_t spacemit_lightning_indexer_f32_workspace(const ggml_tensor * node, uint32
     return (size_t) tiles * GGML_PAD((size_t) k->ne[0] * sizeof(float), 64);
 }
 
+void spacemit_indexer_paths_take(uint64_t * ime2, uint64_t * rvv, uint64_t * ref) {
+    if (ime2 != nullptr) {
+        *ime2 = g_idx_path_ime2.exchange(0, std::memory_order_relaxed);
+    }
+    if (rvv != nullptr) {
+        *rvv = g_idx_path_rvv.exchange(0, std::memory_order_relaxed);
+    }
+    if (ref != nullptr) {
+        *ref = g_idx_path_ref.exchange(0, std::memory_order_relaxed);
+    }
+}
+
 bool spacemit_kernel_lightning_indexer_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
     const spacemit_tile & tile     = *tile_p;
     const ggml_tensor *   q        = dst->src[0];
@@ -1611,14 +1730,20 @@ bool spacemit_kernel_lightning_indexer_f32(spacemit_tile * tile_p, ggml_tensor *
 
     const ggml_to_float_t k_to_float = k->type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(k->type)->to_float;
     const size_t          per_tile   = GGML_PAD((size_t) n_embd * sizeof(float), 64);
-    float *               k_scratch =
-        k_to_float != nullptr ? reinterpret_cast<float *>(static_cast<char *>(tile.workspace) + tile.ith * per_tile) :
-                                nullptr;
+    float *               k_scratch  = k_to_float != nullptr ?
+                                           reinterpret_cast<float *>(static_cast<char *>(tile.workspace) + tile.ith * per_tile) :
+                                           nullptr;
 
-#if defined(GGML_FLAGOS_SPACEMIT_RVV)
-    const bool use_rvv = !spacemit_use_reference();
+#if defined(GGML_FLAGOS_SPACEMIT_IME2) && defined(GGML_FLAGOS_SPACEMIT_RVV)
+    const int  mode     = spacemit_use_reference() ? indexer_mode_ref : indexer_mode_from_env();
+    const bool use_rvv  = mode >= indexer_mode_rvv;
+    const bool try_ime2 = mode == indexer_mode_ime2 && __riscv_vlenb() == 128 && n_embd > 0 && n_embd <= 1024 &&
+                          n_embd % 8 == 0 && (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16) &&
+                          tile.tcm != nullptr;
+#elif defined(GGML_FLAGOS_SPACEMIT_RVV)
+    const bool use_rvv  = !spacemit_use_reference();
 #else
-    const bool use_rvv = false;
+    const bool use_rvv  = false;
 #endif
 
     const auto score_one = [&](int64_t s, int64_t t, int64_t ik, const float * k_f32) {
@@ -1641,17 +1766,13 @@ bool spacemit_kernel_lightning_indexer_f32(spacemit_tile * tile_p, ggml_tensor *
                     const float *      q_row = reinterpret_cast<const float *>(q_tok + h * q->nb[1]);
                     const vfloat32m4_t prod  = __riscv_vfmul_vv_f32m4(__riscv_vle32_v_f32m4(q_row, vl), vk, vl);
                     const float        qk    = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(prod, zero, vl));
-                    if (qk > 0.0f) {
-                        score += qk * w_row[h];
-                    }
+                    score += (qk > 0.0f ? qk : 0.0f) * w_row[h];
                 }
             } else {
                 for (int64_t h = 0; h < n_head; ++h) {
                     const float * q_row = reinterpret_cast<const float *>(q_tok + h * q->nb[1]);
                     const float   qk    = dot_f32_rvv(q_row, k_f32, n_embd);
-                    if (qk > 0.0f) {
-                        score += qk * w_row[h];
-                    }
+                    score += (qk > 0.0f ? qk : 0.0f) * w_row[h];
                 }
             }
             dst_row[ik] = score + GGML_FP16_TO_FP32(m_row[ik]);
@@ -1662,12 +1783,290 @@ bool spacemit_kernel_lightning_indexer_f32(spacemit_tile * tile_p, ggml_tensor *
         for (int64_t h = 0; h < n_head; ++h) {
             const float * q_row = reinterpret_cast<const float *>(q_tok + h * q->nb[1]);
             const float   qk    = dot_f32_ref(q_row, k_f32, n_embd);
-            if (qk > 0.0f) {
-                score += qk * w_row[h];
-            }
+            score += (qk > 0.0f ? qk : 0.0f) * w_row[h];
         }
         dst_row[ik] = score + GGML_FP16_TO_FP32(m_row[ik]);
     };
+
+#if defined(GGML_FLAGOS_SPACEMIT_IME2) && defined(GGML_FLAGOS_SPACEMIT_RVV)
+    if (try_ime2) {
+        const uintptr_t tcm_raw     = reinterpret_cast<uintptr_t>(tile.tcm);
+        const uintptr_t tcm_aligned = GGML_PAD(tcm_raw, 128);
+        const size_t    tcm_slack   = (size_t) (tcm_aligned - tcm_raw);
+        const size_t    tcm_avail   = tile.tcm_size > tcm_slack ? tile.tcm_size - tcm_slack : 0;
+        const size_t    b_bytes     = GGML_PAD((size_t) 32 * (size_t) n_embd * sizeof(uint16_t), 128);
+        const size_t    c_bytes     = 16 * 32 * sizeof(float);  // 2 KiB
+        const size_t    min_a_bytes = GGML_PAD((size_t) 16 * (size_t) n_embd * sizeof(uint16_t), 128);
+
+        if (tcm_avail >= b_bytes + c_bytes + min_a_bytes) {
+            const size_t  a_budget   = std::min<size_t>(tcm_avail - b_bytes - c_bytes, size_t(256) * 1024);
+            const size_t  max_a_rows = (a_budget / ((size_t) n_embd * sizeof(uint16_t))) & ~size_t(15);
+            const int64_t t_chunk    = std::min<int64_t>({ n_tokens, int64_t(256), (int64_t) (max_a_rows / (size_t) n_head) });
+
+            if (t_chunk >= 1) {
+                g_idx_path_ime2.fetch_add(1, std::memory_order_relaxed);
+                auto * a_tcm = reinterpret_cast<uint16_t *>(tcm_aligned);
+                auto * b_tcm = reinterpret_cast<uint16_t *>(tcm_aligned + GGML_PAD(a_budget, 128));
+                auto * c_tcm = reinterpret_cast<float *>(reinterpret_cast<uintptr_t>(b_tcm) + b_bytes);
+
+                bool tok_q_unsafe[256];
+                bool tok_w_finite[256];
+                bool tok_all_ninf[256];
+
+                // Pack Q for [t0, t0 + tc) of stream s into a_tcm: n_full16 blocks of [D/8][16][8] plus optional
+                // trailing block of [D/8][8][8] (1..8 rows) or [D/8][16][8] (9..15 rows).
+                const auto pack_q_chunk = [&](int64_t s, int64_t t0, int64_t tc) {
+                    const int64_t total_m   = tc * n_head;
+                    const int64_t n_full16  = total_m / 16;
+                    const int64_t rem_m     = total_m % 16;
+                    const int64_t rem_panel = rem_m == 0 ? 0 : (rem_m <= 8 ? 8 : 16);
+                    for (int64_t tl = 0; tl < tc; ++tl) {
+                        tok_q_unsafe[tl] = false;
+                        const auto * wr  = reinterpret_cast<const float *>(static_cast<const char *>(w->data) +
+                                                                           (t0 + tl) * w->nb[1] + s * w->nb[3]);
+                        bool wf          = true;
+                        for (int64_t h = 0; h < n_head; ++h) {
+                            if (!std::isfinite(wr[h])) {
+                                wf = false;
+                                break;
+                            }
+                        }
+                        tok_w_finite[tl] = wf;
+                    }
+                    for (int64_t bi = 0; bi < n_full16; ++bi) {
+                        uint16_t * blk = a_tcm + (size_t) bi * 16 * (size_t) n_embd;
+                        for (int64_t r = 0; r < 16; ++r) {
+                            const int64_t mr = bi * 16 + r;
+                            const int64_t tl = mr / n_head;
+                            const int64_t h  = mr % n_head;
+                            const auto *  qr = reinterpret_cast<const float *>(
+                                static_cast<const char *>(q->data) + h * q->nb[1] + (t0 + tl) * q->nb[2] + s * q->nb[3]);
+                            if (pack_f32_row_to_f16_k8_rvv(blk, qr, n_embd, r, 16)) {
+                                tok_q_unsafe[tl] = true;
+                            }
+                        }
+                    }
+                    if (rem_m > 0) {
+                        uint16_t * blk = a_tcm + (size_t) n_full16 * 16 * (size_t) n_embd;
+                        for (int64_t r = 0; r < rem_m; ++r) {
+                            const int64_t mr = n_full16 * 16 + r;
+                            const int64_t tl = mr / n_head;
+                            const int64_t h  = mr % n_head;
+                            const auto *  qr = reinterpret_cast<const float *>(
+                                static_cast<const char *>(q->data) + h * q->nb[1] + (t0 + tl) * q->nb[2] + s * q->nb[3]);
+                            if (pack_f32_row_to_f16_k8_rvv(blk, qr, n_embd, r, rem_panel)) {
+                                tok_q_unsafe[tl] = true;
+                            }
+                        }
+                        zero_k8_trailing_rows_rvv(blk, n_embd, rem_m, rem_panel);
+                    }
+                };
+
+                // Run one N32 pool panel p against the already-packed Q chunk [t0, t0 + tc).
+                const auto eval_panel = [&](int64_t s, int64_t p, int64_t t0, int64_t tc) {
+                    const int64_t p0        = p * 32;
+                    const int64_t pn        = std::min<int64_t>(32, n_kv - p0);
+                    const size_t  vl        = (size_t) pn;
+                    const int64_t total_m   = tc * n_head;
+                    const int64_t n_full16  = total_m / 16;
+                    const int64_t rem_m     = total_m % 16;
+                    const int64_t n_blocks  = n_full16 + (rem_m > 0 ? 1 : 0);
+
+                    // Pack K panel [p0, p0 + pn) into b_tcm and check finite / FP16 range.
+                    bool k_unsafe = false;
+                    if (k->type == GGML_TYPE_F32) {
+                        for (int64_t j = 0; j < pn; ++j) {
+                            const auto * kr = reinterpret_cast<const float *>(
+                                static_cast<const char *>(k->data) + (p0 + j) * k->nb[2] + s * k->nb[3]);
+                            if (pack_f32_row_to_f16_k8_rvv(b_tcm, kr, n_embd, j, 32)) {
+                                k_unsafe = true;
+                            }
+                        }
+                    } else {
+                        for (int64_t j = 0; j < pn; ++j) {
+                            const auto * kr = reinterpret_cast<const uint16_t *>(
+                                static_cast<const char *>(k->data) + (p0 + j) * k->nb[2] + s * k->nb[3]);
+                            if (pack_f16_row_to_f16_k8_rvv(b_tcm, kr, n_embd, j, 32)) {
+                                k_unsafe = true;
+                            }
+                        }
+                    }
+                    zero_k8_trailing_rows_rvv(b_tcm, n_embd, pn, 32);
+
+                    if (k_unsafe) {
+                        for (int64_t j = 0; j < pn; ++j) {
+                            const int64_t ik    = p0 + j;
+                            const char *  k_row = static_cast<const char *>(k->data) + ik * k->nb[2] + s * k->nb[3];
+                            const float * k_f32 = k_to_float != nullptr ? (k_to_float(k_row, k_scratch, n_embd), k_scratch) :
+                                                                          reinterpret_cast<const float *>(k_row);
+                            for (int64_t tl = 0; tl < tc; ++tl) {
+                                score_one(s, t0 + tl, ik, k_f32);
+                            }
+                        }
+                        return;
+                    }
+
+                    // Pre-check all-(-INFINITY) mask per token for this panel (only skippable when Q and w are finite).
+                    for (int64_t tl = 0; tl < tc; ++tl) {
+                        if (tok_q_unsafe[tl] || !tok_w_finite[tl]) {
+                            tok_all_ninf[tl] = false;
+                            continue;
+                        }
+                        const auto * m_u16 = reinterpret_cast<const uint16_t *>(
+                            static_cast<const char *>(m->data) + (t0 + tl) * m->nb[1] + (s % nem3) * m->nb[3]);
+                        const vuint16mf2_t mv = __riscv_vle16_v_u16mf2(m_u16 + p0, vl);
+                        tok_all_ninf[tl]      = __riscv_vfirst_m_b32(__riscv_vmsne_vx_u16mf2_b32(mv, 0xfc00u, vl), vl) < 0;
+                    }
+
+                    const vfloat32m1_t v_ninf  = __riscv_vfmv_v_f_f32m1(-INFINITY, vl);
+                    vfloat32m1_t       score_v = __riscv_vfmv_v_f_f32m1(0.0f, vl);
+                    bool               any_q_fallback = false;
+
+                    for (int64_t bi = 0; bi < n_blocks; ++bi) {
+                        const int64_t mb     = bi * 16;
+                        const int64_t cm     = bi < n_full16 ? 16 : rem_m;
+                        const int64_t tl_beg = mb / n_head;
+                        const int64_t tl_end = (mb + cm - 1) / n_head;
+
+                        bool blk_all_skip = true;
+                        for (int64_t tl = tl_beg; tl <= tl_end; ++tl) {
+                            if (tok_q_unsafe[tl]) {
+                                any_q_fallback = true;
+                            }
+                            if (!tok_all_ninf[tl] && !tok_q_unsafe[tl]) {
+                                blk_all_skip = false;
+                            }
+                        }
+                        if (blk_all_skip) {
+                            for (int64_t r = 0; r < cm; ++r) {
+                                const int64_t mr = mb + r;
+                                const int64_t tl = mr / n_head;
+                                const int64_t h  = mr % n_head;
+                                if (h == n_head - 1 && tok_all_ninf[tl]) {
+                                    auto * dst_row = reinterpret_cast<float *>(
+                                        static_cast<char *>(dst->data) + (t0 + tl) * dst->nb[1] + s * dst->nb[3]);
+                                    __riscv_vse32_v_f32m1(dst_row + p0, v_ninf, vl);
+                                }
+                            }
+                            continue;
+                        }
+
+                        const uint16_t * ap = a_tcm + (size_t) bi * 16 * (size_t) n_embd;
+                        if (bi == n_full16 && rem_m <= 8) {
+                            spacemit_ime_attn::fa_qk_f16f16f32_m8n32((size_t) n_embd, b_tcm, ap, c_tcm, 32);
+                        } else {
+                            spacemit_ime_attn::gemm_f16f16f32_m16((size_t) n_embd, b_tcm, ap, c_tcm, 16, 32, 32, false);
+                        }
+
+                        for (int64_t r = 0; r < cm; ++r) {
+                            const int64_t mr = mb + r;
+                            const int64_t tl = mr / n_head;
+                            const int64_t h  = mr % n_head;
+                            if (tok_q_unsafe[tl]) {
+                                continue;
+                            }
+                            if (tok_all_ninf[tl]) {
+                                if (h == n_head - 1) {
+                                    auto * dst_row = reinterpret_cast<float *>(
+                                        static_cast<char *>(dst->data) + (t0 + tl) * dst->nb[1] + s * dst->nb[3]);
+                                    __riscv_vse32_v_f32m1(dst_row + p0, v_ninf, vl);
+                                }
+                                continue;
+                            }
+                            if (h == 0) {
+                                score_v = __riscv_vfmv_v_f_f32m1(0.0f, vl);
+                            }
+                            const auto *       w_row = reinterpret_cast<const float *>(
+                                static_cast<const char *>(w->data) + (t0 + tl) * w->nb[1] + s * w->nb[3]);
+                            const vfloat32m1_t dot   = __riscv_vle32_v_f32m1(c_tcm + (size_t) r * 32, vl);
+                            const vfloat32m1_t pos   = __riscv_vfmax_vf_f32m1(dot, 0.0f, vl);
+                            score_v                  = __riscv_vfmacc_vf_f32m1(score_v, w_row[h], pos, vl);
+                            if (h == n_head - 1) {
+                                const auto * m_row = reinterpret_cast<const _Float16 *>(
+                                    static_cast<const char *>(m->data) + (t0 + tl) * m->nb[1] + (s % nem3) * m->nb[3]);
+                                const vfloat32m1_t mf = __riscv_vfwcvt_f_f_v_f32m1(__riscv_vle16_v_f16mf2(m_row + p0, vl),
+                                                                                   vl);
+                                auto * dst_row = reinterpret_cast<float *>(
+                                    static_cast<char *>(dst->data) + (t0 + tl) * dst->nb[1] + s * dst->nb[3]);
+                                __riscv_vse32_v_f32m1(dst_row + p0, __riscv_vfadd_vv_f32m1(score_v, mf, vl), vl);
+                            }
+                        }
+                    }
+
+                    if (any_q_fallback) {
+                        for (int64_t j = 0; j < pn; ++j) {
+                            const int64_t ik    = p0 + j;
+                            const char *  k_row = static_cast<const char *>(k->data) + ik * k->nb[2] + s * k->nb[3];
+                            const float * k_f32 = k_to_float != nullptr ? (k_to_float(k_row, k_scratch, n_embd), k_scratch) :
+                                                                          reinterpret_cast<const float *>(k_row);
+                            for (int64_t tl = 0; tl < tc; ++tl) {
+                                if (tok_q_unsafe[tl]) {
+                                    score_one(s, t0 + tl, ik, k_f32);
+                                }
+                            }
+                        }
+                    }
+                };
+
+                const int64_t n_panels = div_up(n_kv, 32);
+                if (n_stream * n_panels >= (int64_t) tile.nth) {
+                    // Strided N32-panel assignment balances causal -inf skip work evenly across tiles.
+                    // Outer T_chunk loop packs Q once per tile and reuses it across all assigned panels.
+                    if (n_panels >= (int64_t) tile.nth) {
+                        for (int64_t s = 0; s < n_stream; ++s) {
+                            for (int64_t t0 = 0; t0 < n_tokens; t0 += t_chunk) {
+                                const int64_t tc = std::min<int64_t>(t_chunk, n_tokens - t0);
+                                pack_q_chunk(s, t0, tc);
+                                for (int64_t p = (int64_t) tile.ith; p < n_panels; p += (int64_t) tile.nth) {
+                                    eval_panel(s, p, t0, tc);
+                                }
+                            }
+                        }
+                    } else {
+                        const int64_t total_sp = n_stream * n_panels;
+                        for (int64_t t0 = 0; t0 < n_tokens; t0 += t_chunk) {
+                            const int64_t tc    = std::min<int64_t>(t_chunk, n_tokens - t0);
+                            int64_t       cur_s = -1;
+                            for (int64_t j = (int64_t) tile.ith; j < total_sp; j += (int64_t) tile.nth) {
+                                const int64_t s = j / n_panels;
+                                const int64_t p = j % n_panels;
+                                if (s != cur_s) {
+                                    pack_q_chunk(s, t0, tc);
+                                    cur_s = s;
+                                }
+                                eval_panel(s, p, t0, tc);
+                            }
+                        }
+                    }
+                } else {
+                    // Few panels (n_stream * n_panels < nth): split (stream, panel, token_tile).
+                    const int64_t want_tb  = div_up((int64_t) tile.nth, n_stream * n_panels);
+                    const int64_t t_blk_sz = std::max<int64_t>(
+                        1, std::min<int64_t>(t_chunk, div_up(n_tokens, want_tb)));
+                    const int64_t n_tb     = div_up(n_tokens, t_blk_sz);
+                    const int64_t total    = n_stream * n_panels * n_tb;
+                    for (int64_t j = (int64_t) tile.ith; j < total; j += (int64_t) tile.nth) {
+                        const int64_t tb = j % n_tb;
+                        const int64_t rm = j / n_tb;
+                        const int64_t p  = rm % n_panels;
+                        const int64_t s  = rm / n_panels;
+                        const int64_t t0 = tb * t_blk_sz;
+                        const int64_t tc = std::min<int64_t>(t_blk_sz, n_tokens - t0);
+                        pack_q_chunk(s, t0, tc);
+                        eval_panel(s, p, t0, tc);
+                    }
+                }
+                return true;
+            }
+        }
+    }
+#endif
+
+    if (use_rvv) {
+        g_idx_path_rvv.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_idx_path_ref.fetch_add(1, std::memory_order_relaxed);
+    }
 
     if (n_stream * n_kv >= (int64_t) tile.nth) {
         // Split over (s, ik): dequantizes each K row once across all tokens in the batch.

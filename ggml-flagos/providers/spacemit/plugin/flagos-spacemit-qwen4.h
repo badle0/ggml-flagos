@@ -44,6 +44,8 @@ bool spacemit_kernel_dsv4_hc_post_f32(spacemit_tile * tile, ggml_tensor * dst);
 bool   spacemit_lightning_indexer_f32_supported(const ggml_tensor * op);
 size_t spacemit_lightning_indexer_f32_workspace(const ggml_tensor * node, uint32_t n_tiles);
 bool   spacemit_kernel_lightning_indexer_f32(spacemit_tile * tile, ggml_tensor * dst);
+// test-only: lightning_indexer.f32 tile calls since the last take (IME2, RVV, scalar reference)
+void   spacemit_indexer_paths_take(uint64_t * ime2, uint64_t * rvv, uint64_t * ref);
 
 bool   spacemit_top_k_f32_supported(const ggml_tensor * op);
 size_t spacemit_top_k_f32_workspace(const ggml_tensor * node, uint32_t n_tiles);
