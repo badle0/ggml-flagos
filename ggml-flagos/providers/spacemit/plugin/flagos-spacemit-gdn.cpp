@@ -25,6 +25,10 @@
 
 #include "flagos-spacemit-kernels.h"  // spacemit_use_reference
 
+#if defined(GGML_FLAGOS_SPACEMIT_IME2) && defined(GGML_FLAGOS_SPACEMIT_RVV)
+#    include "flagos-spacemit-ime-attn.h"
+#endif
+
 #if defined(GGML_FLAGOS_SPACEMIT_RVV)
 #    include <riscv_vector.h>
 #endif
@@ -607,6 +611,330 @@ bool gdn_delayed_from_env() {
     });
 }
 
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+enum gdn_chunk_ime2_mode : int {
+    gdn_chunk_ime2_off   = 0,  // (A) 2D.1 delayed RVV
+    gdn_chunk_ime2_c_qk  = 2,  // (C1) 4-product Q/K-only scaled 2^11 (default: fastest eligible on K3)
+    gdn_chunk_ime2_c_s   = 3,  // (C2) 4-product S-only scaled 2^11
+    gdn_chunk_ime2_d_qks = 4,  // (D) 6-product Q/K/S scaled 2^11
+};
+
+int gdn_chunk_ime2_from_env() {
+    static std::atomic<int>      cached{ gdn_chunk_ime2_c_qk };
+    static std::atomic<uint32_t> seen{ 0 };
+    return spacemit_cached_switch(cached, seen, []() -> int {
+        const char * v = std::getenv("FLAGOS_SPACEMIT_GDN_CHUNK");
+        if (v == nullptr || v[0] == '\0' || std::strcmp(v, "c_qk") == 0 || std::strcmp(v, "on") == 0) {
+            return gdn_chunk_ime2_c_qk;
+        }
+        if (std::strcmp(v, "off") == 0 || std::strcmp(v, "0") == 0) {
+            return gdn_chunk_ime2_off;
+        }
+        if (std::strcmp(v, "c_s") == 0) {
+            return gdn_chunk_ime2_c_s;
+        }
+        if (std::strcmp(v, "d_qks") == 0) {
+            return gdn_chunk_ime2_d_qks;
+        }
+        return gdn_chunk_ime2_c_qk;
+    });
+}
+
+// Pack 128 F32 elements (row r of a 16-row A block or 32-row B panel) into K8 FP16 hi (and optionally scaled 2^11 lo).
+// Explicitly zeroes FP16 subnormals in hi before forming (x - x_h) * 2048.0f to match K3 FTZ-at-vfwmadot.
+// Returns true if any element is non-finite or |x| >= 65520.0f.
+inline bool gdn_pack_f32_128_k8_hilo(uint16_t * dst_hi, uint16_t * dst_lo, int64_t row_stride_k8, int64_t r,
+                                     const float * src, bool need_lo) {
+    constexpr size_t   vl    = 128;
+    const vfloat32m4_t vx    = __riscv_vle32_v_f32m4(src, vl);
+    const vuint32m4_t  abs_u = __riscv_vand_vx_u32m4(__riscv_vreinterpret_v_f32m4_u32m4(vx), 0x7fffffffu, vl);
+    const vuint32m1_t  zero  = __riscv_vmv_v_x_u32m1(0u, 1);
+    const uint32_t     max_u = __riscv_vmv_x_s_u32m1_u32(__riscv_vredmaxu_vs_u32m4_u32m1(abs_u, zero, vl));
+    if (max_u >= 0x477ff000u) {
+        return true;
+    }
+    const vfloat16m2_t vh_raw = __riscv_vfncvt_f_f_w_f16m2(vx, vl);
+    vuint16m2_t        vh_u16 = __riscv_vreinterpret_v_f16m2_u16m2(vh_raw);
+    const vbool8_t     sub_m  = __riscv_vmseq_vx_u16m2_b8(__riscv_vand_vx_u16m2(vh_u16, 0x7c00u, vl), 0u, vl);
+    vh_u16                    = __riscv_vmerge_vxm_u16m2(vh_u16, 0u, sub_m, vl);
+
+    uint16_t tmp_hi[128];
+    __riscv_vse16_v_u16m2(tmp_hi, vh_u16, vl);
+    for (int64_t kb = 0; kb < 16; ++kb) {
+        std::memcpy(dst_hi + kb * row_stride_k8 + r * 8, tmp_hi + kb * 8, 8 * sizeof(uint16_t));
+    }
+
+    if (need_lo) {
+        const vfloat32m4_t vh_f32 = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vreinterpret_v_u16m2_f16m2(vh_u16), vl);
+        const vfloat32m4_t vres   = __riscv_vfmul_vf_f32m4(__riscv_vfsub_vv_f32m4(vx, vh_f32, vl), 2048.0f, vl);
+        const vuint16m2_t  vl_u16 = __riscv_vreinterpret_v_f16m2_u16m2(__riscv_vfncvt_f_f_w_f16m2(vres, vl));
+        uint16_t           tmp_lo[128];
+        __riscv_vse16_v_u16m2(tmp_lo, vl_u16, vl);
+        for (int64_t kb = 0; kb < 16; ++kb) {
+            std::memcpy(dst_lo + kb * row_stride_k8 + r * 8, tmp_lo + kb * 8, 8 * sizeof(uint16_t));
+        }
+    }
+    return false;
+}
+
+// Chunk-32 IME2 GDN for D = 128, V x K state orientation (S_ext[j * 128 + i], zero entry/exit transpose).
+// Keeps S_ext, KK, QK, triangular solve U, AU, and state update in F32; accelerates KS and QS with IME2.
+// Unaliased TCM requirement: 221,696 B (216.50 KiB) + 128 B alignment headroom.
+constexpr size_t k_gdn_chunk32_ime2_tcm_bytes = 224 * 1024;
+
+__attribute__((noinline)) void gdn_chunk32_ime2_head(const gdn_chunk_args & a,
+                                                     int64_t                iq1,
+                                                     int64_t                ik1,
+                                                     int64_t                iv1,
+                                                     int64_t                iq3,
+                                                     int64_t                ik3,
+                                                     int64_t                iv3,
+                                                     const float *          s_in,
+                                                     float *                s_out,
+                                                     float *                attn_data,
+                                                     uint8_t *              tcm_base,
+                                                     int                    mode) {
+    constexpr int64_t D   = 128;
+    constexpr int64_t CS  = 32;
+    constexpr size_t  vl  = 128;
+    const bool        qk_lo = (mode == gdn_chunk_ime2_c_qk || mode == gdn_chunk_ime2_d_qks);
+    const bool        s_lo  = (mode == gdn_chunk_ime2_c_s || mode == gdn_chunk_ime2_d_qks);
+
+    // Unaliased TCM layout (all 128-B aligned): 221,696 B total.
+    uint8_t * ptr      = tcm_base;
+    auto      alloc_f32 = [&](size_t n) -> float * {
+        auto * p = reinterpret_cast<float *>(ptr);
+        ptr += GGML_PAD(n * sizeof(float), 128);
+        return p;
+    };
+    auto alloc_u16 = [&](size_t n) -> uint16_t * {
+        auto * p = reinterpret_cast<uint16_t *>(ptr);
+        ptr += GGML_PAD(n * sizeof(uint16_t), 128);
+        return p;
+    };
+
+    float *    S_ext    = alloc_f32(D * D);    // 64 KiB
+    float *    Qc       = alloc_f32(CS * D);   // 16 KiB
+    float *    Kc       = alloc_f32(CS * D);   // 16 KiB
+    float *    U        = alloc_f32(CS * D);   // 16 KiB
+    float *    P        = alloc_f32(CS * D);   // 16 KiB (KS)
+    float *    QS       = alloc_f32(CS * D);   // 16 KiB (QS)
+    float *    K_scaled = alloc_f32(CS * D);   // 16 KiB (wst * Kc)
+    float *    KK       = alloc_f32(CS * CS);  // 4 KiB
+    float *    QK       = alloc_f32(CS * CS);  // 4 KiB
+    float *    E        = alloc_f32(CS * CS);  // 4 KiB
+    float *    gam      = alloc_f32(CS);       // 128 B
+    float *    Gam      = alloc_f32(CS);       // 128 B
+    float *    bet      = alloc_f32(CS);       // 128 B
+    float *    wst      = alloc_f32(CS);       // 128 B
+    uint16_t * K_h      = alloc_u16(CS * D);   // 8 KiB
+    uint16_t * Q_h      = alloc_u16(CS * D);   // 8 KiB
+    uint16_t * K_l      = alloc_u16(CS * D);   // 8 KiB
+    uint16_t * Q_l      = alloc_u16(CS * D);   // 8 KiB
+    uint16_t * S_h      = alloc_u16(32 * D);   // 8 KiB
+    uint16_t * S_l      = alloc_u16(32 * D);   // 8 KiB
+    float *    C_corr   = alloc_f32(16 * 32);  // 2 KiB
+
+    // Direct V x K copy into TCM (no transpose). Safe when s_in == s_out.
+    std::memcpy(S_ext, s_in, (size_t) (D * D) * sizeof(float));
+
+    GGML_TENSOR_LOCALS(size_t, nbq, a.src_q, nb)
+    GGML_TENSOR_LOCALS(size_t, nbk, a.src_k, nb)
+    GGML_TENSOR_LOCALS(size_t, nbv, a.src_v, nb)
+    GGML_TENSOR_LOCALS(size_t, nbg, a.src_g, nb)
+    GGML_TENSOR_LOCALS(size_t, nbb, a.src_beta, nb)
+
+    auto fallback_chunk_vxk = [&](int64_t t0, int64_t Cn) {
+        for (int64_t r = 0; r < Cn; ++r) {
+            const int64_t t     = t0 + r;
+            const float * q_row = Qc + r * D;
+            const float * k_row = Kc + r * D;
+            const float * v_row = U + r * D;
+            const float   dec   = expf(*(const float *) ((const char *) a.src_g->data + iv3 * nbg3 + t * nbg2 +
+                                                       iv1 * nbg1));
+            const float   beta  = bet[r];
+            const float   kq    = rvv_gdn_dot_f32(k_row, q_row, D);
+            const auto    kv    = __riscv_vle32_v_f32m4(k_row, vl);
+            const auto    qv    = __riscv_vle32_v_f32m4(q_row, vl);
+            const auto    dv    = __riscv_vfmv_v_f_f32m4(dec, vl);
+            float *       out_r = attn_data + t * D * a.H;
+            for (int64_t j = 0; j < D; ++j) {
+                out_r[j] = rvv_gdn_fused_row_f32(S_ext + j * D, S_ext + j * D, kv, qv, dv, v_row[j], beta, kq, a.scale,
+                                                 vl);
+            }
+        }
+    };
+
+    for (int64_t t0 = 0; t0 < a.n_tokens; t0 += CS) {
+        const int64_t Cn = std::min<int64_t>(CS, a.n_tokens - t0);
+
+        float acc_g = 0.0f;
+        for (int64_t r = 0; r < Cn; ++r) {
+            const int64_t t = t0 + r;
+            std::memcpy(Qc + r * D, (const char *) a.src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1,
+                        D * sizeof(float));
+            std::memcpy(Kc + r * D, (const char *) a.src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1,
+                        D * sizeof(float));
+            std::memcpy(U + r * D, (const char *) a.src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1,
+                        D * sizeof(float));
+            acc_g += *(const float *) ((const char *) a.src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+            gam[r] = acc_g;
+            Gam[r] = expf(acc_g);
+            bet[r] = *(const float *) ((const char *) a.src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+        }
+
+        // Pack Kc and Qc into 16-row K8 A blocks (zero-padding trailing rows if Cn < 16 or 16 < Cn < 32).
+        bool          a_unsafe = false;
+        const int64_t n_mblk   = Cn > 16 ? 2 : 1;
+        for (int64_t bi = 0; bi < n_mblk && !a_unsafe; ++bi) {
+            const int64_t r0 = bi * 16;
+            const int64_t cm = std::min<int64_t>(16, Cn - r0);
+            uint16_t *    kh = K_h + bi * 16 * D;
+            uint16_t *    kl = K_l + bi * 16 * D;
+            uint16_t *    qh = Q_h + bi * 16 * D;
+            uint16_t *    ql = Q_l + bi * 16 * D;
+            if (cm < 16) {
+                std::memset(kh, 0, (size_t) (16 * D) * sizeof(uint16_t));
+                std::memset(qh, 0, (size_t) (16 * D) * sizeof(uint16_t));
+                if (qk_lo) {
+                    std::memset(kl, 0, (size_t) (16 * D) * sizeof(uint16_t));
+                    std::memset(ql, 0, (size_t) (16 * D) * sizeof(uint16_t));
+                }
+            }
+            for (int64_t r = 0; r < cm; ++r) {
+                if (gdn_pack_f32_128_k8_hilo(kh, kl, 128, r, Kc + (r0 + r) * D, qk_lo) ||
+                    gdn_pack_f32_128_k8_hilo(qh, ql, 128, r, Qc + (r0 + r) * D, qk_lo)) {
+                    a_unsafe = true;
+                    break;
+                }
+            }
+        }
+        if (a_unsafe) {
+            fallback_chunk_vxk(t0, Cn);
+            continue;
+        }
+
+        // Compute KS = Kc @ S_ext^T (into P) and QS = Qc @ S_ext^T (into QS) via IME2 N32 panels.
+        bool s_unsafe = false;
+        for (int64_t p = 0; p < 4; ++p) {
+            const int64_t j0 = p * 32;
+            for (int64_t j = 0; j < 32; ++j) {
+                if (gdn_pack_f32_128_k8_hilo(S_h, S_l, 256, j, S_ext + (j0 + j) * D, s_lo)) {
+                    s_unsafe = true;
+                    break;
+                }
+            }
+            if (s_unsafe) {
+                break;
+            }
+            constexpr float inv_2048 = 1.0f / 2048.0f;
+            for (int64_t which = 0; which < 2; ++which) {
+                const uint16_t * ah_base = which == 0 ? K_h : Q_h;
+                const uint16_t * al_base = which == 0 ? K_l : Q_l;
+                float *          c_base  = which == 0 ? P : QS;
+                for (int64_t bi = 0; bi < n_mblk; ++bi) {
+                    const uint16_t * ah    = ah_base + bi * 16 * D;
+                    const uint16_t * al    = al_base + bi * 16 * D;
+                    float *          c_dst = c_base + bi * 16 * D + j0;
+                    spacemit_ime_attn::gemm_f16f16f32_m16(D, S_h, ah, c_dst, 16, 32, D, false);
+                    if (mode == gdn_chunk_ime2_c_qk) {
+                        spacemit_ime_attn::gemm_f16f16f32_m16(D, S_h, al, C_corr, 16, 32, 32, false);
+                    } else if (mode == gdn_chunk_ime2_c_s) {
+                        spacemit_ime_attn::gemm_f16f16f32_m16(D, S_l, ah, C_corr, 16, 32, 32, false);
+                    } else {
+                        spacemit_ime_attn::gemm_f16f16f32_m16(D, S_h, al, C_corr, 16, 32, 32, false);
+                        spacemit_ime_attn::gemm_f16f16f32_m16_accumulate(D, S_l, ah, C_corr, 16, 32, 32);
+                    }
+                    const int64_t cm = std::min<int64_t>(16, Cn - bi * 16);
+                    for (int64_t r = 0; r < cm; ++r) {
+                        float *            cr = c_dst + r * D;
+                        const vfloat32m1_t v0 = __riscv_vle32_v_f32m1(cr, 32);
+                        const vfloat32m1_t vc = __riscv_vle32_v_f32m1(C_corr + r * 32, 32);
+                        __riscv_vse32_v_f32m1(cr, __riscv_vfmacc_vf_f32m1(v0, inv_2048, vc, 32), 32);
+                    }
+                }
+            }
+        }
+        if (s_unsafe) {
+            fallback_chunk_vxk(t0, Cn);
+            continue;
+        }
+
+        // Decay weights & lower-triangular KK (c < r) and QK (c <= r) in F32.
+        for (int64_t r = 0; r < Cn; ++r) {
+            for (int64_t c = 0; c <= r; ++c) {
+                E[r * CS + c] = expf(gam[r] - gam[c]);
+            }
+            wst[r] = expf(gam[Cn - 1] - gam[r]);
+        }
+        for (int64_t r = 0; r < Cn; ++r) {
+            const vfloat32m4_t kr   = __riscv_vle32_v_f32m4(Kc + r * D, vl);
+            const vfloat32m4_t qr   = __riscv_vle32_v_f32m4(Qc + r * D, vl);
+            const vfloat32m1_t zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+            for (int64_t c = 0; c < r; ++c) {
+                const vfloat32m4_t kc = __riscv_vle32_v_f32m4(Kc + c * D, vl);
+                KK[r * CS + c]        = __riscv_vfmv_f_s_f32m1_f32(
+                    __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(kr, kc, vl), zero, vl));
+                QK[r * CS + c] = __riscv_vfmv_f_s_f32m1_f32(
+                    __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(qr, kc, vl), zero, vl));
+            }
+            QK[r * CS + r] = __riscv_vfmv_f_s_f32m1_f32(
+                __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(qr, kr, vl), zero, vl));
+        }
+
+        // Triangular solve: U_r = beta_r (v_r - Gam_r P_r) - sum_{c<r} beta_r E_rc KK_rc U_c
+        for (int64_t r = 0; r < Cn; ++r) {
+            vfloat32m4_t u = __riscv_vle32_v_f32m4(U + r * D, vl);
+            u              = __riscv_vfnmsac_vf_f32m4(u, Gam[r], __riscv_vle32_v_f32m4(P + r * D, vl), vl);
+            u              = __riscv_vfmul_vf_f32m4(u, bet[r], vl);
+            for (int64_t c = 0; c < r; ++c) {
+                const float l = bet[r] * E[r * CS + c] * KK[r * CS + c];
+                u             = __riscv_vfnmsac_vf_f32m4(u, l, __riscv_vle32_v_f32m4(U + c * D, vl), vl);
+            }
+            __riscv_vse32_v_f32m4(U + r * D, u, vl);
+        }
+
+        // Output: O_r = scale * (Gam_r * QS_r + sum_{c<=r} (E_rc * QK_rc) * U_c)
+        for (int64_t r = 0; r < Cn; ++r) {
+            vfloat32m4_t acc = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(QS + r * D, vl), Gam[r], vl);
+            for (int64_t c = 0; c <= r; ++c) {
+                const float a_rc = E[r * CS + c] * QK[r * CS + c];
+                acc              = __riscv_vfmacc_vf_f32m4(acc, a_rc, __riscv_vle32_v_f32m4(U + c * D, vl), vl);
+            }
+            __riscv_vse32_v_f32m4(attn_data + (t0 + r) * D * a.H, __riscv_vfmul_vf_f32m4(acc, a.scale, vl), vl);
+        }
+
+        // State update in V x K orientation: S_ext[j][i] = Gam_C * S_ext[j][i] + sum_c U[c][j] * (wst[c] * Kc[c][i])
+        for (int64_t c = 0; c < Cn; ++c) {
+            __riscv_vse32_v_f32m4(K_scaled + c * D,
+                                  __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(Kc + c * D, vl), wst[c], vl), vl);
+        }
+        const float gam_c = Gam[Cn - 1];
+        for (int64_t j = 0; j < D; j += 4) {
+            vfloat32m4_t s0 = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(S_ext + (j + 0) * D, vl), gam_c, vl);
+            vfloat32m4_t s1 = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(S_ext + (j + 1) * D, vl), gam_c, vl);
+            vfloat32m4_t s2 = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(S_ext + (j + 2) * D, vl), gam_c, vl);
+            vfloat32m4_t s3 = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(S_ext + (j + 3) * D, vl), gam_c, vl);
+            for (int64_t c = 0; c < Cn; ++c) {
+                const vfloat32m4_t vk = __riscv_vle32_v_f32m4(K_scaled + c * D, vl);
+                const float *      uc = U + c * D + j;
+                s0                    = __riscv_vfmacc_vf_f32m4(s0, uc[0], vk, vl);
+                s1                    = __riscv_vfmacc_vf_f32m4(s1, uc[1], vk, vl);
+                s2                    = __riscv_vfmacc_vf_f32m4(s2, uc[2], vk, vl);
+                s3                    = __riscv_vfmacc_vf_f32m4(s3, uc[3], vk, vl);
+            }
+            __riscv_vse32_v_f32m4(S_ext + (j + 0) * D, s0, vl);
+            __riscv_vse32_v_f32m4(S_ext + (j + 1) * D, s1, vl);
+            __riscv_vse32_v_f32m4(S_ext + (j + 2) * D, s2, vl);
+            __riscv_vse32_v_f32m4(S_ext + (j + 3) * D, s3, vl);
+        }
+    }
+
+    // Direct V x K copy back to s_out (no transpose).
+    std::memcpy(s_out, S_ext, (size_t) (D * D) * sizeof(float));
+}
+#endif  // GGML_FLAGOS_SPACEMIT_IME2
+
 // Bit-exact delayed rank-one update for transposed state in TCM: folds token (t - 1)'s decay + rank-one update into
 // token t's single pass over `state`, cutting TCM state traffic from 3 to 2 transfers/token plus one final flush.
 // Uses identical instruction sequence (vfmul_vf + vfmacc_vf for update; vfadd(vfmul_vf) for sk/sq) as
@@ -851,6 +1179,33 @@ void gdn_rvv(ggml_tensor * dst,
             iv1 = h_idx;
         }
     };
+
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+    {
+        const int chunk_mode = gdn_chunk_ime2_from_env();
+        if (chunk_mode != gdn_chunk_ime2_off && K == 1 && !kda && S_v == 128 && n_tokens >= GDN_CHUNK_SIZE &&
+            __riscv_vlenb() == 128 && tcm_avail >= k_gdn_chunk32_ime2_tcm_bytes &&
+            src_q->type == GGML_TYPE_F32 && src_k->type == GGML_TYPE_F32 && src_v->type == GGML_TYPE_F32 &&
+            src_g->type == GGML_TYPE_F32 && src_beta->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous_rows(src_q) && ggml_is_contiguous_rows(src_k) && ggml_is_contiguous_rows(src_v) &&
+            ggml_is_contiguous(src_g) && ggml_is_contiguous(src_beta) && src_beta->ne[0] == 1) {
+            g_gdn_chunk.fetch_add(1, std::memory_order_relaxed);
+            const int64_t        rq3c = n_seqs / src_q->ne[3];
+            const int64_t        rk3c = n_seqs / src_k->ne[3];
+            const gdn_chunk_args args = { src_q, src_k, src_v, src_g, src_beta, S_v, H, n_tokens, scale };
+            auto *               tcm_aligned = reinterpret_cast<uint8_t *>(shared_begin + tcm_offset);
+            for (int64_t ir = ir0; ir < ir1; ++ir) {
+                int64_t iv1 = 0, iv3 = 0;
+                map_ir(ir, iv1, iv3);
+                gdn_chunk32_ime2_head(args, iv1 % H_q, iv1 % H_k, iv1, iv3 / rq3c, iv3 / rk3c, iv3,
+                                      state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v,
+                                      state_out_base + (iv3 * H + iv1) * S_v * S_v,
+                                      attn_out_base + (iv3 * n_tokens * H + iv1) * S_v, tcm_aligned, chunk_mode);
+            }
+            return;
+        }
+    }
+#endif
 
     // prefill: chunkwise form (the token recurrence below handles the remaining cases)
     if (!transposed && K == 1 && !kda && n_tokens >= GDN_CHUNK_SIZE && S_v <= (int64_t) __riscv_vsetvlmax_e32m4() &&
