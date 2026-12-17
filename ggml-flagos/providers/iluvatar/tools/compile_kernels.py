@@ -219,12 +219,15 @@ def load_flaggems_iluvatar(flaggems_src: Optional[str]):
             sys.path.insert(0, src_path)
 
     import flag_gems
-    import flag_gems.utils.pointwise_dynamic as pw_mod
-    from flag_gems.runtime.backend._iluvatar.utils import pointwise_dynamic as iluv_pw_mod
+    try:
+        import flag_gems.utils.pointwise_dynamic as pw_mod
+        from flag_gems.runtime.backend._iluvatar.utils import pointwise_dynamic as iluv_pw_mod
 
-    # Ensure _iluvatar's 1D-tile ModuleGenerator & CodeGenConfig are active even when
-    # cross-compiling without an active CoreX GPU.
-    pw_mod.ModuleGenerator = iluv_pw_mod.ModuleGenerator
+        # Ensure _iluvatar's 1D-tile ModuleGenerator & CodeGenConfig are active even when
+        # cross-compiling without an active CoreX GPU.
+        pw_mod.ModuleGenerator = iluv_pw_mod.ModuleGenerator
+    except ModuleNotFoundError:
+        pass
     try:
         from flag_gems.utils import codegen_config_utils
 
