@@ -69,3 +69,6 @@ bool spacemit_kernel_cont_strided(spacemit_tile * tile, ggml_tensor * dst);
 
 bool spacemit_fill_f16_supported(const ggml_tensor * op);
 bool spacemit_kernel_fill_f16(spacemit_tile * tile, ggml_tensor * dst);
+
+bool spacemit_concat_f32_dim1_supported(const ggml_tensor * op);
+bool spacemit_kernel_concat_f32_dim1(spacemit_tile * tile, ggml_tensor * dst);

@@ -491,6 +491,11 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
           spacemit_pad_f32_supported, nullptr },
         { "top_k_rows", (int32_t) GGML_OP_CUSTOM, SPACEMIT_KERNEL_FLAG_PRIMARY_OP, spacemit_kernel_top_k_rows,
           spacemit_top_k_rows_supported, spacemit_top_k_rows_workspace },
+        // Phase 3 recurrent replay (gdn.f32.replay + concat.f32.dim1; PRIMARY_OP without PRIORITY -> fallback table)
+        { "gdn.f32.replay", (int32_t) GGML_OP_GATED_DELTA_NET, SPACEMIT_KERNEL_FLAG_PRIMARY_OP,
+          spacemit_kernel_gated_delta_net_replay, spacemit_gdn_replay_supported, spacemit_gdn_replay_workspace },
+        { "concat.f32.dim1", (int32_t) GGML_OP_CONCAT, SPACEMIT_KERNEL_FLAG_PRIMARY_OP,
+          spacemit_kernel_concat_f32_dim1, spacemit_concat_f32_dim1_supported, nullptr },
     };
     if (count != nullptr) {
         *count = sizeof(kernels) / sizeof(kernels[0]);

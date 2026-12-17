@@ -890,8 +890,8 @@ static int check_contracts(ggml_backend_dev_t dev) {
                             ggml_gated_delta_net_ext(ctx, gq, gk, gv, gg, gb, gs, nullptr, nullptr, nullptr, nullptr, false);
         };
         form(gdn(false, false), "gdn.f32", "GATED_DELTA_NET");
-        form(gdn(true, true), nullptr, "GATED_DELTA_NET with the replay of 3 pending tokens, kept");
-        form(gdn(true, false), nullptr, "GATED_DELTA_NET with the replay of 3 pending tokens");
+        form(gdn(true, true), "gdn.f32.replay", "GATED_DELTA_NET with the replay of 3 pending tokens, kept");
+        form(gdn(true, false), "gdn.f32.replay", "GATED_DELTA_NET with the replay of 3 pending tokens");
         ggml_tensor * sources = gdn(true, false);
         ggml_set_op_params_i32(sources, 1, 0);
         form(sources, nullptr, "GATED_DELTA_NET with the replay's sources and n_pend 0");
@@ -901,9 +901,9 @@ static int check_contracts(ggml_backend_dev_t dev) {
         ggml_free(ctx);
     }
     std::printf("contracts the new base's node forms (refused: ROPE with an offset, MUL_MAT on an IME layout and in F32 "
-                "and MUL_MAT_ID with a weight or an activation scale, GATED_DELTA_NET with the replay or n_pend; the "
-                "precision declarations of the FP16 route, the int8 routes and mul_mat.f32, a node the FP16 route "
-                "refuses taken by the int8 route): %d/%d\n",
+                "and MUL_MAT_ID with a weight or an activation scale, GATED_DELTA_NET with mismatched replay/n_pend; "
+                "claimed: gdn.f32.replay; the precision declarations of the FP16 route, the int8 routes and "
+                "mul_mat.f32, a node the FP16 route refuses taken by the int8 route): %d/%d\n",
                 n_forms_ok, n_forms);
     std::printf("contracts %u bound to %u kernels: checked\n", ops.n_ops, n_kernels);
     return 0;
@@ -7036,7 +7036,8 @@ static int check_seq_ops(ggml_backend_dev_t dev) {
         refused(ggml_ssm_conv(ctx, sx, cw16), "SSM_CONV with an F16 kernel");
         refused(ggml_ssm_conv(ctx, ggml_view_3d(ctx, sxw, 7, 64, 1, sxw->nb[1], sxw->nb[2], 0), cw),
                 "SSM_CONV with strided input rows");
-        refused(ggml_concat(ctx, cat_b, cat_b, 1), "CONCAT along dimension 1");
+        taken(ggml_concat(ctx, cat_b, cat_b, 1), entry("concat.f32.dim1"));
+        refused(ggml_concat(ctx, cat_b, cat_b, 2), "CONCAT along dimension 2");
         refused(ggml_concat(ctx, f16, f16, 0), "CONCAT of F16");
         taken(ggml_cont(ctx, ggml_transpose(ctx, f32)), entry("cont.strided"));
         taken(ggml_cont(ctx, ggml_transpose(ctx, f16)), entry("cont.strided"));
@@ -7112,7 +7113,7 @@ static int check_seq_ops(ggml_backend_dev_t dev) {
                 "activations over %lld floats: exp %.3f ulp, silu %.3f, sigmoid %.3f, softplus %.3f from the exact "
                 "value, from ggml-cpu's formulas silu %.2e, sigmoid %.2e, softplus %.2e; the nine claims (the IME "
                 "matmul still its own) and the refused forms (F16 everywhere, a transposed L2_NORM source, strided "
-                "SSM_CONV input rows, an F16 kernel, CONCAT along dimension 1, a transposed CONT source, a 3-D or "
+                "SSM_CONV input rows, an F16 kernel, CONCAT along dimension 2, a transposed CONT source, a 3-D or "
                 "viewed F32 weight, non-contiguous or F16 activations): %d/%d\n",
                 n_ok, n_cases, reference_label(), n_exact, n_exact_cases, worst_exact, w_silu.first, w_silu.second,
                 w_sigmoid.first, w_sigmoid.second, w_softplus.first, w_softplus.second, w_l2.first, w_l2.second,
@@ -17739,6 +17740,80 @@ static int check_qwen4(ggml_backend_dev_t dev, bool host) {
                                 ggml_backend_tensor_set(in[0], srcb.data(), 0, 64 * 16 * sizeof(ggml_bf16_t));
                                 ggml_backend_tensor_set(in[1], idx.data(), 0, 6 * sizeof(int32_t));
                             }));
+
+            // Stage 3: concat.f32.dim1 and gdn.f32.replay (keep=true/false, n_seqs=2, v_repeat=2, kda=0/1)
+            {
+                const std::vector<float> ca = random_values(32 * 3 * 2, 751, 1.0f);
+                const std::vector<float> cb = random_values(32 * 5 * 2, 752, 1.0f);
+                check_exact("CONCAT dim=1 F32",
+                            run_pair(
+                                [&](ggml_context * ctx, std::vector<ggml_tensor *> & in) {
+                                    ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 3, 2);
+                                    ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 5, 2);
+                                    in              = { a, b };
+                                    return ggml_concat(ctx, a, b, 1);
+                                },
+                                [&](const std::vector<ggml_tensor *> & in) {
+                                    ggml_backend_tensor_set(in[0], ca.data(), 0, ca.size() * sizeof(float));
+                                    ggml_backend_tensor_set(in[1], cb.data(), 0, cb.size() * sizeof(float));
+                                }));
+                n_op_cases++;
+
+                const int64_t S = 32, Hk = 2, H = 4, T = 3, P = 3, NS = 2;
+                const auto    qf  = random_values(S * Hk * T * NS, 761, 0.25f);
+                const auto    kf  = random_values(S * Hk * T * NS, 762, 0.25f);
+                const auto    vf  = random_values(S * H * T * NS, 763, 0.25f);
+                const auto    sf  = random_values(S * S * H * NS, 764, 0.1f);
+                const auto    pkf = random_values(S * Hk * P * NS, 765, 0.25f);
+                const auto    pvf = random_values(S * H * P * NS, 766, 0.25f);
+                const std::vector<int32_t> nrep = { 0, 2 };
+                for (const bool keep : { false, true }) {
+                    for (const bool kda : { false, true }) {
+                        const int64_t      g0  = kda ? S : 1;
+                        std::vector<float> gf((size_t) (g0 * H * T * NS), -0.15f);
+                        std::vector<float> bf((size_t) (H * T * NS), 0.3f);
+                        std::vector<float> pgb((size_t) (g0 * H * 2 * P * NS), -0.1f);
+                        for (int64_t s = 0; s < NS; ++s) {
+                            for (int64_t t = 0; t < P; ++t) {
+                                for (int64_t h = 0; h < H; ++h) {
+                                    pgb[(size_t) (((s * (2 * P) + (P + t)) * H + h) * g0)] = 0.25f + 0.05f * (float) t;
+                                }
+                            }
+                        }
+                        check_f32_nmse(
+                            keep ? "GDN replay keep" : "GDN replay commit",
+                            run_pair(
+                                [&](ggml_context * ctx, std::vector<ggml_tensor *> & in) {
+                                    ggml_tensor * qt  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, Hk, T, NS);
+                                    ggml_tensor * kt  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, Hk, T, NS);
+                                    ggml_tensor * vt  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, T, NS);
+                                    ggml_tensor * gt  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0, H, T, NS);
+                                    ggml_tensor * bt  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, T, NS);
+                                    ggml_tensor * st  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, NS);
+                                    ggml_tensor * pkt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, Hk, P, NS);
+                                    ggml_tensor * pvt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, P, NS);
+                                    ggml_tensor * pgt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, g0, H, 2 * P, NS);
+                                    ggml_tensor * rt  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, NS);
+                                    in                = { qt, kt, vt, gt, bt, st, pkt, pvt, pgt, rt };
+                                    return ggml_gated_delta_net_ext(ctx, qt, kt, vt, gt, bt, st, pkt, pvt, pgt, rt, keep);
+                                },
+                                [&](const std::vector<ggml_tensor *> & in) {
+                                    ggml_backend_tensor_set(in[0], qf.data(), 0, qf.size() * sizeof(float));
+                                    ggml_backend_tensor_set(in[1], kf.data(), 0, kf.size() * sizeof(float));
+                                    ggml_backend_tensor_set(in[2], vf.data(), 0, vf.size() * sizeof(float));
+                                    ggml_backend_tensor_set(in[3], gf.data(), 0, gf.size() * sizeof(float));
+                                    ggml_backend_tensor_set(in[4], bf.data(), 0, bf.size() * sizeof(float));
+                                    ggml_backend_tensor_set(in[5], sf.data(), 0, sf.size() * sizeof(float));
+                                    ggml_backend_tensor_set(in[6], pkf.data(), 0, pkf.size() * sizeof(float));
+                                    ggml_backend_tensor_set(in[7], pvf.data(), 0, pvf.size() * sizeof(float));
+                                    ggml_backend_tensor_set(in[8], pgb.data(), 0, pgb.size() * sizeof(float));
+                                    ggml_backend_tensor_set(in[9], nrep.data(), 0, nrep.size() * sizeof(int32_t));
+                                }),
+                            1e-7);
+                        n_op_cases++;
+                    }
+                }
+            }
             const std::vector<uint8_t> iq4 = quantize_weights(GGML_TYPE_IQ4_NL, 128, 32, 702);
             const std::vector<int32_t> iqx = { 0, 31, 7, 15, 3 };
             check_f32_nmse("GET_ROWS IQ4_NL host",

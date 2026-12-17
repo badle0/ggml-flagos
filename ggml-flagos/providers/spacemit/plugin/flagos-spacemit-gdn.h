@@ -23,3 +23,9 @@ size_t spacemit_gdn_workspace(const ggml_tensor * node, uint32_t n_tiles);
 // test-only (spacemit_gdn_paths_take_fn): the tile calls with rows since the last call by the form they ran
 void spacemit_gdn_paths_take(uint64_t * reference, uint64_t * fused, uint64_t * two_pass, uint64_t * chunk,
                              uint64_t * tcm);
+
+// Phase 3 recurrent replay (gdn.f32.replay): GGML_OP_GATED_DELTA_NET with src[6..9] pending replay sources and
+// n_pend > 0 (registered as PRIMARY_OP without PRIORITY).
+bool   spacemit_gdn_replay_supported(const ggml_tensor * node);
+size_t spacemit_gdn_replay_workspace(const ggml_tensor * node, uint32_t n_tiles);
+bool   spacemit_kernel_gated_delta_net_replay(spacemit_tile * tile, ggml_tensor * dst);

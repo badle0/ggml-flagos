@@ -3516,3 +3516,48 @@ bool spacemit_kernel_fill_f16(spacemit_tile * tile_p, ggml_tensor * dst) {
     }
     return true;
 }
+
+bool spacemit_concat_f32_dim1_supported(const ggml_tensor * op) {
+    if (op == nullptr || op->op != GGML_OP_CONCAT || op->src[0] == nullptr || op->src[1] == nullptr) {
+        return false;
+    }
+    const int32_t dim = ggml_get_op_params_i32(op, 0);
+    if (dim != 1) {
+        return false;
+    }
+    const ggml_tensor * s0 = op->src[0];
+    const ggml_tensor * s1 = op->src[1];
+    if (!is_f32_rows(op) || !is_f32_rows(s0) || !is_f32_rows(s1)) {
+        return false;
+    }
+    if (op->ne[0] != s0->ne[0] || op->ne[0] != s1->ne[0] || op->ne[1] != s0->ne[1] + s1->ne[1] ||
+        op->ne[2] != s0->ne[2] || op->ne[2] != s1->ne[2] || op->ne[3] != s0->ne[3] || op->ne[3] != s1->ne[3]) {
+        return false;
+    }
+    return is_plain_storage(s0) && is_plain_storage(s1) && is_plain_storage(op);
+}
+
+bool spacemit_kernel_concat_f32_dim1(spacemit_tile * tile_p, ggml_tensor * dst) {
+    const spacemit_tile & tile = *tile_p;
+    const ggml_tensor *   src0 = dst->src[0];
+    const ggml_tensor *   src1 = dst->src[1];
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int64_t nr = ne1 * ne2 * ne3;
+    if (nr == 0 || ne0 == 0) {
+        return true;
+    }
+    int64_t ir0 = 0, ir1 = 0;
+    tile_range(nr, tile, ir0, ir1);
+    const size_t row_bytes = (size_t) ne0 * sizeof(float);
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i3  = ir / (ne2 * ne1);
+        const int64_t i2  = (ir / ne1) % ne2;
+        const int64_t i1  = ir % ne1;
+        char *        out = static_cast<char *>(dst->data) + i1 * nb1 + i2 * nb2 + i3 * nb3;
+        const char *  in  = i1 < ne01 ? (static_cast<const char *>(src0->data) + i1 * nb01 + i2 * nb02 + i3 * nb03) :
+                                        (static_cast<const char *>(src1->data) + (i1 - ne01) * nb11 + i2 * nb12 + i3 * nb13);
+        std::memcpy(out, in, row_bytes);
+    }
+    return true;
+}

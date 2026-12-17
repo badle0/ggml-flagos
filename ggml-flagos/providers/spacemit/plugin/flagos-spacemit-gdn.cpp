@@ -24,6 +24,8 @@
 #include "flagos-spacemit-gdn.h"
 
 #include "flagos-spacemit-kernels.h"  // spacemit_use_reference
+#include "flagos-spacemit-weights.h"  // spacemit_storage_layout
+#include "ggml-backend.h"
 
 #if defined(GGML_FLAGOS_SPACEMIT_IME2) && defined(GGML_FLAGOS_SPACEMIT_RVV)
 #    include "flagos-spacemit-ime-attn.h"
@@ -1501,4 +1503,390 @@ bool spacemit_kernel_gated_delta_net_direct(spacemit_tile * tile_p, ggml_tensor 
     ggml_tensor * node = cpy->src[0]->view_src;
     return gdn_tile_run(*tile_p, node, (const float *) node->src[5]->data, (float *) cpy->data,
                         "gated_delta_net.f32.direct");
+}
+
+namespace {
+
+inline bool gdn_is_plain(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buffer = t->view_src != nullptr ? t->view_src->buffer : t->buffer;
+    return (buffer != nullptr && ggml_backend_buffer_is_host(buffer)) ||
+           spacemit_storage_layout(t) == spacemit_layout::plain;
+}
+
+int64_t gdn_replay_tile_floats(const gdn_shape & sh) {
+    return GGML_PAD(3 * sh.S_v + sh.S_v * sh.S_v, 64 / (int64_t) sizeof(float));
+}
+
+}  // namespace
+
+bool spacemit_gdn_replay_supported(const ggml_tensor * op) {
+    if (op == nullptr || op->op != GGML_OP_GATED_DELTA_NET) {
+        return false;
+    }
+    for (int i = 0; i < 10; ++i) {
+        if (op->src[i] == nullptr) {
+            return false;
+        }
+    }
+    const ggml_tensor * q     = op->src[0];
+    const ggml_tensor * k     = op->src[1];
+    const ggml_tensor * v     = op->src[2];
+    const ggml_tensor * g     = op->src[3];
+    const ggml_tensor * beta  = op->src[4];
+    const ggml_tensor * state = op->src[5];
+    const ggml_tensor * pk    = op->src[6];
+    const ggml_tensor * pv    = op->src[7];
+    const ggml_tensor * pgb   = op->src[8];
+    const ggml_tensor * n_rep = op->src[9];
+
+    const int64_t K      = ggml_get_op_params_i32(op, 0);
+    const int64_t n_pend = ggml_get_op_params_i32(op, 1);
+    if (K < 1 || n_pend <= 0) {
+        return false;
+    }
+    if (op->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32 ||
+        g->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32 || state->type != GGML_TYPE_F32 ||
+        pk->type != GGML_TYPE_F32 || pv->type != GGML_TYPE_F32 || pgb->type != GGML_TYPE_F32 ||
+        n_rep->type != GGML_TYPE_I32) {
+        return false;
+    }
+    const int64_t S_v      = v->ne[0];
+    const int64_t H        = v->ne[1];
+    const int64_t n_tokens = v->ne[2];
+    const int64_t n_seqs   = v->ne[3];
+    if (S_v <= 0 || S_v > 256 || H <= 0 || n_tokens <= 0 || n_seqs <= 0) {
+        return false;
+    }
+    if (q->ne[0] != S_v || k->ne[0] != S_v || q->ne[2] != n_tokens || k->ne[2] != n_tokens ||
+        q->ne[1] <= 0 || k->ne[1] <= 0 || H % q->ne[1] != 0 || H % k->ne[1] != 0 ||
+        q->ne[3] <= 0 || k->ne[3] <= 0 || n_seqs % q->ne[3] != 0 || n_seqs % k->ne[3] != 0) {
+        return false;
+    }
+    if ((g->ne[0] != 1 && g->ne[0] != S_v) || g->ne[1] != H || g->ne[2] != n_tokens || g->ne[3] != n_seqs ||
+        beta->ne[0] != 1 || beta->ne[1] != H || beta->ne[2] != n_tokens || beta->ne[3] != n_seqs) {
+        return false;
+    }
+    if (state->ne[0] != S_v || state->ne[1] != S_v || state->ne[2] != H || state->ne[3] != n_seqs ||
+        state->nb[0] != sizeof(float) || state->nb[1] != (size_t) S_v * sizeof(float) ||
+        state->nb[2] != (size_t) (S_v * S_v) * sizeof(float)) {
+        return false;
+    }
+    if (pk->ne[0] != S_v || pk->ne[1] != k->ne[1] || pk->ne[2] != n_pend || pk->ne[3] != n_seqs ||
+        pv->ne[0] != S_v || pv->ne[1] != H || pv->ne[2] != n_pend || pv->ne[3] != n_seqs ||
+        pgb->ne[0] != g->ne[0] || pgb->ne[1] != H || pgb->ne[2] != 2 * n_pend || pgb->ne[3] != n_seqs ||
+        n_rep->ne[0] < n_seqs) {
+        return false;
+    }
+    if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(float) || v->nb[0] != sizeof(float) ||
+        g->nb[0] != sizeof(float) || beta->nb[0] != sizeof(float) || pk->nb[0] != sizeof(float) ||
+        pv->nb[0] != sizeof(float) || pgb->nb[0] != sizeof(float) || n_rep->nb[0] != sizeof(int32_t) ||
+        !ggml_is_contiguous(op)) {
+        return false;
+    }
+    const int64_t need_out = S_v * H * n_tokens * n_seqs + S_v * S_v * H * n_seqs * K;
+    if (ggml_nelements(op) < need_out) {
+        return false;
+    }
+    for (int i = 0; i < 10; ++i) {
+        if (!gdn_is_plain(op->src[i])) {
+            return false;
+        }
+    }
+    return gdn_is_plain(op);
+}
+
+size_t spacemit_gdn_replay_workspace(const ggml_tensor * node, uint32_t n_tiles) {
+    const uint32_t tiles = std::max<uint32_t>(1, n_tiles);
+    return (size_t) gdn_replay_tile_floats(gdn_shape_of(node)) * tiles * sizeof(float);
+}
+
+bool spacemit_kernel_gated_delta_net_replay(spacemit_tile * tile_p, ggml_tensor * dst) {
+    const spacemit_tile & tile      = *tile_p;
+    const gdn_shape       sh        = gdn_shape_of(dst);
+    const int64_t         per_tile  = gdn_replay_tile_floats(sh);
+    const size_t          needed    = (size_t) per_tile * tile.nth * sizeof(float);
+    if (tile.nth == 0 || tile.nth > SPACEMIT_MAX_TILES || tile.workspace == nullptr ||
+        tile.workspace_size < needed) {
+        GGML_LOG_ERROR("FlagOS SpacemiT: gdn.f32.replay needs %zu scratch bytes for %u tiles, has %zu\n", needed,
+                       tile.nth, tile.workspace_size);
+        return false;
+    }
+
+    const ggml_tensor * src_q     = dst->src[0];
+    const ggml_tensor * src_k     = dst->src[1];
+    const ggml_tensor * src_v     = dst->src[2];
+    const ggml_tensor * src_g     = dst->src[3];
+    const ggml_tensor * src_beta  = dst->src[4];
+    const ggml_tensor * src_state = dst->src[5];
+    const ggml_tensor * src_pk    = dst->src[6];
+    const ggml_tensor * src_pv    = dst->src[7];
+    const ggml_tensor * src_pgb   = dst->src[8];
+    const ggml_tensor * src_n_rep = dst->src[9];
+
+    const int64_t S_v      = sh.S_v;
+    const int64_t H        = sh.H;
+    const int64_t n_tokens = sh.n_tokens;
+    const int64_t n_seqs   = sh.n_seqs;
+    const int64_t K        = sh.K;
+    const int64_t n_pend   = ggml_get_op_params_i32(dst, 1);
+    const bool    keep     = ggml_get_op_params_i32(dst, 2) != 0;
+    const bool    kda      = src_g->ne[0] == S_v;
+
+    const int64_t state_seq_stride    = (int64_t) (src_state->nb[3] / sizeof(float));
+    const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
+    const float * state_in_base       = static_cast<const float *>(src_state->data);
+    float *       attn_out_base       = static_cast<float *>(dst->data);
+    float *       state_out_base      = attn_out_base + S_v * H * n_tokens * n_seqs;
+    const float   scale               = 1.0f / sqrtf((float) S_v);
+
+    float * scratch    = reinterpret_cast<float *>(tile.workspace) + per_tile * tile.ith;
+    float * delta      = scratch;
+    float * state_work = scratch + 3 * S_v;
+
+    int64_t ir0 = 0, ir1 = 0;
+    tile_range(H * n_seqs, tile, ir0, ir1);
+    if (ir0 >= ir1) {
+        return true;
+    }
+
+    const int64_t rq3 = n_seqs / src_q->ne[3];
+    const int64_t rk3 = n_seqs / src_k->ne[3];
+    const auto *  n_rep_data = static_cast<const int32_t *>(src_n_rep->data);
+
+#if defined(GGML_FLAGOS_SPACEMIT_RVV)
+    const bool use_rvv = !spacemit_use_reference() && S_v <= (int64_t) __riscv_vsetvlmax_e32m8();
+#else
+    const bool use_rvv = false;
+#endif
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t iv1 = ir % H;
+        const int64_t iv3 = ir / H;
+        const int64_t iq1 = iv1 % src_q->ne[1];
+        const int64_t ik1 = iv1 % src_k->ne[1];
+        const int64_t iq3 = iv3 / rq3;
+        const int64_t ik3 = iv3 / rk3;
+
+        const int64_t n_r = n_rep_data[iv3];
+        if (n_r < 0 || n_r > n_pend) {
+            GGML_LOG_ERROR("FlagOS SpacemiT: gdn.f32.replay: n_rep[%lld]=%lld out of [0, %lld]\n", (long long) iv3,
+                           (long long) n_r, (long long) n_pend);
+            return false;
+        }
+
+        float *       s_out = (K > 1 || keep) ? state_work : (state_out_base + (iv3 * H + iv1) * S_v * S_v);
+        const float * s_in  = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
+        std::memcpy(s_out, s_in, (size_t) (S_v * S_v) * sizeof(float));
+
+        const char * pk  = static_cast<const char *>(src_pk->data) + iv3 * src_pk->nb[3] + ik1 * src_pk->nb[1];
+        const char * pv  = static_cast<const char *>(src_pv->data) + iv3 * src_pv->nb[3] + iv1 * src_pv->nb[1];
+        const char * pgb = static_cast<const char *>(src_pgb->data) + iv3 * src_pgb->nb[3] + iv1 * src_pgb->nb[1];
+
+        for (int64_t t = 0; t < n_r; ++t) {
+            const float * k_d      = reinterpret_cast<const float *>(pk + t * src_pk->nb[2]);
+            const float * v_d      = reinterpret_cast<const float *>(pv + t * src_pv->nb[2]);
+            const float * g_d      = reinterpret_cast<const float *>(pgb + t * src_pgb->nb[2]);
+            const float   beta_val = *reinterpret_cast<const float *>(pgb + (n_pend + t) * src_pgb->nb[2]);
+
+#if defined(GGML_FLAGOS_SPACEMIT_RVV)
+            if (use_rvv) {
+                const size_t       vl = __riscv_vsetvl_e32m4((size_t) S_v);
+                const bool         m4 = (int64_t) vl == S_v;
+                if (m4) {
+                    const vfloat32m4_t kv = __riscv_vle32_v_f32m4(k_d, vl);
+                    vfloat32m4_t       dv;
+                    if (kda) {
+                        for (int64_t i = 0; i < S_v; ++i) {
+                            delta[i] = expf(g_d[i]);
+                        }
+                        dv = __riscv_vle32_v_f32m4(delta, vl);
+                    } else {
+                        dv = __riscv_vfmv_v_f_f32m4(expf(g_d[0]), vl);
+                    }
+                    const vfloat32m1_t zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        float *      row = s_out + j * S_v;
+                        vfloat32m4_t s   = __riscv_vfmul_vv_f32m4(__riscv_vle32_v_f32m4(row, vl), dv, vl);
+                        const float  sk  = __riscv_vfmv_f_s_f32m1_f32(
+                            __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(s, kv, vl), zero, vl));
+                        const float dj = (v_d[j] - sk) * beta_val;
+                        __riscv_vse32_v_f32m4(row, __riscv_vfmacc_vf_f32m4(s, dj, kv, vl), vl);
+                    }
+                } else {
+                    const size_t       vl8 = __riscv_vsetvl_e32m8((size_t) S_v);
+                    const vfloat32m8_t kv  = __riscv_vle32_v_f32m8(k_d, vl8);
+                    vfloat32m8_t       dv;
+                    if (kda) {
+                        for (int64_t i = 0; i < S_v; ++i) {
+                            delta[i] = expf(g_d[i]);
+                        }
+                        dv = __riscv_vle32_v_f32m8(delta, vl8);
+                    } else {
+                        dv = __riscv_vfmv_v_f_f32m8(expf(g_d[0]), vl8);
+                    }
+                    const vfloat32m1_t zero = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        float *      row = s_out + j * S_v;
+                        vfloat32m8_t s   = __riscv_vfmul_vv_f32m8(__riscv_vle32_v_f32m8(row, vl8), dv, vl8);
+                        const float  sk  = __riscv_vfmv_f_s_f32m1_f32(
+                            __riscv_vfredusum_vs_f32m8_f32m1(__riscv_vfmul_vv_f32m8(s, kv, vl8), zero, vl8));
+                        const float dj = (v_d[j] - sk) * beta_val;
+                        __riscv_vse32_v_f32m8(row, __riscv_vfmacc_vf_f32m8(s, dj, kv, vl8), vl8);
+                    }
+                }
+                continue;
+            }
+#endif
+            (void) use_rvv;
+            if (kda) {
+                for (int64_t i = 0; i < S_v; ++i) {
+                    delta[i] = expf(g_d[i]);
+                }
+                for (int64_t j = 0; j < S_v; ++j) {
+                    float * row = s_out + j * S_v;
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        row[i] *= delta[i];
+                    }
+                }
+            } else {
+                const float dec = expf(g_d[0]);
+                for (int64_t i = 0; i < S_v * S_v; ++i) {
+                    s_out[i] *= dec;
+                }
+            }
+            for (int64_t j = 0; j < S_v; ++j) {
+                const float * row = s_out + j * S_v;
+                float         sum = 0.0f;
+                for (int64_t i = 0; i < S_v; ++i) {
+                    sum += row[i] * k_d[i];
+                }
+                delta[j] = (v_d[j] - sum) * beta_val;
+            }
+            for (int64_t j = 0; j < S_v; ++j) {
+                float *     row = s_out + j * S_v;
+                const float dj  = delta[j];
+                for (int64_t i = 0; i < S_v; ++i) {
+                    row[i] += k_d[i] * dj;
+                }
+            }
+        }
+
+        if (keep) {
+            std::memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v, s_out, (size_t) (S_v * S_v) * sizeof(float));
+        }
+
+        float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            const float * q_d      = reinterpret_cast<const float *>(static_cast<const char *>(src_q->data) +
+                                                                     iq3 * src_q->nb[3] + t * src_q->nb[2] +
+                                                                     iq1 * src_q->nb[1]);
+            const float * k_d      = reinterpret_cast<const float *>(static_cast<const char *>(src_k->data) +
+                                                                     ik3 * src_k->nb[3] + t * src_k->nb[2] +
+                                                                     ik1 * src_k->nb[1]);
+            const float * v_d      = reinterpret_cast<const float *>(static_cast<const char *>(src_v->data) +
+                                                                     iv3 * src_v->nb[3] + t * src_v->nb[2] +
+                                                                     iv1 * src_v->nb[1]);
+            const float   beta_val = *reinterpret_cast<const float *>(static_cast<const char *>(src_beta->data) +
+                                                                      iv3 * src_beta->nb[3] + t * src_beta->nb[2] +
+                                                                      iv1 * src_beta->nb[1]);
+            const float * g_d      = reinterpret_cast<const float *>(static_cast<const char *>(src_g->data) +
+                                                                     iv3 * src_g->nb[3] + t * src_g->nb[2] +
+                                                                     iv1 * src_g->nb[1]);
+
+#if defined(GGML_FLAGOS_SPACEMIT_RVV)
+            if (use_rvv) {
+                const float kq = rvv_gdn_dot_f32(k_d, q_d, S_v);
+                if (S_v <= (int64_t) __riscv_vsetvlmax_e32m4()) {
+                    const size_t       vl = __riscv_vsetvl_e32m4((size_t) S_v);
+                    const vfloat32m4_t kv = __riscv_vle32_v_f32m4(k_d, vl);
+                    const vfloat32m4_t qv = __riscv_vle32_v_f32m4(q_d, vl);
+                    vfloat32m4_t       dv;
+                    if (kda) {
+                        for (int64_t i = 0; i < S_v; ++i) {
+                            delta[i] = expf(g_d[i]);
+                        }
+                        dv = __riscv_vle32_v_f32m4(delta, vl);
+                    } else {
+                        dv = __riscv_vfmv_v_f_f32m4(expf(g_d[0]), vl);
+                    }
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        attn_data[j] =
+                            rvv_gdn_fused_row_f32(s_out + j * S_v, s_out + j * S_v, kv, qv, dv, v_d[j], beta_val, kq,
+                                                  scale, vl);
+                    }
+                } else {
+                    const size_t       vl = __riscv_vsetvl_e32m8((size_t) S_v);
+                    const vfloat32m8_t kv = __riscv_vle32_v_f32m8(k_d, vl);
+                    const vfloat32m8_t qv = __riscv_vle32_v_f32m8(q_d, vl);
+                    vfloat32m8_t       dv;
+                    if (kda) {
+                        for (int64_t i = 0; i < S_v; ++i) {
+                            delta[i] = expf(g_d[i]);
+                        }
+                        dv = __riscv_vle32_v_f32m8(delta, vl);
+                    } else {
+                        dv = __riscv_vfmv_v_f_f32m8(expf(g_d[0]), vl);
+                    }
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        attn_data[j] =
+                            rvv_gdn_fused_row_f32(s_out + j * S_v, s_out + j * S_v, kv, qv, dv, v_d[j], beta_val, kq,
+                                                  scale, vl);
+                    }
+                }
+            } else
+#endif
+            {
+                if (kda) {
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        delta[i] = expf(g_d[i]);
+                    }
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        float * row = s_out + j * S_v;
+                        for (int64_t i = 0; i < S_v; ++i) {
+                            row[i] *= delta[i];
+                        }
+                    }
+                } else {
+                    const float dec = expf(g_d[0]);
+                    for (int64_t i = 0; i < S_v * S_v; ++i) {
+                        s_out[i] *= dec;
+                    }
+                }
+                for (int64_t j = 0; j < S_v; ++j) {
+                    const float * row = s_out + j * S_v;
+                    float         sum = 0.0f;
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        sum += row[i] * k_d[i];
+                    }
+                    delta[j] = (v_d[j] - sum) * beta_val;
+                }
+                for (int64_t j = 0; j < S_v; ++j) {
+                    float *     row = s_out + j * S_v;
+                    const float dj  = delta[j];
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        row[i] += k_d[i] * dj;
+                    }
+                }
+                for (int64_t j = 0; j < S_v; ++j) {
+                    const float * row = s_out + j * S_v;
+                    float         sum = 0.0f;
+                    for (int64_t i = 0; i < S_v; ++i) {
+                        sum += row[i] * q_d[i];
+                    }
+                    attn_data[j] = sum * scale;
+                }
+            }
+
+            attn_data += S_v * H;
+            if (K > 1 && !keep) {
+                const int64_t target_slot = n_tokens - 1 - t;
+                if (target_slot >= 0 && target_slot < K) {
+                    float * state_snapshot =
+                        state_out_base + target_slot * state_size_per_snap + (iv3 * H + iv1) * S_v * S_v;
+                    std::memcpy(state_snapshot, s_out, (size_t) (S_v * S_v) * sizeof(float));
+                }
+            }
+        }
+    }
+    return true;
 }
