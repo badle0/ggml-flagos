@@ -24,6 +24,8 @@ enum class iluvatar_grid_mode {
     attn_masked_decode_2d,     // (split_k, Q_CTX * Z * q_head_num, 1)
     attn_masked_decode_gqa_2d, // (split_k, Q_CTX * Z * kv_head_num, 1)
     attn_masked_reduce_1d,     // (Q_CTX * Z * q_head_num, 1, 1)
+    attn_mask_classify_2d,     // (ceil(Q_CTX / tile_m), ceil(KV_CTX / tile_n), 1)
+    attn_mask_schedule_1d,     // (ceil(Q_CTX / tile_m), 1, 1)
     index_2d,        // (ceil(M / tile_m), ceil(N / tile_n), 1)
     index_copy_3d,   // (ceil(inner / tile_n), ceil(L / tile_m), outer)
     cat_copy_1d,         // (outer * ceil(L / block_elems), 1, 1)
@@ -61,6 +63,9 @@ enum class iluvatar_arg_role {
     attn_partial_out_ptr,
     attn_partial_l_ptr,
     attn_partial_m_ptr,
+    attn_tile_type,
+    attn_zero_range,
+    attn_partial_idx,
     global_scratch,
     profile_scratch,
 
@@ -132,6 +137,7 @@ enum class iluvatar_arg_role {
     attn_op_sh,
     attn_op_ss,
     attn_op_sd,
+    attn_n_kv_blocks,
 
     // Rotary embedding (fused/rotary_embedding.py)
     rope_seq_len,

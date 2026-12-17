@@ -311,6 +311,39 @@ void test_manifest_phase1_phase2_and_weight_repack() {
         "\"num_ctas\": 1, \"block_elems\": 256, \"tile_m\": 2, \"tile_n\": 16, \"tile_k\": 256, \"shared_mem_bytes\": 0, "
         "\"global_scratch_bytes\": 0, \"global_scratch_align\": 1, \"profile_scratch_bytes\": 0, \"profile_scratch_align\": 1 },\n"
         "      \"args\": [ { \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 } ]\n"
+        "    },\n"
+        "    {\n"
+        "      \"id\": \"attn_mask_classify_v2_mf16\", \"op\": \"FLASH_ATTN_EXT\", \"artifact\": \"k.cubin\", \"format\": \"cubin\", "
+        "\"sha256\": \"" + sha + "\", \"symbol\": \"attn_mask_classify_v2_mf16\", \"kernel_source\": \"exp::prefill_v2\",\n"
+        "      \"contract\": { \"dtype_dst\": \"f32\", \"dtype_src\": [\"f16\"], \"contiguous\": false, "
+        "\"same_shape\": false, \"max_ne\": 2147483647, \"has_mask\": 1, \"variant\": \"mask_classify_v2\" },\n"
+        "      \"tune\": { \"group\": \"g9\", \"config_id\": \"bm128_bn128_w4_s1\", \"num_stages\": 1, \"bench_ns\": 2000, \"is_default\": true },\n"
+        "      \"launch\": { \"grid_mode\": \"attn_mask_classify_2d\", \"block_x\": 256, \"block_y\": 1, \"block_z\": 1, \"num_warps\": 4, "
+        "\"num_ctas\": 1, \"block_elems\": 128, \"tile_m\": 128, \"tile_n\": 128, \"tile_k\": 1, \"shared_mem_bytes\": 0, "
+        "\"global_scratch_bytes\": 0, \"global_scratch_align\": 1, \"profile_scratch_bytes\": 0, \"profile_scratch_align\": 1 },\n"
+        "      \"args\": [ { \"role\": \"src3\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_tile_type\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_n_kv_blocks\", \"kind\": \"i32\", \"bytes\": 4 } ]\n"
+        "    },\n"
+        "    {\n"
+        "      \"id\": \"attn_mask_schedule_v2\", \"op\": \"FLASH_ATTN_EXT\", \"artifact\": \"k.cubin\", \"format\": \"cubin\", "
+        "\"sha256\": \"" + sha + "\", \"symbol\": \"attn_mask_schedule_v2\", \"kernel_source\": \"exp::prefill_v2\",\n"
+        "      \"contract\": { \"dtype_dst\": \"f32\", \"dtype_src\": [], \"contiguous\": false, "
+        "\"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"mask_schedule_v2\" },\n"
+        "      \"tune\": { \"group\": \"g10\", \"config_id\": \"bm128_bn128_w1_s1\", \"num_stages\": 1, \"bench_ns\": 1000, \"is_default\": true },\n"
+        "      \"launch\": { \"grid_mode\": \"attn_mask_schedule_1d\", \"block_x\": 64, \"block_y\": 1, \"block_z\": 1, \"num_warps\": 1, "
+        "\"num_ctas\": 1, \"block_elems\": 128, \"tile_m\": 128, \"tile_n\": 128, \"tile_k\": 1, \"shared_mem_bytes\": 0, "
+        "\"global_scratch_bytes\": 0, \"global_scratch_align\": 1, \"profile_scratch_bytes\": 0, \"profile_scratch_align\": 1 },\n"
+        "      \"args\": [ { \"role\": \"attn_tile_type\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_zero_range\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_partial_idx\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_n_kv_blocks\", \"kind\": \"i32\", \"bytes\": 4 } ]\n"
+        "    },\n"
+        "    {\n"
+        "      \"id\": \"attn_masked_prefill_v2_f16_mf16_d128_g4\", \"op\": \"FLASH_ATTN_EXT\", \"artifact\": \"k.cubin\", \"format\": \"cubin\", "
+        "\"sha256\": \"" + sha + "\", \"symbol\": \"attn_masked_prefill_v2_f16_mf16_d128_g4\", \"kernel_source\": \"exp::prefill_v2\",\n"
+        "      \"contract\": { \"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f16\", \"f16\", \"f16\"], \"contiguous\": false, "
+        "\"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": 128, \"group_head\": 4, \"has_mask\": 1, \"variant\": \"masked_prefill_v2\" },\n"
+        "      \"tune\": { \"group\": \"g11\", \"config_id\": \"bm128_bn128_w8_s1\", \"num_stages\": 1, \"bench_ns\": 4000, \"is_default\": true },\n"
+        "      \"launch\": { \"grid_mode\": \"attn_prefill_2d\", \"block_x\": 512, \"block_y\": 1, \"block_z\": 1, \"num_warps\": 8, "
+        "\"num_ctas\": 1, \"block_elems\": 128, \"tile_m\": 128, \"tile_n\": 128, \"tile_k\": 1, \"shared_mem_bytes\": 0, "
+        "\"global_scratch_bytes\": 0, \"global_scratch_align\": 1, \"profile_scratch_bytes\": 0, \"profile_scratch_align\": 1 },\n"
+        "      \"args\": [ { \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_zero_range\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_partial_idx\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 } ]\n"
         "    }\n"
         "  ]\n"
         "}\n";
@@ -321,7 +354,7 @@ void test_manifest_phase1_phase2_and_weight_repack() {
     CHECK(iluvatar_manifest_load(mpath, "ivcore11", 64, &m, &detail));
     CHECK(m.flaggems_ext_commit == "5cb76c6");
     CHECK(m.runtime_dim_shim == "ast_strip_non_tile_constexpr_v1_trial");
-    CHECK(m.kernels.size() == 8);
+    CHECK(m.kernels.size() == 11);
     CHECK(m.kernels[0].op == GGML_OP_MUL_MAT_ID && m.kernels[0].contract.dtype_src[0] == GGML_TYPE_Q4_0);
     CHECK(m.kernels[0].contract.top_k == 8 && m.kernels[0].contract.quant_bits == 4 && m.kernels[0].contract.group_size == 32);
     CHECK(m.kernels[1].op == GGML_OP_MUL_MAT_ID && m.kernels[1].launch.grid_mode == iluvatar_grid_mode::moe_words_2d);
@@ -348,6 +381,18 @@ void test_manifest_phase1_phase2_and_weight_repack() {
           m.kernels[7].contract.dtype_src.size() == 2 && m.kernels[7].contract.dtype_src[0] == GGML_TYPE_F16 &&
           m.kernels[7].contract.dtype_src[1] == GGML_TYPE_F32 && m.kernels[7].contract.even_k == 1 &&
           m.kernels[7].contract.shape_bucket.min_m == 2 && m.kernels[7].contract.shape_bucket.max_m == 2);
+    CHECK(m.kernels[8].op == GGML_OP_FLASH_ATTN_EXT &&
+          m.kernels[8].launch.grid_mode == iluvatar_grid_mode::attn_mask_classify_2d);
+    CHECK(m.kernels[8].contract.variant == "mask_classify_v2" && m.kernels[8].contract.has_mask == 1 &&
+          m.kernels[8].launch.tile_m == 128 && m.kernels[8].launch.tile_n == 128);
+    CHECK(m.kernels[9].op == GGML_OP_FLASH_ATTN_EXT &&
+          m.kernels[9].launch.grid_mode == iluvatar_grid_mode::attn_mask_schedule_1d);
+    CHECK(m.kernels[9].contract.variant == "mask_schedule_v2" && m.kernels[9].contract.dtype_src.empty() &&
+          m.kernels[9].launch.tile_m == 128 && m.kernels[9].launch.tile_n == 128);
+    CHECK(m.kernels[10].op == GGML_OP_FLASH_ATTN_EXT &&
+          m.kernels[10].launch.grid_mode == iluvatar_grid_mode::attn_prefill_2d);
+    CHECK(m.kernels[10].contract.variant == "masked_prefill_v2" && m.kernels[10].contract.head_dim == 128 &&
+          m.kernels[10].contract.group_head == 4 && m.kernels[10].contract.has_mask == 1);
 
     std::remove(mpath.c_str());
     std::remove(cpath.c_str());
@@ -1945,10 +1990,13 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         const std::string saved_gqa     = prev_gqa != nullptr ? std::string(prev_gqa) : std::string();
         const char *      prev_prefill  = std::getenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM");
         const std::string saved_prefill = prev_prefill != nullptr ? std::string(prev_prefill) : std::string();
+        const char *      prev_pref_v2  = std::getenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2");
+        const std::string saved_pref_v2 = prev_pref_v2 != nullptr ? std::string(prev_pref_v2) : std::string();
         unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
         unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
         unsetenv("FLAGOS_ILUVATAR_ATTN_GQA");
         unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM");
+        unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2");
 
         auto run_fa_check = [&](int n_q, int n_kv, const std::vector<ggml_fp16_t> * hMask,
                                 float tol, int all_masked_q_slot) {
@@ -2373,6 +2421,71 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM");
         }
 
+        // 13h. Scheduled dirKT + CoreX SME Prefill FlashAttention v2 (classify -> schedule -> masked_prefill_v2):
+        //      - Odd causal Q=130, KV=257 (F16 KV, F16 mask, D=128, Hq=8, Hkv=2, G=4)
+        //      - c=2 disjoint 2-slot mask (Q=256, KV=512) exercising per-Q-block ZeroRange + PartialIdx schedules
+        //      - Leading all-masked 128x128 block + finite ALiBi-like non-zero bias + all-masked row (zero NaNs)
+        //      - FLAGOS_ILUVATAR_ATTN_PREFILL_V2=0 fallback check (verifying parity when v2 is disabled)
+        {
+            // (a) Odd causal Q=130, KV=257 (both v2=1 default and v2=0 fallback)
+            constexpr int            q_odd  = 130;
+            constexpr int            kv_odd = 257;
+            std::vector<ggml_fp16_t> hOddCausal(static_cast<size_t>(q_odd * kv_odd), neg_inf_f16);
+            for (int qi = 0; qi < q_odd; ++qi) {
+                const int limit = kv_odd - q_odd + qi + 1;
+                for (int ki = 0; ki < limit; ++ki) {
+                    hOddCausal[static_cast<size_t>(qi * kv_odd + ki)] = zero_f16;
+                }
+            }
+            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2", "1", 1);
+            run_fa_check(q_odd, kv_odd, &hOddCausal, 2e-3f, -1);
+            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2", "0", 1);
+            run_fa_check(q_odd, kv_odd, &hOddCausal, 2e-3f, -1);
+
+            // (b) c=2 disjoint 2-slot mask: Q=256, KV=512
+            //     Slot 0 (qi in [0, 128)) attends causal within [0, 256);
+            //     Slot 1 (qi in [128, 256)) attends causal within [256, 512).
+            //     Block (bm=0, bn=0) is all-zero (ZeroRange=[0,1)); (bm=1, bn=2) is all-zero (ZeroRange=[2,3)).
+            constexpr int            q_c2  = 256;
+            constexpr int            kv_c2 = 512;
+            std::vector<ggml_fp16_t> hC2Disjoint(static_cast<size_t>(q_c2 * kv_c2), neg_inf_f16);
+            for (int qi = 0; qi < 128; ++qi) {
+                const int limit = 128 + qi + 1;
+                for (int ki = 0; ki < limit; ++ki) {
+                    hC2Disjoint[static_cast<size_t>(qi * kv_c2 + ki)] = zero_f16;
+                }
+            }
+            for (int qi = 128; qi < 256; ++qi) {
+                const int local_q = qi - 128;
+                const int limit   = 256 + 128 + local_q + 1;
+                for (int ki = 256; ki < limit; ++ki) {
+                    hC2Disjoint[static_cast<size_t>(qi * kv_c2 + ki)] = zero_f16;
+                }
+            }
+            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2", "1", 1);
+            run_fa_check(q_c2, kv_c2, &hC2Disjoint, 2e-3f, -1);
+            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2", "0", 1);
+            run_fa_check(q_c2, kv_c2, &hC2Disjoint, 2e-3f, -1);
+
+            // (c) Leading all-masked 128x128 block + finite non-zero ALiBi-like bias + all-masked last row
+            constexpr int            q_alibi  = 130;
+            constexpr int            kv_alibi = 384;
+            std::vector<ggml_fp16_t> hAlibi(static_cast<size_t>(q_alibi * kv_alibi), neg_inf_f16);
+            for (int qi = 0; qi < q_alibi - 1; ++qi) {
+                const int k_start = (qi < 128) ? 128 : 0;
+                for (int ki = k_start; ki < kv_alibi; ++ki) {
+                    // Mix an all-zero middle block [128, 256) on qi >= 128 with finite ALiBi-like bias elsewhere
+                    const float bias = (qi >= 128 && ki >= 128 && ki < 256)
+                                           ? 0.0f
+                                           : (-0.01f * static_cast<float>(std::abs(ki - qi) % 37 + 1));
+                    hAlibi[static_cast<size_t>(qi * kv_alibi + ki)] = ggml_fp32_to_fp16(bias);
+                }
+            }
+            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2", "1", 1);
+            run_fa_check(q_alibi, kv_alibi, &hAlibi, 2e-3f, /*all_masked_q_slot=*/q_alibi - 1);
+            unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2");
+        }
+
         if (prev_max_q != nullptr) {
             setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q", saved_max_q.c_str(), 1);
         } else {
@@ -2392,6 +2505,11 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM", saved_prefill.c_str(), 1);
         } else {
             unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM");
+        }
+        if (prev_pref_v2 != nullptr) {
+            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2", saved_pref_v2.c_str(), 1);
+        } else {
+            unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2");
         }
     }
 

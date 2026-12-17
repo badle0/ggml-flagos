@@ -862,6 +862,21 @@ def load_masked_attn_prefill_jit():
     return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_prefill_kernel)
 
 
+def load_mask_tile_classify_v2_jit():
+    """Load experimental/masked_attn_decode_splitk.py::mask_tile_classify_v2_kernel."""
+    return unwrap_jit(_load_masked_attn_decode_mod().mask_tile_classify_v2_kernel)
+
+
+def load_mask_build_schedule_v2_jit():
+    """Load experimental/masked_attn_decode_splitk.py::mask_build_schedule_v2_kernel."""
+    return unwrap_jit(_load_masked_attn_decode_mod().mask_build_schedule_v2_kernel)
+
+
+def load_masked_attn_prefill_v2_jit():
+    """Load experimental/masked_attn_decode_splitk.py::masked_attn_prefill_v2_kernel."""
+    return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_prefill_v2_kernel)
+
+
 def make_ast_source(
     jit_fn,
     signature: Dict[str, str],
@@ -3317,6 +3332,162 @@ def build_all_kernel_specs(
                                     "Mask", "stride_m_b", "stride_m_h", "stride_m_q", "stride_m_kv",
                                 ),
                             ))
+
+        # 15e. FLASH_ATTN_EXT scheduled dirKT + CoreX SME Prefill FlashAttention v2:
+        #      experimental/masked_attn_decode_splitk.py::{mask_tile_classify_v2_kernel,
+        #      mask_build_schedule_v2_kernel, masked_attn_prefill_v2_kernel}
+        for m_dt in ("f16", "f32"):
+            specs.append(KernelSpec(
+                base_id=f"attn_mask_classify_v2_m{m_dt}",
+                op="FLASH_ATTN_EXT",
+                kernel_source="experimental.masked_attn_decode_splitk::mask_tile_classify_v2_kernel",
+                loader=load_mask_tile_classify_v2_jit,
+                signature_builder=(lambda _c, mdt=m_dt: {
+                    "Mask": GGML_TO_TRITON_PTR[mdt],
+                    "TileType": "*u8",
+                    "stride_m_q": "i32",
+                    "Q_CTX": "i32",
+                    "KV_CTX": "i32",
+                    "N_KV_BLOCKS": "i32",
+                }),
+                constexpr_builder=lambda c: dict(c.constexprs),
+                role_map={
+                    "Mask": ("src3", ("ptr",)),
+                    "TileType": ("attn_tile_type", ("ptr",)),
+                    "stride_m_q": ("src3_s1", ("i32", "i64")),
+                    "Q_CTX": ("attn_q_ctx", ("i32", "i64")),
+                    "KV_CTX": ("attn_kv_ctx", ("i32", "i64")),
+                    "N_KV_BLOCKS": ("attn_n_kv_blocks", ("i32", "i64")),
+                },
+                grid_mode="attn_mask_classify_2d",
+                contract={
+                    "dtype_dst": "f32",
+                    "dtype_src": [m_dt],
+                    "contiguous": False,
+                    "same_shape": False,
+                    "max_ne": 2147483647,
+                    "has_mask": 1,
+                    "variant": "mask_classify_v2",
+                },
+                tune_group=f"attn_mask_classify_v2_m{m_dt}",
+                candidates=[
+                    TuneCandidate("bm128_bn128_w4_s1", {"BLOCK_M": 128, "BLOCK_N": 128}, 4, 1, 128, 128, 1, 128),
+                ],
+            ))
+
+        specs.append(KernelSpec(
+            base_id="attn_mask_schedule_v2",
+            op="FLASH_ATTN_EXT",
+            kernel_source="experimental.masked_attn_decode_splitk::mask_build_schedule_v2_kernel",
+            loader=load_mask_build_schedule_v2_jit,
+            signature_builder=lambda _c: {
+                "TileType": "*u8",
+                "ZeroRange": "*i32",
+                "PartialIdx": "*i32",
+                "N_KV_BLOCKS": "i32",
+            },
+            constexpr_builder=lambda _c: {},
+            role_map={
+                "TileType": ("attn_tile_type", ("ptr",)),
+                "ZeroRange": ("attn_zero_range", ("ptr",)),
+                "PartialIdx": ("attn_partial_idx", ("ptr",)),
+                "N_KV_BLOCKS": ("attn_n_kv_blocks", ("i32", "i64")),
+            },
+            grid_mode="attn_mask_schedule_1d",
+            contract={
+                "dtype_dst": "f32",
+                "dtype_src": [],
+                "contiguous": False,
+                "same_shape": False,
+                "max_ne": 2147483647,
+                "variant": "mask_schedule_v2",
+            },
+            tune_group="attn_mask_schedule_v2",
+            candidates=[
+                TuneCandidate("bm128_bn128_w1_s1", {}, 1, 1, 128, 128, 1, 128),
+            ],
+        ))
+
+        prefill_v2_attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16)}
+        prefill_v2_cands = [
+            TuneCandidate("bm128_bn128_w8_s1", {"BLOCK_M": 128, "BLOCK_N": 128}, 8, 1, 128, 128, 1, 128),
+        ]
+        for kv_dt in ("f16", "bf16"):
+            for m_dt in ("f16", "f32"):
+                for head_dim in (64, 128):
+                    for group_head in (1, 2, 4, 8):
+                        specs.append(KernelSpec(
+                            base_id=f"attn_masked_prefill_v2_{kv_dt}_m{m_dt}_d{head_dim}_g{group_head}",
+                            op="FLASH_ATTN_EXT",
+                            kernel_source="experimental.masked_attn_decode_splitk::masked_attn_prefill_v2_kernel",
+                            loader=load_masked_attn_prefill_v2_jit,
+                            signature_builder=(lambda _c, kdt=kv_dt, mdt=m_dt: {
+                                "Q": "*fp32",
+                                "K": GGML_TO_TRITON_PTR[kdt],
+                                "V": GGML_TO_TRITON_PTR[kdt],
+                                "Mask": GGML_TO_TRITON_PTR[mdt],
+                                "sm_scale": "fp32",
+                                "ZeroRange": "*i32",
+                                "PartialIdx": "*i32",
+                                "Out": "*fp32",
+                                "stride_q_h": "i32",
+                                "stride_q_s": "i32",
+                                "stride_k_h": "i32",
+                                "stride_k_s": "i32",
+                                "stride_v_h": "i32",
+                                "stride_v_s": "i32",
+                                "stride_m_q": "i32",
+                                "stride_o_h": "i32",
+                                "stride_o_s": "i32",
+                                "Q_CTX": "i32",
+                                "KV_CTX": "i32",
+                                "N_KV_BLOCKS": "i32",
+                            }),
+                            constexpr_builder=(lambda c, gh=group_head, hd=head_dim: {
+                                "GROUP_HEAD": gh,
+                                "HEAD_DIM": hd,
+                                "BLOCK_M": c.constexprs["BLOCK_M"],
+                                "BLOCK_N": c.constexprs["BLOCK_N"],
+                            }),
+                            role_map={
+                                "Q": ("src0", ("ptr",)),
+                                "K": ("src1", ("ptr",)),
+                                "V": ("src2", ("ptr",)),
+                                "Mask": ("src3", ("ptr",)),
+                                "sm_scale": ("attn_sm_scale", ("f32",)),
+                                "ZeroRange": ("attn_zero_range", ("ptr",)),
+                                "PartialIdx": ("attn_partial_idx", ("ptr",)),
+                                "Out": ("dst", ("ptr",)),
+                                "stride_q_h": ("src0_s2", ("i32", "i64")),
+                                "stride_q_s": ("src0_s1", ("i32", "i64")),
+                                "stride_k_h": ("src1_s2", ("i32", "i64")),
+                                "stride_k_s": ("src1_s1", ("i32", "i64")),
+                                "stride_v_h": ("src2_s2", ("i32", "i64")),
+                                "stride_v_s": ("src2_s1", ("i32", "i64")),
+                                "stride_m_q": ("src3_s1", ("i32", "i64")),
+                                "stride_o_h": ("dst_s1", ("i32", "i64")),
+                                "stride_o_s": ("dst_s2", ("i32", "i64")),
+                                "Q_CTX": ("attn_q_ctx", ("i32", "i64")),
+                                "KV_CTX": ("attn_kv_ctx", ("i32", "i64")),
+                                "N_KV_BLOCKS": ("attn_n_kv_blocks", ("i32", "i64")),
+                            },
+                            grid_mode="attn_prefill_2d",
+                            contract={
+                                "dtype_dst": "f32",
+                                "dtype_src": ["f32", kv_dt, kv_dt, m_dt],
+                                "contiguous": False,
+                                "same_shape": False,
+                                "max_ne": 2147483647,
+                                "head_dim": head_dim,
+                                "group_head": group_head,
+                                "has_mask": 1,
+                                "variant": "masked_prefill_v2",
+                            },
+                            tune_group=f"attn_masked_prefill_v2_{kv_dt}_m{m_dt}_d{head_dim}_g{group_head}",
+                            candidates=prefill_v2_cands,
+                            attrs=prefill_v2_attrs,
+                            compile_options={"use_sme": 7},
+                        ))
 
     # 16. GET_ROWS: flag_gems.ops.index::generate_index_kernel(2, 1, 1)
     idx_cands = index_2d_candidates()

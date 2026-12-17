@@ -29,6 +29,16 @@ uint32_t cdiv_u32(int64_t a, int64_t b) {
     return q > static_cast<int64_t>(UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(q);
 }
 
+bool mul_fits_i32(int64_t a, int64_t b) {
+    if (a < 0 || b < 0) {
+        return false;
+    }
+    if (a == 0 || b == 0) {
+        return true;
+    }
+    return a <= static_cast<int64_t>(INT32_MAX) / b;
+}
+
 uint64_t tensor_addr(const ggml_tensor * t) {
     return t != nullptr && t->data != nullptr ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(t->data)) : 0;
 }
@@ -444,6 +454,10 @@ struct iluvatar_step_ctx {
     uint64_t attn_pout_ptr = 0; bool attn_pout_is_ws = false;
     uint64_t attn_pl_ptr = 0;   bool attn_pl_is_ws = false;
     uint64_t attn_pm_ptr = 0;   bool attn_pm_is_ws = false;
+    uint64_t attn_tile_type = 0;
+    uint64_t attn_zero_range = 0;
+    uint64_t attn_partial_idx = 0;
+    bool     attn_sched_in_ws = false;
 
     int64_t nelements = 0;
     int64_t nrows     = 0;
@@ -472,10 +486,11 @@ struct iluvatar_step_ctx {
     int64_t attn_q_ctx    = 1;
     int64_t attn_kv_ctx   = 1;
     float   attn_sm_scale = 1.0f;
-    int64_t attn_op_sb    = 0;
-    int64_t attn_op_sh    = 0;
-    int64_t attn_op_ss    = 0;
-    int64_t attn_op_sd    = 1;
+    int64_t attn_op_sb       = 0;
+    int64_t attn_op_sh       = 0;
+    int64_t attn_op_ss       = 0;
+    int64_t attn_op_sd       = 1;
+    int64_t attn_n_kv_blocks = 0;
 
     int64_t rope_seq_len = 1;
     int64_t rope_cos_s   = 0;
@@ -616,6 +631,16 @@ bool compute_launch_grid(const iluvatar_manifest_kernel & spec, const iluvatar_s
             *gz = 1;
             break;
         }
+        case iluvatar_grid_mode::attn_mask_classify_2d:
+            *gx = cdiv_u32(ctx.attn_q_ctx, l.tile_m);
+            *gy = cdiv_u32(ctx.attn_kv_ctx, l.tile_n);
+            *gz = 1;
+            break;
+        case iluvatar_grid_mode::attn_mask_schedule_1d:
+            *gx = cdiv_u32(ctx.attn_q_ctx, l.tile_m);
+            *gy = 1;
+            *gz = 1;
+            break;
         case iluvatar_grid_mode::index_2d:
             *gx = cdiv_u32(ctx.idx_len, l.tile_m);
             *gy = cdiv_u32(ctx.idx_inner, l.tile_n);
@@ -752,6 +777,9 @@ bool build_candidate_plan(const iluvatar_bound_kernel * bk, const iluvatar_step_
             case iluvatar_arg_role::attn_partial_out_ptr: ok = bind_ptr(idx, ctx.attn_pout_ptr, ctx.attn_pout_is_ws, &arg); break;
             case iluvatar_arg_role::attn_partial_l_ptr:   ok = bind_ptr(idx, ctx.attn_pl_ptr, ctx.attn_pl_is_ws, &arg); break;
             case iluvatar_arg_role::attn_partial_m_ptr:   ok = bind_ptr(idx, ctx.attn_pm_ptr, ctx.attn_pm_is_ws, &arg); break;
+            case iluvatar_arg_role::attn_tile_type:       ok = bind_ptr(idx, ctx.attn_tile_type, ctx.attn_sched_in_ws, &arg); break;
+            case iluvatar_arg_role::attn_zero_range:      ok = bind_ptr(idx, ctx.attn_zero_range, ctx.attn_sched_in_ws, &arg); break;
+            case iluvatar_arg_role::attn_partial_idx:     ok = bind_ptr(idx, ctx.attn_partial_idx, ctx.attn_sched_in_ws, &arg); break;
             case iluvatar_arg_role::global_scratch:
                 arg.kind       = ILUVATAR_ARG_PTR_DEVICE;
                 arg.v.ptr_addr = 0;
@@ -839,6 +867,7 @@ bool build_candidate_plan(const iluvatar_bound_kernel * bk, const iluvatar_step_
             case iluvatar_arg_role::attn_op_sh:         ok = set_scalar_arg(&arg, ma.kind, ctx.attn_op_sh, 0.0f); break;
             case iluvatar_arg_role::attn_op_ss:         ok = set_scalar_arg(&arg, ma.kind, ctx.attn_op_ss, 0.0f); break;
             case iluvatar_arg_role::attn_op_sd:         ok = set_scalar_arg(&arg, ma.kind, ctx.attn_op_sd, 0.0f); break;
+            case iluvatar_arg_role::attn_n_kv_blocks:   ok = set_scalar_arg(&arg, ma.kind, ctx.attn_n_kv_blocks, 0.0f); break;
 
             case iluvatar_arg_role::rope_seq_len:       ok = set_scalar_arg(&arg, ma.kind, ctx.rope_seq_len, 0.0f); break;
             case iluvatar_arg_role::rope_cos_stride_s:  ok = set_scalar_arg(&arg, ma.kind, ctx.rope_cos_s, 0.0f); break;
@@ -1163,6 +1192,192 @@ bool get_attn_prefill_custom_enabled() {
     return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
 }
 
+bool get_attn_prefill_v2_enabled() {
+    const char * v = std::getenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2");
+    if (v == nullptr || v[0] == '\0') {
+        return true;
+    }
+    return !(std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+}
+
+bool prefill_v2_sme_ok(const ggml_tensor * node, const ggml_tensor * q, const ggml_tensor * k,
+                       const ggml_tensor * v, const ggml_tensor * mask,
+                       const int64_t qs[4], const int64_t ks[4], const int64_t vs[4],
+                       const int64_t mask_s[4], const int64_t ds[4]) {
+    if (node == nullptr || q == nullptr || k == nullptr || v == nullptr || mask == nullptr) {
+        return false;
+    }
+    if (q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || node->ne[3] != 1) {
+        return false;
+    }
+    if (mask->ne[2] != 1 || mask->ne[3] != 1) {
+        return false;
+    }
+    if (q->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if ((k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_BF16) || v->type != k->type) {
+        return false;
+    }
+    if (mask->type != GGML_TYPE_F16 && mask->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (qs[0] != 1 || ks[0] != 1 || vs[0] != 1 || mask_s[0] != 1 || ds[0] != 1) {
+        return false;
+    }
+
+    const int64_t i32_max = static_cast<int64_t>(INT32_MAX);
+    const int64_t div16_strides[] = { qs[1], qs[2], ks[1], ks[2], vs[1], vs[2], ds[1], ds[2] };
+    for (int64_t s : div16_strides) {
+        if (s < 0 || s > i32_max || (s % 16) != 0) {
+            return false;
+        }
+    }
+    if (mask_s[1] < 0 || mask_s[1] > i32_max) {
+        return false;
+    }
+
+    const int64_t head_dim = q->ne[0];
+    const int64_t n_q      = q->ne[1];
+    const int64_t n_head   = q->ne[2];
+    const int64_t n_kv     = k->ne[1];
+    const int64_t n_hkv    = k->ne[2];
+    if ((head_dim != 64 && head_dim != 128) || n_q <= 0 || n_kv <= 0 || n_head <= 0 || n_hkv <= 0 ||
+        (n_head % n_hkv) != 0 || n_q > i32_max || n_kv > i32_max) {
+        return false;
+    }
+    const int64_t group_head = n_head / n_hkv;
+    if (group_head != 1 && group_head != 2 && group_head != 4 && group_head != 8) {
+        return false;
+    }
+
+    auto max_off_3d_fits_i32 = [&](int64_t d2, int64_t s2, int64_t d1, int64_t s1, int64_t d0) -> bool {
+        if (d2 <= 0 || d1 <= 0 || d0 <= 0 || s2 < 0 || s1 < 0) {
+            return false;
+        }
+        if (!mul_fits_i32(d2 - 1, s2) || !mul_fits_i32(d1, s1)) {
+            return false;
+        }
+        const int64_t o2 = (d2 - 1) * s2;
+        const int64_t o1 = d1 * s1;
+        return o2 <= i32_max - o1 && (o2 + o1) <= i32_max - d0;
+    };
+
+    const int64_t n_q_pad  = ((n_q + 127) / 128) * 128;
+    const int64_t n_kv_pad = ((n_kv + 127) / 128) * 128;
+    if (n_q_pad > i32_max || n_kv_pad > i32_max || !mul_fits_i32(n_q_pad / 128, n_kv_pad / 128)) {
+        return false;
+    }
+    // Check max element offsets for Q[D, Q, Hq], K[D, KV, Hkv], V[D, KV, Hkv], Mask[KV, Q], Out[D, Hq, Q]
+    if (!max_off_3d_fits_i32(n_head, qs[2], n_q_pad, qs[1], head_dim) ||
+        !max_off_3d_fits_i32(n_hkv, ks[2], n_kv_pad, ks[1], head_dim) ||
+        !max_off_3d_fits_i32(n_hkv, vs[2], n_kv_pad, vs[1], head_dim) ||
+        !max_off_3d_fits_i32(1, 0, n_q_pad, mask_s[1], n_kv_pad) ||
+        !max_off_3d_fits_i32(n_q_pad, ds[2], n_head, ds[1], head_dim)) {
+        return false;
+    }
+    return true;
+}
+
+struct masked_prefill_v2_attn_match {
+    kernel_selection classify;
+    kernel_selection schedule;
+    kernel_selection prefill;
+
+    bool found() const {
+        return classify.chosen != nullptr && schedule.chosen != nullptr && prefill.chosen != nullptr;
+    }
+};
+
+masked_prefill_v2_attn_match select_masked_prefill_v2_attn(const std::vector<iluvatar_bound_kernel> & kernels,
+                                                           const iluvatar_runtime_resources * res,
+                                                           const ggml_tensor * node,
+                                                           bool use_autotune_cache = true) {
+    masked_prefill_v2_attn_match out;
+    if (!get_attn_prefill_v2_enabled()) {
+        return out;
+    }
+    const ggml_tensor * q    = node->src[0];
+    const ggml_tensor * k    = node->src[1];
+    const ggml_tensor * v    = node->src[2];
+    const ggml_tensor * mask = node->src[3];
+    if (q == nullptr || k == nullptr || v == nullptr || mask == nullptr) {
+        return out;
+    }
+
+    int64_t qs[4], ks[4], vs[4], mask_s[4], ds[4];
+    get_elem_strides(q, qs);
+    get_elem_strides(k, ks);
+    get_elem_strides(v, vs);
+    get_elem_strides(mask, mask_s);
+    get_elem_strides(node, ds);
+    if (!prefill_v2_sme_ok(node, q, k, v, mask, qs, ks, vs, mask_s, ds)) {
+        return out;
+    }
+
+    const int64_t head_dim   = q->ne[0];
+    const int64_t n_q        = q->ne[1];
+    const int64_t n_head     = q->ne[2];
+    const int64_t n_kv       = k->ne[1];
+    const int64_t n_hkv      = k->ne[2];
+    const int32_t group_head = static_cast<int32_t>(n_head / n_hkv);
+    const int64_t ne         = ggml_nelements(node);
+
+    kernel_query qc;
+    qc.op        = GGML_OP_FLASH_ATTN_EXT;
+    qc.dtype_dst = GGML_TYPE_F32;
+    qc.dtype_src = { mask->type };
+    qc.has_mask  = 1;
+    qc.variant   = "mask_classify_v2";
+    qc.m         = n_q;
+    qc.k         = n_kv;
+    qc.ne        = ne;
+    kernel_selection c_sel = select_kernels(kernels, res, qc, use_autotune_cache);
+    if (c_sel.chosen == nullptr) {
+        return out;
+    }
+
+    kernel_query qsc;
+    qsc.op        = GGML_OP_FLASH_ATTN_EXT;
+    qsc.dtype_dst = GGML_TYPE_F32;
+    qsc.dtype_src = {};
+    qsc.variant   = "mask_schedule_v2";
+    qsc.m         = n_q;
+    qsc.k         = n_kv;
+    qsc.ne        = ne;
+    kernel_selection s_sel = select_kernels(kernels, res, qsc, use_autotune_cache);
+    if (s_sel.chosen == nullptr) {
+        return out;
+    }
+
+    kernel_query qp;
+    qp.op         = GGML_OP_FLASH_ATTN_EXT;
+    qp.dtype_dst  = GGML_TYPE_F32;
+    qp.dtype_src  = { GGML_TYPE_F32, k->type, k->type, mask->type };
+    qp.head_dim   = static_cast<int32_t>(head_dim);
+    qp.group_head = group_head;
+    qp.has_mask   = 1;
+    qp.variant    = "masked_prefill_v2";
+    qp.m          = n_q;
+    qp.k          = n_kv;
+    qp.ne         = ne;
+    kernel_selection p_sel = select_kernels(kernels, res, qp, use_autotune_cache);
+    if (p_sel.chosen == nullptr) {
+        return out;
+    }
+
+    if (c_sel.chosen->spec.launch.tile_m != p_sel.chosen->spec.launch.tile_m ||
+        c_sel.chosen->spec.launch.tile_n != p_sel.chosen->spec.launch.tile_n ||
+        s_sel.chosen->spec.launch.tile_m != p_sel.chosen->spec.launch.tile_m) {
+        return out;
+    }
+
+    out.classify = std::move(c_sel);
+    out.schedule = std::move(s_sel);
+    out.prefill  = std::move(p_sel);
+    return out;
+}
+
 kernel_selection select_masked_prefill_attn(const std::vector<iluvatar_bound_kernel> & kernels,
                                             const iluvatar_runtime_resources * res,
                                             const ggml_tensor * node, bool use_autotune_cache = true) {
@@ -1483,6 +1698,11 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels,
         }
     }
 
+    // Scheduled dirKT + CoreX SME Prefill FlashAttention v2 (classify -> schedule -> prefill)
+    if (select_masked_prefill_v2_attn(kernels, res, op, /*use_autotune_cache=*/false).found()) {
+        return true;
+    }
+
     // Custom NaN-safe tile-skipping prefill FlashAttention (zero workspace copies)
     if (select_masked_prefill_attn(kernels, res, op, /*use_autotune_cache=*/false).chosen != nullptr) {
         return true;
@@ -1800,16 +2020,6 @@ kernel_selection select_q4_dequant_f16_kernels(const std::vector<iluvatar_bound_
 
     q.even_k = 0;
     return select_kernels(kernels, res, q, use_autotune_cache);
-}
-
-bool mul_fits_i32(int64_t a, int64_t b) {
-    if (a < 0 || b < 0) {
-        return false;
-    }
-    if (a == 0 || b == 0) {
-        return true;
-    }
-    return a <= static_cast<int64_t>(INT32_MAX) / b;
 }
 
 // CoreX SME linear_*_evenk_* kernels are compiled with constexpr unit inner strides
@@ -5867,6 +6077,67 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                         *out_node_ws = ws;
                         return true;
                     }
+                }
+            }
+
+            // Scheduled dirKT + CoreX SME Prefill FlashAttention v2 (classify -> schedule -> prefill)
+            {
+                const masked_prefill_v2_attn_match v2_match = select_masked_prefill_v2_attn(kernels, res, node);
+                if (v2_match.found()) {
+                    const uint32_t tile_m = v2_match.prefill.chosen->spec.launch.tile_m;
+                    const uint32_t tile_n = v2_match.prefill.chosen->spec.launch.tile_n;
+                    const int64_t  nqb    = static_cast<int64_t>(cdiv_u32(n_q, tile_m));
+                    const int64_t  nkb    = static_cast<int64_t>(cdiv_u32(n_kv, tile_n));
+
+                    const size_t tile_type_off   = ws;
+                    ws = align_up(ws + static_cast<size_t>(nqb * nkb) * sizeof(uint8_t), buffer_alignment);
+                    const size_t zero_range_off  = ws;
+                    ws = align_up(ws + static_cast<size_t>(nqb * 3) * sizeof(int32_t), buffer_alignment);
+                    const size_t partial_idx_off = ws;
+                    ws = align_up(ws + static_cast<size_t>(nqb * nkb) * sizeof(int32_t), buffer_alignment);
+
+                    int64_t mask_s[4] = { 0, 0, 0, 0 };
+                    get_elem_strides(mask, mask_s);
+
+                    iluvatar_step_ctx ctx;
+                    ctx.src0             = tensor_addr(q);
+                    ctx.src1             = tensor_addr(k);
+                    ctx.src2             = tensor_addr(v);
+                    ctx.src3             = tensor_addr(mask);
+                    ctx.dst              = tensor_addr(node);
+                    ctx.attn_tile_type   = tile_type_off;
+                    ctx.attn_zero_range  = zero_range_off;
+                    ctx.attn_partial_idx = partial_idx_off;
+                    ctx.attn_sched_in_ws = true;
+                    ctx.attn_sm_scale    = sm_scale;
+                    ctx.attn_z           = n_batch;
+                    ctx.attn_q_heads     = n_head;
+                    ctx.attn_kv_heads    = n_hkv;
+                    ctx.attn_q_ctx       = n_q;
+                    ctx.attn_kv_ctx      = n_kv;
+                    ctx.attn_n_kv_blocks = nkb;
+                    for (int ax = 0; ax < 4; ++ax) {
+                        ctx.src0_s[ax] = qs[ax];
+                        ctx.src1_s[ax] = ks[ax];
+                        ctx.src2_s[ax] = vs[ax];
+                        ctx.src3_s[ax] = mask_s[ax];
+                        ctx.dst_s[ax]  = ds[ax];
+                    }
+
+                    if (!emit_step_from_selection(v2_match.classify, ctx, node, false, &ws, buffer_alignment,
+                                                  out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                    if (!emit_step_from_selection(v2_match.schedule, ctx, node, false, &ws, buffer_alignment,
+                                                  out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                    if (!emit_step_from_selection(v2_match.prefill, ctx, node, can_tune_op, &ws, buffer_alignment,
+                                                  out_steps, out_args, out_meta, out_pending_tunes)) {
+                        return false;
+                    }
+                    *out_node_ws = ws;
+                    return true;
                 }
             }
 

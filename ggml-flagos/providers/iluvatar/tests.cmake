@@ -601,6 +601,44 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         endforeach()
     endforeach()
 
+    # 14e. FLASH_ATTN_EXT Scheduled dirKT + CoreX SME Prefill FlashAttention v2 (classify + schedule + prefill_v2)
+    set(_args_attn_mask_classify_v2
+        "{ \"role\": \"src3\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_tile_type\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src3_s1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_q_ctx\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_kv_ctx\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_n_kv_blocks\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+    foreach (_mdt f16 f32)
+        flagos_iluvatar_add_mock_kernel("attn_mask_classify_v2_m${_mdt}" "FLASH_ATTN_EXT"
+            "attn_mask_classify_v2_m${_mdt}"
+            "experimental.masked_attn_decode_splitk::mask_tile_classify_v2_kernel" "attn_mask_classify_2d" 128 128 128 1
+            "\"dtype_dst\": \"f32\", \"dtype_src\": [\"${_mdt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"has_mask\": 1, \"variant\": \"mask_classify_v2\""
+            "\"group\": \"attn_mask_classify_v2_m${_mdt}\", \"config_id\": \"bm128_bn128_w4_s1\", \"num_stages\": 1, \"bench_ns\": 2000, \"is_default\": true"
+            "${_args_attn_mask_classify_v2}")
+    endforeach()
+
+    set(_args_attn_mask_schedule_v2
+        "{ \"role\": \"attn_tile_type\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_zero_range\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_partial_idx\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_n_kv_blocks\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+    flagos_iluvatar_add_mock_kernel("attn_mask_schedule_v2" "FLASH_ATTN_EXT"
+        "attn_mask_schedule_v2"
+        "experimental.masked_attn_decode_splitk::mask_build_schedule_v2_kernel" "attn_mask_schedule_1d" 128 128 128 1
+        "\"dtype_dst\": \"f32\", \"dtype_src\": [], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"mask_schedule_v2\""
+        "\"group\": \"attn_mask_schedule_v2\", \"config_id\": \"bm128_bn128_w1_s1\", \"num_stages\": 1, \"bench_ns\": 1000, \"is_default\": true"
+        "${_args_attn_mask_schedule_v2}")
+
+    set(_args_attn_masked_prefill_v2
+        "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src3\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_sm_scale\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"attn_zero_range\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"attn_partial_idx\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_s2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_s1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src2_s2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src2_s1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src3_s1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"dst_s1\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"dst_s2\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_q_ctx\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_kv_ctx\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"attn_n_kv_blocks\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
+    foreach (_kdt f16 bf16)
+        foreach (_mdt f16 f32)
+            foreach (_hd 64 128)
+                foreach (_gh 1 2 4 8)
+                    flagos_iluvatar_add_mock_kernel("attn_masked_prefill_v2_${_kdt}_m${_mdt}_d${_hd}_g${_gh}" "FLASH_ATTN_EXT"
+                        "attn_masked_prefill_v2_${_kdt}_m${_mdt}_d${_hd}_g${_gh}"
+                        "experimental.masked_attn_decode_splitk::masked_attn_prefill_v2_kernel" "attn_prefill_2d" 128 128 128 1
+                        "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"${_kdt}\", \"${_kdt}\", \"${_mdt}\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"head_dim\": ${_hd}, \"group_head\": ${_gh}, \"has_mask\": 1, \"variant\": \"masked_prefill_v2\""
+                        "\"group\": \"attn_masked_prefill_v2_${_kdt}_m${_mdt}_d${_hd}_g${_gh}\", \"config_id\": \"bm128_bn128_w8_s1\", \"num_stages\": 1, \"bench_ns\": 4000, \"is_default\": true"
+                        "${_args_attn_masked_prefill_v2}")
+                endforeach()
+            endforeach()
+        endforeach()
+    endforeach()
+
     # 15. Phase 1: DIV, CLAMP, SUM_ROWS, ARGSORT
     flagos_iluvatar_add_mock_kernel("div_f32_rank4" "DIV" "true_div_func_kernel_rank_4_f32"
         "flag_gems.runtime.backend._iluvatar.ops.div::true_div_func" "tiles_1d" 512 1 1 1

@@ -515,3 +515,216 @@ def masked_attn_prefill_kernel(
         o_base = batch_id.to(tl.int64) * stride_o_b + head_id.to(tl.int64) * stride_o_h
         o_ptrs = Out + o_base + q_offs[:, None].to(tl.int64) * stride_o_s + d_offs[None, :]
         tl.store(o_ptrs, out, mask=q_mask[:, None])
+
+
+@triton.jit
+def mask_tile_classify_v2_kernel(
+    Mask,
+    TileType,
+    stride_m_q,
+    Q_CTX,
+    KV_CTX,
+    N_KV_BLOCKS,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Classify each (BLOCK_M, BLOCK_N) mask tile into uint8: 0=SKIP, 1=ALL_ZERO, 2=PARTIAL.
+
+    Grid (attn_mask_classify_2d): (cdiv(Q_CTX, BLOCK_M), cdiv(KV_CTX, BLOCK_N), 1).
+    Assumes contiguous inner dim (stride_m_kv == 1) and i32 strides.
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid = (offs_m[:, None] < Q_CTX) & (offs_n[None, :] < KV_CTX)
+    vals = tl.load(
+        Mask + offs_m[:, None] * stride_m_q + offs_n[None, :],
+        mask=valid,
+        other=0.0,
+    ).to(tl.float32)
+    any_valid = tl.sum(tl.where(valid & (vals > -1e30), 1, 0))
+    any_nonzero = tl.sum(tl.where(valid & (vals != 0.0), 1, 0))
+    full_kv = (pid_n * BLOCK_N + BLOCK_N) <= KV_CTX
+    tt = tl.where(any_valid == 0, 0, tl.where((any_nonzero == 0) & full_kv, 1, 2)).to(tl.uint8)
+    tl.store(TileType + pid_m * N_KV_BLOCKS + pid_n, tt)
+
+
+@triton.jit
+def mask_build_schedule_v2_kernel(
+    TileType,
+    ZeroRange,
+    PartialIdx,
+    N_KV_BLOCKS,
+):
+    """Find longest contiguous all-zero KV block run [best_s, best_e) and compact remaining active tiles.
+
+    Grid (attn_mask_schedule_1d): (cdiv(Q_CTX, BLOCK_M), 1, 1).
+    Stores (best_s, best_e, n_p) into ZeroRange[pid_m * 3 + 0..2] and compacted block indices
+    into PartialIdx[pid_m * N_KV_BLOCKS + 0..n_p).
+    """
+    pid_m = tl.program_id(0)
+    base = TileType + pid_m * N_KV_BLOCKS
+    best_s = 0
+    best_e = 0
+    cur_s = 0
+    in_run = 0
+    for i in range(0, N_KV_BLOCKS):
+        tt = tl.load(base + i)
+        if tt == 1:
+            if in_run == 0:
+                cur_s = i
+                in_run = 1
+            cur_len = (i + 1) - cur_s
+            if cur_len > (best_e - best_s):
+                best_s = cur_s
+                best_e = i + 1
+        else:
+            in_run = 0
+    p_base = PartialIdx + pid_m * N_KV_BLOCKS
+    n_p = 0
+    for i in range(0, N_KV_BLOCKS):
+        in_fast = (i >= best_s) & (i < best_e)
+        if not in_fast:
+            tt = tl.load(base + i)
+            if tt != 0:
+                tl.store(p_base + n_p, i)
+                n_p += 1
+    tl.store(ZeroRange + pid_m * 3 + 0, best_s)
+    tl.store(ZeroRange + pid_m * 3 + 1, best_e)
+    tl.store(ZeroRange + pid_m * 3 + 2, n_p)
+
+
+@triton.jit
+def masked_attn_prefill_v2_kernel(
+    Q,
+    K,
+    V,
+    Mask,
+    sm_scale,
+    ZeroRange,
+    PartialIdx,
+    Out,
+    stride_q_h,
+    stride_q_s,
+    stride_k_h,
+    stride_k_s,
+    stride_v_h,
+    stride_v_s,
+    stride_m_q,
+    stride_o_h,
+    stride_o_s,
+    Q_CTX,
+    KV_CTX,
+    N_KV_BLOCKS,
+    GROUP_HEAD: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Scheduled dirKT + CoreX SME prefill FlashAttention v2 (grid_mode = 'attn_prefill_2d').
+
+    Grid: (q_head_num, cdiv(Q_CTX, BLOCK_M), 1) (head-first for GQA L2 locality).
+    Assumes Z == 1, broadcast mask, unit inner strides, i32 strides, and 16-divisible Q/K/V/Out outer strides.
+    """
+    pid_h = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    kv_h = pid_h // GROUP_HEAD
+    kv_dtype = K.dtype.element_ty
+    log2e = 1.4426950408889634
+    sm_scale_log2 = sm_scale * log2e
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_n = tl.arange(0, BLOCK_N)
+    q_mask = offs_m < Q_CTX
+
+    q = tl.load(
+        Q + pid_h * stride_q_h + offs_m[:, None] * stride_q_s + offs_d[None, :],
+        mask=q_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    q_scaled = (q * sm_scale_log2).to(kv_dtype)
+
+    m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+
+    k_base = K + kv_h * stride_k_h
+    v_base = V + kv_h * stride_v_h
+    step_k = BLOCK_N * stride_k_s
+    step_v = BLOCK_N * stride_v_s
+
+    z_start = tl.load(ZeroRange + pid_m * 3 + 0)
+    z_end = tl.load(ZeroRange + pid_m * 3 + 1)
+    n_p = tl.load(ZeroRange + pid_m * 3 + 2)
+    z_count = z_end - z_start
+
+    # Pass 1: tight unmasked contiguous run [z_start, z_end)
+    # Scalar base advance preserves 2D vector contiguity and CoreX SME matching on kt_ptrs / v_ptrs.
+    k_start = k_base + (z_start * BLOCK_N) * stride_k_s
+    v_start = v_base + (z_start * BLOCK_N) * stride_v_s
+    kt_ptrs = k_start + offs_n[None, :] * stride_k_s + offs_d[:, None]
+    v_ptrs = v_start + offs_n[:, None] * stride_v_s + offs_d[None, :]
+    for _ in range(0, z_count):
+        kt = tl.load(kt_ptrs)
+        qk = tl.dot(q_scaled, kt)
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        p = tl.math.exp2(qk - m_ij[:, None])
+        alpha = tl.math.exp2(m_i - m_ij)
+        v = tl.load(v_ptrs)
+        acc = acc * alpha[:, None]
+        l_ij = tl.sum(p, axis=1)
+        acc = tl.dot(p.to(kv_dtype), v, acc)
+        l_i = l_i * alpha + l_ij
+        m_i = m_ij
+        kt_ptrs += step_k
+        v_ptrs += step_v
+
+    # Pass 2: compact partial/masked tiles (NaN-safe, handles arbitrary masks and odd KV_CTX)
+    m_base = Mask + offs_m[:, None] * stride_m_q
+    p_base = PartialIdx + pid_m * N_KV_BLOCKS
+    for pi in range(0, n_p):
+        blk_n = tl.load(p_base + pi)
+        kn = blk_n * BLOCK_N + offs_n
+        kn_mask = kn < KV_CTX
+        bias = tl.load(
+            m_base + kn[None, :],
+            mask=q_mask[:, None] & kn_mask[None, :],
+            other=-float("inf"),
+        ).to(tl.float32)
+        kt = tl.load(
+            k_base + kn[None, :] * stride_k_s + offs_d[:, None],
+            mask=kn_mask[None, :],
+            other=0.0,
+        )
+        qk = tl.dot(q_scaled, kt) + bias * log2e
+        qk = tl.where(kn_mask[None, :], qk, -float("inf"))
+        tile_max = tl.max(qk, axis=1)
+        has_valid = tile_max > -1e30
+        m_new = tl.maximum(m_i, tile_max)
+        m_diff = tl.where((m_i > -1e30) & has_valid, m_i - m_new, 0.0)
+        alpha = tl.where(
+            (m_i > -1e30) & has_valid,
+            tl.math.exp2(m_diff),
+            tl.where(has_valid, 0.0, 1.0),
+        )
+        s_diff = tl.where((qk > -1e30) & has_valid[:, None], qk - m_new[:, None], 0.0)
+        p = tl.where((qk > -1e30) & has_valid[:, None], tl.math.exp2(s_diff), 0.0)
+        v = tl.load(
+            v_base + kn[:, None] * stride_v_s + offs_d[None, :],
+            mask=kn_mask[:, None],
+            other=0.0,
+        )
+        acc = acc * alpha[:, None]
+        l_ij = tl.sum(p, axis=1)
+        acc = tl.dot(p.to(kv_dtype), v, acc)
+        l_i = l_i * alpha + l_ij
+        m_i = tl.where(has_valid, m_new, m_i)
+
+    inv_l = tl.where(l_i > 0.0, 1.0 / tl.where(l_i > 0.0, l_i, 1.0), 0.0)
+    tl.store(
+        Out + pid_h * stride_o_h + offs_m[:, None] * stride_o_s + offs_d[None, :],
+        acc * inv_l[:, None],
+        mask=q_mask[:, None],
+    )

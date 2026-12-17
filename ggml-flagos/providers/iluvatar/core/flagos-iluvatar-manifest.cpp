@@ -461,6 +461,8 @@ bool parse_grid_mode(const std::string & s, iluvatar_grid_mode * out) {
     if (s == "attn_masked_decode_2d")     { *out = iluvatar_grid_mode::attn_masked_decode_2d;     return true; }
     if (s == "attn_masked_decode_gqa_2d") { *out = iluvatar_grid_mode::attn_masked_decode_gqa_2d; return true; }
     if (s == "attn_masked_reduce_1d")     { *out = iluvatar_grid_mode::attn_masked_reduce_1d;     return true; }
+    if (s == "attn_mask_classify_2d")     { *out = iluvatar_grid_mode::attn_mask_classify_2d;     return true; }
+    if (s == "attn_mask_schedule_1d")     { *out = iluvatar_grid_mode::attn_mask_schedule_1d;     return true; }
     if (s == "index_2d")             { *out = iluvatar_grid_mode::index_2d;             return true; }
     if (s == "index_copy_3d")        { *out = iluvatar_grid_mode::index_copy_3d;        return true; }
     if (s == "cat_copy_1d")          { *out = iluvatar_grid_mode::cat_copy_1d;          return true; }
@@ -538,6 +540,9 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "attn_partial_out_ptr", iluvatar_arg_role::attn_partial_out_ptr },
         { "attn_partial_l_ptr",   iluvatar_arg_role::attn_partial_l_ptr   },
         { "attn_partial_m_ptr",   iluvatar_arg_role::attn_partial_m_ptr   },
+        { "attn_tile_type",       iluvatar_arg_role::attn_tile_type       },
+        { "attn_zero_range",      iluvatar_arg_role::attn_zero_range      },
+        { "attn_partial_idx",     iluvatar_arg_role::attn_partial_idx     },
         { "global_scratch",       iluvatar_arg_role::global_scratch       },
         { "profile_scratch",      iluvatar_arg_role::profile_scratch      },
 
@@ -609,6 +614,7 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "attn_op_sh",           iluvatar_arg_role::attn_op_sh           },
         { "attn_op_ss",           iluvatar_arg_role::attn_op_ss           },
         { "attn_op_sd",           iluvatar_arg_role::attn_op_sd           },
+        { "attn_n_kv_blocks",     iluvatar_arg_role::attn_n_kv_blocks     },
 
         // Rotary embedding
         { "rope_seq_len",         iluvatar_arg_role::rope_seq_len         },
@@ -986,7 +992,7 @@ bool iluvatar_manifest_load(const std::string & manifest_path, const char * expe
             return set_error(detail, "kernel '" + k.id + "' has invalid contract.dtype_dst");
         }
         const json_value * dsrc = cobj->get("dtype_src");
-        if (dsrc == nullptr || dsrc->kind != json_value::kind_t::array_v || dsrc->aval.empty()) {
+        if (dsrc == nullptr || dsrc->kind != json_value::kind_t::array_v) {
             return set_error(detail, "kernel '" + k.id + "' missing contract.dtype_src array");
         }
         for (const json_value & dt : dsrc->aval) {
