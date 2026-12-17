@@ -36,8 +36,8 @@ enum class spacemit_layout {
                           // FLAGOS_SPACEMIT_DENSE_Q4_K=off)
     q5_k_q51_32x32,       // Q5_K weights in mtmd-backend's 736-byte nrow_block_q5_1<32> layout (23 bytes per row per
                           // 32 weights vs. 22 raw Q5_K; lossy integer zero point; 2-D MUL_MAT and 3-D MUL_MAT_ID)
-    bf16_128,             // 2-D BF16 weights with ne[1] % 128 == 0: 128-row K-major interleaved uint16_t tiles for
-                          // RVV F64-accumulated matmul (lossless, same size as ggml_nbytes)
+    bf16_32x8,            // 2-D BF16 weights with ne[0] % 8 == 0 and ne[1] >= 32: lossless [N_pad/32] panels of
+                          // [K/8][32][8] uint16_t + 128 B static-scale trailer (4 B/row; trailing rows zero-filled)
 };
 
 // decided from the tensor's type, shape and name alone, never from how the buffer is used: test-backend-ops places

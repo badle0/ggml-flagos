@@ -2497,6 +2497,13 @@ void gemm_f16f16f32_m16(size_t gemm_k, const uint16_t * b_f16_k8, const uint16_t
         count_m, count_n, ldc, accumulate);
 }
 
+void gemm_f16f16f32_m16_accumulate(size_t gemm_k, const uint16_t * b_f16_k8, const uint16_t * a_f16_k8, float * c_ptr,
+                                   size_t count_m, size_t count_n, size_t ldc) {
+    gemm_kernel_f16f16f32_m16_vfwmadot_impl<true>(
+        gemm_k, reinterpret_cast<const _Float16 *>(b_f16_k8), reinterpret_cast<const _Float16 *>(a_f16_k8), c_ptr,
+        count_m, count_n, ldc, true);
+}
+
 void fa_qk_f16f16f32_m8n32(size_t depth, const uint16_t * b, const uint16_t * a, float * out, size_t ldc) {
     fa_qk_f16f16f32_m8n32_impl(depth, reinterpret_cast<const _Float16 *>(b), reinterpret_cast<const _Float16 *>(a), out,
                                ldc);

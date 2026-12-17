@@ -137,7 +137,7 @@ const mm_format & mm_format_of(const ggml_tensor * w) {
         case spacemit_layout::f32_q8_0_32x32:
             return k_q8_0_32x32;
         case spacemit_layout::q6_k_compact_32x256:
-        case spacemit_layout::bf16_128:
+        case spacemit_layout::bf16_32x8:
         case spacemit_layout::plain:
             break;
     }
@@ -361,7 +361,7 @@ bool spacemit_mul_mat_int8_plugin_supported(const ggml_tensor * op) {
         return false;
     }
     const spacemit_layout layout = spacemit_weight_layout(op->src[0]);
-    return layout != spacemit_layout::q6_k_compact_32x256 && layout != spacemit_layout::bf16_128;
+    return layout != spacemit_layout::q6_k_compact_32x256 && layout != spacemit_layout::bf16_32x8;
 }
 
 size_t spacemit_mul_mat_workspace(const ggml_tensor * node, uint32_t n_tiles) {

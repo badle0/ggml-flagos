@@ -266,17 +266,18 @@ uint32_t spacemit_dense_q4_k_f16_threshold() {
 // bound. Q4_1 takes the lossless q4_1_min_32x256 layout in 3-D and in 2-D when ne[0] % 256 == 0 (unless
 // FLAGOS_SPACEMIT_DENSE_Q4_1=q8), and falls back to q4_1_q8_0_32x32 in 2-D for non-256 multiples (e.g. K = 2880) or
 // under FLAGOS_SPACEMIT_DENSE_Q4_1=q8. A 3-D Q4_0 weight takes the q4_0s layout (unless
-// FLAGOS_SPACEMIT_EXPERT_Q4_0=plain), a 2-D one never. A 2-D BF16 weight with ne[1] % 128 == 0 takes the lossless
-// bf16_128 blocked layout. An F32 tensor only as the router (2-D, ne[1] % 32 == 0), unless FLAGOS_SPACEMIT_ROUTER=f32.
+// FLAGOS_SPACEMIT_EXPERT_Q4_0=plain), a 2-D one never. A 2-D BF16 weight with ne[0] % 8 == 0 and ne[1] >= 32 takes the
+// lossless bf16_32x8 K8 N32 layout (padded to GGML_PAD(N, 32) with a 128 B per-panel scale trailer). An F32 tensor only
+// as the router (2-D, ne[1] % 32 == 0), unless FLAGOS_SPACEMIT_ROUTER=f32.
 spacemit_layout spacemit_weight_layout(const ggml_tensor * t) {
     if (t->view_src != nullptr || t->ne[3] != 1 || !ggml_is_contiguous(t) || spacemit_is_cache_name(t->name) ||
         spacemit_is_plain_only_name(t->name)) {
         return spacemit_layout::plain;
     }
     if (t->type == GGML_TYPE_BF16) {
-        if (t->ne[2] == 1 && t->ne[0] > 0 && t->ne[1] > 0 &&
-            t->ne[1] % (int64_t) spacemit_ime::bf16_row_tile == 0) {
-            return spacemit_layout::bf16_128;
+        if (t->ne[2] == 1 && t->ne[0] > 0 && t->ne[0] % (int64_t) spacemit_ime::bf16_k_block == 0 &&
+            t->ne[1] >= (int64_t) spacemit_ime::row_tile) {
+            return spacemit_layout::bf16_32x8;
         }
         return spacemit_layout::plain;
     }
@@ -390,6 +391,15 @@ static size_t layout_dst_row_q5_k_q51(const ggml_tensor * t) {
     return spacemit_ime::q5_k_q51_weight_row_bytes((size_t) t->ne[0]);
 }
 
+static size_t layout_alloc_bf16_32x8(const ggml_tensor * t) {
+    return GGML_PAD((size_t) ggml_nrows(t), spacemit_ime::row_tile) *
+           spacemit_ime::bf16_32x8_weight_row_bytes((size_t) t->ne[0]);
+}
+
+static size_t layout_dst_row_bf16_32x8(const ggml_tensor * t) {
+    return spacemit_ime::bf16_32x8_weight_row_bytes((size_t) t->ne[0]);
+}
+
 static const spacemit_layout_desc k_layout_descs[] = {
     { spacemit_layout::q4_0_32x256, "q4_0_32x256", false, (int64_t) spacemit_ime::row_tile, layout_alloc_padded_src,
       layout_dst_row_src, spacemit_ime::repack_q4_0, spacemit_ime::unpack_q4_0 },
@@ -414,8 +424,8 @@ static const spacemit_layout_desc k_layout_descs[] = {
       layout_dst_row_q4_k_q41, spacemit_ime::repack_q4_k_q41, spacemit_ime::unpack_q4_k_q41 },
     { spacemit_layout::q5_k_q51_32x32, "q5_k_q51_32x32", true, (int64_t) spacemit_ime::row_tile, layout_alloc_q5_k_q51,
       layout_dst_row_q5_k_q51, spacemit_ime::repack_q5_k_q51, spacemit_ime::unpack_q5_k_q51 },
-    { spacemit_layout::bf16_128, "bf16_128", false, (int64_t) spacemit_ime::bf16_row_tile, layout_alloc_nbytes,
-      layout_dst_row_src, spacemit_ime::repack_bf16_128, spacemit_ime::unpack_bf16_128 },
+    { spacemit_layout::bf16_32x8, "bf16_32x8", false, (int64_t) spacemit_ime::row_tile, layout_alloc_bf16_32x8,
+      layout_dst_row_bf16_32x8, spacemit_ime::repack_bf16_32x8, spacemit_ime::unpack_bf16_32x8 },
 };
 
 static const spacemit_layout_desc * find_layout_desc(spacemit_layout layout) {

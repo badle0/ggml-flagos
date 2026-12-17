@@ -27,8 +27,10 @@ struct ggml_tensor;
 
 namespace spacemit_ime {
 
-constexpr size_t row_tile      = 32;   // weight rows interleaved together, in every IME layout
-constexpr size_t bf16_row_tile = 128;  // weight rows interleaved together in the bf16_128 blocked layout
+constexpr size_t row_tile              = 32;   // weight rows interleaved together, in every IME layout
+constexpr size_t bf16_k_block          = 8;    // K values per IME2 vfwmadot BF16 block
+constexpr size_t bf16_panel_meta_bytes = 128;  // per-32-row-panel trailer (4 B/row; keeps panels 128 B aligned)
+static_assert(bf16_panel_meta_bytes % row_tile == 0, "bf16 panel trailer must divide evenly by row_tile");
 constexpr size_t q4_0_k_block  = 256;  // K values per IME block, layout q4_0 32x256
 constexpr size_t q8_0_k_block = 32;   // K values per IME block, layout q8_0 32x32
 constexpr size_t i8_k_block   = 32;   // K values per block of the i8 activations, which the 32x32 layout uses
@@ -118,6 +120,29 @@ constexpr size_t q5_k_q51_block_bytes = 736;
 constexpr size_t q5_k_q51_weight_row_bytes(size_t k) {
     return (k / q5_k_q51_k_block) * (q5_k_q51_block_bytes / row_tile);
 }
+// BF16 lossless K8 N32 layout ([N_pad/32] panels of [K/8][32][8] uint16_t + 128-byte panel trailer).
+// Trailer holds per-panel static power-of-two scale (to lift |w| < 2^-14 above K3 vfwmadot FTZ without altering
+// stored BF16 bits) and an overflow/non-finite flag.
+constexpr size_t bf16_32x8_panel_data_bytes(size_t k) {
+    return row_tile * k * sizeof(uint16_t);
+}
+constexpr size_t bf16_32x8_panel_bytes(size_t k) {
+    return bf16_32x8_panel_data_bytes(k) + bf16_panel_meta_bytes;
+}
+constexpr size_t bf16_32x8_weight_row_bytes(size_t k) {
+    return bf16_32x8_panel_bytes(k) / row_tile;
+}
+constexpr uint8_t bf16_panel_flag_unsafe       = 1u << 0;  // any |w| >= 65536, +-inf, or NaN
+constexpr uint8_t bf16_panel_flag_sub_residual = 1u << 1;  // any 0 < |w| * 2^shift < 2^-14 after scaling
+struct bf16_panel_meta {
+    uint8_t  flags;
+    uint8_t  shift;  // power-of-two scale exponent in [0, 120]
+    uint16_t pad0;
+    float    scale;      // ldexpf(1.0f, shift)
+    float    inv_scale;  // ldexpf(1.0f, -shift)
+    uint8_t  reserved[bf16_panel_meta_bytes - 12];
+};
+static_assert(sizeof(bf16_panel_meta) == bf16_panel_meta_bytes, "bf16_panel_meta size");
 
 bool have_ime();
 
@@ -196,8 +221,8 @@ void unpack_q4_0s(const ggml_tensor * t, void * data);
 // floats (approximate)
 int  repack_f32_q8_0(ggml_tensor * t, const void * data, size_t size);
 void unpack_f32_q8_0(const ggml_tensor * t, void * data);
-// BF16 in 128-row K-major interleaved uint16_t tiles (lossless, same size as ggml_nbytes)
-int  repack_bf16_128(ggml_tensor * t, const void * data, size_t size);
-void unpack_bf16_128(const ggml_tensor * t, void * data);
+// BF16 in lossless K8 N32 panels ([K/8][32][8] uint16_t + 128 B bf16_panel_meta trailer, trailing rows zero-filled)
+int  repack_bf16_32x8(ggml_tensor * t, const void * data, size_t size);
+void unpack_bf16_32x8(const ggml_tensor * t, void * data);
 
 }  // namespace spacemit_ime

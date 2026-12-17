@@ -1,5 +1,6 @@
 #include "flagos-spacemit-qwen4.h"
 
+#include "flagos-spacemit-ime-attn.h"
 #include "flagos-spacemit-ime-kernels.h"
 #include "flagos-spacemit-kernels.h"
 #include "flagos-spacemit-weights.h"
@@ -13,9 +14,11 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -652,26 +655,52 @@ struct top_k_cmp {
 };
 
 // ============================================================================
-// 8. MUL_MAT BF16 (blocked bf16_128 + plain BF16, F64 ordered accumulation)
+// 8. MUL_MAT BF16 (lossless K8 N32 bf16_32x8 + IME2/RVV + plain BF16)
 // ============================================================================
+
+constexpr size_t  k_bf16_partials_cap   = size_t(16) * 1024 * 1024;
+constexpr int64_t k_bf16_bounded_m_pass = 128;
+constexpr size_t  k_bf16_slice_pad_f32  = 64;  // 256 B skew to avoid 4 KiB set-aliasing across K slices
+constexpr int64_t k_bf16_panel_max_k    = 16384;
+constexpr int64_t k_bf16_panel_cols     = 32;
+
+#if defined(GGML_FLAGOS_SPACEMIT_IME2) && defined(GGML_FLAGOS_SPACEMIT_RVV)
+enum bf16_exec_mode : int {
+    bf16_mode_ref  = 0,
+    bf16_mode_rvv  = 1,
+    bf16_mode_ime2 = 2,
+};
+
+// FLAGOS_SPACEMIT_BF16: ime2 (unset/empty, default: vfwmadot on bf16_32x8 with RVV F32 overflow/GGML_PREC_BF16
+// fallback), rvv (unit-stride RVV F32 on bf16_32x8), ref (portable FP64 reference). Parsed once per switch generation.
+int parse_bf16_mode() {
+    const char * v = std::getenv("FLAGOS_SPACEMIT_BF16");
+    if (v == nullptr || *v == '\0' || std::strcmp(v, "ime2") == 0) {
+        return bf16_mode_ime2;
+    }
+    if (std::strcmp(v, "rvv") == 0) {
+        return bf16_mode_rvv;
+    }
+    if (std::strcmp(v, "ref") == 0) {
+        return bf16_mode_ref;
+    }
+    static std::atomic<uint32_t> warned_in{ 0 };
+    const uint32_t               generation = spacemit_switches_generation();
+    if (warned_in.exchange(generation) != generation) {
+        GGML_LOG_WARN("%s: FLAGOS_SPACEMIT_BF16=%s: not ime2, rvv or ref, the default (ime2) kept\n", __func__, v);
+    }
+    return bf16_mode_ime2;
+}
+
+int bf16_mode_from_env() {
+    static std::atomic<int>      value{ bf16_mode_ime2 };
+    static std::atomic<uint32_t> seen{ 0 };
+    return spacemit_cached_switch(value, seen, parse_bf16_mode);
+}
+#endif
 
 SPACEMIT_SCALAR_REF void fp32_to_bf16_ref(const float * src, uint16_t * dst, int64_t n) {
     ggml_get_type_traits(GGML_TYPE_BF16)->from_float_ref(src, dst, n);
-}
-
-SPACEMIT_SCALAR_REF void mul_mat_bf16_128_tile_ref(int64_t k, const uint16_t * tile_w, const uint16_t * rhs,
-                                                   float * out) {
-    double acc[spacemit_ime::bf16_row_tile] = {};
-    for (int64_t i = 0; i < k; ++i) {
-        const float      xv  = bf16_bits_to_f32(rhs[i]);
-        const uint16_t * wk  = tile_w + (size_t) i * spacemit_ime::bf16_row_tile;
-        for (size_t lane = 0; lane < spacemit_ime::bf16_row_tile; ++lane) {
-            acc[lane] += (double) (bf16_bits_to_f32(wk[lane]) * xv);
-        }
-    }
-    for (size_t lane = 0; lane < spacemit_ime::bf16_row_tile; ++lane) {
-        out[lane] = (float) acc[lane];
-    }
 }
 
 SPACEMIT_SCALAR_REF float dot_bf16_ref(int64_t k, const uint16_t * w, const uint16_t * x) {
@@ -682,25 +711,446 @@ SPACEMIT_SCALAR_REF float dot_bf16_ref(int64_t k, const uint16_t * w, const uint
     return (float) sum;
 }
 
-#if defined(GGML_FLAGOS_SPACEMIT_RVV) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
-__attribute__((noinline)) void vec_dot_bf16_columns_rvv(size_t k, const uint16_t * packed_weights,
-                                                        const uint16_t * rhs, float * out) {
-    constexpr size_t cols = spacemit_ime::bf16_row_tile;
-    for (size_t off = 0; off < cols;) {
-        const size_t vl  = __riscv_vsetvl_e32m4(cols - off);
-        vfloat64m8_t sum = __riscv_vfmv_v_f_f64m8(0.0, vl);
-        for (size_t i = 0; i < k; ++i) {
-            const vuint16m2_t  packed  = __riscv_vle16_v_u16m2(packed_weights + i * cols + off, vl);
-            const vuint32m4_t  bits    = __riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(packed, vl), 16, vl);
-            const vfloat32m4_t weight  = __riscv_vreinterpret_v_u32m4_f32m4(bits);
-            const vfloat32m4_t product = __riscv_vfmul_vf_f32m4(weight, bf16_bits_to_f32(rhs[i]), vl);
-            sum                        = __riscv_vfwadd_wv_f64m8(sum, product, vl);
+inline const char * flat_row_ptr_c(const ggml_tensor * t, int64_t r, int64_t ne11, int64_t ne12) {
+    if (ne12 == 1 && t->ne[3] == 1) {
+        return static_cast<const char *>(t->data) + (size_t) r * t->nb[1];
+    }
+    const int64_t i13 = r / (ne12 * ne11);
+    const int64_t rem = r - i13 * ne12 * ne11;
+    const int64_t i12 = rem / ne11;
+    const int64_t i11 = rem - i12 * ne11;
+    return static_cast<const char *>(t->data) + (size_t) i11 * t->nb[1] + (size_t) i12 * t->nb[2] +
+           (size_t) i13 * t->nb[3];
+}
+
+inline float * flat_dst_row_ptr(ggml_tensor * dst, int64_t r, int64_t ne11, int64_t ne12) {
+    if (ne12 == 1 && dst->ne[3] == 1) {
+        return reinterpret_cast<float *>(static_cast<char *>(dst->data) + (size_t) r * dst->nb[1]);
+    }
+    const int64_t i13 = r / (ne12 * ne11);
+    const int64_t rem = r - i13 * ne12 * ne11;
+    const int64_t i12 = rem / ne11;
+    const int64_t i11 = rem - i12 * ne11;
+    return reinterpret_cast<float *>(static_cast<char *>(dst->data) + (size_t) i11 * dst->nb[1] +
+                                     (size_t) i12 * dst->nb[2] + (size_t) i13 * dst->nb[3]);
+}
+
+struct bf16_split_plan {
+    uint32_t n_k            = 1;
+    uint32_t n_g            = 1;
+    int64_t  m_tile         = 16;
+    int64_t  m_buf          = 0;
+    size_t   k_slice_floats = 0;  // stride between consecutive ik slices in a group's panel-major partial buffer
+    size_t   total_bytes    = 0;
+};
+
+// Pure, overflow-safe 2-D split planner shared between spacemit_mul_mat_bf16_workspace and
+// spacemit_kernel_mul_mat_bf16. Picks (n_k, n_g) with n_k * n_g == nth (falling back to n_k = 1 when sync is
+// unavailable or even one m_tile partial pass exceeds workspace_cap).
+bf16_split_plan make_bf16_split_plan(int64_t m, int64_t n, int64_t k, size_t x_elem_bytes, uint32_t nth, bool has_sync,
+                                     size_t workspace_cap) {
+    bf16_split_plan plan{};
+    const uint32_t  tiles    = std::max<uint32_t>(1, nth);
+    const int64_t   n_panels = div_up(n, (int64_t) spacemit_ime::row_tile);
+    const int64_t   k8_total = k / (int64_t) spacemit_ime::bf16_k_block;
+    plan.m_tile              = m <= 8 ? 8 : 16;
+    plan.n_g                 = tiles;
+    plan.n_k                 = 1;
+
+    if (!has_sync || tiles <= 1 || m <= 0 || n_panels <= 0 || k8_total < 2 || workspace_cap <= 128) {
+        return plan;
+    }
+
+    uint32_t best_nk = 1;
+    uint32_t best_ng = tiles;
+    if (m <= 8) {
+        // K3 m8n32 decode measurements: keep balanced split-N (0 sync) when panels divide tiles evenly at M<=2 or
+        // K<1024, or when panels >= 4 * tiles (e.g. hc_ffn_up [256, 8192]); otherwise split K across all tiles.
+        const bool keep_split_n = (n_panels % (int64_t) tiles == 0 && (m <= 2 || k < 1024)) ||
+                                  n_panels >= 4 * (int64_t) tiles;
+        if (!keep_split_n) {
+            for (uint32_t ng = 1; ng <= tiles; ++ng) {
+                if (tiles % ng != 0) {
+                    continue;
+                }
+                const uint32_t nk = tiles / ng;
+                if (k8_total >= (int64_t) nk && (int64_t) ng <= n_panels) {
+                    best_nk = nk;
+                    best_ng = ng;
+                    break;
+                }
+            }
         }
-        __riscv_vse32_v_f32m4(out + off, __riscv_vfncvt_f_f_w_f32m4(sum, vl), vl);
-        off += vl;
+    } else if (k >= 1024 || n_panels < (int64_t) tiles) {
+        // Minimize per-row DRAM traffic: n_g groups each read K * x_elem_bytes of A, and n_k > 1 writes+reads
+        // 2 * n_k * N_pad * sizeof(float) of FP32 partials. Prefer smaller n_k on ties (less barrier/reduce work).
+        const uint64_t n_pad_u   = (uint64_t) n_panels * (uint64_t) spacemit_ime::row_tile;
+        const uint64_t k_bytes_u = (uint64_t) k * (uint64_t) x_elem_bytes;
+        uint64_t       best_cost = UINT64_MAX;
+        for (uint32_t ng = 1; ng <= tiles; ++ng) {
+            if (tiles % ng != 0) {
+                continue;
+            }
+            const uint32_t nk = tiles / ng;
+            if (k8_total < (int64_t) nk) {
+                continue;
+            }
+            if (nk > 1 && (int64_t) ng > n_panels) {
+                continue;
+            }
+            const uint64_t a_cost = (k_bytes_u <= UINT64_MAX / ng) ? k_bytes_u * ng : UINT64_MAX;
+            uint64_t       p_cost = 0;
+            if (nk > 1) {
+                const uint64_t mult = uint64_t(8) * nk;
+                p_cost              = (n_pad_u <= UINT64_MAX / mult) ? n_pad_u * mult : UINT64_MAX;
+            }
+            uint64_t cost = (a_cost <= UINT64_MAX - p_cost) ? a_cost + p_cost : UINT64_MAX;
+            if (nk == 1 && n_panels % (int64_t) ng != 0 && cost < UINT64_MAX / 2) {
+                cost += cost / 4;
+            }
+            if (cost < best_cost || (cost == best_cost && nk < best_nk)) {
+                best_cost = cost;
+                best_nk   = nk;
+                best_ng   = ng;
+            }
+        }
+    }
+
+    if (best_nk <= 1) {
+        return plan;
+    }
+
+    // Size panel-major partial buffer [n_g][n_k][max_np * m_buf_pad * 32 (+ optional skew pad)], capped at
+    // workspace_cap. Exact byte calculation ensures idempotence when tile.workspace_size == plan.total_bytes.
+    const size_t  cap_floats   = (workspace_cap - 128) / sizeof(float);
+    const int64_t max_np       = div_up(n_panels, (int64_t) best_ng);
+    const size_t  per_tile_col = (size_t) best_ng * (size_t) best_nk;
+    const size_t  m_tile_u     = (size_t) plan.m_tile;
+    const auto    slice_for_rows = [&](size_t rows_pad) -> size_t {
+        if ((size_t) max_np > SIZE_MAX / spacemit_ime::row_tile) {
+            return 0;
+        }
+        const size_t pan_row = (size_t) max_np * spacemit_ime::row_tile;
+        if (rows_pad > SIZE_MAX / pan_row) {
+            return 0;
+        }
+        const size_t base = rows_pad * pan_row;
+        const bool   skew = (base % (4096 / sizeof(float))) == 0;
+        if (skew && base > SIZE_MAX - k_bf16_slice_pad_f32) {
+            return 0;
+        }
+        return skew ? base + k_bf16_slice_pad_f32 : base;
+    };
+    const auto rows_fit = [&](size_t rows_pad, size_t & out_slice) -> bool {
+        const size_t sf = slice_for_rows(rows_pad);
+        if (sf == 0 || sf > cap_floats / per_tile_col) {
+            return false;
+        }
+        out_slice = sf;
+        return true;
+    };
+
+    const size_t m_pad_u   = (size_t) (((m + plan.m_tile - 1) / plan.m_tile) * plan.m_tile);
+    size_t       slice_f32 = 0;
+    int64_t      m_buf     = 0;
+    if (rows_fit(m_pad_u, slice_f32)) {
+        m_buf = m;  // full-M: single barrier
+    } else {
+        const size_t per_row_floats = ((size_t) max_np <= cap_floats / (per_tile_col * spacemit_ime::row_tile)) ?
+                                          per_tile_col * (size_t) max_np * spacemit_ime::row_tile :
+                                          0;
+        if (per_row_floats == 0) {
+            return plan;
+        }
+        size_t cand = std::min<size_t>((cap_floats / per_row_floats / m_tile_u) * m_tile_u,
+                                       (size_t) k_bf16_bounded_m_pass);
+        cand        = (cand / m_tile_u) * m_tile_u;
+        while (cand >= m_tile_u && !rows_fit(cand, slice_f32)) {
+            cand -= m_tile_u;
+        }
+        if (cand < m_tile_u) {
+            return plan;
+        }
+        m_buf = (int64_t) cand;
+    }
+    plan.n_k            = best_nk;
+    plan.n_g            = best_ng;
+    plan.m_buf          = m_buf;
+    plan.k_slice_floats = slice_f32;
+    plan.total_bytes    = per_tile_col * slice_f32 * sizeof(float) + 128;
+    return plan;
+}
+
+// Portable FP64-accumulated scalar reference for one 32-row bf16_32x8 panel over [k0, k0 + kl) and [r0, r0 + cm).
+// Writes directly to dst when partial_out == nullptr, else to contiguous panel-major partial_out [cm][32].
+SPACEMIT_SCALAR_REF void mul_mat_bf16_32x8_panel_ref(const uint16_t * panel_w, const ggml_tensor * x, int64_t r0,
+                                                     int64_t cm, int64_t k0, int64_t kl, int64_t ne11, int64_t ne12,
+                                                     int64_t col0, int64_t cn, bool accumulate, float * partial_out,
+                                                     ggml_tensor * dst) {
+    const int64_t k8_beg   = k0 / 8;
+    const int64_t k8_count = kl / 8;
+    const bool    x_is_f32 = x->type == GGML_TYPE_F32;
+
+    for (int64_t r = 0; r < cm; ++r) {
+        double       acc[32] = {};
+        const char * x_row   = flat_row_ptr_c(x, r0 + r, ne11, ne12);
+        for (int64_t kb = 0; kb < k8_count; ++kb) {
+            const uint16_t * wb    = panel_w + (size_t) (k8_beg + kb) * 256;
+            const int64_t    k_off = k0 + kb * 8;
+            float            xv[8];
+            if (x_is_f32) {
+                const auto * xf = reinterpret_cast<const float *>(x_row) + k_off;
+                for (int j = 0; j < 8; ++j) {
+                    xv[j] = bf16_bits_to_f32(GGML_FP32_TO_BF16(xf[j]).bits);
+                }
+            } else {
+                const auto * xb = reinterpret_cast<const uint16_t *>(x_row) + k_off;
+                for (int j = 0; j < 8; ++j) {
+                    xv[j] = bf16_bits_to_f32(xb[j]);
+                }
+            }
+            for (int64_t c = 0; c < cn; ++c) {
+                const uint16_t * wc = wb + (size_t) c * 8;
+                double           s  = acc[c];
+                for (int j = 0; j < 8; ++j) {
+                    s += (double) (bf16_bits_to_f32(wc[j]) * xv[j]);
+                }
+                acc[c] = s;
+            }
+        }
+        float * out = partial_out != nullptr ? (partial_out + (size_t) r * 32) :
+                                               (flat_dst_row_ptr(dst, r0 + r, ne11, ne12) + col0);
+        for (int64_t c = 0; c < cn; ++c) {
+            out[c] = accumulate ? out[c] + (float) acc[c] : (float) acc[c];
+        }
     }
 }
 
+#if defined(GGML_FLAGOS_SPACEMIT_RVV)
+// Round F32 -> BF16 (matching ggml_compute_fp32_to_bf16: RNE + quiet NaN) widened back to F32.
+inline void round_f32_to_bf16_as_f32_rvv(float * GGML_RESTRICT dst, const float * GGML_RESTRICT src, int64_t count) {
+    const auto * su = reinterpret_cast<const uint32_t *>(src);
+    auto *       du = reinterpret_cast<uint32_t *>(dst);
+    for (int64_t i = 0; i < count;) {
+        const size_t      vl     = __riscv_vsetvl_e32m4((size_t) (count - i));
+        const vuint32m4_t u      = __riscv_vle32_v_u32m4(su + i, vl);
+        const vuint32m4_t abs_u  = __riscv_vand_vx_u32m4(u, 0x7fffffffu, vl);
+        const vbool8_t    is_nan = __riscv_vmsgtu_vx_u32m4_b8(abs_u, 0x7f800000u, vl);
+        const vuint32m4_t lsb    = __riscv_vand_vx_u32m4(__riscv_vsrl_vx_u32m4(u, 16, vl), 1u, vl);
+        const vuint32m4_t rnd    = __riscv_vand_vx_u32m4(
+            __riscv_vadd_vv_u32m4(u, __riscv_vadd_vx_u32m4(lsb, 0x7fffu, vl), vl), 0xffff0000u, vl);
+        const vuint32m4_t qnan = __riscv_vor_vx_u32m4(__riscv_vand_vx_u32m4(u, 0xffff0000u, vl), 0x00400000u, vl);
+        __riscv_vse32_v_u32m4(du + i, __riscv_vmerge_vvm_u32m4(rnd, qnan, is_nan, vl), vl);
+        i += (int64_t) vl;
+    }
+}
+
+inline void load_x_bf16_as_f32_rvv(float * GGML_RESTRICT dst, const char * x_row, int64_t k_off, int64_t count,
+                                   bool x_is_f32) {
+    if (x_is_f32) {
+        round_f32_to_bf16_as_f32_rvv(dst, reinterpret_cast<const float *>(x_row) + k_off, count);
+        return;
+    }
+    const auto * sb = reinterpret_cast<const uint16_t *>(x_row) + k_off;
+    for (int64_t i = 0; i < count;) {
+        const size_t      vl   = __riscv_vsetvl_e16m2((size_t) (count - i));
+        const vuint32m4_t bits = __riscv_vsll_vx_u32m4(__riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(sb + i, vl), vl),
+                                                       16, vl);
+        __riscv_vse32_v_f32m4(dst + i, __riscv_vreinterpret_v_u32m4_f32m4(bits), vl);
+        i += (int64_t) vl;
+    }
+}
+
+// Horizontal sum of 8 consecutive lanes in a 64-lane f32m2 register (VLEN=1024), producing 8 row sums.
+inline vfloat32m1_t reduce_8x8_f32m2_v1024(vfloat32m2_t a, vuint32m2_t gather_idx) {
+    vfloat32m2_t s = __riscv_vfadd_vv_f32m2(a, __riscv_vslidedown_vx_f32m2(a, 4, 64), 64);
+    s              = __riscv_vfadd_vv_f32m2(s, __riscv_vslidedown_vx_f32m2(s, 2, 64), 64);
+    s              = __riscv_vfadd_vv_f32m2(s, __riscv_vslidedown_vx_f32m2(s, 1, 64), 64);
+    s              = __riscv_vrgather_vv_f32m2(s, gather_idx, 8);
+    return __riscv_vget_v_f32m2_f32m1(s, 0);
+}
+
+// Unit-stride RVV F32 fallback for one 32-row bf16_32x8 panel (VLEN=1024; avoids slow vlseg8e16 on K3 A100).
+// Pairs adjacent activation rows (2-row unroll) to reuse BF16 weight loads while keeping accumulators in registers.
+__attribute__((noinline)) void mul_mat_bf16_32x8_panel_rvv(const uint16_t * GGML_RESTRICT panel_w,
+                                                           const ggml_tensor * x, int64_t r0, int64_t cm, int64_t k0,
+                                                           int64_t kl, int64_t ne11, int64_t ne12, int64_t col0,
+                                                           int64_t cn, bool accumulate, float * partial_out,
+                                                           ggml_tensor * dst) {
+    const vuint32m2_t idx8       = __riscv_vand_vx_u32m2(__riscv_vid_v_u32m2(64), 7u, 64);
+    const vuint32m2_t gather_idx = __riscv_vsll_vx_u32m2(__riscv_vid_v_u32m2(8), 3, 8);
+    const bool        x_is_f32   = x->type == GGML_TYPE_F32;
+    alignas(128) float xb[2][64];
+    alignas(128) float res[32];
+
+    const auto store_row = [&](int64_t r, vfloat32m2_t a0, vfloat32m2_t a1, vfloat32m2_t a2, vfloat32m2_t a3) {
+        __riscv_vse32_v_f32m1(res + 0, reduce_8x8_f32m2_v1024(a0, gather_idx), 8);
+        __riscv_vse32_v_f32m1(res + 8, reduce_8x8_f32m2_v1024(a1, gather_idx), 8);
+        __riscv_vse32_v_f32m1(res + 16, reduce_8x8_f32m2_v1024(a2, gather_idx), 8);
+        __riscv_vse32_v_f32m1(res + 24, reduce_8x8_f32m2_v1024(a3, gather_idx), 8);
+        const size_t vl  = (size_t) cn;
+        float *      out = partial_out != nullptr ? (partial_out + (size_t) r * 32) :
+                                                    (flat_dst_row_ptr(dst, r0 + r, ne11, ne12) + col0);
+        vfloat32m1_t v   = __riscv_vle32_v_f32m1(res, vl);
+        if (accumulate) {
+            v = __riscv_vfadd_vv_f32m1(__riscv_vle32_v_f32m1(out, vl), v, vl);
+        }
+        __riscv_vse32_v_f32m1(out, v, vl);
+    };
+
+    const auto load_w64 = [](const uint16_t * ptr) -> vfloat32m2_t {
+        const vuint32m2_t u = __riscv_vsll_vx_u32m2(__riscv_vzext_vf2_u32m2(__riscv_vle16_v_u16m1(ptr, 64), 64), 16,
+                                                    64);
+        return __riscv_vreinterpret_v_u32m2_f32m2(u);
+    };
+
+    int64_t r = 0;
+    for (; r + 1 < cm; r += 2) {
+        const char * xr0 = flat_row_ptr_c(x, r0 + r, ne11, ne12);
+        const char * xr1 = flat_row_ptr_c(x, r0 + r + 1, ne11, ne12);
+        vfloat32m2_t a00 = __riscv_vfmv_v_f_f32m2(0.0f, 64);
+        vfloat32m2_t a01 = a00, a02 = a00, a03 = a00;
+        vfloat32m2_t a10 = a00, a11 = a00, a12 = a00, a13 = a00;
+        for (int64_t kc = 0; kc < kl; kc += 64) {
+            const int64_t len = std::min<int64_t>(64, kl - kc);
+            load_x_bf16_as_f32_rvv(xb[0], xr0, k0 + kc, len, x_is_f32);
+            load_x_bf16_as_f32_rvv(xb[1], xr1, k0 + kc, len, x_is_f32);
+            for (int64_t j = 0; j < len; j += 8) {
+                const vfloat32m2_t xv0 = __riscv_vrgather_vv_f32m2(__riscv_vle32_v_f32m2(xb[0] + j, 8), idx8, 64);
+                const vfloat32m2_t xv1 = __riscv_vrgather_vv_f32m2(__riscv_vle32_v_f32m2(xb[1] + j, 8), idx8, 64);
+                const uint16_t *   wb  = panel_w + (size_t) ((k0 + kc + j) / 8) * 256;
+                vfloat32m2_t       w0  = load_w64(wb + 0);
+                a00                    = __riscv_vfmacc_vv_f32m2(a00, w0, xv0, 64);
+                a10                    = __riscv_vfmacc_vv_f32m2(a10, w0, xv1, 64);
+                vfloat32m2_t w1        = load_w64(wb + 64);
+                a01                    = __riscv_vfmacc_vv_f32m2(a01, w1, xv0, 64);
+                a11                    = __riscv_vfmacc_vv_f32m2(a11, w1, xv1, 64);
+                vfloat32m2_t w2        = load_w64(wb + 128);
+                a02                    = __riscv_vfmacc_vv_f32m2(a02, w2, xv0, 64);
+                a12                    = __riscv_vfmacc_vv_f32m2(a12, w2, xv1, 64);
+                vfloat32m2_t w3        = load_w64(wb + 192);
+                a03                    = __riscv_vfmacc_vv_f32m2(a03, w3, xv0, 64);
+                a13                    = __riscv_vfmacc_vv_f32m2(a13, w3, xv1, 64);
+            }
+        }
+        store_row(r, a00, a01, a02, a03);
+        store_row(r + 1, a10, a11, a12, a13);
+    }
+    if (r < cm) {
+        const char * xr0 = flat_row_ptr_c(x, r0 + r, ne11, ne12);
+        vfloat32m2_t a00 = __riscv_vfmv_v_f_f32m2(0.0f, 64);
+        vfloat32m2_t a01 = a00, a02 = a00, a03 = a00;
+        for (int64_t kc = 0; kc < kl; kc += 64) {
+            const int64_t len = std::min<int64_t>(64, kl - kc);
+            load_x_bf16_as_f32_rvv(xb[0], xr0, k0 + kc, len, x_is_f32);
+            for (int64_t j = 0; j < len; j += 8) {
+                const vfloat32m2_t xv0 = __riscv_vrgather_vv_f32m2(__riscv_vle32_v_f32m2(xb[0] + j, 8), idx8, 64);
+                const uint16_t *   wb  = panel_w + (size_t) ((k0 + kc + j) / 8) * 256;
+                a00                    = __riscv_vfmacc_vv_f32m2(a00, load_w64(wb + 0), xv0, 64);
+                a01                    = __riscv_vfmacc_vv_f32m2(a01, load_w64(wb + 64), xv0, 64);
+                a02                    = __riscv_vfmacc_vv_f32m2(a02, load_w64(wb + 128), xv0, 64);
+                a03                    = __riscv_vfmacc_vv_f32m2(a03, load_w64(wb + 192), xv0, 64);
+            }
+        }
+        store_row(r, a00, a01, a02, a03);
+    }
+}
+
+#    if defined(GGML_FLAGOS_SPACEMIT_IME2)
+// Pack one block of up to panel_rows (8 or 16) activation rows [r0, r0 + cm) x [k0, k0 + kl) into IME2
+// [kl/8][panel_rows][8] F16, applying ggml-matching RNE BF16 rounding when x is F32 and checking for any BF16
+// magnitude >= 0x4780 (|v| >= 65536, +-inf, or NaN). Trailing rows [cm, panel_rows) are zero-filled.
+bool pack_act_k8_block_rvv(uint16_t * GGML_RESTRICT dst, const ggml_tensor * x, int64_t r0, int64_t cm, int64_t k0,
+                           int64_t kl, int64_t ne11, int64_t ne12, int64_t panel_rows) {
+    using rvv_u64_t        = unsigned long;
+    auto *            out  = reinterpret_cast<_Float16 *>(dst);
+    const vuint64m1_t even = __riscv_vsll_vx_u64m1(__riscv_vid_v_u64m1(8), 1, 8);
+    const vuint64m1_t odd  = __riscv_vadd_vx_u64m1(even, 1, 8);
+    vuint16m1_t       mx   = __riscv_vmv_v_x_u16m1(0, 64);
+    const bool        is32 = x->type == GGML_TYPE_F32;
+
+    for (int64_t r = 0; r < cm; ++r) {
+        const char * x_row = flat_row_ptr_c(x, r0 + r, ne11, ne12);
+        _Float16 *   out_r = out + (size_t) r * 8;
+        if (is32) {
+            const auto * row_u = reinterpret_cast<const uint32_t *>(x_row) + k0;
+            for (int64_t k = 0; k < kl; k += 64) {
+                const size_t      vl     = __riscv_vsetvl_e32m2((size_t) std::min<int64_t>(64, kl - k));
+                const vuint32m2_t u      = __riscv_vle32_v_u32m2(row_u + k, vl);
+                const vuint32m2_t abs_u  = __riscv_vand_vx_u32m2(u, 0x7fffffffu, vl);
+                const vbool16_t   is_nan = __riscv_vmsgtu_vx_u32m2_b16(abs_u, 0x7f800000u, vl);
+                const vuint32m2_t lsb    = __riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(u, 16, vl), 1u, vl);
+                const vuint32m2_t rnd    = __riscv_vadd_vv_u32m2(u, __riscv_vadd_vx_u32m2(lsb, 0x7fffu, vl), vl);
+                vuint16m1_t       bf     = __riscv_vnsrl_wx_u16m1(rnd, 16, vl);
+                const vuint16m1_t qnan   = __riscv_vor_vx_u16m1(__riscv_vnsrl_wx_u16m1(u, 16, vl), 64u, vl);
+                bf                       = __riscv_vmerge_vvm_u16m1(bf, qnan, is_nan, vl);
+                mx                       = __riscv_vmaxu_vv_u16m1_tu(mx, mx, __riscv_vand_vx_u16m1(bf, 0x7fffu, vl), vl);
+                const vuint32m2_t  bf_u  = __riscv_vsll_vx_u32m2(__riscv_vzext_vf2_u32m2(bf, vl), 16, vl);
+                const vfloat16m1_t h     = __riscv_vfncvt_f_f_w_f16m1(__riscv_vreinterpret_v_u32m2_f32m2(bf_u), vl);
+                const vuint64m1_t  words = __riscv_vreinterpret_v_u16m1_u64m1(__riscv_vreinterpret_v_f16m1_u16m1(h));
+                const size_t       n8    = vl / 8;
+                const auto         pk    = __riscv_vcreate_v_u64m1x2(__riscv_vrgather_vv_u64m1(words, even, n8),
+                                                                     __riscv_vrgather_vv_u64m1(words, odd, n8));
+                __riscv_vssseg2e64_v_u64m1x2(reinterpret_cast<rvv_u64_t *>(out_r + (size_t) k * (size_t) panel_rows),
+                                             (ptrdiff_t) ((size_t) panel_rows * 16), pk, n8);
+            }
+        } else {
+            const auto * row_b = reinterpret_cast<const uint16_t *>(x_row) + k0;
+            for (int64_t k = 0; k < kl; k += 64) {
+                const size_t       vl    = __riscv_vsetvl_e16m1((size_t) std::min<int64_t>(64, kl - k));
+                const vuint16m1_t  bf    = __riscv_vle16_v_u16m1(row_b + k, vl);
+                mx                       = __riscv_vmaxu_vv_u16m1_tu(mx, mx, __riscv_vand_vx_u16m1(bf, 0x7fffu, vl), vl);
+                const vuint32m2_t  bf_u  = __riscv_vsll_vx_u32m2(__riscv_vzext_vf2_u32m2(bf, vl), 16, vl);
+                const vfloat16m1_t h     = __riscv_vfncvt_f_f_w_f16m1(__riscv_vreinterpret_v_u32m2_f32m2(bf_u), vl);
+                const vuint64m1_t  words = __riscv_vreinterpret_v_u16m1_u64m1(__riscv_vreinterpret_v_f16m1_u16m1(h));
+                const size_t       n8    = vl / 8;
+                const auto         pk    = __riscv_vcreate_v_u64m1x2(__riscv_vrgather_vv_u64m1(words, even, n8),
+                                                                     __riscv_vrgather_vv_u64m1(words, odd, n8));
+                __riscv_vssseg2e64_v_u64m1x2(reinterpret_cast<rvv_u64_t *>(out_r + (size_t) k * (size_t) panel_rows),
+                                             (ptrdiff_t) ((size_t) panel_rows * 16), pk, n8);
+            }
+        }
+    }
+    if (cm < panel_rows) {
+        const vuint16m1_t z = __riscv_vmv_v_x_u16m1(0, 8);
+        for (int64_t k = 0; k < kl; k += 8) {
+            uint16_t * blk = dst + (size_t) k * (size_t) panel_rows;
+            for (int64_t r = cm; r < panel_rows; ++r) {
+                __riscv_vse16_v_u16m1(blk + (size_t) r * 8, z, 8);
+            }
+        }
+    }
+    const vuint16m1_t z0  = __riscv_vmv_s_x_u16m1(0, 1);
+    const uint16_t    max = __riscv_vmv_x_s_u16m1_u16(__riscv_vredmaxu_vs_u16m1_u16m1(mx, z0, 64));
+    return max >= 0x4780u;
+}
+
+inline void cvt_bf16_panel_to_f16_rvv(uint16_t * GGML_RESTRICT dst, const uint16_t * GGML_RESTRICT src, size_t count,
+                                      uint8_t shift, float scale) {
+    auto * out = reinterpret_cast<_Float16 *>(dst);
+    if (shift == 0) {
+        for (size_t i = 0; i < count;) {
+            const size_t      vl = __riscv_vsetvl_e16m2(count - i);
+            const vuint32m4_t u  = __riscv_vsll_vx_u32m4(
+                __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(src + i, vl), vl), 16, vl);
+            __riscv_vse16_v_f16m2(out + i, __riscv_vfncvt_f_f_w_f16m2(__riscv_vreinterpret_v_u32m4_f32m4(u), vl), vl);
+            i += vl;
+        }
+    } else {
+        for (size_t i = 0; i < count;) {
+            const size_t       vl = __riscv_vsetvl_e16m2(count - i);
+            const vuint32m4_t  u  = __riscv_vsll_vx_u32m4(
+                __riscv_vzext_vf2_u32m4(__riscv_vle16_v_u16m2(src + i, vl), vl), 16, vl);
+            const vfloat32m4_t f = __riscv_vfmul_vf_f32m4(__riscv_vreinterpret_v_u32m4_f32m4(u), scale, vl);
+            __riscv_vse16_v_f16m2(out + i, __riscv_vfncvt_f_f_w_f16m2(f, vl), vl);
+            i += vl;
+        }
+    }
+}
+#    endif  // GGML_FLAGOS_SPACEMIT_IME2
+#endif      // GGML_FLAGOS_SPACEMIT_RVV
+
+#if defined(GGML_FLAGOS_SPACEMIT_RVV) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
 __attribute__((noinline)) float vec_dot_bf16_rvv_ordered(int64_t k, const uint16_t * x, const uint16_t * y) {
     vfloat64m1_t sum = __riscv_vfmv_v_f_f64m1(0.0, 1);
     for (int64_t i = 0; i < k;) {
@@ -770,9 +1220,6 @@ __attribute__((noinline)) void mul_mat_bf16_blocked_dot_rvv(int64_t k, size_t vl
     }
 }
 #endif
-
-constexpr int64_t k_bf16_panel_max_k = 16384;
-constexpr int64_t k_bf16_panel_cols  = 32;
 
 // ============================================================================
 // 9. CONT (strided/transposed F32/I32/F16/BF16/I16 -> contiguous)
@@ -1509,10 +1956,13 @@ bool spacemit_mul_mat_bf16_supported(const ggml_tensor * op) {
         return false;
     }
     const spacemit_layout lay = spacemit_storage_layout(w);
-    if (lay == spacemit_layout::bf16_128 && (w->view_src != nullptr || w->ne[2] != 1 || w->ne[3] != 1)) {
+    if (lay == spacemit_layout::bf16_32x8 && (w->view_src != nullptr || w->ne[2] != 1 || w->ne[3] != 1)) {
         return false;
     }
-    if (lay != spacemit_layout::bf16_128 && lay != spacemit_layout::plain) {
+    if (lay != spacemit_layout::bf16_32x8 && lay != spacemit_layout::plain) {
+        return false;
+    }
+    if (x->type == GGML_TYPE_BF16 && !is_plain_storage(x)) {
         return false;
     }
     if (x->type == GGML_TYPE_F32) {
@@ -1525,51 +1975,377 @@ bool spacemit_mul_mat_bf16_supported(const ggml_tensor * op) {
 }
 
 size_t spacemit_mul_mat_bf16_workspace(const ggml_tensor * node, uint32_t n_tiles) {
-    const ggml_tensor * w            = node->src[0];
-    const ggml_tensor * x            = node->src[1];
-    const int64_t       k            = x->ne[0];
-    const int64_t       m            = x->ne[1] * x->ne[2] * x->ne[3];
-    const bool          need_convert = x->type != GGML_TYPE_BF16 || !ggml_is_contiguous(x);
-    const size_t        rhs_bytes    = need_convert ? GGML_PAD((size_t) m * (size_t) k * sizeof(uint16_t), 64) : 0;
-    const bool          is_plain     = spacemit_storage_layout(w) == spacemit_layout::plain;
-    const size_t        panel_bytes  = (is_plain && x->ne[1] >= 2 && k > 0 && k <= k_bf16_panel_max_k) ?
-                                           (size_t) std::max<uint32_t>(1, n_tiles) *
-                                                   GGML_PAD((size_t) k * (size_t) k_bf16_panel_cols * sizeof(float), 64) +
-                                               64 :
-                                           0;
+    const ggml_tensor * w         = node->src[0];
+    const ggml_tensor * x         = node->src[1];
+    const int64_t       k         = x->ne[0];
+    const int64_t       n         = w->ne[1];
+    const int64_t       m         = x->ne[1] * x->ne[2] * x->ne[3];
+    const bool          is_packed = spacemit_storage_layout(w) == spacemit_layout::bf16_32x8 &&
+                           (w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer));
+    if (is_packed) {
+        const bf16_split_plan plan = make_bf16_split_plan(m, n, k, ggml_type_size(x->type), n_tiles, true,
+                                                          k_bf16_partials_cap + 128);
+        return plan.total_bytes;
+    }
+    const bool   need_convert = x->type != GGML_TYPE_BF16 || !ggml_is_contiguous(x);
+    const size_t rhs_bytes    = need_convert ? GGML_PAD((size_t) m * (size_t) k * sizeof(uint16_t), 64) : 0;
+    const size_t panel_bytes  = (x->ne[1] >= 2 && k > 0 && k <= k_bf16_panel_max_k) ?
+                                    (size_t) std::max<uint32_t>(1, n_tiles) *
+                                            GGML_PAD((size_t) k * (size_t) k_bf16_panel_cols * sizeof(float), 64) +
+                                        64 :
+                                    0;
     return rhs_bytes + panel_bytes;
 }
 
 bool spacemit_kernel_mul_mat_bf16(spacemit_tile * tile_p, ggml_tensor * dst) {
     spacemit_tile &     tile = *tile_p;
-    const ggml_tensor *   w    = dst->src[0];
-    const ggml_tensor *   x    = dst->src[1];
-    const int64_t         k    = x->ne[0];
-    const int64_t         n    = w->ne[1];
-    const int64_t         ne11 = x->ne[1];
-    const int64_t         ne12 = x->ne[2];
-    const int64_t         ne13 = x->ne[3];
-    const int64_t         m    = ne11 * ne12 * ne13;
+    const ggml_tensor * w    = dst->src[0];
+    const ggml_tensor * x    = dst->src[1];
+    const int64_t       k    = x->ne[0];
+    const int64_t       n    = w->ne[1];
+    const int64_t       ne11 = x->ne[1];
+    const int64_t       ne12 = x->ne[2];
+    const int64_t       ne13 = x->ne[3];
+    const int64_t       m    = ne11 * ne12 * ne13;
 
     if (n == 0 || m == 0) {
         return true;
     }
 
-    const bool      need_convert = x->type != GGML_TYPE_BF16 || !ggml_is_contiguous(x);
-    const size_t    rhs_bytes    = need_convert ? GGML_PAD((size_t) m * (size_t) k * sizeof(uint16_t), 64) : 0;
-    const uint16_t * rhs         = nullptr;
+    const spacemit_layout lay = spacemit_storage_layout(w);
+    if (lay == spacemit_layout::bf16_32x8 && w->buffer != nullptr && !ggml_backend_buffer_is_host(w->buffer)) {
+        const auto *  w_bytes    = static_cast<const uint8_t *>(w->data);
+        const size_t  data_bytes = spacemit_ime::bf16_32x8_panel_data_bytes((size_t) k);
+        (void) data_bytes;
+        const size_t  pan_bytes  = spacemit_ime::bf16_32x8_panel_bytes((size_t) k);
+        const int64_t n_panels   = div_up(n, (int64_t) spacemit_ime::row_tile);
+        const int64_t k8_total   = k / (int64_t) spacemit_ime::bf16_k_block;
+        const bool    has_sync   = tile.sync != nullptr && tile.workspace != nullptr && tile.workspace_size > 128;
+        bf16_split_plan plan = make_bf16_split_plan(m, n, k, ggml_type_size(x->type), tile.nth, has_sync,
+                                                    std::min(tile.workspace_size, k_bf16_partials_cap + 128));
+        if (plan.n_k > 1 && plan.total_bytes > tile.workspace_size) {
+            plan = make_bf16_split_plan(m, n, k, ggml_type_size(x->type), tile.nth, false, 0);
+        }
+
+        const uint32_t ig    = tile.ith / plan.n_k;
+        const uint32_t ik    = tile.ith % plan.n_k;
+        const int64_t  p0    = (n_panels * (int64_t) ig) / (int64_t) plan.n_g;
+        const int64_t  p1    = (n_panels * (int64_t) (ig + 1)) / (int64_t) plan.n_g;
+        const int64_t  n_p   = p1 - p0;
+        const int64_t  k0    = ((k8_total * (int64_t) ik) / (int64_t) plan.n_k) * 8;
+        const int64_t  k1    = ((k8_total * (int64_t) (ik + 1)) / (int64_t) plan.n_k) * 8;
+        const int64_t  k_per = k1 - k0;
+
+        float * g_partials = nullptr;
+        float * my_p       = nullptr;
+        if (plan.n_k > 1) {
+            const uintptr_t aligned = GGML_PAD(reinterpret_cast<uintptr_t>(tile.workspace), 128);
+            auto *          base    = reinterpret_cast<float *>(aligned);
+            g_partials              = base + (size_t) ig * (size_t) plan.n_k * plan.k_slice_floats;
+            my_p                    = g_partials + (size_t) ik * plan.k_slice_floats;
+        }
+
+        const int64_t m_step = plan.n_k > 1 ? plan.m_buf : m;
+
+#if defined(GGML_FLAGOS_SPACEMIT_IME2) && defined(GGML_FLAGOS_SPACEMIT_RVV)
+        const int       mode      = spacemit_use_reference() ? bf16_mode_ref : bf16_mode_from_env();
+        const bool      v1024     = __riscv_vlenb() == 128;
+        const ggml_prec p1_prec   = ggml_prec_get_src(dst, 1);
+        const bool      prec_f16  = p1_prec == GGML_PREC_UNDEFINED || p1_prec >= GGML_PREC_F16;
+        const bool      try_ime2  = mode == bf16_mode_ime2 && v1024 && prec_f16 && tile.tcm != nullptr &&
+                                   tile.tcm_size >= size_t(16) * 1024;
+        const bool      use_rvv   = mode >= bf16_mode_rvv && v1024;
+#endif
+
+        for (int64_t mp = 0; mp < m; mp += m_step) {
+            const int64_t mr     = std::min<int64_t>(m_step, m - mp);
+            const int64_t mr_pad = ((mr + plan.m_tile - 1) / plan.m_tile) * plan.m_tile;
+
+            bool ran_ime2 = false;
+#if defined(GGML_FLAGOS_SPACEMIT_IME2) && defined(GGML_FLAGOS_SPACEMIT_RVV)
+            if (try_ime2 && tile.tcm != nullptr && n_p > 0 && k_per > 0) {
+                // Re-read tile.tcm on every pass (refreshed by spacemit_tile_sync after every barrier).
+                const uintptr_t tcm_raw     = reinterpret_cast<uintptr_t>(tile.tcm);
+                const uintptr_t tcm_aligned = GGML_PAD(tcm_raw, 128);
+                const size_t    tcm_slack   = (size_t) (tcm_aligned - tcm_raw);
+                const size_t    tcm_avail   = tile.tcm_size > tcm_slack ? tile.tcm_size - tcm_slack : 0;
+                const size_t    c_bytes     = 16 * 32 * sizeof(float);  // 2 KiB
+
+                if (plan.m_tile == 8) {
+                    // Decode (M <= 8): fa_qk_f16f16f32_m8n32 + [8][32] TCM scratch.
+                    int64_t k_slice = std::min<int64_t>(k_per, 1024);
+                    while (k_slice >= 64 &&
+                           GGML_PAD((size_t) 8 * (size_t) k_slice * sizeof(uint16_t), 128) +
+                                   GGML_PAD((size_t) 32 * (size_t) k_slice * sizeof(uint16_t), 128) + c_bytes >
+                               tcm_avail) {
+                        k_slice /= 2;
+                        k_slice = (k_slice / 8) * 8;
+                    }
+                    if (k_slice >= 8 &&
+                        GGML_PAD((size_t) 8 * (size_t) k_slice * sizeof(uint16_t), 128) +
+                                GGML_PAD((size_t) 32 * (size_t) k_slice * sizeof(uint16_t), 128) + c_bytes <=
+                            tcm_avail) {
+                        ran_ime2         = true;
+                        auto * a_tcm     = reinterpret_cast<uint16_t *>(tcm_aligned);
+                        auto * b_tcm     = reinterpret_cast<uint16_t *>(
+                            tcm_aligned + GGML_PAD((size_t) 8 * (size_t) k_slice * sizeof(uint16_t), 128));
+                        auto * c_tcm     = reinterpret_cast<float *>(
+                            reinterpret_cast<uintptr_t>(b_tcm) +
+                            GGML_PAD((size_t) 32 * (size_t) k_slice * sizeof(uint16_t), 128));
+
+                        for (int64_t ks = 0; ks < k_per; ks += k_slice) {
+                            const int64_t kl       = std::min<int64_t>(k_slice, k_per - ks);
+                            const bool    acc      = ks > 0;
+                            const bool    a_unsafe = pack_act_k8_block_rvv(a_tcm, x, mp, mr, k0 + ks, kl, ne11, ne12, 8);
+                            for (int64_t lp = 0; lp < n_p; ++lp) {
+                                const int64_t   p         = p0 + lp;
+                                const int64_t   col0      = p * 32;
+                                const int64_t   cn        = std::min<int64_t>(32, n - col0);
+                                const uint8_t * panel_ptr = w_bytes + (size_t) p * pan_bytes;
+                                const auto *    panel_w   = reinterpret_cast<const uint16_t *>(panel_ptr);
+                                spacemit_ime::bf16_panel_meta meta{};
+                                std::memcpy(&meta, panel_ptr + data_bytes, sizeof(meta));
+                                float * p_out = plan.n_k > 1 ? (my_p + (size_t) lp * (size_t) mr_pad * 32) : nullptr;
+                                if (a_unsafe || (meta.flags & spacemit_ime::bf16_panel_flag_unsafe) != 0) {
+                                    mul_mat_bf16_32x8_panel_rvv(panel_w, x, mp, mr, k0 + ks, kl, ne11, ne12, col0, cn,
+                                                                acc, p_out, dst);
+                                    continue;
+                                }
+                                cvt_bf16_panel_to_f16_rvv(b_tcm, panel_w + (size_t) ((k0 + ks) / 8) * 256,
+                                                          (size_t) kl * 32, meta.shift, meta.scale);
+                                spacemit_ime_attn::fa_qk_f16f16f32_m8n32((size_t) kl, b_tcm, a_tcm, c_tcm, 32);
+                                const size_t vl = (size_t) cn;
+                                for (int64_t r = 0; r < mr; ++r) {
+                                    float *      out_r = p_out != nullptr ? (p_out + (size_t) r * 32) :
+                                                                            (flat_dst_row_ptr(dst, mp + r, ne11, ne12) + col0);
+                                    vfloat32m1_t v     = __riscv_vle32_v_f32m1(c_tcm + (size_t) r * 32, vl);
+                                    if (meta.shift != 0) {
+                                        v = __riscv_vfmul_vf_f32m1(v, meta.inv_scale, vl);
+                                    }
+                                    if (acc) {
+                                        v = __riscv_vfadd_vv_f32m1(__riscv_vle32_v_f32m1(out_r, vl), v, vl);
+                                    }
+                                    __riscv_vse32_v_f32m1(out_r, v, vl);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Prefill (M > 8): gemm_f16f16f32_m16 with resident A pass and TCM-staged inv_scale.
+                    int64_t k_slice = std::min<int64_t>(k_per, 1024);
+                    while (k_slice >= 64 &&
+                           GGML_PAD((size_t) 16 * (size_t) k_slice * sizeof(uint16_t), 128) +
+                                   GGML_PAD((size_t) 32 * (size_t) k_slice * sizeof(uint16_t), 128) + c_bytes >
+                               tcm_avail) {
+                        k_slice /= 2;
+                        k_slice = (k_slice / 8) * 8;
+                    }
+                    const int64_t m_pass_cap = k_slice <= 256 ? 512 : 128;
+                    int64_t       m_pass     = std::min<int64_t>(mr_pad, m_pass_cap);
+                    while (m_pass > 16 &&
+                           GGML_PAD((size_t) m_pass * (size_t) k_slice * sizeof(uint16_t), 128) +
+                                   GGML_PAD((size_t) 32 * (size_t) k_slice * sizeof(uint16_t), 128) + c_bytes >
+                               tcm_avail) {
+                        m_pass -= 16;
+                    }
+                    if (k_slice >= 8 && m_pass >= 16 &&
+                        GGML_PAD((size_t) m_pass * (size_t) k_slice * sizeof(uint16_t), 128) +
+                                GGML_PAD((size_t) 32 * (size_t) k_slice * sizeof(uint16_t), 128) + c_bytes <=
+                            tcm_avail) {
+                        ran_ime2     = true;
+                        auto * a_tcm = reinterpret_cast<uint16_t *>(tcm_aligned);
+                        auto * b_tcm = reinterpret_cast<uint16_t *>(
+                            tcm_aligned + GGML_PAD((size_t) m_pass * (size_t) k_slice * sizeof(uint16_t), 128));
+                        auto * c_tcm = reinterpret_cast<float *>(
+                            reinterpret_cast<uintptr_t>(b_tcm) +
+                            GGML_PAD((size_t) 32 * (size_t) k_slice * sizeof(uint16_t), 128));
+                        bool a_unsafe[32];  // max m_pass = 512 -> 32 blocks of 16
+
+                        for (int64_t m0 = 0; m0 < mr; m0 += m_pass) {
+                            const int64_t m_sub = std::min<int64_t>(m_pass, mr - m0);
+                            const int64_t n_mb  = div_up(m_sub, 16);
+                            for (int64_t ks = 0; ks < k_per; ks += k_slice) {
+                                const int64_t kl  = std::min<int64_t>(k_slice, k_per - ks);
+                                const bool    acc = ks > 0;
+                                for (int64_t bi = 0; bi < n_mb; ++bi) {
+                                    const int64_t mb = bi * 16;
+                                    const int64_t cm = std::min<int64_t>(16, m_sub - mb);
+                                    a_unsafe[bi] = pack_act_k8_block_rvv(a_tcm + (size_t) mb * (size_t) kl, x,
+                                                                         mp + m0 + mb, cm, k0 + ks, kl, ne11, ne12, 16);
+                                }
+                                for (int64_t lp = 0; lp < n_p; ++lp) {
+                                    const int64_t   p         = p0 + lp;
+                                    const int64_t   col0      = p * 32;
+                                    const int64_t   cn        = std::min<int64_t>(32, n - col0);
+                                    const uint8_t * panel_ptr = w_bytes + (size_t) p * pan_bytes;
+                                    const auto *    panel_w   = reinterpret_cast<const uint16_t *>(panel_ptr);
+                                    spacemit_ime::bf16_panel_meta meta{};
+                                    std::memcpy(&meta, panel_ptr + data_bytes, sizeof(meta));
+                                    const bool b_unsafe = (meta.flags & spacemit_ime::bf16_panel_flag_unsafe) != 0;
+                                    float *    p_base = plan.n_k > 1 ? (my_p + (size_t) lp * (size_t) mr_pad * 32) :
+                                                                       nullptr;
+                                    if (b_unsafe) {
+                                        mul_mat_bf16_32x8_panel_rvv(panel_w, x, mp + m0, m_sub, k0 + ks, kl, ne11, ne12,
+                                                                    col0, cn, acc,
+                                                                    p_base != nullptr ? (p_base + (size_t) m0 * 32) :
+                                                                                        nullptr,
+                                                                    dst);
+                                        continue;
+                                    }
+                                    cvt_bf16_panel_to_f16_rvv(b_tcm, panel_w + (size_t) ((k0 + ks) / 8) * 256,
+                                                              (size_t) kl * 32, meta.shift, meta.scale);
+                                    for (int64_t bi = 0; bi < n_mb; ++bi) {
+                                        const int64_t mb      = bi * 16;
+                                        const int64_t cm      = std::min<int64_t>(16, m_sub - mb);
+                                        const int64_t r_start = mp + m0 + mb;
+                                        float *       p_out   = p_base != nullptr ? (p_base + (size_t) (m0 + mb) * 32) :
+                                                                                    nullptr;
+                                        if (a_unsafe[bi]) {
+                                            mul_mat_bf16_32x8_panel_rvv(panel_w, x, r_start, cm, k0 + ks, kl, ne11,
+                                                                        ne12, col0, cn, acc, p_out, dst);
+                                            continue;
+                                        }
+                                        const uint16_t * ap = a_tcm + (size_t) mb * (size_t) kl;
+                                        if (meta.shift == 0) {
+                                            if (p_out != nullptr) {
+                                                if (!acc) {
+                                                    spacemit_ime_attn::gemm_f16f16f32_m16((size_t) kl, b_tcm, ap, p_out,
+                                                                                          16, 32, 32, false);
+                                                } else {
+                                                    spacemit_ime_attn::gemm_f16f16f32_m16_accumulate(
+                                                        (size_t) kl, b_tcm, ap, p_out, (size_t) cm, 32, 32);
+                                                }
+                                                continue;
+                                            }
+                                            const bool dst_contig = (r_start / ne11) == ((r_start + cm - 1) / ne11) &&
+                                                                    (dst->nb[1] % sizeof(float) == 0);
+                                            if (dst_contig && (acc || cm == 16)) {
+                                                float *      cp  = flat_dst_row_ptr(dst, r_start, ne11, ne12) + col0;
+                                                const size_t ldc = dst->nb[1] / sizeof(float);
+                                                if (!acc) {
+                                                    spacemit_ime_attn::gemm_f16f16f32_m16(
+                                                        (size_t) kl, b_tcm, ap, cp, 16, (size_t) cn, ldc, false);
+                                                } else {
+                                                    spacemit_ime_attn::gemm_f16f16f32_m16_accumulate(
+                                                        (size_t) kl, b_tcm, ap, cp, (size_t) cm, (size_t) cn, ldc);
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                        // Staged store through c_tcm (2 KiB, hits vs8r.v): applies inv_scale without
+                                        // DRAM read-modify-write, clips cm < 16 without via_tile, and handles strided
+                                        // 3-D/4-D dst boundaries.
+                                        spacemit_ime_attn::gemm_f16f16f32_m16((size_t) kl, b_tcm, ap, c_tcm, 16, 32, 32,
+                                                                              false);
+                                        if (p_out != nullptr) {
+                                            const size_t tot = (size_t) cm * 32;
+                                            for (size_t i = 0; i < tot;) {
+                                                const size_t vl = __riscv_vsetvl_e32m4(tot - i);
+                                                vfloat32m4_t v  = __riscv_vle32_v_f32m4(c_tcm + i, vl);
+                                                if (meta.shift != 0) {
+                                                    v = __riscv_vfmul_vf_f32m4(v, meta.inv_scale, vl);
+                                                }
+                                                if (acc) {
+                                                    v = __riscv_vfadd_vv_f32m4(__riscv_vle32_v_f32m4(p_out + i, vl), v,
+                                                                               vl);
+                                                }
+                                                __riscv_vse32_v_f32m4(p_out + i, v, vl);
+                                                i += vl;
+                                            }
+                                        } else {
+                                            const size_t vl = (size_t) cn;
+                                            for (int64_t r = 0; r < cm; ++r) {
+                                                float * out_r =
+                                                    flat_dst_row_ptr(dst, r_start + r, ne11, ne12) + col0;
+                                                vfloat32m1_t v = __riscv_vle32_v_f32m1(c_tcm + (size_t) r * 32, vl);
+                                                if (meta.shift != 0) {
+                                                    v = __riscv_vfmul_vf_f32m1(v, meta.inv_scale, vl);
+                                                }
+                                                if (acc) {
+                                                    v = __riscv_vfadd_vv_f32m1(__riscv_vle32_v_f32m1(out_r, vl), v, vl);
+                                                }
+                                                __riscv_vse32_v_f32m1(out_r, v, vl);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+            if (!ran_ime2 && n_p > 0 && k_per > 0) {
+                for (int64_t lp = 0; lp < n_p; ++lp) {
+                    const int64_t p       = p0 + lp;
+                    const int64_t col0    = p * 32;
+                    const int64_t cn      = std::min<int64_t>(32, n - col0);
+                    const auto *  panel_w = reinterpret_cast<const uint16_t *>(w_bytes + (size_t) p * pan_bytes);
+                    float *       p_out   = plan.n_k > 1 ? (my_p + (size_t) lp * (size_t) mr_pad * 32) : nullptr;
+#if defined(GGML_FLAGOS_SPACEMIT_IME2) && defined(GGML_FLAGOS_SPACEMIT_RVV)
+                    if (use_rvv) {
+                        mul_mat_bf16_32x8_panel_rvv(panel_w, x, mp, mr, k0, k_per, ne11, ne12, col0, cn, false, p_out,
+                                                    dst);
+                        continue;
+                    }
+#endif
+                    mul_mat_bf16_32x8_panel_ref(panel_w, x, mp, mr, k0, k_per, ne11, ne12, col0, cn, false, p_out, dst);
+                }
+            }
+
+            if (plan.n_k > 1) {
+                if (!spacemit_tile_sync(tile)) {
+                    return false;
+                }
+                const int64_t total_rows = n_p * mr;
+                for (int64_t job = (int64_t) ik; job < total_rows; job += (int64_t) plan.n_k) {
+                    const int64_t lp    = job / mr;
+                    const int64_t r     = job % mr;
+                    const int64_t p     = p0 + lp;
+                    const int64_t col0  = p * 32;
+                    const int64_t cn    = std::min<int64_t>(32, n - col0);
+                    const float * base  = g_partials + (size_t) lp * (size_t) mr_pad * 32 + (size_t) r * 32;
+                    float *       out_r = flat_dst_row_ptr(dst, mp + r, ne11, ne12) + col0;
+#if defined(GGML_FLAGOS_SPACEMIT_RVV)
+                    if (!spacemit_use_reference()) {
+                        const size_t vl = __riscv_vsetvl_e32m1((size_t) cn);
+                        vfloat32m1_t s  = __riscv_vle32_v_f32m1(base, vl);
+                        for (uint32_t ks = 1; ks < plan.n_k; ++ks) {
+                            s = __riscv_vfadd_vv_f32m1(s, __riscv_vle32_v_f32m1(base + (size_t) ks * plan.k_slice_floats,
+                                                                                vl),
+                                                       vl);
+                        }
+                        __riscv_vse32_v_f32m1(out_r, s, vl);
+                        continue;
+                    }
+#endif
+                    for (int64_t c = 0; c < cn; ++c) {
+                        float s = base[c];
+                        for (uint32_t ks = 1; ks < plan.n_k; ++ks) {
+                            s += base[(size_t) ks * plan.k_slice_floats + (size_t) c];
+                        }
+                        out_r[c] = s;
+                    }
+                }
+                if (mp + m_step < m && !spacemit_tile_sync(tile)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Plain BF16 weight path (K % 8 != 0, N < 32, host-buffer weights, or batched 3-D/4-D).
+    const bool       need_convert = x->type != GGML_TYPE_BF16 || !ggml_is_contiguous(x);
+    const size_t     rhs_bytes    = need_convert ? GGML_PAD((size_t) m * (size_t) k * sizeof(uint16_t), 64) : 0;
+    const uint16_t * rhs          = nullptr;
 
     if (need_convert) {
-        auto * rhs_w = static_cast<uint16_t *>(tile.workspace);
+        auto * rhs_w        = static_cast<uint16_t *>(tile.workspace);
         const auto convert_rows = [&](int64_t r0, int64_t r1) {
             for (int64_t r = r0; r < r1; ++r) {
-                const int64_t i13 = r / (ne12 * ne11);
-                const int64_t rem = r - i13 * ne12 * ne11;
-                const int64_t i12 = rem / ne11;
-                const int64_t i11 = rem - i12 * ne11;
-                const char *  src_row =
-                    static_cast<const char *>(x->data) + i11 * x->nb[1] + i12 * x->nb[2] + i13 * x->nb[3];
-                uint16_t * dst_row = rhs_w + (size_t) r * (size_t) k;
+                const char * src_row = flat_row_ptr_c(x, r, ne11, ne12);
+                uint16_t *   dst_row = rhs_w + (size_t) r * (size_t) k;
                 if (x->type == GGML_TYPE_F32) {
                     fp32_to_bf16_ref(reinterpret_cast<const float *>(src_row), dst_row, k);
                 } else {
@@ -1606,35 +2382,6 @@ bool spacemit_kernel_mul_mat_bf16(spacemit_tile * tile_p, ggml_tensor * dst) {
         rhs = static_cast<const uint16_t *>(x->data);
     }
 
-    const spacemit_layout lay = spacemit_storage_layout(w);
-    if (lay == spacemit_layout::bf16_128 && w->buffer != nullptr && !ggml_backend_buffer_is_host(w->buffer)) {
-        const auto *  packed = static_cast<const uint16_t *>(w->data);
-        const int64_t tiles  = n / (int64_t) spacemit_ime::bf16_row_tile;
-        const int64_t jobs   = tiles * m;
-
-        for (int64_t job = tile.ith; job < jobs; job += tile.nth) {
-            const int64_t    col     = (job % tiles) * (int64_t) spacemit_ime::bf16_row_tile;
-            const int64_t    r       = job / tiles;
-            const int64_t    i13     = r / (ne12 * ne11);
-            const int64_t    rem     = r - i13 * ne12 * ne11;
-            const int64_t    i12     = rem / ne11;
-            const int64_t    i11     = rem - i12 * ne11;
-            const uint16_t * rhs_row = rhs + (size_t) r * (size_t) k;
-            float *          dst_row = reinterpret_cast<float *>(static_cast<char *>(dst->data) + i11 * dst->nb[1] +
-                                                                 i12 * dst->nb[2] + i13 * dst->nb[3]) +
-                              col;
-#if defined(GGML_FLAGOS_SPACEMIT_RVV) && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
-            if (!spacemit_use_reference()) {
-                vec_dot_bf16_columns_rvv((size_t) k, packed + (size_t) col * (size_t) k, rhs_row, dst_row);
-                continue;
-            }
-#endif
-            mul_mat_bf16_128_tile_ref(k, packed + (size_t) col * (size_t) k, rhs_row, dst_row);
-        }
-        return true;
-    }
-
-    // Plain BF16 weight path (N % 128 != 0 such as Qwen4 N = 260, host-buffer weights, or batched 3-D/4-D).
     const int64_t r2 = ne12 / w->ne[2];
     const int64_t r3 = ne13 / w->ne[3];
 

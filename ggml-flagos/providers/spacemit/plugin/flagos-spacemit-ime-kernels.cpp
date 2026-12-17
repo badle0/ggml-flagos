@@ -3943,40 +3943,107 @@ void unpack_q4_k_q41(const ggml_tensor * t, void * data) {
     }
 }
 
-// Lossless BF16 128-row K-major tile transpose (matching mtmd-backend scalar_kernels.cpp:546, without duplicating storage)
-int repack_bf16_128(ggml_tensor * t, const void * data, size_t size) {
+// Lossless BF16 K8 N32 layout ([K/8][32][8] uint16_t + 128 B bf16_panel_meta trailer per 32-row panel).
+// Trailing rows in a partial final panel are zero-filled; unpack restores the exact original BF16 bits.
+int repack_bf16_32x8(ggml_tensor * t, const void * data, size_t size) {
     const int64_t nrow = ggml_nrows(t);
     const int64_t k    = t->ne[0];
-    if (t->type != GGML_TYPE_BF16 || size != ggml_nbytes(t) || !ggml_is_contiguous(t) || k <= 0 || nrow <= 0 ||
-        nrow % (int64_t) bf16_row_tile != 0) {
+    if (t->type != GGML_TYPE_BF16 || size != ggml_nbytes(t) || !ggml_is_contiguous(t) || k <= 0 ||
+        k % (int64_t) bf16_k_block != 0 || nrow <= 0) {
         return -1;
     }
-    const auto * src = static_cast<const uint16_t *>(data);
-    auto *       dst = static_cast<uint16_t *>(t->data);
-    for (int64_t col = 0; col < nrow; col += (int64_t) bf16_row_tile) {
-        uint16_t * tile_dst = dst + (size_t) col * (size_t) k;
-        for (int64_t i = 0; i < k; ++i) {
-            uint16_t * out_k = tile_dst + (size_t) i * bf16_row_tile;
-            for (size_t lane = 0; lane < bf16_row_tile; ++lane) {
-                out_k[lane] = src[((size_t) col + lane) * (size_t) k + (size_t) i];
+    const auto * src        = static_cast<const uint16_t *>(data);
+    auto *       dst_bytes  = static_cast<uint8_t *>(t->data);
+    const size_t data_bytes = bf16_32x8_panel_data_bytes((size_t) k);
+    const size_t pan_bytes  = bf16_32x8_panel_bytes((size_t) k);
+
+    for (int64_t col = 0; col < nrow; col += (int64_t) row_tile) {
+        const int64_t nr        = std::min<int64_t>((int64_t) row_tile, nrow - col);
+        uint8_t *     panel_ptr = dst_bytes + (size_t) (col / (int64_t) row_tile) * pan_bytes;
+        auto *        panel_w   = reinterpret_cast<uint16_t *>(panel_ptr);
+
+        bool     has_unsafe  = false;
+        bool     has_sub_f16 = false;
+        uint16_t max_mag     = 0;
+        uint16_t min_mag     = 0xffffu;
+
+        // Tile K in 256-element chunks so both source rows and destination K8 blocks stay L1-resident.
+        for (int64_t k0 = 0; k0 < k; k0 += 256) {
+            const int64_t k1 = std::min<int64_t>(k, k0 + 256);
+            for (int64_t r = 0; r < nr; ++r) {
+                const uint16_t * sr = src + (size_t) (col + r) * (size_t) k + (size_t) k0;
+                for (int64_t i = k0; i < k1; i += (int64_t) bf16_k_block) {
+                    const uint16_t * s8 = sr + (size_t) (i - k0);
+                    uint16_t *       d8 = panel_w + (size_t) (i / (int64_t) bf16_k_block) * 256 + (size_t) r * 8;
+                    std::memcpy(d8, s8, bf16_k_block * sizeof(uint16_t));
+                    for (size_t j = 0; j < bf16_k_block; ++j) {
+                        const uint16_t mag = s8[j] & 0x7fffu;
+                        if (mag == 0) {
+                            continue;
+                        }
+                        if (mag >= 0x4780u) {
+                            has_unsafe = true;
+                        } else {
+                            if (mag < 0x3880u) {
+                                has_sub_f16 = true;
+                            }
+                            if (mag > max_mag) {
+                                max_mag = mag;
+                            }
+                            if (mag < min_mag) {
+                                min_mag = mag;
+                            }
+                        }
+                    }
+                }
+            }
+            for (int64_t r = nr; r < (int64_t) row_tile; ++r) {
+                for (int64_t i = k0; i < k1; i += (int64_t) bf16_k_block) {
+                    std::memset(panel_w + (size_t) (i / (int64_t) bf16_k_block) * 256 + (size_t) r * 8, 0,
+                                bf16_k_block * sizeof(uint16_t));
+                }
             }
         }
+
+        bf16_panel_meta meta{};
+        meta.scale     = 1.0f;
+        meta.inv_scale = 1.0f;
+        if (has_unsafe) {
+            meta.flags = bf16_panel_flag_unsafe;
+        } else if (has_sub_f16 && max_mag > 0) {
+            const int max_exp = max_mag >= 0x0080u ? (int) (max_mag >> 7) - 127 : -126;
+            const int shift   = std::clamp(15 - max_exp, 0, 120);
+            meta.shift        = (uint8_t) shift;
+            meta.scale        = std::ldexp(1.0f, shift);
+            meta.inv_scale    = std::ldexp(1.0f, -shift);
+            if (min_mag < 0x0080u || ((int) (min_mag >> 7) - 127) + shift < -14) {
+                meta.flags |= bf16_panel_flag_sub_residual;
+            }
+        }
+        std::memcpy(panel_ptr + data_bytes, &meta, sizeof(meta));
     }
     return 0;
 }
 
-void unpack_bf16_128(const ggml_tensor * t, void * data) {
+void unpack_bf16_32x8(const ggml_tensor * t, void * data) {
     const int64_t nrow = ggml_nrows(t);
     const int64_t k    = t->ne[0];
-    GGML_ASSERT(t->type == GGML_TYPE_BF16 && k > 0 && nrow > 0 && nrow % (int64_t) bf16_row_tile == 0);
-    const auto * src = static_cast<const uint16_t *>(t->data);
-    auto *       dst = static_cast<uint16_t *>(data);
-    for (int64_t col = 0; col < nrow; col += (int64_t) bf16_row_tile) {
-        const uint16_t * tile_src = src + (size_t) col * (size_t) k;
-        for (int64_t i = 0; i < k; ++i) {
-            const uint16_t * in_k = tile_src + (size_t) i * bf16_row_tile;
-            for (size_t lane = 0; lane < bf16_row_tile; ++lane) {
-                dst[((size_t) col + lane) * (size_t) k + (size_t) i] = in_k[lane];
+    GGML_ASSERT(t->type == GGML_TYPE_BF16 && k > 0 && k % (int64_t) bf16_k_block == 0 && nrow > 0);
+    const auto * src_bytes = static_cast<const uint8_t *>(t->data);
+    auto *       dst       = static_cast<uint16_t *>(data);
+    const size_t pan_bytes = bf16_32x8_panel_bytes((size_t) k);
+
+    for (int64_t col = 0; col < nrow; col += (int64_t) row_tile) {
+        const int64_t nr      = std::min<int64_t>((int64_t) row_tile, nrow - col);
+        const auto *  panel_w = reinterpret_cast<const uint16_t *>(src_bytes + (size_t) (col / (int64_t) row_tile) * pan_bytes);
+        for (int64_t k0 = 0; k0 < k; k0 += 256) {
+            const int64_t k1 = std::min<int64_t>(k, k0 + 256);
+            for (int64_t r = 0; r < nr; ++r) {
+                uint16_t * dr = dst + (size_t) (col + r) * (size_t) k + (size_t) k0;
+                for (int64_t i = k0; i < k1; i += (int64_t) bf16_k_block) {
+                    const uint16_t * s8 = panel_w + (size_t) (i / (int64_t) bf16_k_block) * 256 + (size_t) r * 8;
+                    std::memcpy(dr + (size_t) (i - k0), s8, bf16_k_block * sizeof(uint16_t));
+                }
             }
         }
     }
