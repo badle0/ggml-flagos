@@ -1802,33 +1802,71 @@ kernel_selection select_q4_dequant_f16_kernels(const std::vector<iluvatar_bound_
     return select_kernels(kernels, res, q, use_autotune_cache);
 }
 
+bool mul_fits_i32(int64_t a, int64_t b) {
+    if (a < 0 || b < 0) {
+        return false;
+    }
+    if (a == 0 || b == 0) {
+        return true;
+    }
+    return a <= static_cast<int64_t>(INT32_MAX) / b;
+}
+
+// CoreX SME linear_*_evenk_* kernels are compiled with constexpr unit inner strides
+// (stride_ik=1, stride_wk=1, stride_on=1), i32 outer strides, tt.divisibility=4 on
+// K/stride_im/stride_wn, and use_sme=3. Fall back to even_k=0 (i64 strides, use_sme=0)
+// whenever any assumption is not met.
+bool linear_even_k_sme_ok(int64_t m, int64_t n, int64_t k,
+                          int64_t w_s0, int64_t w_s1,
+                          int64_t x_s0, int64_t x_s1,
+                          int64_t d_s0, int64_t d_s1) {
+    if (w_s0 != 1 || x_s0 != 1 || d_s0 != 1) {
+        return false;
+    }
+    if (k <= 0 || (k % 32) != 0) {
+        return false;
+    }
+    if (w_s1 < 0 || x_s1 < 0 || d_s1 < 0 || (w_s1 % 4) != 0 || (x_s1 % 4) != 0) {
+        return false;
+    }
+    if (w_s1 > static_cast<int64_t>(INT32_MAX) || x_s1 > static_cast<int64_t>(INT32_MAX) ||
+        d_s1 > static_cast<int64_t>(INT32_MAX)) {
+        return false;
+    }
+    return mul_fits_i32(n, k) && mul_fits_i32(m, k) && mul_fits_i32(m, n) &&
+           mul_fits_i32(n, w_s1) && mul_fits_i32(m, x_s1) && mul_fits_i32(m, d_s1);
+}
+
 kernel_selection select_linear_f16_kernels(const std::vector<iluvatar_bound_kernel> & kernels,
                                            const iluvatar_runtime_resources * res,
                                            int64_t m, int64_t n, int64_t k, int64_t ne,
+                                           int64_t dst_s0, int64_t dst_s1,
                                            bool * out_need_cast, bool use_autotune_cache = true) {
     *out_need_cast = false;
-    kernel_query qe;
-    qe.op        = GGML_OP_MUL_MAT;
-    qe.dtype_dst = GGML_TYPE_F32;
-    qe.dtype_src = { GGML_TYPE_F16, GGML_TYPE_F16 };
-    qe.variant   = "linear";
-    qe.even_k    = 1;
-    qe.m         = m;
-    qe.n         = n;
-    qe.k         = k;
-    qe.ne        = ne;
-    kernel_selection sel = select_kernels(kernels, res, qe, use_autotune_cache);
-    bool even_ok         = (sel.chosen != nullptr);
-    if (even_ok) {
-        for (const iluvatar_bound_kernel * sib : sel.siblings) {
-            if ((k % static_cast<int64_t>(sib->spec.launch.tile_k)) != 0) {
-                even_ok = false;
-                break;
+    if (linear_even_k_sme_ok(m, n, k, 1, k, 1, k, dst_s0, dst_s1)) {
+        kernel_query qe;
+        qe.op        = GGML_OP_MUL_MAT;
+        qe.dtype_dst = GGML_TYPE_F32;
+        qe.dtype_src = { GGML_TYPE_F16, GGML_TYPE_F16 };
+        qe.variant   = "linear";
+        qe.even_k    = 1;
+        qe.m         = m;
+        qe.n         = n;
+        qe.k         = k;
+        qe.ne        = ne;
+        kernel_selection sel = select_kernels(kernels, res, qe, use_autotune_cache);
+        bool even_ok         = (sel.chosen != nullptr);
+        if (even_ok) {
+            for (const iluvatar_bound_kernel * sib : sel.siblings) {
+                if ((k % static_cast<int64_t>(sib->spec.launch.tile_k)) != 0) {
+                    even_ok = false;
+                    break;
+                }
             }
         }
-    }
-    if (even_ok) {
-        return sel;
+        if (even_ok) {
+            return sel;
+        }
     }
 
     if (!has_copy_kernel(kernels, res, GGML_TYPE_F16, GGML_TYPE_F32, ne)) {
@@ -1844,8 +1882,8 @@ kernel_selection select_linear_f16_kernels(const std::vector<iluvatar_bound_kern
     qg.n         = n;
     qg.k         = k;
     qg.ne        = ne;
-    sel            = select_kernels(kernels, res, qg, use_autotune_cache);
-    *out_need_cast = (sel.chosen != nullptr);
+    kernel_selection sel = select_kernels(kernels, res, qg, use_autotune_cache);
+    *out_need_cast       = (sel.chosen != nullptr);
     return sel;
 }
 
@@ -2206,11 +2244,14 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels,
             x->ne[1] >= get_q4_dequant_min_m() && q4_dequant_fits_ws(w->ne[1], w->ne[0])) {
             const bool x_f16_ok = (x->type == GGML_TYPE_F16 && ggml_is_contiguous(x)) ||
                                   has_copy_kernel(kernels, res, x->type, GGML_TYPE_F16, ggml_nelements(x));
+            int64_t dst_s[4];
+            get_elem_strides(op, dst_s);
             bool lin_need_cast = false;
             if (x_f16_ok &&
                 select_q4_dequant_f16_kernels(kernels, res, w->ne[1], w->ne[0],
                                               /*use_autotune_cache=*/false).chosen != nullptr &&
                 select_linear_f16_kernels(kernels, res, x->ne[1], w->ne[1], w->ne[0], ne,
+                                          dst_s[0], dst_s[1],
                                           &lin_need_cast, /*use_autotune_cache=*/false).chosen != nullptr) {
                 return true;
             }
@@ -2301,20 +2342,39 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels,
         if (x->type != w->type && !has_copy_kernel(kernels, res, x->type, w->type, ggml_nelements(x))) {
             return false;
         }
-        // Check even_k fast path first
-        kernel_query qe;
-        qe.op        = GGML_OP_MUL_MAT;
-        qe.dtype_dst = GGML_TYPE_F32;
-        qe.dtype_src = { w->type, w->type };
-        qe.variant   = "linear";
-        qe.even_k    = 1;
-        qe.m         = N_x;
-        qe.n         = M_w;
-        qe.k         = K;
-        qe.ne        = ggml_nelements(op);
-        const iluvatar_bound_kernel * bk_e = find_any_kernel(kernels, res, qe);
-        if (bk_e != nullptr && (K % static_cast<int64_t>(bk_e->spec.launch.tile_k) == 0)) {
-            return true;
+        int64_t w_s[4], x_eff_s[4], d_s[4];
+        get_elem_strides(w, w_s);
+        if (x->type != w->type) {
+            make_contig_strides(x->ne, x_eff_s);
+        } else {
+            get_elem_strides(x, x_eff_s);
+        }
+        get_elem_strides(op, d_s);
+        // Check even_k fast path first (guarded for CoreX SME unit inner strides / i32 outer strides)
+        if (linear_even_k_sme_ok(N_x, M_w, K, w_s[0], w_s[1], x_eff_s[0], x_eff_s[1], d_s[0], d_s[1])) {
+            kernel_query qe;
+            qe.op        = GGML_OP_MUL_MAT;
+            qe.dtype_dst = GGML_TYPE_F32;
+            qe.dtype_src = { w->type, w->type };
+            qe.variant   = "linear";
+            qe.even_k    = 1;
+            qe.m         = N_x;
+            qe.n         = M_w;
+            qe.k         = K;
+            qe.ne        = ggml_nelements(op);
+            kernel_selection sel_e = select_kernels(kernels, res, qe, /*use_autotune_cache=*/false);
+            bool even_ok           = (sel_e.chosen != nullptr);
+            if (even_ok) {
+                for (const iluvatar_bound_kernel * sib : sel_e.siblings) {
+                    if (K % static_cast<int64_t>(sib->spec.launch.tile_k) != 0) {
+                        even_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (even_ok) {
+                return true;
+            }
         }
         // General K fallback (output dtype matches w->type; cast to F32 if needed)
         kernel_query qg;
@@ -4799,7 +4859,9 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
                                                         : kernel_selection{};
                     bool need_out_cast       = false;
                     kernel_selection lin_sel = (dq_sel.chosen != nullptr)
-                                                   ? select_linear_f16_kernels(kernels, res, N_x, M_w, K, ne, &need_out_cast)
+                                                   ? select_linear_f16_kernels(kernels, res, N_x, M_w, K, ne,
+                                                                               dst_s_words[0], dst_s_words[1],
+                                                                               &need_out_cast)
                                                    : kernel_selection{};
                     if (dq_sel.chosen != nullptr && lin_sel.chosen != nullptr) {
                         // Step 1: Dequantize repacked Q4_0 W -> contiguous F16 [M_w, K] in workspace.
@@ -5111,24 +5173,28 @@ bool iluvatar_plan_append_node(const std::vector<iluvatar_bound_kernel> & kernel
 
             // Default Case B: 2D Prefill GEMM -> _iluvatar/ops/linear.py::linear_kernel
             if (b2 == 1 && b3 == 1 && N_x > 1) {
-                kernel_query qe;
-                qe.op        = GGML_OP_MUL_MAT;
-                qe.dtype_dst = GGML_TYPE_F32;
-                qe.dtype_src = { w->type, w->type };
-                qe.variant   = "linear";
-                qe.even_k    = 1;
-                qe.m         = N_x;
-                qe.n         = M_w;
-                qe.k         = K;
-                qe.ne        = ne;
-                kernel_selection sel = select_kernels(kernels, res, qe);
-                // Ensure every sibling config in even_k group divides K; else use even_k=0 fallback.
-                bool even_ok = (sel.chosen != nullptr);
-                if (even_ok) {
-                    for (const iluvatar_bound_kernel * sib : sel.siblings) {
-                        if (K % static_cast<int64_t>(sib->spec.launch.tile_k) != 0) {
-                            even_ok = false;
-                            break;
+                kernel_selection sel;
+                bool             even_ok = false;
+                if (linear_even_k_sme_ok(N_x, M_w, K, w_s[0], w_s[1], x_eff_s[0], x_eff_s[1], d_s[0], d_s[1])) {
+                    kernel_query qe;
+                    qe.op        = GGML_OP_MUL_MAT;
+                    qe.dtype_dst = GGML_TYPE_F32;
+                    qe.dtype_src = { w->type, w->type };
+                    qe.variant   = "linear";
+                    qe.even_k    = 1;
+                    qe.m         = N_x;
+                    qe.n         = M_w;
+                    qe.k         = K;
+                    qe.ne        = ne;
+                    sel          = select_kernels(kernels, res, qe);
+                    // Ensure every sibling config in even_k group divides K; else use even_k=0 fallback.
+                    even_ok = (sel.chosen != nullptr);
+                    if (even_ok) {
+                        for (const iluvatar_bound_kernel * sib : sel.siblings) {
+                            if (K % static_cast<int64_t>(sib->spec.launch.tile_k) != 0) {
+                                even_ok = false;
+                                break;
+                            }
                         }
                     }
                 }

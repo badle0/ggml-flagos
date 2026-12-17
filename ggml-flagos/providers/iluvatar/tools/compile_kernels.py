@@ -168,6 +168,8 @@ class KernelSpec:
     candidates: List[TuneCandidate]
     bench_fn: Optional[Callable[[Any, TuneCandidate], Optional[float]]] = None
     optional_dropped_params: Sequence[str] = field(default_factory=tuple)
+    attrs: Optional[Dict[Any, Any]] = None
+    compile_options: Optional[Dict[str, Any]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -860,7 +862,12 @@ def load_masked_attn_prefill_jit():
     return unwrap_jit(_load_masked_attn_decode_mod().masked_attn_prefill_kernel)
 
 
-def make_ast_source(jit_fn, signature: Dict[str, str], constexprs: Dict[str, Any]):
+def make_ast_source(
+    jit_fn,
+    signature: Dict[str, str],
+    constexprs: Dict[str, Any],
+    attrs: Optional[Dict[Any, Any]] = None,
+):
     """Build triton.compiler.ASTSource compatibly across Triton 3.0..3.8 (constants vs constexprs)."""
     from triton.compiler import ASTSource
 
@@ -877,19 +884,38 @@ def make_ast_source(jit_fn, signature: Dict[str, str], constexprs: Dict[str, Any
             kwargs["constants"] = constexprs
     else:
         raise RuntimeError(f"Unsupported ASTSource.__init__ signature: {list(init_params)}")
+    if attrs is not None and "attrs" in init_params:
+        kwargs["attrs"] = attrs
     return ASTSource(**kwargs)
 
 
-def compile_via_triton(jit_fn, signature: Dict[str, str], constexprs: Dict[str, Any],
-                       target, num_warps: int, num_stages: int):
+def compile_via_triton(
+    jit_fn,
+    signature: Dict[str, str],
+    constexprs: Dict[str, Any],
+    target,
+    num_warps: int,
+    num_stages: int,
+    attrs: Optional[Dict[Any, Any]] = None,
+    extra_options: Optional[Dict[str, Any]] = None,
+):
     """Compile a FlagGems JITFunction strictly via triton.compile(ASTSource(...))."""
     import triton
 
-    src = make_ast_source(jit_fn, signature, constexprs)
+    src = make_ast_source(jit_fn, signature, constexprs, attrs=attrs)
     compile_params = inspect.signature(triton.compile).parameters
-    options = {"num_warps": int(num_warps), "num_stages": int(num_stages)}
+    base_options: Dict[str, Any] = {"num_warps": int(num_warps), "num_stages": int(num_stages)}
+    options = dict(base_options)
+    if extra_options:
+        options.update(extra_options)
     if "options" in compile_params:
-        return triton.compile(src, target=target, options=options)
+        try:
+            return triton.compile(src, target=target, options=options)
+        except TypeError:
+            if extra_options:
+                # Gracefully retry without backend-specific option keys (e.g. use_sme on non-CoreX Triton).
+                return triton.compile(src, target=target, options=base_options)
+            raise
     return triton.compile(src, target=target, num_warps=int(num_warps), num_stages=int(num_stages))
 
 
@@ -1944,7 +1970,7 @@ def build_all_kernel_specs(
             {"name": "all", "shape_bucket": {"min_m": 2}, "bench_shapes": [(64, 1024, 1024 if even_k else 777)]}
         ]
         for b in buckets:
-            def _make_lin_bench(idt=in_dt, odt=out_dt, shapes=b["bench_shapes"]):
+            def _make_lin_bench(idt=in_dt, odt=out_dt, ek=even_k, shapes=b["bench_shapes"]):
                 def _bench(compiled, cand):
                     import torch
                     total_ns = 0
@@ -1953,19 +1979,55 @@ def build_all_kernel_specs(
                         w = torch.randn((N, K), dtype=torch_dt(idt), device="cuda")
                         y = torch.empty((M, N), dtype=torch_dt(odt), device="cuda")
                         gx = ((M + cand.tile_m - 1) // cand.tile_m) * ((N + cand.tile_n - 1) // cand.tile_n)
-                        total_ns += do_bench_ns(
-                            lambda: compiled[(gx, 1, 1)](x, w, w, y, M, N, K, K, 1, K, 1, N, 1, 0)
-                        )
+                        if ek:
+                            total_ns += do_bench_ns(
+                                lambda: compiled[(gx, 1, 1)](x, w, w, y, M, N, K, K, K, N, 0)
+                            )
+                        else:
+                            total_ns += do_bench_ns(
+                                lambda: compiled[(gx, 1, 1)](x, w, w, y, M, N, K, K, 1, K, 1, N, 1, 0)
+                            )
                     return float(total_ns // max(1, len(shapes)))
                 return _bench
 
             ev_tag = "evenk" if even_k else "genk"
-            specs.append(KernelSpec(
-                base_id=f"linear_{in_dt}_out_{out_dt}_{ev_tag}_{b['name']}",
-                op="MUL_MAT",
-                kernel_source="flag_gems.runtime.backend._iluvatar.ops.linear::linear_kernel",
-                loader=lambda: unwrap_jit(importlib.import_module("flag_gems.runtime.backend._iluvatar.ops.linear").linear_kernel),
-                signature_builder=(lambda _c, idt=in_dt, odt=out_dt: {
+            if even_k:
+                lin_sig_builder = (lambda _c, idt=in_dt, odt=out_dt: {
+                    "input_ptr": GGML_TO_TRITON_PTR[idt],
+                    "weight_ptr": GGML_TO_TRITON_PTR[idt],
+                    "bias_ptr": GGML_TO_TRITON_PTR[idt],
+                    "output_ptr": GGML_TO_TRITON_PTR[odt],
+                    "M": "i32", "N": "i32", "K": "i32",
+                    "stride_im": "i32",
+                    "stride_wn": "i32",
+                    "stride_om": "i32",
+                    "stride_bn": "i32",
+                })
+                lin_ce_builder = (lambda c: {
+                    **c.constexprs,
+                    "BIAS": False, "GROUP_M": 8, "SPLIT_K": 1, "EVEN_K": True,
+                    "stride_ik": 1, "stride_wk": 1, "stride_on": 1,
+                })
+                lin_role_map = {
+                    "input_ptr": ("src1", ("ptr",)),
+                    "weight_ptr": ("src0", ("ptr",)),
+                    "bias_ptr": ("src0", ("ptr",)),
+                    "output_ptr": ("dst", ("ptr",)),
+                    "M": ("mm_m", ("i32", "i64")),
+                    "N": ("mm_n", ("i32", "i64")),
+                    "K": ("mm_k", ("i32", "i64")),
+                    "stride_im": ("src1_s1", ("i32", "i64")),
+                    "stride_wn": ("src0_s1", ("i32", "i64")),
+                    "stride_om": ("dst_s1", ("i32", "i64")),
+                    "stride_bn": ("const_i64_0", ("i32", "i64")),
+                }
+                # CoreX SME pass requires unit inner strides, i32 outer strides,
+                # divisibility=4 on ptrs/K/stride_im/stride_wn (valid for any M,N when K%32==0),
+                # and use_sme=3 (input_ptr + weight_ptr).
+                lin_attrs = {(i,): [["tt.divisibility", 4]] for i in (0, 1, 2, 3, 6, 7, 9)}
+                lin_compile_opts = {"use_sme": 3} if in_dt in ("f16", "bf16", "f32") else None
+            else:
+                lin_sig_builder = (lambda _c, idt=in_dt, odt=out_dt: {
                     "input_ptr": GGML_TO_TRITON_PTR[idt],
                     "weight_ptr": GGML_TO_TRITON_PTR[idt],
                     "bias_ptr": GGML_TO_TRITON_PTR[idt],
@@ -1975,11 +2037,11 @@ def build_all_kernel_specs(
                     "stride_wn": "i64", "stride_wk": "i64",
                     "stride_om": "i64", "stride_on": "i64",
                     "stride_bn": "i64",
-                }),
-                constexpr_builder=(lambda c, ek=even_k: {
-                    **c.constexprs, "BIAS": False, "GROUP_M": 8, "SPLIT_K": 1, "EVEN_K": ek,
-                }),
-                role_map={
+                })
+                lin_ce_builder = (lambda c: {
+                    **c.constexprs, "BIAS": False, "GROUP_M": 8, "SPLIT_K": 1, "EVEN_K": False,
+                })
+                lin_role_map = {
                     "input_ptr": ("src1", ("ptr",)),
                     "weight_ptr": ("src0", ("ptr",)),
                     "bias_ptr": ("src0", ("ptr",)),
@@ -1994,7 +2056,18 @@ def build_all_kernel_specs(
                     "stride_om": ("dst_s1", ("i64", "i32")),
                     "stride_on": ("dst_s0", ("i64", "i32")),
                     "stride_bn": ("const_i64_0", ("i64", "i32")),
-                },
+                }
+                lin_attrs = None
+                lin_compile_opts = None
+
+            specs.append(KernelSpec(
+                base_id=f"linear_{in_dt}_out_{out_dt}_{ev_tag}_{b['name']}",
+                op="MUL_MAT",
+                kernel_source="flag_gems.runtime.backend._iluvatar.ops.linear::linear_kernel",
+                loader=lambda: unwrap_jit(importlib.import_module("flag_gems.runtime.backend._iluvatar.ops.linear").linear_kernel),
+                signature_builder=lin_sig_builder,
+                constexpr_builder=lin_ce_builder,
+                role_map=lin_role_map,
                 grid_mode="linear_2d",
                 contract={
                     "dtype_dst": out_dt, "dtype_src": [in_dt, in_dt],
@@ -2006,6 +2079,8 @@ def build_all_kernel_specs(
                 candidates=lin_cands,
                 bench_fn=_make_lin_bench(),
                 optional_dropped_params=("bias_ptr", "stride_bn"),
+                attrs=lin_attrs,
+                compile_options=lin_compile_opts,
             ))
 
     # 12. MUL_MAT (1D decode GEMV, N_x == 1): flag_gems.ops.mv::mv_kernel
@@ -4777,6 +4852,7 @@ def compile_and_autotune_spec(
             compiled = compile_via_triton(
                 jit_fn, sig, constexprs, target,
                 num_warps=cand.num_warps, num_stages=cand.num_stages,
+                attrs=spec.attrs, extra_options=spec.compile_options,
             )
         except Exception as e:
             if len(candidates_to_compile) > 1:
@@ -4801,8 +4877,10 @@ def compile_and_autotune_spec(
 
     if should_bench:
         compiled_results.sort(key=lambda item: item[0] if item[0] >= 0 else (1 << 60))
-
-    selected = compiled_results[:emit_k]
+        valid_results = [item for item in compiled_results if item[0] < (1 << 59)]
+        selected = (valid_results if valid_results else compiled_results)[:emit_k]
+    else:
+        selected = compiled_results[:emit_k]
     entries: List[Dict[str, Any]] = []
     for rank, (bench_ns, cand, compiled) in enumerate(selected):
         kid = spec.base_id if len(selected) == 1 else f"{spec.base_id}__{cand.config_id}"
