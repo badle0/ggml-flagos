@@ -4,15 +4,16 @@
 #   (with --full: Qwen3-4B's shapes), with the reference kernels on the AI cores and with FLAGOS_SPACEMIT_DISABLE=1 (no
 #   device); the plugin loaded through the loader; llama.cpp lists the device; the provider claims exactly ADD, MUL,
 #   RMS_NORM, ROPE, SET_ROWS, GET_ROWS (F32, F16, BF16, quantized including IQ4_NL), SWIGLU, MUL_MAT (Q4_0, Q4_1,
-#   Q8_0, Q5_0, Q6_K, Q4_K weights in IME layouts, BF16 blocked/plain, and plain F32), FLASH_ATTN_EXT (F16 K and V,
-#   head sizes up to 256), CPY (F32 into the quantized and BF16 cache types, and F32 into F32), SCALE (F32, no bias)
-#   and GATED_DELTA_NET (F32, the shapes ggml_gated_delta_net builds, state side up to 256), SILU, SIGMOID, SOFTPLUS,
-#   L2_NORM, SSM_CONV, CONCAT along dimension 0, CONT (F32/F16/BF16/I32/I16, including strided/transposed views),
+#   Q8_0, Q5_0, Q5_K, Q6_K, Q4_K incl. lossless 3-D q4_k_native_32x256, BF16 blocked/plain, and plain F32),
+#   FLASH_ATTN_EXT (F16 K and V, head sizes up to 256, QSA kv_rows), CPY (F32 into quantized/BF16 cache types and F32),
+#   SCALE (F32, no bias), GATED_DELTA_NET (F32, state side up to 256, chunk-32 IME2 & 10-input replay), SILU, SIGMOID,
+#   SOFTPLUS, L2_NORM, SSM_CONV, CONCAT along dimension 0/1, CONT (F32/F16/BF16/I32/I16, including strided/transposed),
 #   MUL_MAT_HADAMARD, SOFT_MAX (no mask, sinks or ALiBi), ARGSORT, SUM_ROWS, CLAMP, DIV, MUL_MAT_ID, DUP, FILL
 #   (F32 and F16), and the Qwen4 ops REPEAT, ABS, SQRT, SGN, CONV_2D_DW, DSV4_HC_PRE, DSV4_HC_POST,
-#   LIGHTNING_INDEXER, TOP_K, TOP_K_MASK, PAD, and ggml_internal_top_k_rows, and test-backend-ops passes for each and for the multi-op graphs built
-#   from them (TOPK_MOE: the router's chain), with the RVV and with the reference kernels; the benchmark of the check
-#   program;
+#   LIGHTNING_INDEXER, TOP_K, TOP_K_MASK, PAD, and ggml_internal_top_k_rows, and test-backend-ops passes for each,
+#   the MUL_MAT_PREC_SRC1_* suites, and the multi-op graphs built from them (TOPK_MOE: the router's chain), with the
+#   RVV/IME2 kernels and (except FLASH_ATTN_EXT by default, covered by flagos-check-spacemit --full reference; pass
+#   --all-ref-ops to include it) the reference kernels; the benchmark of the check program;
 #   a model run with the provider and with FLAGOS_SPACEMIT_DISABLE=1 (the IME kernels quantize activations differently
 #   from the CPU, so the text is reported, not compared): the weights, every layer and the KV cache on the provider
 #   (IGPU, D3), -fa auto keeping flash attention there (FAIL with llama.cpp's warning if it turns it off, or if the
@@ -270,15 +271,27 @@ def op_test(bdir, logs, op, env_extra=None, tag=""):
     return ok, f"{passed.group(0) if passed else 'no summary'}, {verdict.group(1) if verdict else '?'} (rc={rc})"
 
 
-def op_correctness(bdir, logs):
+# FLASH_ATTN_EXT has 2,381 cases (including kv_rows) whose scalar reference sweep exceeds 15-30 min on K3 and is
+# already exercised in reference mode by flagos-check-spacemit --full and Linux Host CI; pass --all-ref-ops to include it.
+REF_SKIP_OPS = {"FLASH_ATTN_EXT"}
+
+
+def op_correctness(bdir, logs, skip_ref_ops=False, all_ref_ops=False):
     suites = OPS + PREC_CASES + GRAPHS
     for op in suites:
         report(f"test-backend-ops {op}", *op_test(bdir, logs, op))
+    if skip_ref_ops:
+        info("test-backend-ops, reference kernels", "skipped (--skip-ref-ops)")
+        return
+    ref_suites = suites if all_ref_ops else [op for op in suites if op not in REF_SKIP_OPS]
+    skipped = [op for op in suites if op not in ref_suites]
     # the same with the reference kernels on the AI cores, in one line
-    failed = [op for op in suites
+    failed = [op for op in ref_suites
               if not op_test(bdir, logs, op, {"GGML_FLAGOS_KERNEL_VARIANTS": "0"}, "-reference")[0]]
+    note = f" (skipped {', '.join(skipped)}; covered by flagos-check-spacemit --full)" if skipped else ""
     report("test-backend-ops, reference kernels", not failed,
-           f"{len(suites) - len(failed)}/{len(suites)} ops pass" + (f"; failed: {', '.join(failed)}" if failed else ""))
+           f"{len(ref_suites) - len(failed)}/{len(ref_suites)} ops pass{note}" +
+           (f"; failed: {', '.join(failed)}" if failed else ""))
 
 
 def bench(bdir, logs):
@@ -1099,6 +1112,10 @@ def main():
                     help="optional pause in seconds between consecutive llama-* sub-runs (default: 0)")
     ap.add_argument("--cooldown-temp", type=float, default=0.0, metavar="C",
                     help="optional target SoC temperature in Celsius to wait for between llama-* sub-runs (capped at 120 s; default: 0 = disabled)")
+    ap.add_argument("--skip-ref-ops", action="store_true",
+                    help="skip the GGML_FLAGOS_KERNEL_VARIANTS=0 reference test-backend-ops sweep (flagos-check-spacemit reference still runs)")
+    ap.add_argument("--all-ref-ops", action="store_true",
+                    help="include FLASH_ATTN_EXT (2,381 cases) in the reference test-backend-ops sweep")
     args = ap.parse_args()
     global cooldown_s, cooldown_temp
     cooldown_s = max(0.0, args.cooldown_s)
@@ -1146,7 +1163,7 @@ def main():
         list_devices(tdir, logs)
         if not args.skip_support:
             support(tdir, logs)
-        op_correctness(tdir, logs)
+        op_correctness(tdir, logs, skip_ref_ops=args.skip_ref_ops, all_ref_ops=args.all_ref_ops)
         bench(cdir, logs)
         if args.quick:
             n_fail = results.count(False)

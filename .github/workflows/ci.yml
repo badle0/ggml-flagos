@@ -158,8 +158,8 @@ jobs:
           "$RUNNER_TEMP/build-spacemit/bin/llama-bench" --list-devices
 
       # the full hardware test suite: tool checks, the operator coverage listing, every claimed op
-      # (28 ops + 5 multi-op graphs) through test-backend-ops with the native and the reference kernels,
-      # and the device bench; a kernel error separates from a tiling error by the reference variant
+      # (40 ops + 3 MUL_MAT_PREC_SRC1 suites + 5 multi-op graphs) through test-backend-ops with the native and
+      # reference kernels, and the device bench; a kernel error separates from a tiling error by the reference variant
       - name: Operator suite (spacemit_check.py --quick)
         run: |
           python3 "$SRC_DIR/ggml-flagos/providers/spacemit/tools/spacemit_check.py" \

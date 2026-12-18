@@ -42,17 +42,15 @@ host 测试设备（`FLAGOS_SPACEMIT_HOST_TEST_DEVICE`、`FLAGOS_ILUVATAR_HOST_T
 push 到 main 时自动触发（双模型全跑；连续 push 时旧的排队运行被取消，只测最新
 commit，正在跑的手动运行不受影响）；也可手动 `workflow_dispatch`，输入 `model`
 可选择单跑一档（`Qwen3-0.6B-Q4_0` / `Qwen3-4B-Q4_0`）或全部（`all`）。
-对每个模型跑完整的 `spacemit_check.py` 套件；模型需预先放置在板子上
-（`~/models/`）；日志保留在 `~/ci-acceptance-logs-$MODEL`。每个模型完整一轮为
-**79 项检查**（`--fast-ppl`；`--quick` 为 **60 项**）：
+对每个模型跑 `spacemit_check.py --model-only`（算子矩阵已由 `ci.yml` 的 `--quick` 在同一 commit 验证，避免在单块 K3 上重复 3 遍）；模型需预先放置在板子上
+（`~/models/`）；日志保留在 `~/ci-acceptance-logs-$MODEL`。单次 `--quick` 为 **60 项**，单模型 `--model-only`（`--fast-ppl`）为 **19 项**（完整合一运行共 **79 项**）：
 
 **工具 / ABI（10 项）：** `flagos-check-core`、`-provider`、`-registry`、`-target`、
 `-spacemit`（含参考内核与 `FLAGOS_SPACEMIT_DISABLE=1`、插件加载器检查）、`list-devices`、
 `test-backend-ops support`——设备声称的算子集合必须与 **40 个 op** 的契约精确一致：
 `b13186` host 模拟器构建为 **6,479** 个 op case 被声称（另有 19,572 个未列入契约的 op case 正确地未被声称）。
 
-**算子矩阵（48 + 1 项）：** `test-backend-ops` 的 40 个 op、3 组精度提示用例（`MUL_MAT_PREC_SRC1_BF16` / `MUL_MAT_PREC_SRC1_BF16_SRC0` / `MUL_MAT_PREC_SRC1_F32`）与 5 个图，各跑两遍——provider
-一遍，`GGML_FLAGOS_KERNEL_VARIANTS=0` 参考内核再一遍。以下为 `b13186` K3 真机逐 op `test` 实测通过数（`MUL_MAT` / `MUL_MAT_ID` 另含 `Q5_K` 及 3 组 `MUL_MAT_PREC_SRC1_*` 用例）：
+**算子矩阵（48 + 1 项）：** `test-backend-ops` 的 40 个 op、3 组精度提示用例（`MUL_MAT_PREC_SRC1_BF16` / `MUL_MAT_PREC_SRC1_BF16_SRC0` / `MUL_MAT_PREC_SRC1_F32`）与 5 个图在 provider 上全量跑一遍；`GGML_FLAGOS_KERNEL_VARIANTS=0` 参考内核默认跑其中 47 组（默认跳过 2,381 用例的 `FLASH_ATTN_EXT` 标量参考扫描，避免单 op 触及 1,800 s 超时，其参考路径已由 `flagos-check-spacemit --full` 参考模式与 Linux Host CI 覆盖；传 `--all-ref-ops` 可强制全跑，传 `--skip-ref-ops` 可跳过参考扫描）。以下为 `b13186` K3 真机逐 op `test` 实测通过数（`MUL_MAT` / `MUL_MAT_ID` 另含 `Q5_K` 及 3 组 `MUL_MAT_PREC_SRC1_*` 用例）：
 
 | op | case 数 | op | case 数 | op | case 数 |
 | --- | --- | --- | --- | --- | --- |
