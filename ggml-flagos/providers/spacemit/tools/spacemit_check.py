@@ -61,6 +61,9 @@ OPS = ["ADD", "MUL", "RMS_NORM", "ROPE", "SET_ROWS", "GET_ROWS", "SWIGLU", "MUL_
        "GATED_DELTA_NET", "SILU", "SIGMOID", "SOFTPLUS", "L2_NORM", "SSM_CONV", "CONCAT", "CONT",
        "MUL_MAT_HADAMARD", "SOFT_MAX", "ARGSORT", "SUM_ROWS", "CLAMP", "DIV", "MUL_MAT_ID", "DUP", "FILL"]
 GRAPHS = ["RMS_NORM_MUL_ADD", "ADD_RMS_NORM", "RMS_NORM_MUL_ROPE", "ROPE_SET_ROWS", "TOPK_MOE"]
+# Named precision-hint MUL_MAT suites claimed in support() via CASE_OPS; test-backend-ops matches plain
+# [A-Z0-9_]+ filter entries strictly by exact name, so -o MUL_MAT does not execute them.
+PREC_CASES = ["MUL_MAT_PREC_SRC1_BF16", "MUL_MAT_PREC_SRC1_BF16_SRC0", "MUL_MAT_PREC_SRC1_F32"]
 # test-backend-ops cases named apart from the op the support listing asks about: MUL_MAT with precision hints;
 # CONV_1D_DW, whose output is a RESHAPE (an empty op, which every device takes) of a MUL_MAT; and IM2COL_3D, whose
 # view cases with ne_input[3]=3, v=1, IC=3 yield an empty 0-element output tensor (claimed via ggml_is_empty)
@@ -232,13 +235,14 @@ def op_test(bdir, logs, op, env_extra=None, tag=""):
 
 
 def op_correctness(bdir, logs):
-    for op in OPS + GRAPHS:
+    suites = OPS + PREC_CASES + GRAPHS
+    for op in suites:
         report(f"test-backend-ops {op}", *op_test(bdir, logs, op))
     # the same with the reference kernels on the AI cores, in one line
-    failed = [op for op in OPS + GRAPHS
+    failed = [op for op in suites
               if not op_test(bdir, logs, op, {"GGML_FLAGOS_KERNEL_VARIANTS": "0"}, "-reference")[0]]
     report("test-backend-ops, reference kernels", not failed,
-           f"{len(OPS + GRAPHS) - len(failed)}/{len(OPS + GRAPHS)} ops pass" + (f"; failed: {', '.join(failed)}" if failed else ""))
+           f"{len(suites) - len(failed)}/{len(suites)} ops pass" + (f"; failed: {', '.join(failed)}" if failed else ""))
 
 
 def bench(bdir, logs):

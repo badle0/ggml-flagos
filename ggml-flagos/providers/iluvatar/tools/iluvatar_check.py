@@ -41,7 +41,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[4]
 DEVICE = "FlagOS:Iluvatar:0"
+BUFT_NAME = "FlagOS:Iluvatar"
 UI_VERSION = "b13186"
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 FLAGGEMS_OPS = [
     "ADD", "MUL", "DIV", "CLAMP", "RMS_NORM", "NORM", "L2_NORM",
@@ -49,7 +51,11 @@ FLAGGEMS_OPS = [
     "GET_ROWS", "SET_ROWS", "ROPE", "SOFT_MAX", "SUM_ROWS", "ARGSORT",
     "MUL_MAT", "MUL_MAT_ID", "FLASH_ATTN_EXT",
     "GATED_DELTA_NET", "SSM_CONV",
-    "SILU", "SIGMOID", "SOFTPLUS", "GELU", "RELU", "CONCAT",
+    "SILU", "SIGMOID", "SOFTPLUS", "GELU", "GELU_ERF", "RELU", "CONCAT",
+]
+FLAGGEMS_PREC_CASES = [
+    "MUL_MAT_PREC_SRC1_BF16", "MUL_MAT_PREC_SRC1_BF16_SRC0", "MUL_MAT_PREC_SRC1_F32",
+    "MUL_MAT_ID_PREC_SRC1_BF16", "MUL_MAT_ID_PREC_SRC1_F32",
 ]
 FLAGGEMS_GRAPHS = [
     "RMS_NORM_MUL_ADD", "ADD_RMS_NORM", "RMS_NORM_MUL_ROPE", "ROPE_SET_ROWS",
@@ -136,14 +142,80 @@ def last_line(text):
 RESERVE_SPLITS_RE = re.compile(
     r"graph(?: \(pp bs=\d+, tg bs=\d+\))?: nodes = \d+(?: / \d+)?, splits = (\d+)(?: / (\d+))?"
 )
+PROVIDER_BUF_RE = re.compile(
+    rf"(?:^|[\s:])({re.escape(BUFT_NAME)}(?::\d+)?)\s+(model|KV|RS|compute) buffer size\s*=\s*([0-9.]+)"
+)
+CPU_KV_BUF_RE = re.compile(r"(?:^|[\s:])CPU\s+KV buffer size\s*=\s*([0-9.]+)")
+OFFLOADED_RE = re.compile(r"offloaded\s+(\d+)/(\d+)\s+layers")
 
 
 def graph_splits(stderr_text):
-    """Extract split counts from llama.cpp sched_reserve lines (returns flat list of tg/pp splits)."""
-    out = []
-    for pp, tg in RESERVE_SPLITS_RE.findall(stderr_text):
-        out.append(int(tg) if tg else int(pp))
-    return out
+    """Extract per-reserve split counts from llama.cpp sched_reserve lines.
+
+    Returns [[n]] when prompt and 1-token graphs agree, else [[pp, tg]].
+    """
+    clean = ANSI.sub("", stderr_text)
+    return [
+        [int(pp)] if tg in ("", pp) else [int(pp), int(tg)]
+        for pp, tg in RESERVE_SPLITS_RE.findall(clean)
+    ]
+
+
+def flat_splits(splits):
+    """Flatten [[pp, tg], ...] split entries into a single list of ints."""
+    return [s for entry in splits for s in entry]
+
+
+def format_splits(splits):
+    """Format [[pp, tg], ...] split entries as compact 'pp/tg' strings."""
+    return ["/".join(map(str, entry)) for entry in splits]
+
+
+def provider_buffers(stderr_text):
+    """Return [(kind, mib), ...] for non-zero provider buffers in llama.cpp logs."""
+    clean = ANSI.sub("", stderr_text)
+    return [
+        (m.group(2), float(m.group(3)))
+        for m in PROVIDER_BUF_RE.finditer(clean)
+        if float(m.group(3)) > 0.0
+    ]
+
+
+def has_cpu_kv_buffer(stderr_text):
+    """Return True if llama.cpp placed any non-zero KV buffer on CPU."""
+    clean = ANSI.sub("", stderr_text)
+    return any(float(m.group(1)) > 0.0 for m in CPU_KV_BUF_RE.finditer(clean))
+
+
+def layer_offload(stderr_text):
+    """Return (offloaded, total) from the last 'offloaded X/Y layers' line, or None."""
+    clean = ANSI.sub("", stderr_text)
+    found = OFFLOADED_RE.findall(clean)
+    return (int(found[-1][0]), int(found[-1][1])) if found else None
+
+
+def evaluate_completion_placement(stderr_text, max_expected_splits=2):
+    """Verify device selection, model/KV buffer placement, layer offload, and pp/tg splits."""
+    clean = ANSI.sub("", stderr_text)
+    splits = graph_splits(clean)
+    all_splits = flat_splits(splits)
+    buffers = provider_buffers(clean)
+    on_dev = DEVICE in clean
+    model_on_dev = any(kind == "model" for kind, _ in buffers)
+    kv_on_dev = any(kind == "KV" for kind, _ in buffers) and not has_cpu_kv_buffer(clean)
+    off = layer_offload(clean)
+    all_layers_offloaded = off is not None and off[1] > 0 and off[0] == off[1]
+    one_gpu_split = bool(all_splits) and max(all_splits) <= max_expected_splits
+    ok = on_dev and model_on_dev and kv_on_dev and all_layers_offloaded and one_gpu_split
+    return ok, {
+        "splits": splits,
+        "buffers": buffers,
+        "on_dev": on_dev,
+        "model_on_dev": model_on_dev,
+        "kv_on_dev": kv_on_dev,
+        "offloaded": off,
+        "one_gpu_split": one_gpu_split,
+    }
 
 
 def build_project(bdir, logs, llama_cpp_dir, corex_dir):
@@ -322,7 +394,7 @@ def check_unit_tests(bdir, logs, kernel_env):
 
 def check_backend_ops(bdir, logs, kernel_env):
     tbo = bdir / "bin" / "test-backend-ops"
-    pattern = ",".join(FLAGGEMS_OPS + FLAGGEMS_GRAPHS)
+    pattern = ",".join(FLAGGEMS_OPS + FLAGGEMS_PREC_CASES + FLAGGEMS_GRAPHS)
     rc, out, err = run([str(tbo), "test", "-b", DEVICE, "-o", pattern], logs / "test-backend-ops",
                        env_extra=kernel_env, env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=3600)
     m = re.search(r"(\d+)/(\d+)\s+tests passed", out + err)
@@ -348,18 +420,18 @@ def check_model_completion(bdir, logs, model, kernel_env, max_expected_splits=2)
     for fa_mode in ("on", "auto", "off"):
         rc, out, err = run([str(comp), *common, "-fa", fa_mode], logs / f"completion-fa-{fa_mode}",
                            env_extra=kernel_env, env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=1800)
-        splits = graph_splits(err)
-        on_dev = DEVICE in err
-        kv_on_dev = bool(re.search(r"KV buffer size.*" + re.escape(DEVICE), err)) or (DEVICE in err)
+        placed_ok, info_map = evaluate_completion_placement(err, max_expected_splits=max_expected_splits)
         # Discrete GPU: llama.cpp keeps token_embd.weight on CPU by default (dev_input = cpu_dev),
         # so an unbroken GPU forward pass has splits <= 2 (CPU GET_ROWS + 1 GPU body), or <= 3 for
         # quantized models whose tied token_embd / Q6_K output LM head stays on CPU.
-        one_gpu_split = bool(splits) and max(splits) <= max_expected_splits
-        ok = rc == 0 and on_dev and kv_on_dev and one_gpu_split
+        ok = rc == 0 and placed_ok
+        off = info_map["offloaded"]
+        off_str = f"{off[0]}/{off[1]}" if off else "none"
         report(
             f"completion -fa {fa_mode}",
             ok,
-            f"splits={splits[:4]}, device={on_dev}, text={out.strip()[:120]!r}"
+            f"splits={format_splits(info_map['splits'][:4])}, offloaded={off_str}, "
+            f"model={info_map['model_on_dev']}, kv={info_map['kv_on_dev']}, text={out.strip()[:120]!r}"
             if rc == 0 else f"rc={rc}: {last_line(err or out)}",
         )
         if fa_mode == "on":
@@ -406,6 +478,7 @@ def check_perplexity_and_kld(bdir, logs, model, ppl_text, kernel_env, chunks):
         env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=3600,
     )
     splits = graph_splits(err_d)
+    all_splits = flat_splits(splits)
     m_lay = re.search(r"print_info: n_layer\s+=\s+(\d+)", err_d)
     layers = int(m_lay.group(1)) if m_lay else 0
     is_hybrid = ("qwen35" in (err_d + fa_on_log).lower()) or ("ssm." in (err_d + fa_on_log).lower())
@@ -414,9 +487,9 @@ def check_perplexity_and_kld(bdir, logs, model, ppl_text, kernel_env, chunks):
     m_ref2 = re.search(r"\[2\]([0-9.]+)", fa_on_log)
     val_d = float(m_d.group(1)) if rc_d == 0 and m_d else None
     ref_2 = float(m_ref2.group(1)) if m_ref2 else None
-    ok_d = bool(splits) and layers > 0 and max(splits) >= min_fa_splits and val_d is not None and ref_2 is not None and abs(val_d / ref_2 - 1.0) <= 0.01
+    ok_d = bool(all_splits) and layers > 0 and max(all_splits) >= min_fa_splits and val_d is not None and ref_2 is not None and abs(val_d / ref_2 - 1.0) <= 0.01
     report("GGML_FLAGOS_DISABLE_OPS=FLASH_ATTN_EXT fallback", ok_d,
-           f"splits={splits[-2:] if splits else []}, layers={layers}, PPL={val_d} vs ref2={ref_2}")
+           f"splits={format_splits(splits[-2:]) if splits else []}, layers={layers}, PPL={val_d} vs ref2={ref_2}")
 
     if is_hybrid:
         rc_g, out_g, err_g = run(
@@ -427,11 +500,12 @@ def check_perplexity_and_kld(bdir, logs, model, ppl_text, kernel_env, chunks):
             env_drop=("FLAGOS_ILUVATAR_DISABLE",), timeout=3600,
         )
         splits_g = graph_splits(err_g)
+        all_splits_g = flat_splits(splits_g)
         m_g = re.search(r"Final estimate: PPL = ([0-9.]+)", out_g + err_g)
         val_g = float(m_g.group(1)) if rc_g == 0 and m_g else None
-        ok_g = bool(splits_g) and max(splits_g) >= max(3, layers // 2) and val_g is not None and ref_2 is not None and abs(val_g / ref_2 - 1.0) <= 0.01
+        ok_g = bool(all_splits_g) and max(all_splits_g) >= max(3, layers // 2) and val_g is not None and ref_2 is not None and abs(val_g / ref_2 - 1.0) <= 0.01
         report("GGML_FLAGOS_DISABLE_OPS=GATED_DELTA_NET fallback", ok_g,
-               f"splits={splits_g[-2:] if splits_g else []}, layers={layers}, PPL={val_g} vs ref2={ref_2}")
+               f"splits={format_splits(splits_g[-2:]) if splits_g else []}, layers={layers}, PPL={val_g} vs ref2={ref_2}")
 
     # KLD < 0.01 vs CPU (batched 512 and single-token -ub 1 -b 512)
     if kld_base.is_file():
