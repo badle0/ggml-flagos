@@ -199,6 +199,25 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 ./build-iluvatar/bin/llama-completion -m /path/to/model.gguf -ngl 999 -p "Hello" -n 64
 ```
 
+**BI-V150 端到端 `llama-server` 服务评测（`FlagOS:Iluvatar:0`，`2,812` AOT 算子）：**
+
+在 Iluvatar BI-V150（`ivcore11`，CoreX 4.5.0，零 `libcublas`，`-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`，`g = 1024`，`24/24` 冷启动全部通过，`37/37` 层全卸载，`graph splits = [2]`）上实测。完整 24 行表见 [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md) 与 [`TESTING.md`](TESTING.md#41-iluvatar-bi-v150-长上下文-llama-server-服务评测2812-多配置-aot-算子包)：
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/iluvatar-biv150-perf-cn-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/iluvatar-biv150-perf-cn-light.svg">
+    <img alt="Iluvatar BI-V150 端到端 llama-server Prefill 与 Decode 吞吐" src="docs/assets/iluvatar-biv150-perf-cn-light.svg" width="100%">
+  </picture>
+</p>
+
+| 模型 | 并发 `c` | `TTFT p50 (p=1k / 4k / 32k)` | `TPOT p50 (p=1k / 4k / 32k)` | `单请求速率 (p=1k / 32k)` | `总输出吞吐 (p=1k / 32k)` | 峰值显存 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3-4B-Q4_0-pure` | `1` | `213.6 / 868.9 / 12,597.6 ms` | `12.78 / 14.44 / 31.47 ms` | **78.27 / 31.78 t/s** | **77.07 / 22.85 t/s** | `7,464 MiB` |
+| `Qwen3-4B-Q4_0-pure` | `2` | `427.1 / 1,001.7 / 12,817.0 ms` | `19.35 / 22.78 / 54.98 ms` | **51.66 / 14.67 t/s** | **100.72 / 24.63 t/s** | `12,252 MiB` |
+| `Qwen3-4B-f16` | `1` | `205.6 / 816.3 / 12,045.4 ms` | `20.73 / 22.38 / 39.31 ms` | **48.24 / 25.44 t/s** | **47.81 / 19.59 t/s** | `12,962 MiB` |
+| `Qwen3-4B-f16` | `2` | `470.1 / 837.2 / 12,035.2 ms` | `24.72 / 28.09 / 60.30 ms` | **40.46 / 13.78 t/s** | **79.51 / 23.54 t/s** | `17,750 MiB` |
+
 ---
 
 ## 当前支持范围
