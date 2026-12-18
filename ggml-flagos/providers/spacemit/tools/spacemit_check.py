@@ -874,6 +874,27 @@ def kl_divergence(bdir, logs, model, text, base, chunks=8, kld_limit=0.05, fast_
         base.unlink(missing_ok=True)
 
 
+def evaluate_perf_gate(base_metrics, prov, metric_order, perf_floor):
+    """Evaluate all baseline metrics against provider speeds; never silently skip mismatched keys."""
+    results = []
+    if not base_metrics:
+        return results
+    ordered = list(metric_order) + [m for m in base_metrics if m not in metric_order]
+    for m in ordered:
+        if m not in base_metrics:
+            continue
+        base_val = float(base_metrics[m])
+        label = f"throughput rate gate ({m} >= {perf_floor:.2f}x baseline)"
+        if m in prov:
+            ratio = prov[m] / base_val
+            results.append((label, ratio >= perf_floor,
+                            f"provider {prov[m]:.2f} vs baseline {base_val:.2f} t/s ({ratio:.3f}x)"))
+        else:
+            results.append((label, False,
+                            f"missing provider metric '{m}' (baseline has {base_val:.2f} t/s; check --bench-gen)"))
+    return results
+
+
 def llama_bench(bdir, logs, model, ime_build, tcm_dir, depth, perf_baseline="", save_perf_baseline="",
                 perf_floor=0.95, lazy_mmap=False, bench_gen=128):
     # as M0.5 (build.md §7), 3 repetitions
@@ -974,15 +995,8 @@ def llama_bench(bdir, logs, model, ime_build, tcm_dir, depth, perf_baseline="", 
 
     if base_metrics:
         prov = all_speeds.get("provider", {})
-        for m in metric_order:
-            if m in base_metrics:
-                if m in prov:
-                    ratio = prov[m] / float(base_metrics[m])
-                    report(f"throughput rate gate ({m} >= {perf_floor:.2f}x baseline)", ratio >= perf_floor,
-                           f"provider {prov[m]:.2f} vs baseline {float(base_metrics[m]):.2f} t/s ({ratio:.3f}x)")
-                else:
-                    report(f"throughput rate gate ({m} >= {perf_floor:.2f}x baseline)", False,
-                           f"missing provider metric '{m}' (baseline has {float(base_metrics[m]):.2f} t/s; check --bench-gen)")
+        for label, passed, detail in evaluate_perf_gate(base_metrics, prov, metric_order, perf_floor):
+            report(label, passed, detail)
 
     if save_perf_baseline:
         out_path = Path(save_perf_baseline)
