@@ -44,27 +44,29 @@ commit，正在跑的手动运行不受影响）；也可手动 `workflow_dispat
 可选择单跑一档（`Qwen3-0.6B-Q4_0` / `Qwen3-4B-Q4_0`）或全部（`all`）。
 对每个模型跑完整的 `spacemit_check.py` 套件；模型需预先放置在板子上
 （`~/models/`）；日志保留在 `~/ci-acceptance-logs-$MODEL`。每个模型完整一轮为
-**66 项检查**：
+**79 项检查**（`--fast-ppl`；`--quick` 为 **60 项**）：
 
-**工具 / ABI（6 项）：** `flagos-check-core`、`-provider`、`-registry`、`-target`、
-`-spacemit`（设备级 matmul/gemv/rows/cache/attention/layer/stream 精度探针）、
-`test-backend-ops support`——设备声称的算子集合必须与 28 个 op 的契约精确一致：
-`b13186` host 模拟器构建为 5,020 个 op case 被声称（另有 21,031 个未列入契约的 op case 正确地未被声称；`b12828` 真机记录为 4,727 / 20,378，下表逐 op 计数待在 `b13186` 真机刷新）。
+**工具 / ABI（10 项）：** `flagos-check-core`、`-provider`、`-registry`、`-target`、
+`-spacemit`（含参考内核与 `FLAGOS_SPACEMIT_DISABLE=1`、插件加载器检查）、`list-devices`、
+`test-backend-ops support`——设备声称的算子集合必须与 **40 个 op** 的契约精确一致：
+`b13186` host 模拟器构建为 **6,479** 个 op case 被声称（另有 19,572 个未列入契约的 op case 正确地未被声称）。
 
-**算子矩阵（36 + 1 项）：** `test-backend-ops` 的 28 个 op、3 组精度提示用例（`MUL_MAT_PREC_SRC1_BF16` / `MUL_MAT_PREC_SRC1_BF16_SRC0` / `MUL_MAT_PREC_SRC1_F32`）与 5 个图，各跑两遍——provider
-一遍，`GGML_FLAGOS_KERNEL_VARIANTS=0` 参考内核再一遍。以下为 `b12828` 真机逐 op case 数（与同版本 host 模拟器一致）：
+**算子矩阵（48 + 1 项）：** `test-backend-ops` 的 40 个 op、3 组精度提示用例（`MUL_MAT_PREC_SRC1_BF16` / `MUL_MAT_PREC_SRC1_BF16_SRC0` / `MUL_MAT_PREC_SRC1_F32`）与 5 个图，各跑两遍——provider
+一遍，`GGML_FLAGOS_KERNEL_VARIANTS=0` 参考内核再一遍。以下为 `b13186` K3 真机逐 op `test` 实测通过数（`MUL_MAT` / `MUL_MAT_ID` 另含 `Q5_K` 及 3 组 `MUL_MAT_PREC_SRC1_*` 用例）：
 
 | op | case 数 | op | case 数 | op | case 数 |
 | --- | --- | --- | --- | --- | --- |
-| MUL_MAT | 163 | ROPE | 524 | ADD / MUL | 58 / 48 |
-| MUL_MAT_ID | 394 | SOFT_MAX | 24 | RMS_NORM | 61 |
-| FLASH_ATTN_EXT | 2260 | ARGSORT | 98 | SET_ROWS / GET_ROWS | 219 / 63 |
-| TOPK_MOE | 504 | CONCAT | 22 | SWIGLU | 12 |
-| RMS_NORM_MUL_ROPE | 336 | SSM_CONV | 75 | CPY / CONT | 73 / 17 |
-| GATED_DELTA_NET | 81 | DIV | 47 | SILU / SIGMOID / SOFTPLUS | 4 / 5 / 5 |
-| MUL_MAT_HADAMARD | 13 | L2_NORM | 21 | SCALE / CLAMP / DUP / FILL | 2 / 3 / 2 / 6 |
-| SUM_ROWS | 11 | ADD_RMS_NORM | 25 | RMS_NORM_MUL_ADD | 71 |
-| ROPE_SET_ROWS | 51 | | | | |
+| FLASH_ATTN_EXT | 2381 | TOPK_MOE | 672 | MUL_MAT (host含Q5_K: 598) | 583+ |
+| TOP_K | 534 | ROPE | 524 | MUL_MAT_ID (host含Q5_K: 455) | 452+ |
+| RMS_NORM_MUL_ROPE | 357 | LIGHTNING_INDEXER | 288 | SET_ROWS / GET_ROWS | 219 / 99 |
+| ARGSORT | 101 | GATED_DELTA_NET | 98 | CONT / CPY | 91 / 73 |
+| SSM_CONV | 75 | RMS_NORM_MUL_ADD | 71 | RMS_NORM | 61 |
+| ADD / MUL | 58 / 48 | ggml_internal_top_k_rows | 57 | ROPE_SET_ROWS | 51 |
+| DIV | 47 | TOP_K_MASK / PAD | 38 / 37 | CONCAT / SOFT_MAX | 29 / 29 |
+| ADD_RMS_NORM | 25 | L2_NORM | 21 | REPEAT / DSV4_HC_PRE | 18 / 18 |
+| DSV4_HC_POST | 16 | SUM_ROWS | 15 | CONV_2D_DW / MUL_MAT_HADAMARD | 13 / 13 |
+| SWIGLU | 12 | FILL | 10 | SIGMOID / SOFTPLUS | 8 / 8 |
+| SILU / ABS / SGN | 7 / 7 / 7 | SQRT / CLAMP | 3 / 3 | SCALE / DUP | 2 / 2 |
 
 **模型端到端（约 22 项，速率优先验收规则）：** provider 与纯 CPU 各跑一遍 `llama-completion`：权重与
 KV cache 摆放到 provider（每一层 IGPU offload）、`-fa auto` 时 flash attention 留在
@@ -76,7 +78,7 @@ provider 上、每个 token 占 1 个图分裂、贪心生成速度；Q8_0 KV ca
 - **数值化 KLD 门禁**：`mean KLD ≤ 0.05`（`--kld-limit`）为硬失败线，`≤ 0.01` 为参考目标（超出时输出信息提示）；
 - **吞吐速率门禁（Rate Summary）**：`llama-bench` 输出 `pp128` / `tg128`（及 `--depth` 下的 `tg32@d0/1024/4096`、`pp512@d4096`）汇总表并采集 SoC 温度（>75°C 告警）；配合 `--perf-baseline JSON` / `--save-perf-baseline JSON` 与 `--perf-floor 0.95`，任一指标低于基线 `0.95x` 即判失败。
 
-**模型文件支持：** 除纯 `Q4_0`（如 `Qwen3-0.6B-Q4_0`、`Qwen3-4B-Q4_0`）、`Q5_0`、`Q6_K`（大词表 / LM-head 走无损 `q6_compact` 紧凑布局）、`Q8_0` 外，现已支持 **`Q4_K`**（采用与 `mtmd-backend` 1:1 兼容的 608B `Q41Block<32, 32, 2>` 布局，涵盖 2-D `MUL_MAT` decode/FP16 prefill 与 3-D MoE `MUL_MAT_ID`，可通过 `FLAGOS_SPACEMIT_DENSE_Q4_K=f16|f16:<rows>|int8|off` 切换）与 **`Q5_K`**（736B `nrow_block_q5_1<32>` 布局与 `i8i5` `m1`/`m4` 内核，涵盖 2-D `MUL_MAT` 与 3-D `MUL_MAT_ID`），因此 `Q4_K_M` / `UD-Q4_K_M` 等主流量化模型均可全量 offload。
+**模型文件支持：** 除纯 `Q4_0`（如 `Qwen3-0.6B-Q4_0`、`Qwen3-4B-Q4_0`、`Qwen3.6-35B-A3B-Q4_0`、`Qwen4-35B-A3B-Q4_0`）、`Q5_0`、`Q6_K`（大词表 / LM-head 走无损 `q6_compact` 紧凑布局）、`Q8_0` 与无损 `BF16`（`bf16_32x8` IME2，静态缩放）外，现已支持 **`Q4_K`**（3-D MoE `MUL_MAT_ID` 默认走无损 4736B `q4_k_native_32x256`，可通过 `FLAGOS_SPACEMIT_Q4_K_LAYOUT=native|q41` 切换；2-D 稠密 `MUL_MAT` 沿用 608B `Q41Block<32, 32, 2>` 与 `FLAGOS_SPACEMIT_DENSE_Q4_K=f16|f16:<rows>|int8|off`）与 **`Q5_K`**（736B `nrow_block_q5_1<32>` 布局与 `i8i5` `m1`/`m4` 内核），因此 `Q4_K_M` / `UD-Q4_K_M` 与 32 GB 板卡上的 `Qwen4-35B-A3B`（配合 `--lazy-mmap` 及可选 `--cooldown-s` / `--cooldown-temp`）均可全量 offload。
 
 ### 3.1 本地 K3 同台性能与精度对比（`FlagOS:SpacemiT:0` vs. `SPACEMIT0`）
 
@@ -160,7 +162,7 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 
 **实测记录（SpacemiT K3，`FlagOS:SpacemiT:0`，插件 ABI v4，`Linux 6.18.3-generic riscv64`，GNU `15.2.0`，100% 全层 offload，`graph splits = 1`，`repeats = 3`）：**
 - `Q4_0` 两行：`2026-12-18`，`llama.cpp` `b13186` / `d3178706c`（`ggml-flagos` `0ba8905`）；同版本 `spacemit_check.py --fast-ppl` 在 `Qwen3-4B-Q4_0` 上 `66/66` 全部通过（`-fa on/auto` PPL `10.1825` vs CPU `10.2226` = `-0.39%`，Mean KLD `0.001381 ± 0.000116`，`llama-bench` `pp128 = 257.52 t/s` vs CPU `21.00 t/s` = `12.26x`，`tg128 = 11.65 t/s` vs CPU `5.12 t/s` = `2.27x`，峰值 SoC `61.0 °C`）。
-- `Qwen3.6-35B-A3B-UD-Q4_K_M`：`2026-12-16`–`17`，`llama.cpp` `b13186` / `d3178706c`（`Q5_K` `nrow_block_q5_1<32>` + `i8i5` `m1`/`m4`）；另附 `llama-bench`（`pp128` `67.28 ± 0.49 t/s`、`tg128` `8.41 ± 0.01 t/s`，`-ngl 999 -t 8 -p 128 -n 128 -ub 128 -fa 1 -lm none -r 3`）、`test-backend-ops` `MUL_MAT,MUL_MAT_ID` `635/635` PASS，以及 `llama-perplexity`（`-c 512 --chunks 4 -t 8 -fa on`）PPL `5.8979` vs CPU `5.8686`（`+0.50%`）、Mean KLD `0.024311`（median `0.007420`，max `0.884186`）。
+- `Qwen3.6-35B-A3B-UD-Q4_K_M`：`2026-12-16`–`17` `llama-server` 测于 `b13186`（`Q5_K` `nrow_block_q5_1<32>` + `i8i5` `m1`/`m4`）。`2026-12-18` 在引入无损 3-D `q4_k_native_32x256` 与 chunk-32 IME2 `GATED_DELTA_NET` 后，`spacemit_check.py --fast-ppl` 实测 `11/11` PASS：`pp128 = 70.20 t/s`（CPU `11.38 t/s`，`6.17x`）、`tg32 = 8.44 t/s`（CPU `3.66 t/s`，`2.31x`）、PPL `5.8926` vs CPU `5.8686`（`+0.41%`）、Mean KLD `0.011702 ± 0.000975`（较旧版 `q4_k_q41` 的 `0.024311` 降低 `2.08x`）；同批次 `Qwen3-0.6B-Q4_0` `19/19`、`Qwen3-4B-Q4_0` `19/19`、`Qwen3.6-35B-A3B-Q4_0` `11/11`（`pp128 111.40` / `tg32 10.66 t/s`，KLD `0.006523`）及 `Qwen4-35B-A3B` `Q4_0` / `Q4_K_M`（各 `11/11`）详见 [`docs/spacemit-qwen4-results.md`](docs/spacemit-qwen4-results.md)。
 所有模型均通过 `grid` `239/239` 与 `decode` `9/9` 检查（`cache_n` / `prompt_n` 全部精确命中）。`pp` 速率按 `grid`（`d = 0`）服务端 `prompt_ms p50` 折算（`tail / prompt_s`）；`tg128` 与单步延迟取自 `decode`。
 
 **吞吐与资源概览（`llama-server`，`c = 1`）：**
