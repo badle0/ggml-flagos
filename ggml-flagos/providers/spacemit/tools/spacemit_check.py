@@ -77,6 +77,9 @@ results = []
 warnings_count = 0
 preload = {}  # LD_PRELOAD for the model runs (--segv)
 summary = None  # <logs>/summary.txt: every line printed by report and info (the terminal's scrollback is short)
+cooldown_s = 0.0
+cooldown_temp = 0.0
+cooldown_armed = False
 
 
 def say(line):
@@ -115,8 +118,37 @@ def read_soc_temp_c():
     return max(temps) if temps else None
 
 
+def maybe_cooldown(label=""):
+    """Pause between heavy llama-* sub-runs when --cooldown-s or --cooldown-temp is set."""
+    global cooldown_armed
+    if cooldown_s <= 0.0 and cooldown_temp <= 0.0:
+        return
+    if not cooldown_armed:
+        cooldown_armed = True
+        return
+    t0 = read_soc_temp_c()
+    t0_s = f"{t0:.1f} C" if t0 is not None else "n/a"
+    if cooldown_s > 0.0:
+        info("cooldown", f"sleeping {cooldown_s:g} s before {label or 'next run'} (SoC {t0_s})")
+        time.sleep(cooldown_s)
+    if cooldown_temp > 0.0:
+        waited = 0
+        while waited < 120:
+            tc = read_soc_temp_c()
+            if tc is None or tc <= cooldown_temp:
+                break
+            info("cooldown", f"SoC {tc:.1f} C > {cooldown_temp:.1f} C, waiting 10 s ({waited}/120 s)")
+            time.sleep(10)
+            waited += 10
+        tf = read_soc_temp_c()
+        if tf is not None:
+            info("cooldown", f"resuming {label or 'next run'} at SoC {tf:.1f} C")
+
+
 def run(cmd, log, env_extra=None, env_drop=(), timeout=900):
     """Run cmd, write stdout and stderr to log files, return (returncode, stdout, stderr)."""
+    if cmd and Path(cmd[0]).name.startswith("llama-"):
+        maybe_cooldown(Path(log).name)
     env = {k: v for k, v in os.environ.items() if k not in env_drop}
     env.update(env_extra or {})
     try:
@@ -599,6 +631,7 @@ def server_checks(bdir, logs, model, baseline, lazy_mmap=False):
     with open(log_path, "w") as log:
         srv = None
         try:
+            maybe_cooldown("llama-server")
             srv = subprocess.Popen([str(server), "-m", model, *extra_args, "--host", "127.0.0.1", "--port", str(port), "-t", "8", "-c",
                                     "4096", "-lv", "4", "--cache-reuse", "16"], stdin=subprocess.DEVNULL, stdout=log,
                                    stderr=subprocess.STDOUT, env=env)
@@ -1062,7 +1095,14 @@ def main():
                     help="minimum allowed provider/baseline throughput ratio (default: %(default)s)")
     ap.add_argument("--segv", default="",
                     help="optional crash-reporter shared library to LD_PRELOAD into model runs and check passes")
+    ap.add_argument("--cooldown-s", type=float, default=0.0, metavar="SEC",
+                    help="optional pause in seconds between consecutive llama-* sub-runs (default: 0)")
+    ap.add_argument("--cooldown-temp", type=float, default=0.0, metavar="C",
+                    help="optional target SoC temperature in Celsius to wait for between llama-* sub-runs (capped at 120 s; default: 0 = disabled)")
     args = ap.parse_args()
+    global cooldown_s, cooldown_temp
+    cooldown_s = max(0.0, args.cooldown_s)
+    cooldown_temp = max(0.0, args.cooldown_temp)
     if args.segv:
         if not Path(args.segv).is_file():
             sys.exit(f"--segv: not found: {args.segv}")
