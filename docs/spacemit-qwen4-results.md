@@ -227,7 +227,28 @@ Measured with `llama-cli -m Qwen4-35B-A3B-Q4_0.gguf -ngl 99 --load-mode mmap --l
 | `--spec-type draft-mtp --spec-draft-n-max 2` (FlagOS) | `22.8` | `8.1` | Coherent completion (`Paris.`); `splits = 1` on target and draft; diverges from `spec=none` at token 4 of thinking (`sent` vs `said`). |
 | `--spec-type draft-mtp --spec-draft-n-max 2` (`GGML_FLAGOS_DISABLE_OPS=GATED_DELTA_NET`, CPU GDN) | `21.4` | `7.7` | Coherent completion (`Paris.`); diverges from `spec=none` at token 15 (`sentence` vs `prompt`). |
 
-Deferred follow-ups (not blocking Stage D):
+Deferred follow-ups:
 - **`gdn.f32.replay` vectorization & prefill fast path:** `use_rvv` currently requires `S_v <= vsetvlmax_e32m8()` (`64` on K3), so `S_v = 128` falls back to scalar F32 loops when `rs_replay` is enabled (`--spec-type draft-mtp`).
 - **IME2 attention `P * V` `2^14` probability scaling:** Evaluate as a separate commit because it affects existing models on `main`.
-- **Stage D cross-model regression:** Pending on cloud K3 (`ssh k3`) or K3 CI (`Qwen3.6-35B-A3B-UD-Q4_K_M`, `Qwen3.6-35B-A3B-Q4_0`, `Qwen3-0.6B-Q4_0`, `Qwen3-4B-Q4_0`) prior to merging `feat/spacemit-qwen4` to `main`.
+
+---
+
+## 10. Stage D Cross-Model Regression (`34eec88` + `FLAGOS_SPACEMIT_QSA_KV_ROWS=qsa`, Cloud K3)
+
+Measured on `2026-12-18` on cloud SpacemiT K3 (`ssh k3`, `spine-runtime.riscv64.0.6.3`, `/root/ppl.txt`, `--fast-ppl --cpu-threads 8`, `feat/spacemit-qwen4` rebased onto `main` @ `56f9408`).
+
+### Cross-Model `spacemit_check.py` Acceptance Summary
+
+| Model | Result | Offload / Splits | PPL vs CPU (`-fa on` / `-fa auto`) | Mean KLD (`<= 0.050`) | `llama-bench` (`pp128` / `tg`) | Peak Temp |
+| --- | --- | --- | --- | --- | --- | ---: |
+| `Qwen3-0.6B-Q4_0` (default `qsa`) | `19/19` PASS | `29/29`, `splits = 1` | `15.7114` vs `15.7208` (`-0.06%`) | `0.002855 ± 0.000125` | `1279.65` (`8.49x`) / `tg128 60.59` (`2.32x`) | `54.0 C` |
+| `Qwen3-4B-Q4_0` (CI model) | `19/19` PASS | `37/37`, `splits = 1` | `10.1825` vs `10.2226` (`-0.39%`) | `0.001381 ± 0.000116` | `255.24` (`12.01x`) / `tg128 11.67` (`2.12x`) | `59.0 C` |
+| `Qwen_Qwen3.6-35B-A3B-Q4_0` | `11/11` PASS | `42/42`, `splits = 1` | `6.0818` vs `6.0813` (`+0.01%`) | `0.006523 ± 0.000519` | `111.40` (`6.12x`) / `tg32 10.66` (`2.10x`) | `52.0 C` |
+| `Qwen3.6-35B-A3B-UD-Q4_K_M` | `11/11` PASS | `41/41`, `splits = 1` | `5.8926` vs `5.8686` (`+0.41%`) | `0.011702 ± 0.000975` | `70.20` (`6.17x`) / `tg32 8.44` (`2.31x`) | `57.0 C` |
+
+- **Regression caught & resolved:** Under the earlier `FLAGOS_SPACEMIT_QSA_KV_ROWS=supported` default, `Qwen3-0.6B-Q4_0` failed `llama-server's greedy reply is llama-completion's` (`18/19`, first diff at char 3) because `kv_unified=true` routed `llama-server` to `forward_tiled_kv_rows` (FP16 IME2) while `llama-completion` ran `forward_one_chunk` (F32 RVV). Switching the default to `qsa` restored `19/19 PASS` on `Qwen3-0.6B-Q4_0` without affecting Qwen4 QSA (`ggml_internal_top_k_rows`) or `test-backend-ops`.
+- **`Qwen3-4B-Q4_0` vs `main` (`0ba8905`):** identical PPL (`10.1825`) and KLD (`0.001381`), `pp128` `255.24` vs `257.52` (`0.991x`), `tg128` `11.67` vs `11.65` (`1.002x`), `150/150` chars equal in `llama-server`.
+- **`Qwen3.6-35B-A3B-UD-Q4_K_M` matched `native` vs `q41` (`llama-bench -ngl 99 -t 8 -p 128,512 -n 32 -r 3`):**
+  - `pp128`: `69.08 ± 0.49` vs `69.42 ± 0.52` (`0.995x`) — PASS (`>= 0.95x`)
+  - `pp512`: `75.14 ± 0.03` vs `73.32 ± 0.08` (`1.025x`) — PASS (`>= 0.95x`)
+  - `tg32`: `8.45 ± 0.05` vs `8.54 ± 0.04` (`0.989x`) — PASS (`>= 0.95x`)
