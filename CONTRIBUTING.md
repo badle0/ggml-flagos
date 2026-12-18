@@ -27,7 +27,7 @@ ctest --test-dir build-host -L flagos --output-on-failure
 
 > On macOS, add `-DGGML_METAL=OFF -DGGML_BLAS=OFF` to isolate the simulated FlagOS devices.
 
-Also verify pure-C11 compatibility whenever changing installed public headers:
+Also verify pure-C11 compatibility whenever changing the C entry header (`ggml-flagos.h`) or C11 plugin/core ABI headers (the other three installed headers `flagos-provider.h`, `flagos-registry.h`, and `flagos-target.h` are C++):
 
 ```bash
 cc -std=c11 -Wall -Wextra -Wpedantic -Werror -fsyntax-only \
@@ -75,7 +75,7 @@ Every pull request is checked against these boundaries:
 
 ## Bumping the Pinned `llama.cpp` Base
 
-When advancing the `llama.cpp` release tag (currently `b13186`), update all four locations
+When advancing the `llama.cpp` release tag (currently `b13186`), update all five locations
 together so prebuilt UI tags, scripts, and docs stay in sync:
 
 1. Advance the `llama.cpp` submodule pointer (`git -C llama.cpp checkout <tag>`).
@@ -83,7 +83,7 @@ together so prebuilt UI tags, scripts, and docs stay in sync:
 3. Update `UI_VERSION` in:
    - [`ggml-flagos/providers/spacemit/tools/spacemit_check.py`](ggml-flagos/providers/spacemit/tools/spacemit_check.py)
    - [`ggml-flagos/providers/iluvatar/tools/iluvatar_check.py`](ggml-flagos/providers/iluvatar/tools/iluvatar_check.py)
-4. Update the `llama.cpp` badge and pinned-tag references in [`README.md`](README.md).
+4. Update the `llama.cpp` badge and pinned-tag references in both [`README.md`](README.md) and [`README_cn.md`](README_cn.md).
 
 Verify with a clean host build (`-DGGML_FATAL_WARNINGS=ON`), `ctest -L flagos`, and on-board
 acceptance runs before merging.
@@ -113,7 +113,7 @@ To add support for a new hardware target under `ggml-flagos/providers/<vendor>/`
      without the vendor SDK installed (using `PROT_NONE` guard memory for discrete devices).
    - Include a C11 loader negative matrix (`bad-version`, `short-struct`, `null-member`,
      `no-device`, `no-entry`) built with `-std=c11 -Wall -Wextra -Wpedantic -Werror`.
-4. **Documentation:** Update [`README.md`](README.md) with build/run instructions, supported
+4. **Documentation:** Update both [`README.md`](README.md) and [`README_cn.md`](README_cn.md) with build/run instructions, supported
    quantizations/ops, and runtime switches.
 
 ---

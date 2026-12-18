@@ -219,7 +219,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 
 **BI-V150 End-to-End `llama-server` Serving (`FlagOS:Iluvatar:0`, `2,812` AOT kernels):**
 
-Measured on Iluvatar BI-V150 (`ivcore11`, CoreX 4.5.0, zero `libcublas`, `-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`, `g = 1024`, `24/24` cold-start runs PASS, `37/37` layers offloaded, `graph splits = [2]`). Full 24-row tables are in [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md) and [`TESTING.md`](TESTING.md#41-iluvatar-bi-v150-长上下文-llama-server-服务评测2812-多配置-aot-算子包):
+Measured on Iluvatar BI-V150 (`ivcore11`, CoreX 4.5.0, `llama.cpp` `b12828`, `flag_gems==5.3.5`, zero `libcublas`, `-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`, `g = 1024`, `24/24` cold-start runs PASS, `37/37` layers offloaded, `graph splits = [2]`). Full 24-row tables are in [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md) and [`TESTING.md`](TESTING.md#41-iluvatar-bi-v150-长上下文-llama-server-服务评测2812-多配置-aot-算子包):
 
 <p align="center">
   <picture>
@@ -247,6 +247,8 @@ Measured on Iluvatar BI-V150 (`ivcore11`, CoreX 4.5.0, zero `libcublas`, `-ngl 9
 | **SpacemiT K3** (A100 AI cores) | `FlagOS:SpacemiT:0` | `spine-runtime` (`libspert`) + RVV 1.0 / IME2 (INT8/INT4/INT5 + FP16 dense `Q4_0`/`Q4_1`/`Q4_K` + compact `Q6_K` LM-head, ABI v4) | `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_K`, `Q8_0`, `Q6_K`, `F32` (plus 3-D expert `MUL_MAT_ID` for MoE) | Dense `Q4_0` / `Q4_K_M` (Llama / Qwen3), Hybrid GDN (Qwen3.5), MoE (Qwen3.6-35B-A3B) |
 | **Iluvatar BI-V150** (`ivcore11`) | `FlagOS:Iluvatar:0` | CoreX Driver API (`libcuda.so` only) + FlagGems (`_iluvatar`), `FlagGems-vllm` & `tools/kernels/` AOT `.cubin` (`triton.compile` + CoreX SME + autotune) + CoreX graph capture | `F32`, `F16`, `BF16` (`linear_kernel` with CoreX SME, `mv_ws` small-M GEMV, `mv_kernel`, `bmm_kernel`), plus `Q4_0` (W4A16 decode & 2-step dequant+linear prefill) & `Q8_0` (W8A16) via load-time lossless repacking (and 3-D expert `MUL_MAT_ID` for MoE) | Dense FP16 (`Qwen3-0.6B/4B-F16`), Dense `Q4_0`/`Q8_0` (`Qwen3-0.6B/4B-Q4_0`, `Qwen3-0.6B-Q8_0`), MoE `Q4_0` (`OLMoE-1B-7B-Q4_0`), Hybrid GDN (`Qwen3.5-0.8B-Q8_0`) |
 
+> **SpacemiT K3 load-time weight conversion behavior:** `Q4_0`, `Q5_0`, and `Q8_0` repack losslessly. `Q4_1` is lossless in `q4_1_min_32x256` (3-D experts and 2-D weights with `K % 256 == 0` unless `FLAGOS_SPACEMIT_DENSE_Q4_1=q8`) and lossy (`Q8_0` requantization) otherwise. `Q4_K` uses lossy scale/zero-point folding (`Q41Block<32, 32, 2>`) and `Q5_K` uses lossy integer zero-point conversion (`nrow_block_q5_1<32>`). `Q6_K` uses lossless `q6_k_compact_32x256` for LM-head / `N >= 32768` weights under default `FLAGOS_SPACEMIT_Q6_COMPACT=auto` (or all 2-D `Q6_K` under `=all`), and lossy `Q8_0` requantization otherwise. `F32` MoE router weights (`*ffn_gate_inp*.weight`) are quantized to `Q8_0` by default (lossy; set `FLAGOS_SPACEMIT_ROUTER=f32` to keep plain `F32`).
+
 ### Operator coverage
 
 | Category | SpacemiT K3 (`FlagOS:SpacemiT:0`) | Iluvatar BI-V150 (`FlagOS:Iluvatar:0`, FlagGems `_iluvatar`) |
@@ -272,8 +274,9 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | `GGML_FLAGOS_PROVIDER_PATH` | `/path/to/libflagos-provider-*.{so,dylib}` | Global plugin path override (no fallback; per-provider overrides below take precedence). |
 | `GGML_FLAGOS_DISABLE_OPS` | `OP1[,OP2,...]` | Refuse named ggml ops (e.g. `FLASH_ATTN_EXT`) so the scheduler leaves them on CPU. |
 | `GGML_FLAGOS_PLAN` | `uid-trust` (default) \| `none` | Control 1-slot compiled graph plan caching (falls back to `FLAGOS_SPACEMIT_PLAN`). |
-| `GGML_FLAGOS_STATS` | `<path>` \| `-` \| `1` | Emit per-graph JSON execution counters at process exit. |
-| `GGML_FLAGOS_OP_STATS` | `<path>` \| `-` \| `1` | Emit per-op JSON execution counters at exit (when step timers are attached). |
+| `GGML_FLAGOS_STATS` | `<path>` \| `-` \| `1` | Emit lightweight per-graph JSON execution counters at process exit (including `graph_captures` and `graph_replays`; does not disable CoreX graph capture). |
+| `GGML_FLAGOS_OP_STATS` | `<path>` \| `-` \| `1` | Emit per-op JSON execution counters at exit (enables per-step GPU `cuEvent` timing on Iluvatar, which disables CoreX graph capture). |
+| `GGML_FLAGOS_KERNEL_VARIANTS` | `0` | Force portable scalar reference kernels on SpacemiT K3 (to isolate kernel vs. tiling issues). |
 | `GGML_FLAGOS_TRACE_LAUNCH` | `1` | Log each dispatched step and launch status. |
 | `GGML_FLAGOS_SYNC_LAUNCH` | `1` | Execute and synchronize one step per launch (for isolation/debugging). |
 
@@ -283,9 +286,14 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | --- | --- | --- |
 | `FLAGOS_SPACEMIT_DISABLE` | SpacemiT | Set to `1` to disable the SpacemiT provider at probe time. |
 | `GGML_FLAGOS_SPACEMIT_PROVIDER_PATH` | SpacemiT | Override the SpacemiT plugin `.so`/`.dylib` path directly (takes precedence over `GGML_FLAGOS_PROVIDER_PATH`). |
+| `FLAGOS_SPACEMIT_DENSE_Q4_0` | SpacemiT | Dense `Q4_0` route: `f16` (default, FP16 prefill from 16 rows), `f16:<rows>` (`1..4096`), or `int8`. |
+| `FLAGOS_SPACEMIT_DENSE_Q4_1` | SpacemiT | Dense `Q4_1` (`K % 256 == 0`) layout/route: `f16` (default, lossless `q4_1_min_32x256` with FP16 from 16 rows), `f16:<rows>`, `int8`, or `q8` (legacy `q4_1_q8_0_32x32`). |
 | `FLAGOS_SPACEMIT_DENSE_Q4_K` | SpacemiT | `Q4_K` execution route (`Q41Block<32, 32, 2>`): `f16` (default, FP16 prefill from 16 rows), `f16:<rows>`, `int8`, or `off`. |
+| `FLAGOS_SPACEMIT_EXPERT_Q4_0` | SpacemiT | 3-D `Q4_0` MoE expert layout/route: `m8` (default, signed `q4_0s_32x256`) or `plain` (`q4_0_32x256`). |
+| `FLAGOS_SPACEMIT_ROUTER` | SpacemiT | `F32` MoE router weight layout: `q8` (default, quantized to `Q8_0` at load) or `f32` (plain `F32`). |
 | `FLAGOS_SPACEMIT_Q6_COMPACT` | SpacemiT | Lossless compact `Q6_K` LM-head layout: `auto` (default, `N >= 32768` or output/embedding weights), `all`, or `off`. |
 | `FLAGOS_SPACEMIT_F16_ROUTE` | SpacemiT | Dense FP16 matmul route: `auto` (default, 1-step direct FP32 for `K < 2048`), `pairs`, `plain`, or `direct`. |
+| `FLAGOS_SPACEMIT_RMS_NORM_MUL` | SpacemiT | Fused `RMS_NORM+MUL` pass: `on` (default) or `off`. |
 | `FLAGOS_ILUVATAR_DISABLE` | Iluvatar | Set to `1` to disable the Iluvatar provider at probe time. |
 | `GGML_FLAGOS_ILUVATAR_PROVIDER_PATH` | Iluvatar | Override the Iluvatar plugin `.so`/`.dylib` path directly (takes precedence over `GGML_FLAGOS_PROVIDER_PATH`). |
 | `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | Directory containing `manifest.json` (`schema_version: 2`, directly or under `iluvatar/<arch>/`). |
@@ -294,9 +302,11 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX graph capture mode: `auto` (default, hit-gated), `on`, or `off`. |
 | `FLAGOS_ILUVATAR_REPACK` | Iluvatar | Set to `0`/`off`/`false` to disable load-time `Q4_0`/`Q8_0` split weight repacking (falls back to CPU for quantized weights). |
 | `FLAGOS_ILUVATAR_W4_WORDS_V2` | Iluvatar | FP16-VALU dense `Q4_0` decode GEMV (`M <= FLAGOS_ILUVATAR_W4_WORDS_MAX_M`, default `4`): `1` (default) or `0`. |
-| `FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL` | Iluvatar | 2-step `dequant_q4_0_f16` + `linear_f16` prefill (`M >= FLAGOS_ILUVATAR_Q4_DEQUANT_MIN_M`): `1` (default) or `0`. |
+| `FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL` | Iluvatar | 2-step `dequant_q4_0_f16` + `linear_f16` prefill (`M >= FLAGOS_ILUVATAR_Q4_DEQUANT_MIN_M`, default `5`): `1` (default) or `0`. |
 | `FLAGOS_ILUVATAR_MV_WS` | Iluvatar | Warp-specialized small-`M` (`M = 1, 2`) FP16/BF16 GEMV: `1` (default) or `0`. |
 | `FLAGOS_ILUVATAR_ATTN_GQA` | Iluvatar | GQA-grouped masked Split-KV decode FlashAttention (`FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE` overrides split count): `1` (default) or `0`. |
+| `FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q` | Iluvatar | Max query length routed to Split-KV decode FlashAttention: integer `1..65536` (default `8`), or `0`/`off` to disable Split-KV decode. |
+| `FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM` | Iluvatar | Custom Triton prefill FlashAttention: `1` (default) or `0`/`off` (falls back to FlagGems `_attn_fwd`). |
 | `FLAGOS_ILUVATAR_ATTN_PREFILL_V2` | Iluvatar | Scheduled `dirKT` CoreX-SME prefill FlashAttention v2: `1` (default) or `0`. |
 | `FLAGOS_ILUVATAR_CONTIG_ELEMWISE` | Iluvatar | Contiguous 1D flat / row-broadcast fast paths for `CPY`, `MUL`, `ADD`, and `SWIGLU`: `1` (default) or `0`. |
 | `FLAGOS_ILUVATAR_PLAN_CACHE_REUSE` | Iluvatar | Reuse `F32 -> F16` activation casts and `KQ_mask` prefill schedules across a compiled graph plan: `1` (default) or `0`. |

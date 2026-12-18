@@ -201,7 +201,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 
 **BI-V150 端到端 `llama-server` 服务评测（`FlagOS:Iluvatar:0`，`2,812` AOT 算子）：**
 
-在 Iluvatar BI-V150（`ivcore11`，CoreX 4.5.0，零 `libcublas`，`-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`，`g = 1024`，`24/24` 冷启动全部通过，`37/37` 层全卸载，`graph splits = [2]`）上实测。完整 24 行表见 [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md) 与 [`TESTING.md`](TESTING.md#41-iluvatar-bi-v150-长上下文-llama-server-服务评测2812-多配置-aot-算子包)：
+在 Iluvatar BI-V150（`ivcore11`，CoreX 4.5.0，`llama.cpp` `b12828`，`flag_gems==5.3.5`，零 `libcublas`，`-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`，`g = 1024`，`24/24` 冷启动全部通过，`37/37` 层全卸载，`graph splits = [2]`）上实测。完整 24 行表见 [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md) 与 [`TESTING.md`](TESTING.md#41-iluvatar-bi-v150-长上下文-llama-server-服务评测2812-多配置-aot-算子包)：
 
 <p align="center">
   <picture>
@@ -229,6 +229,8 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | **SpacemiT K3**（A100 AI 核） | `FlagOS:SpacemiT:0` | `spine-runtime`（`libspert`）+ RVV 1.0 / IME2（INT8/INT4/INT5 + FP16 稠密 `Q4_0`/`Q4_1`/`Q4_K` + 紧凑 `Q6_K` LM-head，ABI v4） | `Q4_0`、`Q4_1`、`Q4_K`、`Q5_0`、`Q5_K`、`Q8_0`、`Q6_K`、`F32`（含 MoE 3-D 专家 `MUL_MAT_ID`） | 稠密 `Q4_0` / `Q4_K_M`（Llama / Qwen3）、混合 GDN（Qwen3.5）、MoE（Qwen3.6-35B-A3B） |
 | **Iluvatar BI-V150**（`ivcore11`） | `FlagOS:Iluvatar:0` | CoreX Driver API（仅 `libcuda.so`）+ FlagGems（`_iluvatar`）、`FlagGems-vllm` 与 `tools/kernels/` AOT `.cubin`（`triton.compile` + CoreX SME + Autotune）+ CoreX Graph 捕获 | `F32`、`F16`、`BF16`（启用 CoreX SME 的 `linear_kernel`、`mv_ws` 小 `M` GEMV、`mv_kernel`、`bmm_kernel`），以及基于加载期无损重排的 `Q4_0`（W4A16 decode 与两步反量化+GEMM prefill）与 `Q8_0`（W8A16）（含 MoE 3-D 专家 `MUL_MAT_ID`） | 稠密 FP16（`Qwen3-0.6B/4B-F16`）、稠密 `Q4_0`/`Q8_0`（`Qwen3-0.6B/4B-Q4_0`、`Qwen3-0.6B-Q8_0`）、MoE `Q4_0`（`OLMoE-1B-7B-Q4_0`）、混合 GDN（`Qwen3.5-0.8B-Q8_0`） |
 
+> **SpacemiT K3 加载期权重转换说明：** `Q4_0`、`Q5_0` 与 `Q8_0` 为无损重排；`Q4_1` 在 `q4_1_min_32x256` 布局下无损（3-D 专家及 `K % 256 == 0` 的 2-D 权重，除非设置 `FLAGOS_SPACEMIT_DENSE_Q4_1=q8`），其余情况走有损 `Q8_0` 重新量化（`q4_1_q8_0_32x32`）；`Q4_K` 为有损 scale/zero-point 折叠（`Q41Block<32, 32, 2>`），`Q5_K` 为有损整型零点转换（`nrow_block_q5_1<32>`）；`Q6_K` 在默认 `FLAGOS_SPACEMIT_Q6_COMPACT=auto` 下对 LM-head / `N >= 32768` 权重走无损 `q6_k_compact_32x256`（`=all` 时全部 2-D `Q6_K` 无损），其余走有损 `Q8_0` 重新量化；`F32` MoE 路由权重（`*ffn_gate_inp*.weight`）默认在加载期量化为 `Q8_0`（有损，可通过 `FLAGOS_SPACEMIT_ROUTER=f32` 保持原样 `F32`）。
+
 ### 算子覆盖
 
 | 类别 | SpacemiT K3 (`FlagOS:SpacemiT:0`) | Iluvatar BI-V150 (`FlagOS:Iluvatar:0`, FlagGems `_iluvatar`) |
@@ -254,8 +256,9 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | `GGML_FLAGOS_PROVIDER_PATH` | `/path/to/libflagos-provider-*.{so,dylib}` | 全局插件路径覆盖（不做回退；下方按 provider 的覆盖变量优先级更高）。 |
 | `GGML_FLAGOS_DISABLE_OPS` | `OP1[,OP2,...]` | 按名称拒绝指定 ggml 算子（例如 `FLASH_ATTN_EXT`），由调度器回退至 CPU 执行。 |
 | `GGML_FLAGOS_PLAN` | `uid-trust`（默认）\| `none` | 控制单槽编译图计划缓存（兼容回退读取 `FLAGOS_SPACEMIT_PLAN`）。 |
-| `GGML_FLAGOS_STATS` | `<path>` \| `-` \| `1` | 进程退出时输出按图粒度的 JSON 执行计数器。 |
-| `GGML_FLAGOS_OP_STATS` | `<path>` \| `-` \| `1` | 进程退出时输出按算子粒度的 JSON 计时与执行统计（需挂载步级计时器）。 |
+| `GGML_FLAGOS_STATS` | `<path>` \| `-` \| `1` | 进程退出时输出轻量级按图粒度 JSON 执行计数器（含 `graph_captures` 与 `graph_replays`；不会禁用 CoreX Graph 捕获）。 |
+| `GGML_FLAGOS_OP_STATS` | `<path>` \| `-` \| `1` | 进程退出时输出按算子粒度 JSON 计时与执行统计（在 Iluvatar 上会启用逐算子 `cuEvent` 计时，从而禁用 CoreX Graph 捕获）。 |
+| `GGML_FLAGOS_KERNEL_VARIANTS` | `0` | 在 SpacemiT K3 上强制使用可移植标量参考内核（用于区分内核与分块问题）。 |
 | `GGML_FLAGOS_TRACE_LAUNCH` | `1` | 打印每一步的调度与下发状态日志。 |
 | `GGML_FLAGOS_SYNC_LAUNCH` | `1` | 每步单独提交并同步等待（用于问题隔离与调试）。 |
 
@@ -265,9 +268,14 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | --- | --- | --- |
 | `FLAGOS_SPACEMIT_DISABLE` | SpacemiT | 设为 `1` 可在探测阶段禁用 SpacemiT provider。 |
 | `GGML_FLAGOS_SPACEMIT_PROVIDER_PATH` | SpacemiT | 直接覆盖 SpacemiT 插件 `.so`/`.dylib` 路径（优先级高于 `GGML_FLAGOS_PROVIDER_PATH`）。 |
+| `FLAGOS_SPACEMIT_DENSE_Q4_0` | SpacemiT | 稠密 `Q4_0` 执行路径：`f16`（默认，≥16 行走 FP16 prefill）、`f16:<rows>`（`1..4096`）或 `int8`。 |
+| `FLAGOS_SPACEMIT_DENSE_Q4_1` | SpacemiT | 稠密 `Q4_1`（`K % 256 == 0`）布局与路径：`f16`（默认，无损 `q4_1_min_32x256` 且 ≥16 行走 FP16）、`f16:<rows>`、`int8` 或 `q8`（旧版 `q4_1_q8_0_32x32`）。 |
 | `FLAGOS_SPACEMIT_DENSE_Q4_K` | SpacemiT | `Q4_K` 执行路径（`Q41Block<32, 32, 2>`）：`f16`（默认，≥16 行走 FP16 prefill）、`f16:<rows>`、`int8` 或 `off`。 |
+| `FLAGOS_SPACEMIT_EXPERT_Q4_0` | SpacemiT | 3-D `Q4_0` MoE 专家布局与路径：`m8`（默认，有符号 `q4_0s_32x256`）或 `plain`（`q4_0_32x256`）。 |
+| `FLAGOS_SPACEMIT_ROUTER` | SpacemiT | `F32` MoE 路由权重布局：`q8`（默认，加载期量化为 `Q8_0`）或 `f32`（保持原样 `F32`）。 |
 | `FLAGOS_SPACEMIT_Q6_COMPACT` | SpacemiT | 无损紧凑 `Q6_K` LM-head 布局：`auto`（默认，`N >= 32768` 或输出/词表权重）、`all` 或 `off`。 |
 | `FLAGOS_SPACEMIT_F16_ROUTE` | SpacemiT | 稠密 FP16 矩阵乘路径：`auto`（默认，`K < 2048` 走单步 FP32 直算）、`pairs`、`plain` 或 `direct`。 |
+| `FLAGOS_SPACEMIT_RMS_NORM_MUL` | SpacemiT | `RMS_NORM+MUL` 融合开关：`on`（默认）或 `off`。 |
 | `FLAGOS_ILUVATAR_DISABLE` | Iluvatar | 设为 `1` 可在探测阶段禁用 Iluvatar provider。 |
 | `GGML_FLAGOS_ILUVATAR_PROVIDER_PATH` | Iluvatar | 直接覆盖 Iluvatar 插件 `.so`/`.dylib` 路径（优先级高于 `GGML_FLAGOS_PROVIDER_PATH`）。 |
 | `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | 包含 `manifest.json`（`schema_version: 2`）的目录（可直接指向或位于 `iluvatar/<arch>/` 下）。 |
@@ -276,9 +284,11 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX Graph 捕获模式：`auto`（默认，命中后触发捕获）、`on` 或 `off`。 |
 | `FLAGOS_ILUVATAR_REPACK` | Iluvatar | 设为 `0`/`off`/`false` 可禁用加载期 `Q4_0`/`Q8_0` 权重无损重排（量化权重回退至 CPU）。 |
 | `FLAGOS_ILUVATAR_W4_WORDS_V2` | Iluvatar | FP16-VALU 稠密 `Q4_0` decode GEMV（`M <= FLAGOS_ILUVATAR_W4_WORDS_MAX_M`，默认 `4`）：`1`（默认）或 `0`。 |
-| `FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL` | Iluvatar | 两步 `dequant_q4_0_f16` + `linear_f16` prefill（`M >= FLAGOS_ILUVATAR_Q4_DEQUANT_MIN_M`）：`1`（默认）或 `0`。 |
+| `FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL` | Iluvatar | 两步 `dequant_q4_0_f16` + `linear_f16` prefill（`M >= FLAGOS_ILUVATAR_Q4_DEQUANT_MIN_M`，默认 `5`）：`1`（默认）或 `0`。 |
 | `FLAGOS_ILUVATAR_MV_WS` | Iluvatar | Warp 专用小 `M`（`M = 1, 2`）FP16/BF16 GEMV：`1`（默认）或 `0`。 |
 | `FLAGOS_ILUVATAR_ATTN_GQA` | Iluvatar | GQA 分组掩码 Split-KV decode FlashAttention（`FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE` 可强制指定分块数）：`1`（默认）或 `0`。 |
+| `FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q` | Iluvatar | 走 Split-KV decode FlashAttention 的最大 query 长度：整数 `1..65536`（默认 `8`），设为 `0`/`off` 禁用 Split-KV decode。 |
+| `FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM` | Iluvatar | 自定义 Triton prefill FlashAttention 开关：`1`（默认）或 `0`/`off`（回退至 FlagGems `_attn_fwd`）。 |
 | `FLAGOS_ILUVATAR_ATTN_PREFILL_V2` | Iluvatar | 掩码调度 `dirKT` CoreX-SME prefill FlashAttention v2：`1`（默认）或 `0`。 |
 | `FLAGOS_ILUVATAR_CONTIG_ELEMWISE` | Iluvatar | `CPY`、`MUL`、`ADD`、`SWIGLU` 连续 1D 扁平与行广播快路径：`1`（默认）或 `0`。 |
 | `FLAGOS_ILUVATAR_PLAN_CACHE_REUSE` | Iluvatar | 图计划内复用 `F32 -> F16` 激活转换与 `KQ_mask` prefill 调度表：`1`（默认）或 `0`。 |

@@ -49,11 +49,10 @@ commit，正在跑的手动运行不受影响）；也可手动 `workflow_dispat
 **工具 / ABI（6 项）：** `flagos-check-core`、`-provider`、`-registry`、`-target`、
 `-spacemit`（设备级 matmul/gemv/rows/cache/attention/layer/stream 精度探针）、
 `test-backend-ops support`——设备声称的算子集合必须与 28 个 op 的契约精确一致：
-当前构建为 4727 个 op case 被声称（另有 20378 个未列入契约的 op case 正确地未被声称）。
+`b13186` host 模拟器构建为 5,020 个 op case 被声称（另有 21,031 个未列入契约的 op case 正确地未被声称；`b12828` 真机记录为 4,727 / 20,378，下表逐 op 计数待在 `b13186` 真机刷新）。
 
-**算子矩阵（34 + 1 项）：** `test-backend-ops` 的全部 op 与图，各跑两遍——provider
-一遍，`GGML_FLAGOS_KERNEL_VARIANTS=0` 参考内核再一遍。真机 case 数（与 host 模拟器
-完全一致，即声称的契约与设备无关）：
+**算子矩阵（36 + 1 项）：** `test-backend-ops` 的 28 个 op、3 组精度提示用例（`MUL_MAT_PREC_SRC1_BF16` / `MUL_MAT_PREC_SRC1_BF16_SRC0` / `MUL_MAT_PREC_SRC1_F32`）与 5 个图，各跑两遍——provider
+一遍，`GGML_FLAGOS_KERNEL_VARIANTS=0` 参考内核再一遍。以下为 `b12828` 真机逐 op case 数（与同版本 host 模拟器一致）：
 
 | op | case 数 | op | case 数 | op | case 数 |
 | --- | --- | --- | --- | --- | --- |
@@ -77,7 +76,7 @@ provider 上、每个 token 占 1 个图分裂、贪心生成速度；Q8_0 KV ca
 - **数值化 KLD 门禁**：`mean KLD ≤ 0.05`（`--kld-limit`）为硬失败线，`≤ 0.01` 为参考目标（超出时输出信息提示）；
 - **吞吐速率门禁（Rate Summary）**：`llama-bench` 输出 `pp128` / `tg128`（及 `--depth` 下的 `tg32@d0/1024/4096`、`pp512@d4096`）汇总表并采集 SoC 温度（>75°C 告警）；配合 `--perf-baseline JSON` / `--save-perf-baseline JSON` 与 `--perf-floor 0.95`，任一指标低于基线 `0.95x` 即判失败。
 
-**模型文件支持：** 除纯 `Q4_0`（如 `Qwen3-0.6B-Q4_0`、`Qwen3-4B-Q4_0`）、`Q5_0`、`Q6_K`（大词表 / LM-head 走无损 `q6_compact` 紧凑布局）、`Q8_0` 外，现已支持 **`Q4_K`**（采用与 `mtmd-backend` 1:1 兼容的 608B `Q41Block<32, 32, 2>` 布局，涵盖 2-D `MUL_MAT` decode/FP16 prefill 与 3-D MoE `MUL_MAT_ID`，可通过 `FLAGOS_SPACEMIT_DENSE_Q4_K=f16|f16:<rows>|int8|off` 切换），因此 `Q4_K_M` 等主流量化模型也可全量 offload（仅 `Q5_K` 等尚未实现 IME 布局的类型仍回落 CPU）。
+**模型文件支持：** 除纯 `Q4_0`（如 `Qwen3-0.6B-Q4_0`、`Qwen3-4B-Q4_0`）、`Q5_0`、`Q6_K`（大词表 / LM-head 走无损 `q6_compact` 紧凑布局）、`Q8_0` 外，现已支持 **`Q4_K`**（采用与 `mtmd-backend` 1:1 兼容的 608B `Q41Block<32, 32, 2>` 布局，涵盖 2-D `MUL_MAT` decode/FP16 prefill 与 3-D MoE `MUL_MAT_ID`，可通过 `FLAGOS_SPACEMIT_DENSE_Q4_K=f16|f16:<rows>|int8|off` 切换）与 **`Q5_K`**（736B `nrow_block_q5_1<32>` 布局与 `i8i5` `m1`/`m4` 内核，涵盖 2-D `MUL_MAT` 与 3-D `MUL_MAT_ID`），因此 `Q4_K_M` / `UD-Q4_K_M` 等主流量化模型均可全量 offload。
 
 ### 3.1 本地 K3 同台性能与精度对比（`FlagOS:SpacemiT:0` vs. `SPACEMIT0`）
 
@@ -198,7 +197,7 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 
 在板子上运行 `iluvatar_check.py`，或在任意 host 上对着 mock CoreX 驱动运行（`flag_gems==5.4.0` + `flagtree==0.7.1a1+iluvatar3.6` 编译 236 个 AOT `.cubin` 算子；配合 `FlagGems` + `FlagGems-vllm` `release/mr100-w4a16-r2` 与实验性 Option 1A 动态维度 AST 适配层可离线编译并自动调优 **342** 个 FlagGems AOT `.cubin` 算子）：
 
-- **FlagGems 覆盖算子（30 个）：** `ADD`、`MUL`、`DIV`、`CLAMP`、`RMS_NORM`、`NORM`、`L2_NORM`、`SWIGLU`、`SCALE`、`FILL`、`CPY`、`CONT`、`DUP`、`GET_ROWS`、`SET_ROWS`、`ROPE`（含 `MROPE` / `IMROPE`）、`SOFT_MAX`、`SUM_ROWS`、`ARGSORT`、`MUL_MAT`（`F32`/`F16`/`BF16` + W4A16 `Q4_0` / W8A16 `Q8_0`）、`MUL_MAT_ID`（稠密 + W4A16/W8A16 MoE）、`FLASH_ATTN_EXT`、`GATED_DELTA_NET`、`SSM_CONV`、`SILU`、`SIGMOID`、`SOFTPLUS`、`GELU`、`RELU`、`CONCAT`（原生或 `_copy_kernel` 回退）
+- **FlagGems 覆盖算子（31 个 + 5 组 `PREC_SRC1` 精度提示用例）：** `ADD`、`MUL`、`DIV`、`CLAMP`、`RMS_NORM`、`NORM`、`L2_NORM`、`SWIGLU`、`SCALE`、`FILL`、`CPY`、`CONT`、`DUP`、`GET_ROWS`、`SET_ROWS`、`ROPE`（含 `MROPE` / `IMROPE`）、`SOFT_MAX`、`SUM_ROWS`、`ARGSORT`、`MUL_MAT`（`F32`/`F16`/`BF16` + W4A16 `Q4_0` / W8A16 `Q8_0`）、`MUL_MAT_ID`（稠密 + W4A16/W8A16 MoE）、`FLASH_ATTN_EXT`、`GATED_DELTA_NET`、`SSM_CONV`、`SILU`、`SIGMOID`、`SOFTPLUS`、`GELU`、`GELU_ERF`、`RELU`、`CONCAT`（原生或 `_copy_kernel` 回退），另加 `MUL_MAT_PREC_SRC1_{BF16,BF16_SRC0,F32}` 与 `MUL_MAT_ID_PREC_SRC1_{BF16,F32}`
 - **串联 Transformer 图（4 个）：** `RMS_NORM_MUL_ADD`、`ADD_RMS_NORM`、`RMS_NORM_MUL_ROPE`、`ROPE_SET_ROWS`（BI-V150 真机 `test-backend-ops` 共 **3,751/3,751** 通过；host mock `test-backend-ops` 覆盖全部算子与图）
 - **链接卫生（`readelf -d` / `ldd`）：** core 不得链接任何厂商 SDK；plugin 仅直接链接 `libcuda`（零 `libcublas`、零 `libcudart`，包括传递依赖）
 - **端到端模型验收（BI-V150 真机，`iluvatar_check.py`，100% FlagGems Triton AOT，零 cuBLAS，CoreX 4.5.0，`llama.cpp` `b12828`）：** `-fa on/auto/off` 全程 `splits=[2]`、禁用 op（`FLASH_ATTN_EXT` / `GATED_DELTA_NET`）干净回退、稠密 FP16 / 稠密 `Q4_0` & `Q8_0` / MoE `Q4_0` / Qwen3.5 混合 GDN 均通过验证：
