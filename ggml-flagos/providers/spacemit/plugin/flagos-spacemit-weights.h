@@ -36,6 +36,8 @@ enum class spacemit_layout {
                           // FLAGOS_SPACEMIT_DENSE_Q4_K=off)
     q5_k_q51_32x32,       // Q5_K weights in mtmd-backend's 736-byte nrow_block_q5_1<32> layout (23 bytes per row per
                           // 32 weights vs. 22 raw Q5_K; lossy integer zero point; 2-D MUL_MAT and 3-D MUL_MAT_ID)
+    q4_k_native_32x256,   // lossless 4736-byte N32/K256 Q4_K layout (148 B/row/256w; exact unpack; default for 3-D
+                          // ne[2] > 1 Q4_K experts unless FLAGOS_SPACEMIT_Q4_K_LAYOUT=q41)
     bf16_32x8,            // 2-D BF16 weights with ne[0] % 8 == 0 and ne[1] >= 32: lossless [N_pad/32] panels of
                           // [K/8][32][8] uint16_t + 128 B static-scale trailer (4 B/row; trailing rows zero-filled)
 };

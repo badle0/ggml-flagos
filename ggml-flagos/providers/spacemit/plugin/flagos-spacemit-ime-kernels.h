@@ -120,6 +120,13 @@ constexpr size_t q5_k_q51_block_bytes = 736;
 constexpr size_t q5_k_q51_weight_row_bytes(size_t k) {
     return (k / q5_k_q51_k_block) * (q5_k_q51_block_bytes / row_tile);
 }
+// Lossless native Q4_K N32/K256 layout: d[32] (64B) + dmin[32] (64B) + sc[8][32] (256B) + m[8][32] (256B) +
+// qs[8][512] (4096B) = 4736B per 32x256 tile (148 bytes per row per 256 weights vs. 152 in q4_k_q41_32x32).
+constexpr size_t q4_k_native_k_block    = 256;
+constexpr size_t q4_k_native_tile_bytes = 4736;
+constexpr size_t q4_k_native_weight_row_bytes(size_t k) {
+    return (k / q4_k_native_k_block) * (q4_k_native_tile_bytes / row_tile);
+}
 // BF16 lossless K8 N32 layout ([N_pad/32] panels of [K/8][32][8] uint16_t + 128-byte panel trailer).
 // Trailer holds per-panel static power-of-two scale (to lift |w| < 2^-14 above K3 vfwmadot FTZ without altering
 // stored BF16 bits) and an overflow/non-finite flag.
@@ -178,6 +185,9 @@ size_t q4_k_q41_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t c
 // q5_k_q51: i8 quantized activations (1-row 38B/32w or 4-row r4_al 192B/32w) times nrow_block_q5_1<32> weights
 size_t q5_k_q51_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count_m, size_t count_n, size_t k_blocks,
                      size_t ldc, bool reference);
+// q4_k_native: i8 quantized activations times lossless 4736B N32/K256 Q4_K weights (k_blocks = K / 256)
+size_t q4_k_native_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count_m, size_t count_n,
+                        size_t k_blocks, size_t ldc, bool reference);
 // bytes per 256 values of a group of rows (8, 4 or 1) in the q4_0s layout's packs
 constexpr size_t q4_0s_group_blk_bytes(size_t rows) {
     return rows == 8 ? q8_hp_m8_blk_size : rows == 4 ? q8_hp_m4al_blk_size : q8_hp_blk_size(q4_0_k_block, true, true);
@@ -206,6 +216,9 @@ void unpack_q4_k_q41(const ggml_tensor * t, void * data);
 // Q5_K in mtmd-backend's 736B nrow_block_q5_1<32> layout (23 bytes per row per 32 weights; lossy scale/zp folding)
 int  repack_q5_k_q51(ggml_tensor * t, const void * data, size_t size);
 void unpack_q5_k_q51(const ggml_tensor * t, void * data);
+// Lossless native Q4_K N32/K256 layout (4736B per 32x256 tile, exact unpack)
+int  repack_q4_k_native(ggml_tensor * t, const void * data, size_t size);
+void unpack_q4_k_native(const ggml_tensor * t, void * data);
 // Q5_0 as Q8_0, exactly both ways (d (q - 16) is Q8_0's d qs with qs = q - 16): repack writes
 // nrows * q8_0_weight_row_bytes(ne[0]) bytes, more than ggml_nbytes(t); unpack restores the GGUF bytes
 int  repack_q5_0_q8_0(ggml_tensor * t, const void * data, size_t size);

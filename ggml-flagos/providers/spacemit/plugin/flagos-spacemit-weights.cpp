@@ -319,6 +319,23 @@ spacemit_layout spacemit_weight_layout(const ggml_tensor * t) {
     }
     if (t->type == GGML_TYPE_Q4_K && aligned32 && t->ne[0] % ggml_blck_size(GGML_TYPE_Q4_K) == 0 &&
         dense_q4_k_from_env() >= dense_q4_k_int8) {
+        if (t->ne[2] > 1) {
+            static std::atomic<bool>     cached_native{ true };
+            static std::atomic<uint32_t> seen_native{ 0 };
+            const bool use_native = spacemit_cached_switch(cached_native, seen_native, []() {
+                const char * v = std::getenv("FLAGOS_SPACEMIT_Q4_K_LAYOUT");
+                if (v == nullptr || v[0] == '\0' || std::strcmp(v, "native") == 0) {
+                    return true;
+                }
+                if (std::strcmp(v, "q41") == 0) {
+                    return false;
+                }
+                return true;
+            });
+            if (use_native) {
+                return spacemit_layout::q4_k_native_32x256;
+            }
+        }
         return spacemit_layout::q4_k_q41_32x32;
     }
     if (t->type == GGML_TYPE_Q5_K && aligned32 && t->ne[0] % ggml_blck_size(GGML_TYPE_Q5_K) == 0) {
@@ -391,6 +408,15 @@ static size_t layout_dst_row_q5_k_q51(const ggml_tensor * t) {
     return spacemit_ime::q5_k_q51_weight_row_bytes((size_t) t->ne[0]);
 }
 
+static size_t layout_alloc_q4_k_native(const ggml_tensor * t) {
+    return GGML_PAD((size_t) ggml_nrows(t), spacemit_ime::row_tile) *
+           spacemit_ime::q4_k_native_weight_row_bytes((size_t) t->ne[0]);
+}
+
+static size_t layout_dst_row_q4_k_native(const ggml_tensor * t) {
+    return spacemit_ime::q4_k_native_weight_row_bytes((size_t) t->ne[0]);
+}
+
 static size_t layout_alloc_bf16_32x8(const ggml_tensor * t) {
     return GGML_PAD((size_t) ggml_nrows(t), spacemit_ime::row_tile) *
            spacemit_ime::bf16_32x8_weight_row_bytes((size_t) t->ne[0]);
@@ -424,6 +450,9 @@ static const spacemit_layout_desc k_layout_descs[] = {
       layout_dst_row_q4_k_q41, spacemit_ime::repack_q4_k_q41, spacemit_ime::unpack_q4_k_q41 },
     { spacemit_layout::q5_k_q51_32x32, "q5_k_q51_32x32", true, (int64_t) spacemit_ime::row_tile, layout_alloc_q5_k_q51,
       layout_dst_row_q5_k_q51, spacemit_ime::repack_q5_k_q51, spacemit_ime::unpack_q5_k_q51 },
+    { spacemit_layout::q4_k_native_32x256, "q4_k_native_32x256", false, (int64_t) spacemit_ime::row_tile,
+      layout_alloc_q4_k_native, layout_dst_row_q4_k_native, spacemit_ime::repack_q4_k_native,
+      spacemit_ime::unpack_q4_k_native },
     { spacemit_layout::bf16_32x8, "bf16_32x8", false, (int64_t) spacemit_ime::row_tile, layout_alloc_bf16_32x8,
       layout_dst_row_bf16_32x8, spacemit_ime::repack_bf16_32x8, spacemit_ime::unpack_bf16_32x8 },
 };
