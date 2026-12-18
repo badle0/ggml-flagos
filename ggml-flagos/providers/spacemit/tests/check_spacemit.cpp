@@ -11800,17 +11800,33 @@ static int check_gdn(ggml_backend_dev_t dev) {
                 std::vector<float> out_dev, out_cpu;
                 run_be(backend, out_dev);
                 run_be(cpu, out_cpu);
-                const int64_t n_pre  = 10 * H * S_v;
-                const int64_t n_attn = n_tokens * H * S_v;
-                const int64_t n_st   = S_v * S_v * H;
-                const double  e_pre  = nmse(out_dev.data(), out_cpu.data(), n_pre);
-                const double  e_post = nmse(out_dev.data() + n_pre, out_cpu.data() + n_pre, n_attn - n_pre);
-                const double  e_st   = nmse(out_dev.data() + n_attn, out_cpu.data() + n_attn, n_st);
-                if (!(e_pre <= 1e-6 && e_post <= 1e-6 && e_st <= 1e-6)) {
-                    std::fprintf(stderr,
-                                 "FAIL: GATED_DELTA_NET fallback (S_v=%lld, reset=%d): pre=%.3e post=%.3e state=%.3e\n",
-                                 (long long) S_v, (int) is_reset, e_pre, e_post, e_st);
-                    g_failures++;
+                const int64_t tok_elems = H * S_v;
+                const int64_t n_attn    = n_tokens * tok_elems;
+                const int64_t n_st      = S_v * S_v * H;
+                const double  e_st      = nmse(out_dev.data() + n_attn, out_cpu.data() + n_attn, n_st);
+                if (is_reset) {
+                    const int64_t n_pre  = 10 * tok_elems;
+                    const double  e_pre  = nmse(out_dev.data(), out_cpu.data(), n_pre);
+                    const double  e_post = nmse(out_dev.data() + n_pre, out_cpu.data() + n_pre, n_attn - n_pre);
+                    if (!(e_pre <= 1e-6 && e_post <= 1e-6 && e_st <= 1e-6)) {
+                        std::fprintf(stderr,
+                                     "FAIL: GATED_DELTA_NET fallback (S_v=%lld, reset=1): pre=%.3e post=%.3e state=%.3e\n",
+                                     (long long) S_v, e_pre, e_post, e_st);
+                        g_failures++;
+                    }
+                } else {
+                    const int64_t n_pre    = 35 * tok_elems;
+                    const int64_t n_post0  = 36 * tok_elems;
+                    const double  e_pre    = nmse(out_dev.data(), out_cpu.data(), n_pre);
+                    const double  e_spike  = nmse(out_dev.data() + n_pre, out_cpu.data() + n_pre, tok_elems);
+                    const double  e_post   = nmse(out_dev.data() + n_post0, out_cpu.data() + n_post0, n_attn - n_post0);
+                    if (!(e_pre <= 1e-6 && e_spike <= 1e-6 && e_post <= 1e-6 && e_st <= 1e-6)) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL: GATED_DELTA_NET fallback (S_v=%lld, reset=0): pre=%.3e spike=%.3e post=%.3e state=%.3e\n",
+                            (long long) S_v, e_pre, e_spike, e_post, e_st);
+                        g_failures++;
+                    }
                 }
             }
         }
@@ -17874,7 +17890,7 @@ static int check_qwen4(ggml_backend_dev_t dev, bool host) {
                         n_op_cases++;
                     }
                 }
-                // P1: S_v=128 replay with full pending replay (n_rep={3,1}), padded strides on pk/pv, and separate
+                // S_v=128 replay with full pending replay (n_rep={3,1}), padded strides on pk/pv, and separate
                 // attention-output vs state NMSE checks for both keep=false and keep=true.
                 {
                     const int64_t S128 = 128, Hk2 = 2, H4 = 4, T3 = 3, P3 = 3, NS2 = 2;

@@ -330,6 +330,12 @@ spacemit_layout spacemit_weight_layout(const ggml_tensor * t) {
                 if (std::strcmp(v, "q41") == 0) {
                     return false;
                 }
+                static std::atomic<uint32_t> warned_in{ 0 };
+                const uint32_t               generation = spacemit_switches_generation();
+                if (warned_in.exchange(generation) != generation) {
+                    GGML_LOG_WARN("%s: FLAGOS_SPACEMIT_Q4_K_LAYOUT=%s: not native or q41, the default (native) kept\n",
+                                  __func__, v);
+                }
                 return true;
             });
             if (use_native) {

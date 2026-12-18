@@ -50,7 +50,7 @@ commit，正在跑的手动运行不受影响）；也可手动 `workflow_dispat
 `test-backend-ops support`——设备声称的算子集合必须与 **40 个 op** 的契约精确一致：
 `b13186` host 模拟器构建为 **6,479** 个 op case 被声称（另有 19,572 个未列入契约的 op case 正确地未被声称）。
 
-**算子矩阵（48 + 1 项）：** `test-backend-ops` 的 40 个 op、3 组精度提示用例（`MUL_MAT_PREC_SRC1_BF16` / `MUL_MAT_PREC_SRC1_BF16_SRC0` / `MUL_MAT_PREC_SRC1_F32`）与 5 个图在 provider 上全量跑一遍；`GGML_FLAGOS_KERNEL_VARIANTS=0` 参考内核默认跑其中 47 组（默认跳过 2,381 用例的 `FLASH_ATTN_EXT` 标量参考扫描，避免单 op 触及 1,800 s 超时，其参考路径已由 `flagos-check-spacemit --full` 参考模式与 Linux Host CI 覆盖；传 `--all-ref-ops` 可强制全跑，传 `--skip-ref-ops` 可跳过参考扫描）。以下为 `b13186` K3 真机逐 op `test` 实测通过数（`MUL_MAT` / `MUL_MAT_ID` 另含 `Q5_K` 及 3 组 `MUL_MAT_PREC_SRC1_*` 用例）：
+**算子矩阵（48 + 1 项）：** `test-backend-ops` 的 40 个 op、3 组精度提示用例（`MUL_MAT_PREC_SRC1_BF16` / `MUL_MAT_PREC_SRC1_BF16_SRC0` / `MUL_MAT_PREC_SRC1_F32`）与 5 个图在 provider 上全量跑一遍；`GGML_FLAGOS_KERNEL_VARIANTS=0` 参考内核默认跑其中 47 组（默认跳过 2,381 用例的 `FLASH_ATTN_EXT` 标量参考扫描，避免单 op 触及 1,800 s 超时，其单元参考路径由 `flagos-check-spacemit` 参考模式与 Linux Host CI 覆盖；传 `--all-ref-ops` 可强制全跑，传 `--skip-ref-ops` 可跳过参考扫描）。以下为 `b13186` K3 真机逐 op `test` 实测通过数（`MUL_MAT` / `MUL_MAT_ID` 另含 `Q5_K` 及 3 组 `MUL_MAT_PREC_SRC1_*` 用例）：
 
 | op | case 数 | op | case 数 | op | case 数 |
 | --- | --- | --- | --- | --- | --- |

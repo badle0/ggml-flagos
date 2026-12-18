@@ -1,13 +1,13 @@
 # SpacemiT K3 Qwen4-35B-A3B (`qwen4exp`) Verification & Optimization Results
 
-This document records the directly measured host and physical SpacemiT K3 verification, acceptance, KLD isolation, and operator-profiling results on branch `feat/spacemit-qwen4` across Phase 0+1 (`5dfe7f2`), Phase 2 (`f5dc20e..5a4a515`), Stage 3 (`fa31466`), and Pre-Merge `DEC-005` (`46e8059..bb7e038` + `spacemit_check.py` cooldown flags), prior to Stage D cross-model regression and merging to `main`.
+This document records the directly measured host and physical SpacemiT K3 verification, acceptance, KLD isolation, and operator-profiling results merged into `main` across Phase 0+1 (`d261230`), Phase 2 (`57e9f46..035f9fa`), Stage 3 (`9a66c53`), lossless 3-D `Q4_K` & acceptance hardening (`d41941c..83e735e` + `spacemit_check.py` cooldown flags `d62dea0`), and cross-model regression (`34eec88`, `c18c26f`). Acceptance thresholds enforced throughout are one-sided PPL `<= +5.0%` vs CPU, mean KLD `<= 0.050`, `graph splits = 1`, and matched throughput `>= 0.95x`.
 
 ---
 
 ## 1. Environment & Provenance
 
-- **Date:** `2026-12-16`
-- **Branch / Code Commit:** `feat/spacemit-qwen4` @ `5dfe7f2` (branched from `main` @ `6b139da`)
+- **Date:** `2026-12-16` (Phase 0+1) to `2026-12-18` (Phase 2, Stage 3, lossless 3-D `Q4_K`, and cross-model regression)
+- **Initial Phase 0+1 Commit on `main`:** `d261230` (originally developed on `feat/spacemit-qwen4` from `6b139da` and rebased onto `56f9408`)
 - **Pinned `llama.cpp`:** `b13186` (`d3178706c44cca43ac5f4c37b60715f9aa254938`), unmodified
 - **Core / ABI Impact:** Zero changes to `ggml-flagos/core/`, `ggml-flagos/providers/spacemit/core/`, or `flagos-spacemit-plugin.h` (ABI v4 `PRIMARY_OP` only)
 - **Hardware:** SpacemiT K3 (`FlagOS:SpacemiT:0`, 8 A100 AI cores, RVV 1024-bit, IME2, `32059 MiB` total RAM, `/mnt/nvme` SSD)
@@ -19,7 +19,7 @@ This document records the directly measured host and physical SpacemiT K3 verifi
 
 ---
 
-## 2. Host & K3 Unit/Operator Verification (`5dfe7f2`)
+## 2. Host & K3 Unit/Operator Verification (`d261230`)
 
 - **macOS `arm64` host (simulated 8-tile device, `-DGGML_FATAL_WARNINGS=ON -DGGML_METAL=OFF -DGGML_BLAS=OFF`):**
   - Release `ctest -L flagos`: `6/6` passed (`32.73 s`).
@@ -33,7 +33,7 @@ This document records the directly measured host and physical SpacemiT K3 verifi
 
 ---
 
-## 3. Physical K3 Model Acceptance (`5dfe7f2`)
+## 3. Physical K3 Model Acceptance (`d261230`)
 
 Exact invocation per model:
 
@@ -86,7 +86,7 @@ The excess KLD in `Q4_K_M` (`0.048864` of `0.074354`) is isolated to the pre-exi
 
 ## 5. `GGML_FLAGOS_OP_STATS` Phase 1 Baseline (for Phase 2 Optimization)
 
-Collected on K3 with `llama-bench -ngl 99 -lm mmap -lzm on -t 8 -p 128 -n 32 -r 2` (prior to the guard-only hardening edits in `5dfe7f2`; kernel math unchanged).
+Collected on K3 with `llama-bench -ngl 99 -lm mmap -lzm on -t 8 -p 128 -n 32 -r 2` (prior to the guard-only hardening edits in `d261230`; kernel math unchanged).
 
 ### `Q4_0` Top Contributors
 
@@ -132,25 +132,25 @@ None of the other newly added Qwen4 ops (`CONV_2D_DW`, `LIGHTNING_INDEXER`, `TOP
 
 ---
 
-## 6. Phase 2, Stage 3 & `DEC-005` Progression (`f5dc20e..bb7e038`)
+## 6. Phase 2, Stage 3 & Lossless 3-D `Q4_K` Progression (`57e9f46..83e735e`)
 
 All changes remained confined to `ggml-flagos/providers/spacemit/plugin/`, `tests/check_spacemit.cpp`, and `tools/spacemit_check.py` (zero edits to `llama.cpp/`, `ggml-flagos/core/`, or plugin ABI v4).
 
-| Stage | Commit | Scope & Measured K3 Impact |
+| Stage | Commit (`main`) | Scope & Measured K3 Impact |
 | --- | --- | --- |
-| Phase 2A | `f5dc20e`, `562d49c`, `668ee11` | `kv_rows` sparse attention (`FLASH_ATTN_EXT` `src[5]`), `PAD`, `ggml_internal_top_k_rows`, unified-KV `kv_rows` gating and `hkv >= 4` split threshold tuning. |
-| Stage 2B | `4f04797` | Lossless `BF16` `K8 N32` layout + `vfwmadot` IME2 prefill + static scaling; `Q4_K_M` `pp128` `22.58 -> 60.58 t/s` (`2.683x`), `OP_STATS` BF16 `3619.86 -> 56.45 ms` (`64.1x`). |
-| Stage 2C | `2de9198` | Head-folded IME2 `LIGHTNING_INDEXER`; `test-backend-ops` `288/288`; `Q4_0` `pp512 @ d8192` `LIGHTNING_INDEXER` `1027.50 -> 25.28 ms` (`40.64x`), `4K` PPL `7.5313` vs `7.5274` (`+0.05%`), Mean KLD `0.015393 ± 0.000675`. |
-| Stage 2D.1 | `36bbe7d` | Bit-exact delayed rank-one update + stride-`Hk` pairing for `GATED_DELTA_NET`; `Q4_0` `OP_STATS` `GATED_DELTA_NET` `pp128` `205.06 -> 186.82 ms` (`1.098x`), `pp512` `598.77 -> 518.93 ms` (`1.154x`). |
-| Stage 2E | `afd7ee9` | `DSV4_HC_PRE` fast sigmoid + `DSV4_HC_POST` 4-stream reuse (`chunk=128, e32m4`); `Q4_0` `OP_STATS` `HC_sum` `pp128` `102.12 -> 70.92 ms` (`1.440x`), `pp512` `459.23 -> 251.57 ms` (`1.825x`). |
-| Stage 2D.2 | `628fa85` | Chunk-32 IME2 `GATED_DELTA_NET` (`c_qk` scaled `2^11`); `Q4_0` `OP_STATS` `GATED_DELTA_NET` `pp128` `186.40 -> 111.11 ms` (`1.678x`), `pp512` `517.68 -> 419.20 ms` (`1.235x`). |
-| Stage 2F | `5a4a515` | RVV `e32m8` ordered-`i32` quickselect for `TOP_K`; `test-backend-ops` `534/534`; `Q4_0` `pp512 @ d8192` `TOP_K` `73.39 -> 50.59 ms` (`1.451x`), `pp512 @ d8192 = 99.19 t/s`. |
-| Stage 3 | `fa31466` | `gdn.f32.replay` (10-input replay GDN) and `concat.f32.dim1` for recurrent rollback and MTP (`test-backend-ops` `CONCAT` `29/29`, `GATED_DELTA_NET` `98/98`; `draft-mtp` target `splits = 1`, draft `splits = 1`). |
-| `DEC-005` | `46e8059`, `5a82d52`, `bb7e038` | Lossless `q4_k_native_32x256` (`4736 B` / `32x256` tile) + `M1`/`M4` IME2 kernels for 3-D `Q4_K` experts (default `native`, opt-out `FLAGOS_SPACEMIT_Q4_K_LAYOUT=q41`); edge-case guards, `evaluate_perf_gate()` baseline key iteration fix, and P1 regression tests (`macOS` Release `6/6` in `26.23 s`, ASan+UBSan `6/6` in `113.91 s`, K3 Stage A correctness passed). |
+| Phase 2A | `57e9f46`, `13d3d4b`, `d5e65ea` | `kv_rows` sparse attention (`FLASH_ATTN_EXT` `src[5]`), `PAD`, `ggml_internal_top_k_rows`, unified-KV `kv_rows` gating and `hkv >= 4` split threshold tuning. |
+| Stage 2B | `ba39a34` | Lossless `BF16` `K8 N32` layout + `vfwmadot` IME2 prefill + static scaling; `Q4_K_M` `pp128` `22.58 -> 60.58 t/s` (`2.683x`), `OP_STATS` BF16 `3619.86 -> 56.45 ms` (`64.1x`). |
+| Stage 2C | `06101a3` | Head-folded IME2 `LIGHTNING_INDEXER`; `test-backend-ops` `288/288`; `Q4_0` `pp512 @ d8192` `LIGHTNING_INDEXER` `1027.50 -> 25.28 ms` (`40.64x`), `4K` PPL `7.5313` vs `7.5274` (`+0.05%`), Mean KLD `0.015393 ± 0.000675`. |
+| Stage 2D.1 | `c834884` | Bit-exact delayed rank-one update + stride-`Hk` pairing for `GATED_DELTA_NET`; `Q4_0` `OP_STATS` `GATED_DELTA_NET` `pp128` `205.06 -> 186.82 ms` (`1.098x`), `pp512` `598.77 -> 518.93 ms` (`1.154x`). |
+| Stage 2E | `42853ad` | `DSV4_HC_PRE` fast sigmoid + `DSV4_HC_POST` 4-stream reuse (`chunk=128, e32m4`); `Q4_0` `OP_STATS` `HC_sum` `pp128` `102.12 -> 70.92 ms` (`1.440x`), `pp512` `459.23 -> 251.57 ms` (`1.825x`). |
+| Stage 2D.2 | `9994cfc` | Chunk-32 IME2 `GATED_DELTA_NET` (`c_qk` scaled `2^11`); `Q4_0` `OP_STATS` `GATED_DELTA_NET` `pp128` `186.40 -> 111.11 ms` (`1.678x`), `pp512` `517.68 -> 419.20 ms` (`1.235x`). |
+| Stage 2F | `035f9fa` | RVV `e32m8` ordered-`i32` quickselect for `TOP_K`; `test-backend-ops` `534/534`; `Q4_0` `pp512 @ d8192` `TOP_K` `73.39 -> 50.59 ms` (`1.451x`), `pp512 @ d8192 = 99.19 t/s`. |
+| Stage 3 | `9a66c53` | `gdn.f32.replay` (10-input replay GDN) and `concat.f32.dim1` for recurrent rollback and MTP (`test-backend-ops` `CONCAT` `29/29`, `GATED_DELTA_NET` `98/98`; `draft-mtp` target `splits = 1`, draft `splits = 1`). |
+| Lossless 3-D `Q4_K` & hardening | `d41941c`, `c7b9f8b`, `83e735e` | Lossless `q4_k_native_32x256` (`4736 B` / `32x256` tile) + 1-row / 4-row IME2 kernels for 3-D `Q4_K` experts (default `native`, opt-out `FLAGOS_SPACEMIT_Q4_K_LAYOUT=q41`); edge-case guards, `evaluate_perf_gate()` baseline key iteration fix, and edge-case regression tests (`macOS` Release `6/6` in `26.23 s`, ASan+UBSan `6/6` in `113.91 s`, K3 unit/op correctness passed). |
 
 ---
 
-## 7. Final K3 Acceptance & Throughput (`bb7e038` + `--cooldown-s 20 --cooldown-temp 65`)
+## 7. Final K3 Acceptance & Throughput (`83e735e` + `--cooldown-s 20 --cooldown-temp 65`)
 
 Measured on `2026-12-18` on the same NVMe SpacemiT K3 host (`2.2 GHz`, `userspace` governor, `/home/baai/ppl.txt`, cached 4-chunk CPU `-t 8` baselines).
 
@@ -180,7 +180,7 @@ python3 -u ggml-flagos/providers/spacemit/tools/spacemit_check.py \
 
 ### Throughput (`spacemit_check.py` `llama-bench`, `-t 8 -p 128 -n 32 -ub 128 -fa 1 -lm mmap -lzm on -r 3`)
 
-| Model | Metric | Phase 1 (`5dfe7f2`) | Final (`bb7e038`) | Phase 2 Gain | CPU `-t 8` | Final vs CPU |
+| Model | Metric | Phase 1 (`d261230`) | Final (`83e735e`) | Phase 2 Gain | CPU `-t 8` | Final vs CPU |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `Qwen4-35B-A3B-Q4_0` | `pp128` | `81.04 t/s` | `98.99 t/s` | `+22.2%` (`1.222x`) | `12.57 t/s` | `7.87x` (`+687.5%`) |
 | `Qwen4-35B-A3B-Q4_0` | `tg32` | `8.84 t/s` | `9.08 t/s` | `+2.7%` (`1.027x`) | `4.19 t/s` | `2.17x` (`+116.7%`) |
@@ -189,7 +189,7 @@ python3 -u ggml-flagos/providers/spacemit/tools/spacemit_check.py \
 
 ### Matched `Q4_K_M` `native` vs `q41` Throughput (`llama-bench -ngl 99 -lm mmap -lzm on -t 8 -p 128,512 -n 32 -r 3`)
 
-| Metric | `native` (`q4_k_native_32x256`) | `q41` (`FLAGOS_SPACEMIT_Q4_K_LAYOUT=q41`) | `native / q41` | `DEC-005` `>= 0.95x` Gate |
+| Metric | `native` (`q4_k_native_32x256`) | `q41` (`FLAGOS_SPACEMIT_Q4_K_LAYOUT=q41`) | `native / q41` | `>= 0.95x` Gate |
 | --- | ---: | ---: | ---: | --- |
 | `pp128` | `63.71 ± 0.68 t/s` | `66.00 ± 0.65 t/s` | `0.965x` (`-3.47%`) | PASS |
 | `pp512` | `68.16 ± 0.10 t/s` | `69.60 ± 0.21 t/s` | `0.979x` (`-2.07%`) | PASS |
@@ -197,7 +197,7 @@ python3 -u ggml-flagos/providers/spacemit/tools/spacemit_check.py \
 
 ---
 
-## 8. `DEC-005` `Q4_K_M` KLD Isolation Matrix (`bb7e038`)
+## 8. `Q4_K_M` KLD Isolation Matrix (`83e735e`)
 
 Measured on K3 against the same CPU `-t 8` reference logits (`/mnt/nvme/k3_dec005_q4km_cpu.logits`, CPU PPL `5.5590 ± 0.44352`, `-c 512 --chunks 4 --load-mode mmap --lazy-mode on -fit off -t 8`):
 
@@ -213,7 +213,8 @@ Measured on K3 against the same CPU `-t 8` reference logits (`/mnt/nvme/k3_dec00
 | 8 | `native` + `BF16=rvv` + `GDN=off` + `INDEXER=rvv` | `0.023090 ± 0.001730` | `0.005510` | `94.216 ± 0.731 %` |
 
 - `q4_k_native_32x256` reduced Mean KLD `3.07x` (`0.073565 -> 0.023946`) and reduced model buffer size by `461.14 MiB` (`20830.74 -> 20369.60 MiB`).
-- All 6 kernel-mode ablations (Runs 3–8) stayed within `1` standard error of Run 1 (`0.023090–0.025691`), showing no measurable KLD penalty from `BF16` IME2, `GDN` `c_qk`, or `LIGHTNING_INDEXER` IME2 on this corpus.
+- Runs 3–6 and 8 stayed within `1` standard error of Run 1 (`0.023090–0.025691`), showing no measurable KLD penalty from `BF16` IME2 or `GDN` `c_qk` on this corpus. Run 7 (`INDEXER=rvv`) was identical to Run 1 at `-c 512` (where `512 <= 2048` top-k does not prune blocks); `LIGHTNING_INDEXER` IME2 accuracy is tested by the `4K` run in Section 6 (`06101a3`, Mean KLD `0.015393`).
+- Note on `Qwen4-35B-A3B-Q4_0` (`0.039860 ± 0.006140`): Phase 1 (`d261230`, prior to `kv_rows`, `BF16` IME2, `LIGHTNING_INDEXER` IME2, and chunk-32 IME2 GDN) already measured `0.037986 ± 0.005225` (`+0.001874`, `0.3` stderr), while PPL is `-0.57%` vs CPU; per-op KLD ablation on `Q4_0` has not yet been run.
 
 ---
 
@@ -228,12 +229,13 @@ Measured with `llama-cli -m Qwen4-35B-A3B-Q4_0.gguf -ngl 99 --load-mode mmap --l
 | `--spec-type draft-mtp --spec-draft-n-max 2` (`GGML_FLAGOS_DISABLE_OPS=GATED_DELTA_NET`, CPU GDN) | `21.4` | `7.7` | Coherent completion (`Paris.`); diverges from `spec=none` at token 15 (`sentence` vs `prompt`). |
 
 Deferred follow-ups:
-- **`gdn.f32.replay` vectorization & prefill fast path:** `use_rvv` currently requires `S_v <= vsetvlmax_e32m8()` (`64` on K3), so `S_v = 128` falls back to scalar F32 loops when `rs_replay` is enabled (`--spec-type draft-mtp`).
+- **`gdn.f32.replay` prefill fast path & MTP profiling:** On K3 AI cores (1024-bit RVV, `__riscv_vlenb() == 128`, `vsetvlmax_e32m8() == 256`), `use_rvv` is active at `S_v = 128`, but when `rs_replay` is enabled (`--spec-type draft-mtp`), prompt prefill emits `gdn.f32.replay` (per-token RVV) and bypasses chunk-32 IME2 `gdn_chunk32_ime2_head`. Profile `--spec-type draft-mtp` with `GGML_FLAGOS_OP_STATS` before implementing a prefill fast path.
+- **Qwen4 `llama-server` validation:** All Qwen4 acceptance runs used `--skip-server`; multi-slot `llama-server` validation on Qwen4 remains to be run.
 - **IME2 attention `P * V` `2^14` probability scaling:** Evaluate as a separate commit because it affects existing models on `main`.
 
 ---
 
-## 10. Stage D Cross-Model Regression (`34eec88` + `FLAGOS_SPACEMIT_QSA_KV_ROWS=qsa`, Cloud K3)
+## 10. Cross-Model Regression (`34eec88`, `c18c26f`, Cloud K3)
 
 Measured on `2026-12-18` on cloud SpacemiT K3 (`ssh k3`, `spine-runtime.riscv64.0.6.3`, `/root/ppl.txt`, `--fast-ppl --cpu-threads 8`, `feat/spacemit-qwen4` rebased onto `main` @ `56f9408`).
 

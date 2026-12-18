@@ -12,8 +12,9 @@
 #   (F32 and F16), and the Qwen4 ops REPEAT, ABS, SQRT, SGN, CONV_2D_DW, DSV4_HC_PRE, DSV4_HC_POST,
 #   LIGHTNING_INDEXER, TOP_K, TOP_K_MASK, PAD, and ggml_internal_top_k_rows, and test-backend-ops passes for each,
 #   the MUL_MAT_PREC_SRC1_* suites, and the multi-op graphs built from them (TOPK_MOE: the router's chain), with the
-#   RVV/IME2 kernels and (except FLASH_ATTN_EXT by default, covered by flagos-check-spacemit --full reference; pass
-#   --all-ref-ops to include it) the reference kernels; the benchmark of the check program;
+#   RVV/IME2 kernels and (except FLASH_ATTN_EXT by default, whose reference path is exercised by flagos-check-spacemit
+#   in reference mode and Linux Host CI; pass --all-ref-ops to include it) the reference kernels; the benchmark of the
+#   check program;
 #   a model run with the provider and with FLAGOS_SPACEMIT_DISABLE=1 (the IME kernels quantize activations differently
 #   from the CPU, so the text is reported, not compared): the weights, every layer and the KV cache on the provider
 #   (IGPU, D3), -fa auto keeping flash attention there (FAIL with llama.cpp's warning if it turns it off, or if the
@@ -271,8 +272,9 @@ def op_test(bdir, logs, op, env_extra=None, tag=""):
     return ok, f"{passed.group(0) if passed else 'no summary'}, {verdict.group(1) if verdict else '?'} (rc={rc})"
 
 
-# FLASH_ATTN_EXT has 2,381 cases (including kv_rows) whose scalar reference sweep exceeds 15-30 min on K3 and is
-# already exercised in reference mode by flagos-check-spacemit --full and Linux Host CI; pass --all-ref-ops to include it.
+# FLASH_ATTN_EXT has 2,381 cases (including kv_rows) whose scalar reference sweep exceeds 15-30 min on K3; its
+# reference path is still exercised by flagos-check-spacemit (reference kernels) and Linux Host CI (unit shapes).
+# Pass --all-ref-ops to include FLASH_ATTN_EXT in the full reference test-backend-ops sweep.
 REF_SKIP_OPS = {"FLASH_ATTN_EXT"}
 
 
@@ -288,7 +290,7 @@ def op_correctness(bdir, logs, skip_ref_ops=False, all_ref_ops=False):
     # the same with the reference kernels on the AI cores, in one line
     failed = [op for op in ref_suites
               if not op_test(bdir, logs, op, {"GGML_FLAGOS_KERNEL_VARIANTS": "0"}, "-reference")[0]]
-    note = f" (skipped {', '.join(skipped)}; covered by flagos-check-spacemit --full)" if skipped else ""
+    note = f" (skipped {', '.join(skipped)}; unit shapes covered by flagos-check-spacemit reference)" if skipped else ""
     report("test-backend-ops, reference kernels", not failed,
            f"{len(ref_suites) - len(failed)}/{len(ref_suites)} ops pass{note}" +
            (f"; failed: {', '.join(failed)}" if failed else ""))
