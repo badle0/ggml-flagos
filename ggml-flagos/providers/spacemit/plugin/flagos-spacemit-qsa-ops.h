@@ -7,9 +7,10 @@
 
 // Policy for FLASH_ATTN_EXT with src[5] (kv_rows) and ggml_internal_top_k_rows:
 //   off       (or 0): refuse all kv_rows attention and ggml_internal_top_k_rows
-//   qsa             : allow QSA (non-input / custom) kv_rows; refuse upstream unified-KV input tensors
-//   supported (default, or on/1): also allow unified-KV input tensors when IME2 supports (DK, DV) and hkv_k == hkv_v
-//   all             : allow all kv_rows shapes, including shapes routed to the scalar reference
+//   qsa (default, or on/1): allow QSA (non-input / custom) kv_rows; refuse upstream unified-KV input tensors so
+//                           non-QSA llama-server keeps dense FLASH_ATTN_EXT parity with llama-completion
+//   supported             : also allow unified-KV input tensors when IME2 supports (DK, DV) and hkv_k == hkv_v
+//   all                   : allow all kv_rows shapes, including shapes routed to the scalar reference
 enum class spacemit_kv_rows_mode : int {
     off       = 0,
     qsa       = 1,
@@ -17,7 +18,7 @@ enum class spacemit_kv_rows_mode : int {
     all       = 3,
 };
 
-// Runtime toggle FLAGOS_SPACEMIT_QSA_KV_ROWS=all|supported|qsa|off (default: supported; legacy on/1 -> supported, 0 -> off).
+// Runtime toggle FLAGOS_SPACEMIT_QSA_KV_ROWS=all|supported|qsa|off (default: qsa; legacy on/1 -> qsa, 0 -> off).
 // Read once at device open via spacemit_qsa_read_switch(); reset by spacemit_switches_reset().
 spacemit_kv_rows_mode spacemit_qsa_kv_rows_mode();
 bool                  spacemit_qsa_kv_rows_enabled();

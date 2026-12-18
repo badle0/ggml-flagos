@@ -18859,19 +18859,19 @@ static int check_qwen4_2a(ggml_backend_dev_t dev, bool host) {
             CHECK(ggml_backend_dev_supports_op(dev, fa_u_hkv) == want_u_bad);
         };
 
-        // Default (unset) == supported
-        check_mode(/*want_qsa=*/true, /*want_u_ok=*/true, /*want_u_bad=*/false);
-        for (const char * val : { "supported", "on", "1", "bogus_mode" }) {
+        // Default (unset) == qsa
+        check_mode(/*want_qsa=*/true, /*want_u_ok=*/false, /*want_u_bad=*/false);
+        for (const char * val : { "qsa", "on", "1", "bogus_mode" }) {
             env_override ov("FLAGOS_SPACEMIT_QSA_KV_ROWS", val);
+            check_mode(true, false, false);
+        }
+        {
+            env_override ov("FLAGOS_SPACEMIT_QSA_KV_ROWS", "supported");
             check_mode(true, true, false);
         }
         {
             env_override ov("FLAGOS_SPACEMIT_QSA_KV_ROWS", "all");
             check_mode(true, true, true);
-        }
-        {
-            env_override ov("FLAGOS_SPACEMIT_QSA_KV_ROWS", "qsa");
-            check_mode(true, false, false);
         }
         for (const char * val : { "off", "0" }) {
             env_override ov("FLAGOS_SPACEMIT_QSA_KV_ROWS", val);
