@@ -13,6 +13,8 @@ struct flagos_core_run_stats {
     uint32_t   n_tiles;
     uint32_t   max_tiles;
     uint64_t   launches;
+    uint64_t   graph_captures;
+    uint64_t   graph_replays;
     double     launch_us;
     uint32_t * kernel_ns;
     uint32_t * step_barrier_ns;

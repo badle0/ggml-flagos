@@ -10,6 +10,7 @@
 #include "flagos-registry.h"
 #include "core/flagos-core-diagnostics.h"
 #include "core/flagos-core-plan.h"
+#include "providers/iluvatar/core/flagos-iluvatar-api.h"
 #include "providers/iluvatar/core/flagos-iluvatar-loader.h"
 #include "providers/iluvatar/core/flagos-iluvatar-manifest.h"
 #include "providers/iluvatar/core/flagos-iluvatar-weights.h"
@@ -547,6 +548,9 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
     }
+
+    // Bound AOT kernels must release raw .cubin artifact_bytes (size and capacity) after module_load_data.
+    CHECK(flagos_iluvatar_retained_artifact_bytes() == 0);
 
     // 5-case scheduler suite
     ggml_backend_t       backends[2] = { be_iluv, be_cpu };
@@ -1148,7 +1152,9 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             hB[static_cast<size_t>(i)]  = float((i % 7) - 3) * 0.2f;
         }
 
-        // Eager reference (off)
+        // Eager reference (off): assert zero capture/instantiation/replay activity
+        iluvatar_graph_stats gs = {};
+        CHECK(flagos_iluvatar_graph_stats_reset());
         setenv("GGML_FLAGOS_GRAPH_CAPTURE", "off", 1);
         ggml_backend_tensor_set(a, hA1.data(), 0, hA1.size() * sizeof(float));
         ggml_backend_tensor_set(b, hB.data(), 0, hB.size() * sizeof(float));
@@ -1158,19 +1164,83 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_backend_tensor_set(a, hA2.data(), 0, hA2.size() * sizeof(float));
         CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
         ggml_backend_tensor_get(out, hEager2.data(), 0, hEager2.size() * sizeof(float));
+        CHECK(flagos_iluvatar_graph_stats_get(&gs));
+        CHECK(gs.capture_begins == 0 && gs.capture_ends == 0 && gs.graph_instantiations == 0 &&
+              gs.graph_launches == 0 && gs.graph_destroys == 0);
 
-        // Captured capture + replay (on)
+        // Captured capture + replay (on): first run captures+instantiates+launches; second run replays only
         setenv("GGML_FLAGOS_GRAPH_CAPTURE", "on", 1);
         ggml_backend_tensor_set(a, hA1.data(), 0, hA1.size() * sizeof(float));
         CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
         ggml_backend_tensor_get(out, hCap1.data(), 0, hCap1.size() * sizeof(float));
         CHECK(max_abs_diff(hCap1, hEager1) == 0.0f);
+        CHECK(flagos_iluvatar_graph_stats_get(&gs));
+        CHECK(gs.capture_begins == 1 && gs.capture_ends == 1 && gs.graph_instantiations == 1 &&
+              gs.graph_launches == 1 && gs.graph_destroys == 0);
 
-        // Second run hits captured graph with updated input data
+        // Second run hits captured graph with updated input data (no new capture)
         ggml_backend_tensor_set(a, hA2.data(), 0, hA2.size() * sizeof(float));
         CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
         ggml_backend_tensor_get(out, hCap2.data(), 0, hCap2.size() * sizeof(float));
         CHECK(max_abs_diff(hCap2, hEager2) == 0.0f);
+        CHECK(flagos_iluvatar_graph_stats_get(&gs));
+        CHECK(gs.capture_begins == 1 && gs.capture_ends == 1 && gs.graph_instantiations == 1 &&
+              gs.graph_launches == 2 && gs.graph_destroys == 0);
+
+        // Plan eviction + hit-gated auto capture: a distinct graph destroys the previous captured exec,
+        // runs eagerly on miss (run 1), captures+launches on first cache hit (run 2), and replays on run 3.
+        std::vector<uint8_t> ctx_buf2(ctx_mem);
+        ggml_init_params     p2{ ctx_mem, ctx_buf2.data(), true };
+        ggml_context *       ctx2   = ggml_init(p2);
+        ggml_tensor *        u1     = ggml_add(ctx2, a, b);
+        ggml_tensor *        u2     = ggml_rms_norm(ctx2, u1, 1e-5f);
+        ggml_tensor *        u3     = ggml_silu(ctx2, u2);
+        ggml_tensor *        u4     = ggml_scale(ctx2, u3, 1.5f);
+        ggml_tensor *        out2   = ggml_add(ctx2, u4, b);
+        ggml_set_output(out2);
+        ggml_cgraph * gf_auto = ggml_new_graph(ctx2);
+        ggml_build_forward_expand(gf_auto, out2);
+        ggml_backend_sched_reset(sched);
+        CHECK(ggml_backend_sched_alloc_graph(sched, gf_auto));
+        CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
+
+        setenv("GGML_FLAGOS_GRAPH_CAPTURE", "auto", 1);
+        std::vector<float> hAuto(N);
+        ggml_backend_tensor_set(a, hA1.data(), 0, hA1.size() * sizeof(float));
+        CHECK(ggml_backend_sched_graph_compute(sched, gf_auto) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(out2, hAuto.data(), 0, hAuto.size() * sizeof(float));
+        CHECK(max_abs_diff(hAuto, hEager1) == 0.0f);
+        CHECK(flagos_iluvatar_graph_stats_get(&gs));
+        CHECK(gs.capture_begins == 1 && gs.capture_ends == 1 && gs.graph_instantiations == 1 &&
+              gs.graph_launches == 2 && gs.graph_destroys == 1);
+
+        ggml_backend_tensor_set(a, hA2.data(), 0, hA2.size() * sizeof(float));
+        CHECK(ggml_backend_sched_graph_compute(sched, gf_auto) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(out2, hAuto.data(), 0, hAuto.size() * sizeof(float));
+        CHECK(max_abs_diff(hAuto, hEager2) == 0.0f);
+        CHECK(flagos_iluvatar_graph_stats_get(&gs));
+        CHECK(gs.capture_begins == 2 && gs.capture_ends == 2 && gs.graph_instantiations == 2 &&
+              gs.graph_launches == 3 && gs.graph_destroys == 1);
+
+        ggml_backend_tensor_set(a, hA1.data(), 0, hA1.size() * sizeof(float));
+        CHECK(ggml_backend_sched_graph_compute(sched, gf_auto) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(out2, hAuto.data(), 0, hAuto.size() * sizeof(float));
+        CHECK(max_abs_diff(hAuto, hEager1) == 0.0f);
+        CHECK(flagos_iluvatar_graph_stats_get(&gs));
+        CHECK(gs.capture_begins == 2 && gs.capture_ends == 2 && gs.graph_instantiations == 2 &&
+              gs.graph_launches == 4 && gs.graph_destroys == 1);
+
+        // Switching capture off invalidates and destroys the live captured graph exec
+        setenv("GGML_FLAGOS_GRAPH_CAPTURE", "off", 1);
+        ggml_backend_tensor_set(a, hA2.data(), 0, hA2.size() * sizeof(float));
+        CHECK(ggml_backend_sched_graph_compute(sched, gf_auto) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(out2, hAuto.data(), 0, hAuto.size() * sizeof(float));
+        CHECK(max_abs_diff(hAuto, hEager2) == 0.0f);
+        CHECK(flagos_iluvatar_graph_stats_get(&gs));
+        CHECK(gs.capture_begins == 2 && gs.capture_ends == 2 && gs.graph_instantiations == 2 &&
+              gs.graph_launches == 4 && gs.graph_destroys == 2);
+
+        ggml_free(ctx2);
 
         if (prev_gc != nullptr) {
             setenv("GGML_FLAGOS_GRAPH_CAPTURE", saved_gc.c_str(), 1);

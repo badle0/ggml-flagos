@@ -25,11 +25,13 @@ struct flagos_core_run_stats_store : flagos_core_run_stats {
     flagos_core_run_stats_store & operator=(const flagos_core_run_stats_store &) = delete;
 
     void reset(size_t graph_steps, uint32_t tiles) {
-        stride    = graph_steps;
-        n_steps   = 0;
-        n_tiles   = 0;
-        launches  = 0;
-        launch_us = 0;
+        stride         = graph_steps;
+        n_steps        = 0;
+        n_tiles        = 0;
+        launches       = 0;
+        graph_captures = 0;
+        graph_replays  = 0;
+        launch_us      = 0;
         if (tiles > 0 && kernel_ns_rows.size() < tiles * stride) {
             kernel_ns_rows.resize(tiles * stride);
             step_barrier_ns_rows.resize(tiles * stride);
@@ -85,7 +87,7 @@ class flagos_core_stats_file {
     bool writing() const { return to_stderr || !path.empty(); }
 
     struct totals {
-        uint64_t graphs = 0, steps = 0, launches = 0;
+        uint64_t graphs = 0, steps = 0, launches = 0, graph_captures = 0, graph_replays = 0;
         uint32_t tiles  = 0;
         double   graph_us = 0.0, launch_us = 0.0, kernel_us = 0.0, busy_us = 0.0, barrier_us = 0.0;
         uint64_t plan_hits_uid = 0, plan_misses = 0;

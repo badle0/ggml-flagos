@@ -8,6 +8,7 @@
 
 #include <cuda.h>
 
+#include <atomic>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -606,6 +607,12 @@ const iluvatar_profile_v1 k_profile_table = {
     /* .event_elapsed_ms = */ profile_event_elapsed_ms,
 };
 
+std::atomic<uint64_t> g_graph_capture_begins{ 0 };
+std::atomic<uint64_t> g_graph_capture_ends{ 0 };
+std::atomic<uint64_t> g_graph_instantiations{ 0 };
+std::atomic<uint64_t> g_graph_launches{ 0 };
+std::atomic<uint64_t> g_graph_destroys{ 0 };
+
 enum iluvatar_status graph_capture_begin(iluvatar_plugin_stream * stream) {
     if (stream == nullptr || stream->cu_stream == nullptr) {
         return ILUVATAR_STATUS_INVALID_ARGUMENT;
@@ -613,7 +620,11 @@ enum iluvatar_status graph_capture_begin(iluvatar_plugin_stream * stream) {
     if (!bind_ctx(stream->dev)) {
         return ILUVATAR_STATUS_FAILED;
     }
-    return map_cu_error(cuStreamBeginCapture(stream->cu_stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
+    const CUresult st = cuStreamBeginCapture(stream->cu_stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+    if (st == CUDA_SUCCESS) {
+        g_graph_capture_begins.fetch_add(1, std::memory_order_relaxed);
+    }
+    return map_cu_error(st);
 }
 
 enum iluvatar_status graph_capture_end(iluvatar_plugin_stream * stream, iluvatar_plugin_graph_exec ** out_exec) {
@@ -629,6 +640,7 @@ enum iluvatar_status graph_capture_end(iluvatar_plugin_stream * stream, iluvatar
     if (est != CUDA_SUCCESS || graph == nullptr) {
         return map_cu_error(est != CUDA_SUCCESS ? est : CUDA_ERROR_UNKNOWN);
     }
+    g_graph_capture_ends.fetch_add(1, std::memory_order_relaxed);
     CUgraphExec exec = nullptr;
 #if defined(CUDA_VERSION) && CUDA_VERSION >= 12000
     const CUresult ist = cuGraphInstantiate(&exec, graph, 0);
@@ -639,6 +651,7 @@ enum iluvatar_status graph_capture_end(iluvatar_plugin_stream * stream, iluvatar
     if (ist != CUDA_SUCCESS || exec == nullptr) {
         return map_cu_error(ist != CUDA_SUCCESS ? ist : CUDA_ERROR_UNKNOWN);
     }
+    g_graph_instantiations.fetch_add(1, std::memory_order_relaxed);
     auto * wrap   = new iluvatar_plugin_graph_exec;
     wrap->dev     = stream->dev;
     wrap->cu_exec = exec;
@@ -653,7 +666,11 @@ enum iluvatar_status graph_launch(iluvatar_plugin_graph_exec * exec, iluvatar_pl
     if (!bind_ctx(stream->dev)) {
         return ILUVATAR_STATUS_FAILED;
     }
-    return map_cu_error(cuGraphLaunch(exec->cu_exec, stream->cu_stream));
+    const CUresult st = cuGraphLaunch(exec->cu_exec, stream->cu_stream);
+    if (st == CUDA_SUCCESS) {
+        g_graph_launches.fetch_add(1, std::memory_order_relaxed);
+    }
+    return map_cu_error(st);
 }
 
 void graph_destroy(iluvatar_plugin_graph_exec * exec) {
@@ -662,8 +679,28 @@ void graph_destroy(iluvatar_plugin_graph_exec * exec) {
     }
     if (exec->dev != nullptr && exec->cu_exec != nullptr && bind_ctx(exec->dev)) {
         cuGraphExecDestroy(exec->cu_exec);
+        g_graph_destroys.fetch_add(1, std::memory_order_relaxed);
     }
     delete exec;
+}
+
+void graph_stats_get(iluvatar_graph_stats * out) {
+    if (out == nullptr) {
+        return;
+    }
+    out->capture_begins       = g_graph_capture_begins.load(std::memory_order_relaxed);
+    out->capture_ends         = g_graph_capture_ends.load(std::memory_order_relaxed);
+    out->graph_instantiations = g_graph_instantiations.load(std::memory_order_relaxed);
+    out->graph_launches       = g_graph_launches.load(std::memory_order_relaxed);
+    out->graph_destroys       = g_graph_destroys.load(std::memory_order_relaxed);
+}
+
+void graph_stats_reset(void) {
+    g_graph_capture_begins.store(0, std::memory_order_relaxed);
+    g_graph_capture_ends.store(0, std::memory_order_relaxed);
+    g_graph_instantiations.store(0, std::memory_order_relaxed);
+    g_graph_launches.store(0, std::memory_order_relaxed);
+    g_graph_destroys.store(0, std::memory_order_relaxed);
 }
 
 const iluvatar_graph_v1 k_graph_table = {
@@ -675,6 +712,13 @@ const iluvatar_graph_v1 k_graph_table = {
     /* .graph_destroy = */ graph_destroy,
 };
 
+const iluvatar_graph_stats_v1 k_graph_stats_table = {
+    /* .api_version = */ FLAGOS_ILUVATAR_GRAPH_STATS_API_VERSION,
+    /* .struct_size = */ sizeof(iluvatar_graph_stats_v1),
+    /* .get         = */ graph_stats_get,
+    /* .reset       = */ graph_stats_reset,
+};
+
 void * plugin_get_proc_address(const char * name) {
     if (name == nullptr) {
         return nullptr;
@@ -684,6 +728,9 @@ void * plugin_get_proc_address(const char * name) {
     }
     if (std::strcmp(name, FLAGOS_ILUVATAR_GRAPH_V1_NAME) == 0) {
         return const_cast<iluvatar_graph_v1 *>(&k_graph_table);
+    }
+    if (std::strcmp(name, FLAGOS_ILUVATAR_GRAPH_STATS_V1_NAME) == 0) {
+        return const_cast<iluvatar_graph_stats_v1 *>(&k_graph_stats_table);
     }
     return nullptr;
 }

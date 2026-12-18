@@ -239,6 +239,8 @@ void flagos_core_stats_file::add(const char * launch, int64_t rows, int64_t n_kv
     k.graphs++;
     k.steps += run.n_steps;
     k.launches += run.launches;
+    k.graph_captures += run.graph_captures;
+    k.graph_replays += run.graph_replays;
     k.tiles = run.n_tiles;
     k.graph_us += graph_us;
     k.launch_us += run.launch_us;
@@ -264,12 +266,12 @@ flagos_core_stats_file::~flagos_core_stats_file() {
                      "{\"launch\":\"%s\",\"rows\":%lld,\"kv\":%lld,\"graphs\":%llu,\"steps\":%llu,\"launches\":%llu,"
                      "\"tiles\":%u,\"graph_us\":%.3f,\"launch_us\":%.3f,\"kernel_us\":%.3f,\"busy_us\":%.3f,"
                      "\"barrier_us\":%.3f,\"plan_hits_uid\":%llu,\"plan_misses\":%llu,\"plan_lookup_us\":%.3f,"
-                     "\"plan_key_us\":%.3f}\n",
+                     "\"plan_key_us\":%.3f,\"graph_captures\":%llu,\"graph_replays\":%llu}\n",
                      std::get<0>(key).c_str(), (long long) std::get<1>(key), (long long) std::get<2>(key),
                      (unsigned long long) k.graphs, (unsigned long long) k.steps, (unsigned long long) k.launches,
                      k.tiles, k.graph_us, k.launch_us, k.kernel_us, k.busy_us, k.barrier_us,
                      (unsigned long long) k.plan_hits_uid, (unsigned long long) k.plan_misses, k.plan_lookup_us,
-                     k.plan_key_us);
+                     k.plan_key_us, (unsigned long long) k.graph_captures, (unsigned long long) k.graph_replays);
     }
     if (to_stderr) {
         std::fflush(f);

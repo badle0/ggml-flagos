@@ -64,8 +64,11 @@ struct iluvatar_stream_wrap {
     uint64_t                             stream_id       = 0;
     flagos_core_run_stats *              attached_stats  = nullptr;
     std::vector<iluvatar_plugin_event *> events;
+    size_t                               executed_steps  = 0;
     size_t                               recorded_steps  = 0;
     uint64_t                             launches_issued = 0;
+    uint64_t                             graph_captures  = 0;
+    uint64_t                             graph_replays   = 0;
     double                               host_launch_us  = 0.0;
 };
 
@@ -88,10 +91,11 @@ struct iluvatar_alloc_record {
 };
 
 struct iluvatar_adapter_context {
-    iluvatar_plugin *                         plugin   = nullptr;
-    const iluvatar_plugin_v1 *                table    = nullptr;
-    const iluvatar_profile_v1 *               profile  = nullptr;
-    const iluvatar_graph_v1 *                 graph    = nullptr;
+    iluvatar_plugin *                         plugin      = nullptr;
+    const iluvatar_plugin_v1 *                table       = nullptr;
+    const iluvatar_profile_v1 *               profile     = nullptr;
+    const iluvatar_graph_v1 *                 graph       = nullptr;
+    const iluvatar_graph_stats_v1 *           graph_stats = nullptr;
     iluvatar_plugin_device *                  dev      = nullptr;
     iluvatar_device_info                      dev_info = {};
     std::string                               runtime;
@@ -508,8 +512,11 @@ void rt_stats_attach(void *, void * stream_opaque, flagos_core_run_stats * stats
         return;
     }
     sw->attached_stats  = stats;
+    sw->executed_steps  = 0;
     sw->recorded_steps  = 0;
     sw->launches_issued = 0;
+    sw->graph_captures  = 0;
+    sw->graph_replays   = 0;
     sw->host_launch_us  = 0.0;
 }
 
@@ -519,8 +526,11 @@ void rt_stats_finish(void * p, void * stream_opaque, flagos_core_run_stats * sta
     if (d == nullptr || sw == nullptr || stats == nullptr) {
         return;
     }
-    stats->launches  = sw->launches_issued;
-    stats->launch_us = sw->host_launch_us;
+    stats->n_steps        = sw->executed_steps;
+    stats->launches       = sw->launches_issued;
+    stats->graph_captures = sw->graph_captures;
+    stats->graph_replays  = sw->graph_replays;
+    stats->launch_us      = sw->host_launch_us;
     if (d->profile == nullptr || sw->recorded_steps == 0 || stats->kernel_ns == nullptr || stats->max_tiles == 0) {
         return;
     }
@@ -782,7 +792,11 @@ enum flagos_core_status rt_replay(void * p, void * stream_opaque, void * plan_op
     const uint64_t ws_addr      = ws_base != nullptr ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ws_base)) : 0;
     const bool     sync_launch  = (flags & FLAGOS_CORE_REPLAY_SYNC_LAUNCH) != 0;
     const uint32_t launch_flags = sync_launch ? FLAGOS_ILUVATAR_LAUNCH_SYNC : 0;
-    const bool     want_events  = sw->attached_stats != nullptr && d->profile != nullptr;
+    // Per-step cuEvent profiling disables CoreX stream graph capture, so only enable it when
+    // GGML_FLAGOS_OP_STATS explicitly requests per-step kernel timings; lightweight GGML_FLAGOS_STATS
+    // keeps graph capture active and reports graph_captures / graph_replays counters.
+    const bool     want_events  = sw->attached_stats != nullptr && d->profile != nullptr &&
+                                  (flags & FLAGOS_CORE_REPLAY_STEP_TIMING) != 0;
     const bool     full_plan    = (first == 0 && count == pl->steps.size());
 
     const bool has_pending_tunes = !pl->pending_tunes.empty() && d->profile != nullptr;
@@ -800,6 +814,10 @@ enum flagos_core_status rt_replay(void * p, void * stream_opaque, void * plan_op
     if (allow_graph && pl->captured_exec != nullptr) {
         const enum iluvatar_status lst = d->graph->graph_launch(pl->captured_exec, sw->stream);
         sw->launches_issued += 1;
+        if (lst == ILUVATAR_STATUS_SUCCESS) {
+            sw->executed_steps += count;
+            sw->graph_replays += 1;
+        }
         sw->host_launch_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
         return to_core_status(lst);
     }
@@ -811,9 +829,11 @@ enum flagos_core_status rt_replay(void * p, void * stream_opaque, void * plan_op
 
     if (should_capture) {
         if (d->graph->capture_begin(sw->stream) == ILUVATAR_STATUS_SUCCESS) {
+            const uint64_t launches_before = sw->launches_issued;
             const enum flagos_core_status r_st =
                 replay_steps_direct(d, sw, pl, first, count, ws_addr, /*launch_flags=*/0,
                                     /*record_events=*/false, /*run_autotune=*/false);
+            sw->launches_issued = launches_before;
             iluvatar_plugin_graph_exec * exec = nullptr;
             const enum iluvatar_status   e_st = d->graph->capture_end(sw->stream, &exec);
             if (r_st == FLAGOS_CORE_STATUS_SUCCESS && e_st == ILUVATAR_STATUS_SUCCESS && exec != nullptr) {
@@ -822,6 +842,10 @@ enum flagos_core_status rt_replay(void * p, void * stream_opaque, void * plan_op
                 pl->captured_ws_addr   = ws_addr;
                 const enum iluvatar_status lst = d->graph->graph_launch(exec, sw->stream);
                 sw->launches_issued += 1;
+                if (lst == ILUVATAR_STATUS_SUCCESS) {
+                    sw->executed_steps += count;
+                    sw->graph_captures += 1;
+                }
                 sw->host_launch_us +=
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                 return to_core_status(lst);
@@ -836,12 +860,15 @@ enum flagos_core_status rt_replay(void * p, void * stream_opaque, void * plan_op
 
     const enum flagos_core_status st =
         replay_steps_direct(d, sw, pl, first, count, ws_addr, launch_flags, want_events, has_pending_tunes);
-    if (st == FLAGOS_CORE_STATUS_SUCCESS && full_plan) {
-        if (has_pending_tunes) {
-            pl->pending_tunes.clear();
-        }
-        if (pl->replay_count < UINT32_MAX) {
-            pl->replay_count += 1;
+    if (st == FLAGOS_CORE_STATUS_SUCCESS) {
+        sw->executed_steps += count;
+        if (full_plan) {
+            if (has_pending_tunes) {
+                pl->pending_tunes.clear();
+            }
+            if (pl->replay_count < UINT32_MAX) {
+                pl->replay_count += 1;
+            }
         }
     }
     sw->host_launch_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
@@ -931,6 +958,8 @@ bool iluvatar_probe_impl(ggml_backend_reg_t owner_reg) {
         bk.id_num = static_cast<uint64_t>(i + 1);
         status    = table->module_load_data(pdev, bk.spec.artifact_bytes.data(), bk.spec.artifact_bytes.size(),
                                             &bk.mod);
+        // plugin_module_load_data copies the image before cuModuleLoadData; release host bytes immediately.
+        std::vector<uint8_t>().swap(bk.spec.artifact_bytes);
         if (status != ILUVATAR_STATUS_SUCCESS || bk.mod == nullptr) {
             GGML_LOG_WARN("FlagOS Iluvatar: failed to load module for kernel '%s': %s\n", bk.spec.id.c_str(),
                           iluvatar_status_name(status));
@@ -953,8 +982,9 @@ bool iluvatar_probe_impl(ggml_backend_reg_t owner_reg) {
         return false;
     }
 
-    const iluvatar_profile_v1 * profile_tbl = nullptr;
-    const iluvatar_graph_v1 *   graph_tbl   = nullptr;
+    const iluvatar_profile_v1 *     profile_tbl     = nullptr;
+    const iluvatar_graph_v1 *       graph_tbl       = nullptr;
+    const iluvatar_graph_stats_v1 * graph_stats_tbl = nullptr;
     if (table->get_proc_address != nullptr) {
         const auto * pcand =
             static_cast<const iluvatar_profile_v1 *>(table->get_proc_address(FLAGOS_ILUVATAR_PROFILE_V1_NAME));
@@ -969,6 +999,13 @@ bool iluvatar_probe_impl(ggml_backend_reg_t owner_reg) {
             gcand->struct_size >= sizeof(iluvatar_graph_v1) && gcand->capture_begin != nullptr &&
             gcand->capture_end != nullptr && gcand->graph_launch != nullptr && gcand->graph_destroy != nullptr) {
             graph_tbl = gcand;
+        }
+        const auto * gscand = static_cast<const iluvatar_graph_stats_v1 *>(
+            table->get_proc_address(FLAGOS_ILUVATAR_GRAPH_STATS_V1_NAME));
+        if (gscand != nullptr && gscand->api_version == FLAGOS_ILUVATAR_GRAPH_STATS_API_VERSION &&
+            gscand->struct_size >= sizeof(iluvatar_graph_stats_v1) && gscand->get != nullptr &&
+            gscand->reset != nullptr) {
+            graph_stats_tbl = gscand;
         }
     }
 
@@ -1031,6 +1068,7 @@ bool iluvatar_probe_impl(ggml_backend_reg_t owner_reg) {
     g_device.table                           = table;
     g_device.profile                         = profile_tbl;
     g_device.graph                           = graph_tbl;
+    g_device.graph_stats                     = graph_stats_tbl;
     g_device.dev                             = pdev;
     g_device.dev_info                        = info;
     g_device.runtime                         = info.runtime[0] != '\0' ? std::string(info.runtime) : std::string("corex");
@@ -1223,6 +1261,36 @@ int iluvatar_score() {
 }
 
 }  // namespace
+
+bool flagos_iluvatar_graph_stats_get(iluvatar_graph_stats * out) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_present || g_device.graph_stats == nullptr || out == nullptr) {
+        return false;
+    }
+    g_device.graph_stats->get(out);
+    return true;
+}
+
+bool flagos_iluvatar_graph_stats_reset() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_present || g_device.graph_stats == nullptr) {
+        return false;
+    }
+    g_device.graph_stats->reset();
+    return true;
+}
+
+size_t flagos_iluvatar_retained_artifact_bytes() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_present) {
+        return 0;
+    }
+    size_t total = 0;
+    for (const iluvatar_bound_kernel & bk : g_device.kernels) {
+        total += bk.spec.artifact_bytes.capacity();
+    }
+    return total;
+}
 
 const flagos_provider_v1 * flagos_iluvatar_provider() {
     static const flagos_provider_v1 provider = {

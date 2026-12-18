@@ -17,6 +17,7 @@
 
 enum : uint32_t {
     FLAGOS_CORE_REPLAY_SYNC_LAUNCH = 1u << 0,
+    FLAGOS_CORE_REPLAY_STEP_TIMING = 1u << 1,  // per-step kernel timing requested (GGML_FLAGOS_OP_STATS)
 };
 
 // Separate memory capability dimensions (do not collapse into one unified/discrete boolean).

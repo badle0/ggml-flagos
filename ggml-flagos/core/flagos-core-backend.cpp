@@ -526,7 +526,10 @@ ggml_status core_backend_graph_compute(ggml_backend_t backend, ggml_cgraph * cgr
         dev->ops.plan_diag_steps(dev->provider_ctx, ctx->plan, diag_steps);
     }
 
-    const uint32_t flags = mode == flagos_core_launch_kind::per_step ? FLAGOS_CORE_REPLAY_SYNC_LAUNCH : 0u;
+    uint32_t flags = mode == flagos_core_launch_kind::per_step ? FLAGOS_CORE_REPLAY_SYNC_LAUNCH : 0u;
+    if (counted_ops) {
+        flags |= FLAGOS_CORE_REPLAY_STEP_TIMING;
+    }
     if (trace) {
         flagos_core_trace_steps(diag_steps, prefix);
         GGML_LOG_INFO("%s: launch %zu steps\n", prefix, n_steps);

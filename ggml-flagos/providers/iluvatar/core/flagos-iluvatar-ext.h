@@ -20,8 +20,26 @@ extern "C" {
 #define FLAGOS_ILUVATAR_GRAPH_V1_NAME       "flagos_iluvatar_graph_v1"
 #define FLAGOS_ILUVATAR_GRAPH_API_VERSION   1u
 
+#define FLAGOS_ILUVATAR_GRAPH_STATS_V1_NAME     "flagos_iluvatar_graph_stats_v1"
+#define FLAGOS_ILUVATAR_GRAPH_STATS_API_VERSION 1u
+
 typedef struct iluvatar_plugin_event      iluvatar_plugin_event;
 typedef struct iluvatar_plugin_graph_exec iluvatar_plugin_graph_exec;
+
+typedef struct iluvatar_graph_stats {
+    uint64_t capture_begins;
+    uint64_t capture_ends;
+    uint64_t graph_instantiations;
+    uint64_t graph_launches;
+    uint64_t graph_destroys;
+} iluvatar_graph_stats;
+
+typedef struct iluvatar_graph_stats_v1 {
+    uint32_t api_version;
+    uint32_t struct_size;
+    void (*get)(struct iluvatar_graph_stats * out);
+    void (*reset)(void);
+} iluvatar_graph_stats_v1;
 
 typedef struct iluvatar_profile_v1 {
     uint32_t api_version;

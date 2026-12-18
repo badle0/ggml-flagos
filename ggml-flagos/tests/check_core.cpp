@@ -1137,6 +1137,8 @@ void test_host_only_stats_and_loader_helpers() {
         flagos_core_run_stats  run = {};
         run.n_steps                = 3;
         run.launches               = 1;
+        run.graph_captures         = 1;
+        run.graph_replays          = 2;
         run.n_tiles                = 0;
         sf.add("per-split", 1, -1, run, 42.5, flagos_core_plan_result::miss, 5.0, 2.0);
     }
@@ -1146,6 +1148,7 @@ void test_host_only_stats_and_loader_helpers() {
         CHECK(std::getline(in, line).good());
         CHECK(line.find("\"graphs\":1,\"steps\":3,\"launches\":1,\"tiles\":0") != std::string::npos);
         CHECK(line.find("\"graph_us\":42.500") != std::string::npos);
+        CHECK(line.find("\"graph_captures\":1,\"graph_replays\":2") != std::string::npos);
     }
     std::remove(path.c_str());
 
