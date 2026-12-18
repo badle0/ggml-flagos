@@ -135,18 +135,18 @@ GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
 
 **K3 端到端 `llama-server` 服务实测（`c = 1`，`FlagOS:SpacemiT:0`）：**
 
-在 SpacemiT K3 上通过 `spacemit_ttft.py` 测得（`FlagOS:SpacemiT:0`，插件 ABI v4，`-t 8 -np 1 -c 8704 --cache-ram 0`，100% 全层 offload，`graph splits = 1`，`repeats = 3`，`grid` `239/239` 与 `decode` `9/9` 均通过）。`Q4_0` 两行为 `llama.cpp` `b12828` / `2881150`；`Qwen3.6-35B-A3B-UD-Q4_K_M` 为 `llama.cpp` `b13186` / `d3178706c`（启用 `Q5_K` `i8i5`）。`pp` 速率由 `grid`（`d = 0`）服务端 `prompt_ms p50` 折算；`tg128` 与单步延迟取自 `decode`（`tail = 4`、`n_predict = 128`、`cache_prompt = True`、`ignore_eos = True`）。完整分深度延迟表见 [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测)：
+在 SpacemiT K3 上通过 `spacemit_ttft.py` 测得（`FlagOS:SpacemiT:0`，插件 ABI v4，`-t 8 -np 1 -c 8704 --cache-ram 0`，100% 全层 offload，`graph splits = 1`，`repeats = 3`，`grid` `239/239` 与 `decode` `9/9` 均通过）。三组模型均在 `llama.cpp` `b13186` / `d3178706c` 上实测（`Qwen3.6-35B-A3B-UD-Q4_K_M` 启用 `Q5_K` `i8i5`）。`pp` 速率由 `grid`（`d = 0`）服务端 `prompt_ms p50` 折算；`tg128` 与单步延迟取自 `decode`（`tail = 4`、`n_predict = 128`、`cache_prompt = True`、`ignore_eos = True`）。完整分深度延迟表见 [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测)：
 
 | 模型 | `llama.cpp` | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | KV Buffer | 峰值 SoC |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen3-4B-Q4_0` | `b12828` | **231.9 t/s** | **246.4 t/s** | **162.9 t/s** | **111.4 t/s** | **11.59 t/s** | **9.93 t/s** | **7.84 t/s** | `1,224.0 MiB` | `57.0 °C` |
-| `Qwen3.6-35B-A3B-Q4_0` | `b12828` | **84.8 t/s** | **119.5 t/s** | **121.0 t/s** | **117.3 t/s** | **9.86 t/s** | **9.68 t/s** | **9.38 t/s** | `170.0 MiB` | `56.0 °C` |
+| `Qwen3-4B-Q4_0` | `b13186` | **253.1 t/s** | **268.1 t/s** | **176.7 t/s** | **119.4 t/s** | **11.52 t/s** | **9.89 t/s** | **7.82 t/s** | `1,224.0 MiB` | `60.0 °C` |
+| `Qwen3.6-35B-A3B-Q4_0` | `b13186` | **87.1 t/s** | **120.2 t/s** | **121.6 t/s** | **117.9 t/s** | **10.59 t/s** | **10.42 t/s** | **10.09 t/s** | `170.0 MiB` | `58.0 °C` |
 | `Qwen3.6-35B-A3B-UD-Q4_K_M` | `b13186` | **59.2 t/s** | **73.1 t/s** | **74.1 t/s** | **72.8 t/s** | **8.45 t/s** | **8.37 t/s** | **8.15 t/s** | `170.0 MiB` | `57.0 °C` |
 
 | 模型 | `TPOT p50 (d0 / d1k / d4k)` | `ITL p50 / p95 / p99 @ d4k` | `E2E p50 (d0 / d1k / d4k)` | `TTFT p50 (d4k t=38 / d8k t=110)` |
 | --- | ---: | ---: | ---: | ---: |
-| `Qwen3-4B-Q4_0` | `86.27 / 100.70 / 127.53 ms` | `127.1 / 134.1 / 136.8 ms` | `11.07 / 12.95 / 16.46 s` | `827.8 / 3,009.2 ms` |
-| `Qwen3.6-35B-A3B-Q4_0` | `101.42 / 103.27 / 106.57 ms` | `104.9 / 114.1 / 115.6 ms` | `13.09 / 13.38 / 13.83 s` | `1,042.3 / 1,968.5 ms` |
+| `Qwen3-4B-Q4_0` | `86.79 / 101.07 / 127.93 ms` | `127.7 / 132.6 / 133.8 ms` | `11.14 / 12.99 / 16.51 s` | `824.4 / 3,005.5 ms` |
+| `Qwen3.6-35B-A3B-Q4_0` | `94.39 / 95.97 / 99.15 ms` | `97.8 / 102.6 / 105.2 ms` | `12.18 / 12.43 / 12.85 s` | `950.1 / 1,816.0 ms` |
 | `Qwen3.6-35B-A3B-UD-Q4_K_M` | `118.29 / 119.53 / 122.66 ms` | `121.5 / 126.3 / 130.1 ms` | `15.26 / 15.46 / 15.89 s` | `1,130.7 / 2,433.0 ms` |
 
 - **插件 ABI v4：** 在完整保留整图单次调度（`graph splits = 1`）的前提下支持步内核间同步 `tile->sync()`、按核数动态申请 workspace 以及插件动态注册 `PRIMARY_OP` 调度，新增算子与权重布局（`Q4_K`、`Q5_K`、紧凑 `Q6_K` LM-head、FP16 直算、`D=256` 流水线 FlashAttention）均可完全收敛在 `providers/spacemit/plugin/` 内（零修改 `core/`）。
@@ -201,7 +201,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 
 **BI-V150 端到端 `llama-server` 服务评测（`FlagOS:Iluvatar:0`，`2,812` AOT 算子）：**
 
-在 Iluvatar BI-V150（`ivcore11`，CoreX 4.5.0，`llama.cpp` `b12828`，`flag_gems==5.3.5`，零 `libcublas`，`-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`，`g = 1024`，`24/24` 冷启动全部通过，`37/37` 层全卸载，`graph splits = [2]`）上实测。完整 24 行表见 [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md) 与 [`TESTING.md`](TESTING.md#41-iluvatar-bi-v150-长上下文-llama-server-服务评测2812-多配置-aot-算子包)：
+在 Iluvatar BI-V150（`ivcore11`，CoreX 4.5.0，`llama.cpp` `b13186`，`flag_gems==5.3.5`，零 `libcublas`，`-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`，`g = 1024`，`24/24` 冷启动全部通过，`37/37` 层全卸载，`graph splits = [2]`）上实测。完整 24 行表见 [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md) 与 [`TESTING.md`](TESTING.md#41-iluvatar-bi-v150-长上下文-llama-server-服务评测2812-多配置-aot-算子包)：
 
 <p align="center">
   <picture>
@@ -213,10 +213,10 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 
 | 模型 | 并发 `c` | `TTFT p50 (p=1k / 4k / 32k)` | `TPOT p50 (p=1k / 4k / 32k)` | `单请求速率 (p=1k / 32k)` | `总输出吞吐 (p=1k / 32k)` | 峰值显存 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen3-4B-Q4_0-pure` | `1` | `213.6 / 868.9 / 12,597.6 ms` | `12.78 / 14.44 / 31.47 ms` | **78.27 / 31.78 t/s** | **77.07 / 22.85 t/s** | `7,464 MiB` |
-| `Qwen3-4B-Q4_0-pure` | `2` | `427.1 / 1,001.7 / 12,817.0 ms` | `19.35 / 22.78 / 54.98 ms` | **51.66 / 14.67 t/s** | **100.72 / 24.63 t/s** | `12,252 MiB` |
-| `Qwen3-4B-f16` | `1` | `205.6 / 816.3 / 12,045.4 ms` | `20.73 / 22.38 / 39.31 ms` | **48.24 / 25.44 t/s** | **47.81 / 19.59 t/s** | `12,962 MiB` |
-| `Qwen3-4B-f16` | `2` | `470.1 / 837.2 / 12,035.2 ms` | `24.72 / 28.09 / 60.30 ms` | **40.46 / 13.78 t/s** | **79.51 / 23.54 t/s** | `17,750 MiB` |
+| `Qwen3-4B-Q4_0-pure` | `1` | `323.0 / 845.6 / 13,947.2 ms` | `12.78 / 14.49 / 31.58 ms` | **78.23 / 31.67 t/s** | **76.34 / 22.13 t/s** | `7,474 MiB` |
+| `Qwen3-4B-Q4_0-pure` | `2` | `512.7 / 1,614.2 / 13,316.8 ms` | `19.42 / 22.85 / 55.29 ms` | **51.49 / 14.64 t/s** | **100.43 / 24.44 t/s** | `12,262 MiB` |
+| `Qwen3-4B-f16` | `1` | `180.8 / 885.1 / 12,176.2 ms` | `20.77 / 22.48 / 39.63 ms` | **48.14 / 25.24 t/s** | **47.77 / 19.42 t/s** | `12,972 MiB` |
+| `Qwen3-4B-f16` | `2` | `701.3 / 1,046.5 / 12,479.5 ms` | `24.87 / 28.39 / 60.78 ms` | **40.20 / 13.77 t/s** | **78.30 / 23.41 t/s** | `17,760 MiB` |
 
 ---
 

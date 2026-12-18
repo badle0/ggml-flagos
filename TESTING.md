@@ -44,7 +44,7 @@ commit，正在跑的手动运行不受影响）；也可手动 `workflow_dispat
 可选择单跑一档（`Qwen3-0.6B-Q4_0` / `Qwen3-4B-Q4_0`）或全部（`all`）。
 对每个模型跑完整的 `spacemit_check.py` 套件；模型需预先放置在板子上
 （`~/models/`）；日志保留在 `~/ci-acceptance-logs-$MODEL`。每个模型完整一轮为
-**63 项检查**：
+**66 项检查**：
 
 **工具 / ABI（6 项）：** `flagos-check-core`、`-provider`、`-registry`、`-target`、
 `-spacemit`（设备级 matmul/gemv/rows/cache/attention/layer/stream 精度探针）、
@@ -159,7 +159,7 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 ```
 
 **实测记录（SpacemiT K3，`FlagOS:SpacemiT:0`，插件 ABI v4，`Linux 6.18.3-generic riscv64`，GNU `15.2.0`，100% 全层 offload，`graph splits = 1`，`repeats = 3`）：**
-- `Q4_0` 两行：`2026-12-16`，`llama.cpp` `b12828` / `2881150`。
+- `Q4_0` 两行：`2026-12-18`，`llama.cpp` `b13186` / `d3178706c`（`ggml-flagos` `0ba8905`）；同版本 `spacemit_check.py --fast-ppl` 在 `Qwen3-4B-Q4_0` 上 `66/66` 全部通过（`-fa on/auto` PPL `10.1825` vs CPU `10.2226` = `-0.39%`，Mean KLD `0.001381 ± 0.000116`，`llama-bench` `pp128 = 257.52 t/s` vs CPU `21.00 t/s` = `12.26x`，`tg128 = 11.65 t/s` vs CPU `5.12 t/s` = `2.27x`，峰值 SoC `61.0 °C`）。
 - `Qwen3.6-35B-A3B-UD-Q4_K_M`：`2026-12-16`–`17`，`llama.cpp` `b13186` / `d3178706c`（`Q5_K` `nrow_block_q5_1<32>` + `i8i5` `m1`/`m4`）；另附 `llama-bench`（`pp128` `67.28 ± 0.49 t/s`、`tg128` `8.41 ± 0.01 t/s`，`-ngl 999 -t 8 -p 128 -n 128 -ub 128 -fa 1 -lm none -r 3`）、`test-backend-ops` `MUL_MAT,MUL_MAT_ID` `635/635` PASS，以及 `llama-perplexity`（`-c 512 --chunks 4 -t 8 -fa on`）PPL `5.8979` vs CPU `5.8686`（`+0.50%`）、Mean KLD `0.024311`（median `0.007420`，max `0.884186`）。
 所有模型均通过 `grid` `239/239` 与 `decode` `9/9` 检查（`cache_n` / `prompt_n` 全部精确命中）。`pp` 速率按 `grid`（`d = 0`）服务端 `prompt_ms p50` 折算（`tail / prompt_s`）；`tg128` 与单步延迟取自 `decode`。
 
@@ -167,20 +167,20 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 
 | 模型 | `llama.cpp` | Offload / Splits | 启动耗时 | KV Buffer | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | 峰值 SoC |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen3-4B-Q4_0` | `b12828` | `37/37` / `1` | `5.0–5.1 s` | `1,224.0 MiB` | `231.9 t/s` | `246.4 t/s` | `162.9 t/s` | `111.4 t/s` | `11.59 t/s` | `9.93 t/s` | `7.84 t/s` | `57.0 °C` |
-| `Qwen3.6-35B-A3B-Q4_0` | `b12828` | `42/42` / `1` | `63.1–109.4 s` | `170.0 MiB` | `84.8 t/s` | `119.5 t/s` | `121.0 t/s` | `117.3 t/s` | `9.86 t/s` | `9.68 t/s` | `9.38 t/s` | `56.0 °C` |
+| `Qwen3-4B-Q4_0` | `b13186` | `37/37` / `1` | `5.0 s` | `1,224.0 MiB` | `253.1 t/s` | `268.1 t/s` | `176.7 t/s` | `119.4 t/s` | `11.52 t/s` | `9.89 t/s` | `7.82 t/s` | `60.0 °C` |
+| `Qwen3.6-35B-A3B-Q4_0` | `b13186` | `42/42` / `1` | `93.2 s` | `170.0 MiB` | `87.1 t/s` | `120.2 t/s` | `121.6 t/s` | `117.9 t/s` | `10.59 t/s` | `10.42 t/s` | `10.09 t/s` | `58.0 °C` |
 | `Qwen3.6-35B-A3B-UD-Q4_K_M` | `b13186` | `41/41` / `1` | `74.7 s` *(reserve)* | `170.0 MiB` | `59.2 t/s` | `73.1 t/s` | `74.1 t/s` | `72.8 t/s` | `8.45 t/s` | `8.37 t/s` | `8.15 t/s` | `57.0 °C` |
 
 **单流 Decode 延迟明细（`decode`，`tail = 4`，`tg128`，`cache_prompt = True`，每深度 381 个汇总间隔）：**
 
 | 模型 | 缓存深度 | `TTFT p50 / p95` | `TPOT p50` | `ITL p50 / p95 / p99` | `E2E p50` | `Decode t/s` | 峰值 SoC |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen3-4B-Q4_0` | `0` | `113.9 / 122.1 ms` | `86.27 ms` | `85.0 / 93.4 / 94.8 ms` | `11.07 s` | `11.59 t/s` | `55.0 °C` |
-| `Qwen3-4B-Q4_0` | `1024` | `153.6 / 157.8 ms` | `100.70 ms` | `100.4 / 109.3 / 111.8 ms` | `12.95 s` | `9.93 t/s` | `56.0 °C` |
-| `Qwen3-4B-Q4_0` | `4096` | `266.6 / 271.0 ms` | `127.53 ms` | `127.1 / 134.1 / 136.8 ms` | `16.46 s` | `7.84 t/s` | `57.0 °C` |
-| `Qwen3.6-35B-A3B-Q4_0` | `0` | `206.6 / 223.2 ms` | `101.42 ms` | `99.8 / 108.4 / 110.0 ms` | `13.09 s` | `9.86 t/s` | `54.0 °C` |
-| `Qwen3.6-35B-A3B-Q4_0` | `1024` | `261.5 / 264.5 ms` | `103.27 ms` | `101.6 / 110.8 / 111.4 ms` | `13.38 s` | `9.68 t/s` | `55.0 °C` |
-| `Qwen3.6-35B-A3B-Q4_0` | `4096` | `294.1 / 300.1 ms` | `106.57 ms` | `104.9 / 114.1 / 115.6 ms` | `13.83 s` | `9.38 t/s` | `56.0 °C` |
+| `Qwen3-4B-Q4_0` | `0` | `114.2 / 115.6 ms` | `86.79 ms` | `86.0 / 90.0 / 92.3 ms` | `11.14 s` | `11.52 t/s` | `59.0 °C` |
+| `Qwen3-4B-Q4_0` | `1024` | `153.0 / 157.1 ms` | `101.07 ms` | `100.9 / 105.6 / 106.3 ms` | `12.99 s` | `9.89 t/s` | `60.0 °C` |
+| `Qwen3-4B-Q4_0` | `4096` | `267.7 / 268.0 ms` | `127.93 ms` | `127.7 / 132.6 / 133.8 ms` | `16.51 s` | `7.82 t/s` | `59.0 °C` |
+| `Qwen3.6-35B-A3B-Q4_0` | `0` | `193.6 / 195.4 ms` | `94.39 ms` | `93.1 / 100.3 / 109.3 ms` | `12.18 s` | `10.59 t/s` | `58.0 °C` |
+| `Qwen3.6-35B-A3B-Q4_0` | `1024` | `242.9 / 246.6 ms` | `95.97 ms` | `94.6 / 98.9 / 99.9 ms` | `12.43 s` | `10.42 t/s` | `58.0 °C` |
+| `Qwen3.6-35B-A3B-Q4_0` | `4096` | `277.1 / 279.0 ms` | `99.15 ms` | `97.8 / 102.6 / 105.2 ms` | `12.85 s` | `10.09 t/s` | `58.0 °C` |
 | `Qwen3.6-35B-A3B-UD-Q4_K_M` | `0` | `232.6 / 234.3 ms` | `118.29 ms` | `117.5 / 121.6 / 128.7 ms` | `15.26 s` | `8.45 t/s` | `54.0 °C` |
 | `Qwen3.6-35B-A3B-UD-Q4_K_M` | `1024` | `277.3 / 283.1 ms` | `119.53 ms` | `118.3 / 123.2 / 124.3 ms` | `15.46 s` | `8.37 t/s` | `55.0 °C` |
 | `Qwen3.6-35B-A3B-UD-Q4_K_M` | `4096` | `307.5 / 314.9 ms` | `122.66 ms` | `121.5 / 126.3 / 130.1 ms` | `15.89 s` | `8.15 t/s` | `57.0 °C` |
@@ -189,8 +189,8 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 
 | 模型 | `d0 t=128` | `d0 t=512` | `d0 t=4095` | `d1024 t=4` | `d1024 t=64` | `d4096 t=38` | `d4096 t=64` | `d4096 t=110` | `d8192 t=110` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen3-4B-Q4_0` | `553.3 ms` | `2,079.9 ms` | `36,779.1 ms` | `152.1 ms` | `474.7 ms` | `827.8 ms` | `1,006.0 ms` | `1,754.1 ms` | `3,009.2 ms` |
-| `Qwen3.6-35B-A3B-Q4_0` | `1,510.0 ms` | `4,285.8 ms` | `34,919.6 ms` | `265.4 ms` | `1,172.5 ms` | `1,042.3 ms` | `1,301.4 ms` | `1,713.0 ms` | `1,968.5 ms` |
+| `Qwen3-4B-Q4_0` | `507.1 ms` | `1,911.6 ms` | `34,312.2 ms` | `152.5 ms` | `472.3 ms` | `824.4 ms` | `1,002.2 ms` | `1,752.4 ms` | `3,005.5 ms` |
+| `Qwen3.6-35B-A3B-Q4_0` | `1,471.7 ms` | `4,259.8 ms` | `34,733.2 ms` | `248.2 ms` | `1,080.9 ms` | `950.1 ms` | `1,202.4 ms` | `1,582.3 ms` | `1,816.0 ms` |
 | `Qwen3.6-35B-A3B-UD-Q4_K_M` | `2,163.1 ms` | `7,007.7 ms` | `56,224.6 ms` | `286.6 ms` | `1,372.3 ms` | `1,130.7 ms` | `1,497.5 ms` | `2,201.9 ms` | `2,433.0 ms` |
 
 ## 4. Iluvatar BI-V150 验收（手动）
@@ -198,7 +198,7 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 在板子上运行 `iluvatar_check.py`，或在任意 host 上对着 mock CoreX 驱动运行（`flag_gems==5.4.0` + `flagtree==0.7.1a1+iluvatar3.6` 编译 236 个 AOT `.cubin` 算子；配合 `FlagGems` + `FlagGems-vllm` `release/mr100-w4a16-r2` 与实验性 Option 1A 动态维度 AST 适配层可离线编译并自动调优 **342** 个 FlagGems AOT `.cubin` 算子）：
 
 - **FlagGems 覆盖算子（31 个 + 5 组 `PREC_SRC1` 精度提示用例）：** `ADD`、`MUL`、`DIV`、`CLAMP`、`RMS_NORM`、`NORM`、`L2_NORM`、`SWIGLU`、`SCALE`、`FILL`、`CPY`、`CONT`、`DUP`、`GET_ROWS`、`SET_ROWS`、`ROPE`（含 `MROPE` / `IMROPE`）、`SOFT_MAX`、`SUM_ROWS`、`ARGSORT`、`MUL_MAT`（`F32`/`F16`/`BF16` + W4A16 `Q4_0` / W8A16 `Q8_0`）、`MUL_MAT_ID`（稠密 + W4A16/W8A16 MoE）、`FLASH_ATTN_EXT`、`GATED_DELTA_NET`、`SSM_CONV`、`SILU`、`SIGMOID`、`SOFTPLUS`、`GELU`、`GELU_ERF`、`RELU`、`CONCAT`（原生或 `_copy_kernel` 回退），另加 `MUL_MAT_PREC_SRC1_{BF16,BF16_SRC0,F32}` 与 `MUL_MAT_ID_PREC_SRC1_{BF16,F32}`
-- **串联 Transformer 图（4 个）：** `RMS_NORM_MUL_ADD`、`ADD_RMS_NORM`、`RMS_NORM_MUL_ROPE`、`ROPE_SET_ROWS`（BI-V150 真机 `test-backend-ops` 共 **3,751/3,751** 通过；host mock `test-backend-ops` 覆盖全部算子与图）
+- **串联 Transformer 图（4 个）：** `RMS_NORM_MUL_ADD`、`ADD_RMS_NORM`、`RMS_NORM_MUL_ROPE`、`ROPE_SET_ROWS`（BI-V150 真机 `b13186` `test-backend-ops` 共 **4,073/4,073** 通过，`b12828` 为 `3,751/3,751`；host mock `test-backend-ops` 覆盖全部算子与图）
 - **链接卫生（`readelf -d` / `ldd`）：** core 不得链接任何厂商 SDK；plugin 仅直接链接 `libcuda`（零 `libcublas`、零 `libcudart`，包括传递依赖）
 - **端到端模型验收（BI-V150 真机，`iluvatar_check.py`，100% FlagGems Triton AOT，零 cuBLAS，CoreX 4.5.0，`llama.cpp` `b12828`）：** `-fa on/auto/off` 全程 `splits=[2]`、禁用 op（`FLASH_ATTN_EXT` / `GATED_DELTA_NET`）干净回退、稠密 FP16 / 稠密 `Q4_0` & `Q8_0` / MoE `Q4_0` / Qwen3.5 混合 GDN 均通过验证：
 
@@ -216,19 +216,19 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 
 ### 4.1 Iluvatar BI-V150 长上下文 `llama-server` 服务评测（`2,812` 多配置 AOT 算子包）
 
-在 Iluvatar BI-V150（`ivcore11`，CoreX 4.5.0，`llama.cpp` `b12828`，`-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`，`cache_prompt=false`，`ignore_eos=true`，`temperature=0`，`stream=true`）上完成 24 组冷启动 `long-ctx-4b` 服务网格验证（`24/24 Cold OK = PASS`，`37/37` 层全卸载，`splits=[2]`；峰值显存 `Qwen3-4B-f16` `c1/c2 = 12,962 / 17,750 MiB`，`Qwen3-4B-Q4_0-pure` `c1/c2 = 7,464 / 12,252 MiB`；完整 24 行表与逐阶段演进见 [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md)）：
+在 Iluvatar BI-V150（`ivcore11`，CoreX 4.5.0，`llama.cpp` `b13186` / `d317870`，`flag_gems==5.3.5`，`-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`，`cache_prompt=false`，`ignore_eos=true`，`temperature=0`，`stream=true`）上完成 24 组冷启动 `long-ctx-4b` 服务网格验证（`24/24 Cold OK = PASS`，`37/37` 层全卸载，`splits=[2]`；峰值显存 `Qwen3-4B-f16` `c1/c2 = 12,972 / 17,760 MiB`，`Qwen3-4B-Q4_0-pure` `c1/c2 = 7,474 / 12,262 MiB`；完整 24 行表与逐阶段演进见 [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md)）：
 
 | 模型 | 并发 `c` | Prompt | Gen | TTFT p50 (ms) | TPOT p50 (ms/tok) | ITL p99 (ms) | 单请求速率 (`t/s`) | 总输出吞吐 (`t/s`) | 相比 `342k` 基线（TTFT / TPOT） |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen3-4B-f16` | 1 | 1024 | 1024 | `205.6` | `20.73` | `21.27` | `48.24` | `47.81` | `10.71x` / `2.66x` |
-| `Qwen3-4B-f16` | 1 | 4096 | 1024 | `816.3` | `22.38` | `22.64` | `44.68` | `43.01` | `12.08x` / `4.84x` |
-| `Qwen3-4B-f16` | 1 | 16384 | 1024 | `4,266.7` | `30.18` | `30.44` | `33.13` | `29.13` | `13.36x` / `10.66x` |
-| `Qwen3-4B-f16` | 1 | 32768 | 1024 | `12,045.4` | `39.31` | `39.62` | `25.44` | `19.59` | `13.51x` / `15.53x` |
-| `Qwen3-4B-f16` | 2 | 1024 | 1024 | `470.1` | `24.72` | `25.67` | `40.46` | `79.51` | `9.22x` / `4.55x` |
-| `Qwen3-4B-f16` | 2 | 32768 | 1024 | `12,035.2` | `60.30` | `67.97` | `13.78` | `23.54` | `13.51x` / `20.12x` |
-| `Qwen3-4B-Q4_0-pure` | 1 | 1024 | 1024 | `213.6` | `12.78` | `13.08` | `78.27` | `77.07` | `12.36x` / `11.14x` |
-| `Qwen3-4B-Q4_0-pure` | 1 | 4096 | 1024 | `868.9` | `14.44` | `14.65` | `69.00` | `65.13` | `13.34x` / `13.52x` |
-| `Qwen3-4B-Q4_0-pure` | 1 | 16384 | 1024 | `4,604.1` | `22.21` | `22.46` | `45.03` | `37.47` | `13.96x` / `18.41x` |
-| `Qwen3-4B-Q4_0-pure` | 1 | 32768 | 1024 | `12,597.6` | `31.47` | `31.77` | `31.78` | `22.85` | `14.12x` / `22.21x` |
-| `Qwen3-4B-Q4_0-pure` | 2 | 1024 | 1024 | `427.1` | `19.35` | `19.96` | `51.66` | `100.72` | `12.19x` / `8.97x` |
-| `Qwen3-4B-Q4_0-pure` | 2 | 32768 | 1024 | `12,817.0` | `54.98` | `62.32` | `14.67` | `24.63` | `13.79x` / `23.23x` |
+| `Qwen3-4B-f16` | 1 | 1024 | 1024 | `180.8` | `20.77` | `21.20` | `48.14` | `47.77` | `12.18x` / `2.66x` |
+| `Qwen3-4B-f16` | 1 | 4096 | 1024 | `885.1` | `22.48` | `23.11` | `44.46` | `42.73` | `11.14x` / `4.82x` |
+| `Qwen3-4B-f16` | 1 | 16384 | 1024 | `4,307.2` | `30.34` | `30.72` | `32.96` | `28.97` | `13.23x` / `10.60x` |
+| `Qwen3-4B-f16` | 1 | 32768 | 1024 | `12,176.2` | `39.63` | `40.71` | `25.24` | `19.42` | `13.36x` / `15.41x` |
+| `Qwen3-4B-f16` | 2 | 1024 | 1024 | `701.3` | `24.87` | `25.45` | `40.20` | `78.30` | `6.18x` / `4.52x` |
+| `Qwen3-4B-f16` | 2 | 32768 | 1024 | `12,479.5` | `60.78` | `68.55` | `13.77` | `23.41` | `13.03x` / `19.96x` |
+| `Qwen3-4B-Q4_0-pure` | 1 | 1024 | 1024 | `323.0` | `12.78` | `13.42` | `78.23` | `76.34` | `8.17x` / `11.14x` |
+| `Qwen3-4B-Q4_0-pure` | 1 | 4096 | 1024 | `845.6` | `14.49` | `15.21` | `68.79` | `64.66` | `13.71x` / `13.48x` |
+| `Qwen3-4B-Q4_0-pure` | 1 | 16384 | 1024 | `4,643.6` | `22.32` | `22.68` | `44.80` | `37.25` | `13.84x` / `18.32x` |
+| `Qwen3-4B-Q4_0-pure` | 1 | 32768 | 1024 | `13,947.2` | `31.58` | `32.29` | `31.67` | `22.13` | `12.76x` / `22.13x` |
+| `Qwen3-4B-Q4_0-pure` | 2 | 1024 | 1024 | `512.7` | `19.42` | `19.95` | `51.49` | `100.43` | `10.16x` / `8.94x` |
+| `Qwen3-4B-Q4_0-pure` | 2 | 32768 | 1024 | `13,316.8` | `55.29` | `63.33` | `14.64` | `24.44` | `13.27x` / `23.10x` |
