@@ -975,10 +975,14 @@ def llama_bench(bdir, logs, model, ime_build, tcm_dir, depth, perf_baseline="", 
     if base_metrics:
         prov = all_speeds.get("provider", {})
         for m in metric_order:
-            if m in base_metrics and m in prov:
-                ratio = prov[m] / float(base_metrics[m])
-                report(f"throughput rate gate ({m} >= {perf_floor:.2f}x baseline)", ratio >= perf_floor,
-                       f"provider {prov[m]:.2f} vs baseline {float(base_metrics[m]):.2f} t/s ({ratio:.3f}x)")
+            if m in base_metrics:
+                if m in prov:
+                    ratio = prov[m] / float(base_metrics[m])
+                    report(f"throughput rate gate ({m} >= {perf_floor:.2f}x baseline)", ratio >= perf_floor,
+                           f"provider {prov[m]:.2f} vs baseline {float(base_metrics[m]):.2f} t/s ({ratio:.3f}x)")
+                else:
+                    report(f"throughput rate gate ({m} >= {perf_floor:.2f}x baseline)", False,
+                           f"missing provider metric '{m}' (baseline has {float(base_metrics[m]):.2f} t/s; check --bench-gen)")
 
     if save_perf_baseline:
         out_path = Path(save_perf_baseline)

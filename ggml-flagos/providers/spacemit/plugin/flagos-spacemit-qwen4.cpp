@@ -983,13 +983,15 @@ struct top_k_cmp {
     bool          operator()(int32_t a, int32_t b) const {
         const float va = data[a];
         const float vb = data[b];
+        const bool  na = (va != va);
+        const bool  nb = (vb != vb);
+        if (na != nb) {
+            return !na;  // NaN sorts last
+        }
+        if (na) {
+            return a < b;
+        }
         if (va != vb) {
-            if (va != va) {
-                return false;  // NaN sorts last
-            }
-            if (vb != vb) {
-                return true;
-            }
             return va > vb;
         }
         return a < b;
@@ -2180,14 +2182,14 @@ bool spacemit_kernel_lightning_indexer_f32(spacemit_tile * tile_p, ggml_tensor *
         const size_t    min_a_bytes = GGML_PAD((size_t) 16 * (size_t) n_embd * sizeof(uint16_t), 128);
 
         if (tcm_avail >= b_bytes + c_bytes + min_a_bytes) {
-            const size_t  a_budget   = std::min<size_t>(tcm_avail - b_bytes - c_bytes, size_t(256) * 1024);
+            const size_t  a_budget   = std::min<size_t>(tcm_avail - b_bytes - c_bytes, size_t(256) * 1024) & ~size_t(127);
             const size_t  max_a_rows = (a_budget / ((size_t) n_embd * sizeof(uint16_t))) & ~size_t(15);
             const int64_t t_chunk    = std::min<int64_t>({ n_tokens, int64_t(256), (int64_t) (max_a_rows / (size_t) n_head) });
 
-            if (t_chunk >= 1) {
+            if (t_chunk >= 1 && a_budget >= min_a_bytes) {
                 g_idx_path_ime2.fetch_add(1, std::memory_order_relaxed);
                 auto * a_tcm = reinterpret_cast<uint16_t *>(tcm_aligned);
-                auto * b_tcm = reinterpret_cast<uint16_t *>(tcm_aligned + GGML_PAD(a_budget, 128));
+                auto * b_tcm = reinterpret_cast<uint16_t *>(tcm_aligned + a_budget);
                 auto * c_tcm = reinterpret_cast<float *>(reinterpret_cast<uintptr_t>(b_tcm) + b_bytes);
 
                 bool tok_q_unsafe[256];
@@ -2207,7 +2209,7 @@ bool spacemit_kernel_lightning_indexer_f32(spacemit_tile * tile_p, ggml_tensor *
                                                                            (t0 + tl) * w->nb[1] + s * w->nb[3]);
                         bool wf          = true;
                         for (int64_t h = 0; h < n_head; ++h) {
-                            if (!std::isfinite(wr[h])) {
+                            if (!std::isfinite(wr[h]) || std::fabs(wr[h]) > 1.0e20f) {
                                 wf = false;
                                 break;
                             }
@@ -2903,7 +2905,9 @@ bool spacemit_kernel_mul_mat_bf16(spacemit_tile * tile_p, ggml_tensor * dst) {
                                 spacemit_ime::bf16_panel_meta meta{};
                                 std::memcpy(&meta, panel_ptr + data_bytes, sizeof(meta));
                                 float * p_out = plan.n_k > 1 ? (my_p + (size_t) lp * (size_t) mr_pad * 32) : nullptr;
-                                if (a_unsafe || (meta.flags & spacemit_ime::bf16_panel_flag_unsafe) != 0) {
+                                if (a_unsafe ||
+                                    (meta.flags & (spacemit_ime::bf16_panel_flag_unsafe |
+                                                   spacemit_ime::bf16_panel_flag_sub_residual)) != 0) {
                                     mul_mat_bf16_32x8_panel_rvv(panel_w, x, mp, mr, k0 + ks, kl, ne11, ne12, col0, cn,
                                                                 acc, p_out, dst);
                                     continue;
@@ -2978,7 +2982,9 @@ bool spacemit_kernel_mul_mat_bf16(spacemit_tile * tile_p, ggml_tensor * dst) {
                                     const auto *    panel_w   = reinterpret_cast<const uint16_t *>(panel_ptr);
                                     spacemit_ime::bf16_panel_meta meta{};
                                     std::memcpy(&meta, panel_ptr + data_bytes, sizeof(meta));
-                                    const bool b_unsafe = (meta.flags & spacemit_ime::bf16_panel_flag_unsafe) != 0;
+                                    const bool b_unsafe =
+                                        (meta.flags & (spacemit_ime::bf16_panel_flag_unsafe |
+                                                       spacemit_ime::bf16_panel_flag_sub_residual)) != 0;
                                     float *    p_base = plan.n_k > 1 ? (my_p + (size_t) lp * (size_t) mr_pad * 32) :
                                                                        nullptr;
                                     if (b_unsafe) {

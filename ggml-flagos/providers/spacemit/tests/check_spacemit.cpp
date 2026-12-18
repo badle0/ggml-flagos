@@ -11758,44 +11758,53 @@ static int check_gdn(ggml_backend_dev_t dev) {
                 }
             }
         }
-        // Trigger FP16 overflow in chunk 1 (token 35) while chunk 0 (tokens 0..31) stays in FP16 range.
-        qf[(size_t) ((35 * H_k + 0) * S_v + 7)] = 1.0e5f;
-
-        auto run_be = [&](ggml_backend_t be, std::vector<float> & out) {
-            ggml_init_params p   = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
-            ggml_context *   ctx = ggml_init(p);
-            REQUIRE(ctx != nullptr);
-            ggml_tensor * qt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H_k, n_tokens, 1);
-            ggml_tensor * kt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H_k, n_tokens, 1);
-            ggml_tensor * vt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, n_tokens, 1);
-            ggml_tensor * gt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_tokens, 1);
-            ggml_tensor * bt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_tokens, 1);
-            ggml_tensor * st = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, S_v, H, 1);
-            ggml_tensor * y  = ggml_gated_delta_net(ctx, qt, kt, vt, gt, bt, st, 1);
-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
-            REQUIRE(buf != nullptr);
-            ggml_backend_tensor_set(qt, qf.data(), 0, qf.size() * sizeof(float));
-            ggml_backend_tensor_set(kt, kf.data(), 0, kf.size() * sizeof(float));
-            ggml_backend_tensor_set(vt, vf.data(), 0, vf.size() * sizeof(float));
-            ggml_backend_tensor_set(gt, gf.data(), 0, gf.size() * sizeof(float));
-            ggml_backend_tensor_set(bt, bf.data(), 0, bf.size() * sizeof(float));
-            ggml_backend_tensor_set(st, sf.data(), 0, sf.size() * sizeof(float));
-            ggml_cgraph * gf_g = ggml_new_graph(ctx);
-            ggml_build_forward_expand(gf_g, y);
-            CHECK(ggml_backend_graph_compute(be, gf_g) == GGML_STATUS_SUCCESS);
-            out.resize((size_t) ggml_nelements(y));
-            ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(float));
-            ggml_backend_buffer_free(buf);
-            ggml_free(ctx);
-            return 0;
-        };
-        std::vector<float> out_dev, out_cpu;
-        run_be(backend, out_dev);
-        run_be(cpu, out_cpu);
-        const double e_asym = nmse(out_dev.data(), out_cpu.data(), (int64_t) out_cpu.size());
-        if (!(e_asym <= 1e-6)) {
-            std::fprintf(stderr, "FAIL: GATED_DELTA_NET 2D.2 asymmetric mid-seq fallback: NMSE %.3e > 1e-6\n", e_asym);
-            g_failures++;
+        // Separate 1e5f overflow fallback and g = -INFINITY gate-reset fallback into distinct tests so the 1e5f spike
+        // cannot dominate the NMSE denominator of the -inf gate-reset check.
+        for (int sub = 0; sub < 2; ++sub) {
+            std::vector<float> qf_s = qf;
+            std::vector<float> gf_s = gf;
+            if (sub == 0) {
+                qf_s[(size_t) ((35 * H_k + 0) * S_v + 7)] = 1.0e5f;
+            } else {
+                gf_s[(size_t) (10 * H + 1)] = -INFINITY;
+            }
+            auto run_be = [&](ggml_backend_t be, std::vector<float> & out) {
+                ggml_init_params p   = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+                ggml_context *   ctx = ggml_init(p);
+                REQUIRE(ctx != nullptr);
+                ggml_tensor * qt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H_k, n_tokens, 1);
+                ggml_tensor * kt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H_k, n_tokens, 1);
+                ggml_tensor * vt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H, n_tokens, 1);
+                ggml_tensor * gt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_tokens, 1);
+                ggml_tensor * bt = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, n_tokens, 1);
+                ggml_tensor * st = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, S_v, H, 1);
+                ggml_tensor * y  = ggml_gated_delta_net(ctx, qt, kt, vt, gt, bt, st, 1);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+                REQUIRE(buf != nullptr);
+                ggml_backend_tensor_set(qt, qf_s.data(), 0, qf_s.size() * sizeof(float));
+                ggml_backend_tensor_set(kt, kf.data(), 0, kf.size() * sizeof(float));
+                ggml_backend_tensor_set(vt, vf.data(), 0, vf.size() * sizeof(float));
+                ggml_backend_tensor_set(gt, gf_s.data(), 0, gf_s.size() * sizeof(float));
+                ggml_backend_tensor_set(bt, bf.data(), 0, bf.size() * sizeof(float));
+                ggml_backend_tensor_set(st, sf.data(), 0, sf.size() * sizeof(float));
+                ggml_cgraph * gf_g = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf_g, y);
+                CHECK(ggml_backend_graph_compute(be, gf_g) == GGML_STATUS_SUCCESS);
+                out.resize((size_t) ggml_nelements(y));
+                ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(float));
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return 0;
+            };
+            std::vector<float> out_dev, out_cpu;
+            run_be(backend, out_dev);
+            run_be(cpu, out_cpu);
+            const double e_asym = nmse(out_dev.data(), out_cpu.data(), (int64_t) out_cpu.size());
+            if (!(e_asym <= 1e-6)) {
+                std::fprintf(stderr, "FAIL: GATED_DELTA_NET 2D.2 asymmetric fallback (sub=%d): NMSE %.3e > 1e-6\n",
+                             sub, e_asym);
+                g_failures++;
+            }
         }
     }
 
@@ -15656,14 +15665,17 @@ static int check_q4_k(ggml_backend_dev_t dev) {
             CHECK(std::memcmp(out_mt.data(), out_st.data(), out_mt.size() * sizeof(float)) == 0);
         }
 
-        // 4. 3-D Q4_K MUL_MAT_ID experts (1 token & 5 tokens), checked against both readback and raw GGUF
+        // 4. 3-D Q4_K MUL_MAT_ID experts: verify both native lossless layout (default: exact memcmp round-trip +
+        //    M1/M4 routing, n_tok=1, 5, 16) and explicit q41 fallback layout (FLAGOS_SPACEMIT_Q4_K_LAYOUT=q41).
         double worst_mmid = 0.0, worst_mmid_gguf = 0.0;
-        {
+        for (const char * lay : { "native", "q41" }) {
             env_override sw("FLAGOS_SPACEMIT_DENSE_Q4_K", "f16");
+            env_override lo("FLAGOS_SPACEMIT_Q4_K_LAYOUT", lay);
             env_override tcm_ov("FLAGOS_SPACEMIT_TEST_TCM", "393216");
+            const bool    is_native = std::strcmp(lay, "native") == 0;
             const int64_t k = 512, n = 64, n_as = 4, n_used = 2;
             const std::vector<uint8_t> w_raw = quantize_weights(GGML_TYPE_Q4_K, k, n * n_as, 7400);
-            for (int64_t n_tok : { int64_t(1), int64_t(5) }) {
+            for (int64_t n_tok : { int64_t(1), int64_t(5), int64_t(16) }) {
                 ggml_init_params p = { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2, nullptr, true };
                 ggml_context *   ctx_d = ggml_init(p);
                 ggml_context *   ctx_c = ggml_init(p);
@@ -15682,10 +15694,16 @@ static int check_q4_k(ggml_backend_dev_t dev) {
                 ggml_backend_tensor_set(wd, w_raw.data(), 0, w_raw.size());
                 std::vector<uint8_t> w_back(w_raw.size());
                 ggml_backend_tensor_get(wd, w_back.data(), 0, w_back.size());
+                if (is_native) {
+                    CHECK(std::memcmp(w_back.data(), w_raw.data(), w_raw.size()) == 0);
+                } else {
+                    CHECK(std::memcmp(w_back.data(), w_raw.data(), w_raw.size()) != 0);
+                }
                 const std::vector<float> xv = random_values(ggml_nelements(xd), (uint32_t) (7410 + n_tok), 1.0f);
                 std::vector<int32_t>     iv((size_t) (n_used * n_tok));
                 for (size_t i = 0; i < iv.size(); i++) {
-                    iv[i] = (int32_t) (i % (size_t) n_as);
+                    // For n_tok=16, route 8 rows each to experts 0 and 1 to exercise the 4-row M4 kernel.
+                    iv[i] = (n_tok == 16) ? (int32_t) (i & 1) : (int32_t) (i % (size_t) n_as);
                 }
                 ggml_backend_tensor_set(xd, xv.data(), 0, ggml_nbytes(xd));
                 ggml_backend_tensor_set(xc, xv.data(), 0, ggml_nbytes(xc));
@@ -15711,7 +15729,7 @@ static int check_q4_k(ggml_backend_dev_t dev) {
                 CHECK(ggml_backend_graph_compute(cpu, gc) == GGML_STATUS_SUCCESS);
                 const double e_gguf = nmse(out_d.data(), static_cast<const float *>(yc->data), ggml_nelements(yd));
                 worst_mmid_gguf     = std::max(worst_mmid_gguf, e_gguf);
-                CHECK(e_gguf >= 0.0 && e_gguf <= k_q4k_gguf_max_nmse);
+                CHECK(e_gguf >= 0.0 && e_gguf <= (is_native ? k_mul_mat_max_nmse : k_q4k_gguf_max_nmse));
 
                 ggml_backend_free(be);
                 ggml_backend_buffer_free(bd);
@@ -17621,12 +17639,12 @@ static int check_qwen4(ggml_backend_dev_t dev, bool host) {
                 for (int i = 0; i < 512; ++i) {
                     sp[512 + i] = (i & 1) ? -0.0f : +0.0f;
                 }
-                // row 2: +-inf, finite, +NaN, -NaN (NaN must sort strictly below -inf)
+                // row 2: +-inf, finite, +NaN, -NaN (NaN must sort strictly below -inf, and tie-break by smaller index)
                 for (int i = 0; i < 512; ++i) {
-                    sp[2 * 512 + i] = -INFINITY;
+                    sp[2 * 512 + i] = NAN;
                 }
                 sp[2 * 512 + 10]  = +INFINITY;
-                sp[2 * 512 + 20]  = NAN;
+                sp[2 * 512 + 20]  = -INFINITY;
                 sp[2 * 512 + 30]  = -NAN;
                 sp[2 * 512 + 100] = -1000.0f;
                 sp[2 * 512 + 200] = +1000.0f;

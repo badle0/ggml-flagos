@@ -462,7 +462,8 @@ void gdn_chunked_head(const gdn_chunk_args & a,
     for (int64_t t0 = 0; t0 < a.n_tokens; t0 += CS) {
         const int64_t Cn = std::min(CS, a.n_tokens - t0);
 
-        float acc_g = 0.0f;
+        bool  g_unsafe = false;
+        float acc_g    = 0.0f;
         for (int64_t r = 0; r < Cn; ++r) {
             const int64_t t = t0 + r;
             std::memcpy(Qc + r * D, (const char *) a.src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1,
@@ -471,16 +472,61 @@ void gdn_chunked_head(const gdn_chunk_args & a,
                         D * sizeof(float));
             std::memcpy(U + r * D, (const char *) a.src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1,
                         D * sizeof(float));
-            acc_g += *(const float *) ((const char *) a.src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+            const float g_val = *(const float *) ((const char *) a.src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+            acc_g += g_val;
             gam[r] = acc_g;
             Gam[r] = expf(acc_g);
             bet[r] = *(const float *) ((const char *) a.src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
-        }
-        for (int64_t r = 0; r < Cn; ++r) {
-            for (int64_t c = 0; c <= r; ++c) {
-                E[r * CS + c] = expf(gam[r] - gam[c]);
+            if (!std::isfinite(g_val) || !std::isfinite(acc_g) || !std::isfinite(Gam[r]) || !std::isfinite(bet[r])) {
+                g_unsafe = true;
             }
-            wst[r] = expf(gam[Cn - 1] - gam[r]);
+        }
+        if (!g_unsafe) {
+            for (int64_t r = 0; r < Cn && !g_unsafe; ++r) {
+                for (int64_t c = 0; c <= r; ++c) {
+                    const float e_rc = expf(gam[r] - gam[c]);
+                    E[r * CS + c]    = e_rc;
+                    if (!std::isfinite(e_rc)) {
+                        g_unsafe = true;
+                        break;
+                    }
+                }
+                const float w_r = expf(gam[Cn - 1] - gam[r]);
+                wst[r]          = w_r;
+                if (!std::isfinite(w_r)) {
+                    g_unsafe = true;
+                }
+            }
+        }
+        if (g_unsafe) {
+            // Non-finite gate/decay fallback directly on K x V state S[i * D + j] (zero transpose).
+            for (int64_t r = 0; r < Cn; ++r) {
+                const int64_t t     = t0 + r;
+                const float * k_row = Kc + r * D;
+                const float * q_row = Qc + r * D;
+                const float * v_row = U + r * D;
+                const float   dec   = expf(*(const float *) ((const char *) a.src_g->data + iv3 * nbg3 + t * nbg2 +
+                                                           iv1 * nbg1));
+                const float   beta  = bet[r];
+                const float   kq    = rvv_gdn_dot_f32(k_row, q_row, D);
+                vfloat32m4_t  sk    = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                vfloat32m4_t  sq    = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+                for (int64_t i = 0; i < D; ++i) {
+                    const vfloat32m4_t sv = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(S + i * D, vl), dec, vl);
+                    __riscv_vse32_v_f32m4(S + i * D, sv, vl);
+                    sk = __riscv_vfmacc_vf_f32m4(sk, k_row[i], sv, vl);
+                    sq = __riscv_vfmacc_vf_f32m4(sq, q_row[i], sv, vl);
+                }
+                const vfloat32m4_t dv =
+                    __riscv_vfmul_vf_f32m4(__riscv_vfsub_vv_f32m4(__riscv_vle32_v_f32m4(v_row, vl), sk, vl), beta, vl);
+                __riscv_vse32_v_f32m4(attn_data + t * D * a.H,
+                                      __riscv_vfmul_vf_f32m4(__riscv_vfmacc_vf_f32m4(sq, kq, dv, vl), a.scale, vl), vl);
+                for (int64_t i = 0; i < D; ++i) {
+                    const vfloat32m4_t sv = __riscv_vle32_v_f32m4(S + i * D, vl);
+                    __riscv_vse32_v_f32m4(S + i * D, __riscv_vfmacc_vf_f32m4(sv, k_row[i], dv, vl), vl);
+                }
+            }
+            continue;
         }
 
         gdn_transpose(Cn, D, Kc, D, KT, CS);                           // KT[i][r] = K[r][i]
@@ -770,7 +816,8 @@ __attribute__((noinline)) void gdn_chunk32_ime2_head(const gdn_chunk_args & a,
     for (int64_t t0 = 0; t0 < a.n_tokens; t0 += CS) {
         const int64_t Cn = std::min<int64_t>(CS, a.n_tokens - t0);
 
-        float acc_g = 0.0f;
+        bool  a_unsafe = false;
+        float acc_g    = 0.0f;
         for (int64_t r = 0; r < Cn; ++r) {
             const int64_t t = t0 + r;
             std::memcpy(Qc + r * D, (const char *) a.src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1,
@@ -779,14 +826,38 @@ __attribute__((noinline)) void gdn_chunk32_ime2_head(const gdn_chunk_args & a,
                         D * sizeof(float));
             std::memcpy(U + r * D, (const char *) a.src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1,
                         D * sizeof(float));
-            acc_g += *(const float *) ((const char *) a.src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+            const float g_val = *(const float *) ((const char *) a.src_g->data + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+            acc_g += g_val;
             gam[r] = acc_g;
             Gam[r] = expf(acc_g);
             bet[r] = *(const float *) ((const char *) a.src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
+            if (!std::isfinite(g_val) || !std::isfinite(acc_g) || !std::isfinite(Gam[r]) || !std::isfinite(bet[r])) {
+                a_unsafe = true;
+            }
+        }
+        if (!a_unsafe) {
+            for (int64_t r = 0; r < Cn && !a_unsafe; ++r) {
+                for (int64_t c = 0; c <= r; ++c) {
+                    const float e_rc = expf(gam[r] - gam[c]);
+                    E[r * CS + c]    = e_rc;
+                    if (!std::isfinite(e_rc)) {
+                        a_unsafe = true;
+                        break;
+                    }
+                }
+                const float w_r = expf(gam[Cn - 1] - gam[r]);
+                wst[r]          = w_r;
+                if (!std::isfinite(w_r)) {
+                    a_unsafe = true;
+                }
+            }
+        }
+        if (a_unsafe) {
+            fallback_chunk_vxk(t0, Cn);
+            continue;
         }
 
         // Pack Kc and Qc into 16-row K8 A blocks (zero-padding trailing rows if Cn < 16 or 16 < Cn < 32).
-        bool          a_unsafe = false;
         const int64_t n_mblk   = Cn > 16 ? 2 : 1;
         for (int64_t bi = 0; bi < n_mblk && !a_unsafe; ++bi) {
             const int64_t r0 = bi * 16;
@@ -862,13 +933,7 @@ __attribute__((noinline)) void gdn_chunk32_ime2_head(const gdn_chunk_args & a,
             continue;
         }
 
-        // Decay weights & lower-triangular KK (c < r) and QK (c <= r) in F32.
-        for (int64_t r = 0; r < Cn; ++r) {
-            for (int64_t c = 0; c <= r; ++c) {
-                E[r * CS + c] = expf(gam[r] - gam[c]);
-            }
-            wst[r] = expf(gam[Cn - 1] - gam[r]);
-        }
+        // Lower-triangular KK (c < r) and QK (c <= r) in F32 (E and wst already computed above).
         for (int64_t r = 0; r < Cn; ++r) {
             const vfloat32m4_t kr   = __riscv_vle32_v_f32m4(Kc + r * D, vl);
             const vfloat32m4_t qr   = __riscv_vle32_v_f32m4(Qc + r * D, vl);
@@ -1541,7 +1606,8 @@ bool spacemit_gdn_replay_supported(const ggml_tensor * op) {
 
     const int64_t K      = ggml_get_op_params_i32(op, 0);
     const int64_t n_pend = ggml_get_op_params_i32(op, 1);
-    if (K < 1 || n_pend <= 0) {
+    const bool    keep   = ggml_get_op_params_i32(op, 2) != 0;
+    if (K < 1 || n_pend <= 0 || (K > 1 && keep)) {
         return false;
     }
     if (op->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32 ||
@@ -1574,7 +1640,7 @@ bool spacemit_gdn_replay_supported(const ggml_tensor * op) {
     if (pk->ne[0] != S_v || pk->ne[1] != k->ne[1] || pk->ne[2] != n_pend || pk->ne[3] != n_seqs ||
         pv->ne[0] != S_v || pv->ne[1] != H || pv->ne[2] != n_pend || pv->ne[3] != n_seqs ||
         pgb->ne[0] != g->ne[0] || pgb->ne[1] != H || pgb->ne[2] != 2 * n_pend || pgb->ne[3] != n_seqs ||
-        n_rep->ne[0] < n_seqs) {
+        n_rep->ne[0] != n_seqs || n_rep->ne[1] != 1 || n_rep->ne[2] != 1 || n_rep->ne[3] != 1) {
         return false;
     }
     if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(float) || v->nb[0] != sizeof(float) ||
