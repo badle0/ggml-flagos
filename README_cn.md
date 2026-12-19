@@ -171,7 +171,7 @@ python ggml-flagos/providers/iluvatar/tools/compile_kernels.py \
   --out-dir "$HOME/flagos-iluvatar-kernels" --verify
 ```
 
-如需从本地 FlagGems 源码树编译而非已安装包，可追加 `--flaggems-src /path/to/FlagGems`；如需同时编译扩展仓库中的 `GATED_DELTA_NET` 与 MoE `moe_align_block_size` 算子，可追加 `--flaggems-ext-src /path/to/FlagGems-vllm`；可传入 `--no-runtime-dim-shim` 关闭实验性动态维度 AST 适配层；若需运行时 `cuEvent` 多配置调优（`GGML_FLAGOS_AUTOTUNE=on`），可传入 `--autotune-mode multi-config --autotune-top-k 3`；若需在已有算子包上增量重编指定算子族，可传入 `--filter-id <前缀1,前缀2> --update-bundle`。该命令会生成 `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json`（`schema_version: 2`）及带 SHA-256 校验的 `.cubin` 产物（`flag_gems==5.4.0` 下共 `236` 个算子；配合 `providers/iluvatar/tools/kernels/` 模块时离线单配置 `342` 个、`multi-config top-k=3` 共 `2,812` 个算子），并在真机 GPU 上比对 PyTorch 参考结果。
+如需从本地 FlagGems 源码树编译而非已安装包，可追加 `--flaggems-src /path/to/FlagGems`；如需同时编译扩展仓库中的 `GATED_DELTA_NET` 与 MoE `moe_align_block_size` 算子，可追加 `--flaggems-ext-src /path/to/FlagGems-vllm`；可传入 `--no-runtime-dim-shim` 关闭实验性动态维度 AST 适配层；若需运行时 `cuEvent` 多配置调优（`GGML_FLAGOS_AUTOTUNE=on`），可传入 `--autotune-mode multi-config --autotune-top-k 3`；若需在已有算子包上增量重编指定算子族，可传入 `--filter-id <前缀1,前缀2> --update-bundle`。该命令会生成 `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json`（`schema_version: 2`）及带 SHA-256 校验的 `.cubin` 产物（基础 `flag_gems==5.4.0` 离线包 `236` 个算子；含 `FlagGems-vllm` 与 `providers/iluvatar/tools/kernels/` 的历史离线单配置包 `342` 个算子；当前实测 `flag_gems==5.3.5` + `FlagGems-vllm` + `providers/iluvatar/tools/kernels/` 的 `multi-config top-k=3` 算子包共 `2,812` 个算子），并在真机 GPU 上比对 PyTorch 参考结果。
 
 **2. 编译启用 Iluvatar provider 的 `ggml-flagos`：**
 
@@ -255,7 +255,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | `GGML_BACKEND_PATH` | `/path/to/libggml-flagos.so` | 指示原版 `llama.cpp` 动态加载 FlagOS 后端。 |
 | `GGML_FLAGOS_PROVIDER_PATH` | `/path/to/libflagos-provider-*.{so,dylib}` | 全局插件路径覆盖（不做回退；下方按 provider 的覆盖变量优先级更高）。 |
 | `GGML_FLAGOS_DISABLE_OPS` | `OP1[,OP2,...]` | 按名称拒绝指定 ggml 算子（例如 `FLASH_ATTN_EXT`），由调度器回退至 CPU 执行。 |
-| `GGML_FLAGOS_PLAN` | `uid-trust`（默认）\| `none` | 控制单槽编译图计划缓存（兼容回退读取 `FLAGOS_SPACEMIT_PLAN`）。 |
+| `GGML_FLAGOS_PLAN` | `uid-trust`（默认）\| `none` | 控制单槽编译图计划缓存（兼容已弃用的 `FLAGOS_SPACEMIT_PLAN`，使用时会输出一次告警）。 |
 | `GGML_FLAGOS_STATS` | `<path>` \| `-` \| `1` | 进程退出时输出轻量级按图粒度 JSON 执行计数器（含 `graph_captures` 与 `graph_replays`；不会禁用 CoreX Graph 捕获）。 |
 | `GGML_FLAGOS_OP_STATS` | `<path>` \| `-` \| `1` | 进程退出时输出按算子粒度 JSON 计时与执行统计（在 Iluvatar 上会启用逐算子 `cuEvent` 计时，从而禁用 CoreX Graph 捕获）。 |
 | `GGML_FLAGOS_KERNEL_VARIANTS` | `0` | 在 SpacemiT K3 上强制使用可移植标量参考内核（用于区分内核与分块问题）。 |

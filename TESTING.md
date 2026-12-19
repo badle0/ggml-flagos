@@ -43,7 +43,7 @@ push 到 main 时自动触发（双模型全跑；连续 push 时旧的排队运
 commit，正在跑的手动运行不受影响）；也可手动 `workflow_dispatch`，输入 `model`
 可选择单跑一档（`Qwen3-0.6B-Q4_0` / `Qwen3-4B-Q4_0`）或全部（`all`）。
 对每个模型跑 `spacemit_check.py --model-only`（算子矩阵已由 `ci.yml` 的 `--quick` 在同一 commit 验证，避免在单块 K3 上重复 3 遍）；模型需预先放置在板子上
-（`~/models/`）；日志保留在 `~/ci-acceptance-logs-$MODEL`。单次 `--quick` 为 **60 项**，单模型 `--model-only`（`--fast-ppl`，未启用 `--perf-baseline`）为 **18 项**（完整合一运行共 **78 项**）：
+（`~/models/`）；日志保留在 `~/ci-acceptance-logs-$MODEL`。单次 `--quick` 为 **60 项**，单模型 `--model-only`（`--fast-ppl`，未启用 `--perf-baseline`）为 **19 项**（完整合一运行共 **79 项**）：
 
 **工具 / ABI（10 项）：** `flagos-check-core`、`-provider`、`-registry`、`-target`、
 `-spacemit`（含参考内核与 `FLAGOS_SPACEMIT_DISABLE=1`、插件加载器检查）、`list-devices`、
@@ -66,7 +66,7 @@ commit，正在跑的手动运行不受影响）；也可手动 `workflow_dispat
 | SWIGLU | 12 | FILL | 10 | SIGMOID / SOFTPLUS | 8 / 8 |
 | SILU / ABS / SGN | 7 / 7 / 7 | SQRT / CLAMP | 3 / 3 | SCALE / DUP | 2 / 2 |
 
-**模型端到端（`--fast-ppl` 18 项 / 完整模式 19 项，速率优先验收规则）：** provider 与纯 CPU 各跑一遍 `llama-completion`（`-c 4096`）：全层 offload 且模型权重与
+**模型端到端（`--fast-ppl` 19 项 / 完整模式 20 项，速率优先验收规则）：** provider 与纯 CPU 各跑一遍 `llama-completion`（`-c 4096`）：全层 offload 且模型权重与
 KV cache 摆放到 provider（IGPU offload）、`-fa auto` 时 flash attention 留在
 provider 上、每个 token 占 1 个图分裂、贪心生成速度；Q8_0 KV cache 与 context shift
 运行；多 slot `llama-server`（4 slot 统一 KV cache、prompt cache 复用、
@@ -195,22 +195,22 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 
 ## 4. Iluvatar BI-V150 验收（手动）
 
-在板子上运行 `iluvatar_check.py`，或在任意 host 上对着 mock CoreX 驱动运行（`flag_gems==5.4.0` + `flagtree==0.7.1a1+iluvatar3.6` 编译 236 个 AOT `.cubin` 算子；配合 `FlagGems` + `FlagGems-vllm` `release/mr100-w4a16-r2` 与实验性 Option 1A 动态维度 AST 适配层可离线编译并自动调优 **342** 个 FlagGems AOT `.cubin` 算子）：
+在板子上运行 `iluvatar_check.py`，或在任意 host 上对着 mock CoreX 驱动运行（基础 `flag_gems==5.4.0` + `flagtree==0.7.1a1+iluvatar3.6` 离线编译 `236` 个 AOT `.cubin` 算子；含 `FlagGems-vllm` 与 `providers/iluvatar/tools/kernels/` 的历史离线单配置包为 `342` 个；当前实测 `flag_gems==5.3.5` + `FlagGems-vllm` + `providers/iluvatar/tools/kernels/` 的 `multi-config top-k=3` 算子包为 **2,812** 个）：
 
 - **FlagGems 覆盖算子（31 个 + 5 组 `PREC_SRC1` 精度提示用例）：** `ADD`、`MUL`、`DIV`、`CLAMP`、`RMS_NORM`、`NORM`、`L2_NORM`、`SWIGLU`、`SCALE`、`FILL`、`CPY`、`CONT`、`DUP`、`GET_ROWS`、`SET_ROWS`、`ROPE`（含 `MROPE` / `IMROPE`）、`SOFT_MAX`、`SUM_ROWS`、`ARGSORT`、`MUL_MAT`（`F32`/`F16`/`BF16` + W4A16 `Q4_0` / W8A16 `Q8_0`）、`MUL_MAT_ID`（稠密 + W4A16/W8A16 MoE）、`FLASH_ATTN_EXT`、`GATED_DELTA_NET`、`SSM_CONV`、`SILU`、`SIGMOID`、`SOFTPLUS`、`GELU`、`GELU_ERF`、`RELU`、`CONCAT`（原生或 `_copy_kernel` 回退），另加 `MUL_MAT_PREC_SRC1_{BF16,BF16_SRC0,F32}` 与 `MUL_MAT_ID_PREC_SRC1_{BF16,F32}`
 - **串联 Transformer 图（4 个）：** `RMS_NORM_MUL_ADD`、`ADD_RMS_NORM`、`RMS_NORM_MUL_ROPE`、`ROPE_SET_ROWS`（BI-V150 真机 `b13186` `test-backend-ops` 共 **4,073/4,073** 通过，`b12828` 为 `3,751/3,751`；host mock `test-backend-ops` 覆盖全部算子与图）
 - **链接卫生（`readelf -d` / `ldd`）：** core 不得链接任何厂商 SDK；plugin 仅直接链接 `libcuda`（零 `libcublas`、零 `libcudart`，包括传递依赖）
-- **端到端模型验收（BI-V150 真机，`iluvatar_check.py`，`2,812` 多配置 FlagGems Triton AOT 算子包，零 cuBLAS，CoreX 4.5.0，`llama.cpp` `b13186`）：** `-fa on/auto/off` 全程 `splits=['2']`、禁用 op（`FLASH_ATTN_EXT` / `GATED_DELTA_NET`）干净回退、稠密 FP16 / 稠密 `Q4_0` & `Q8_0` / MoE `Q4_0` / Qwen3.5 混合 GDN 全部通过验证（`96/96` 联跑通过；下表 `llama-bench` `pp128` / `tg128` 为启用 `GGML_FLAGOS_AUTOTUNE_CACHE` 后的同条件实测）：
+- **端到端模型验收（BI-V150 真机，`iluvatar_check.py`，`2,812` 多配置 FlagGems Triton AOT 算子包，零 cuBLAS，CoreX 4.5.0，`llama.cpp` `b13186`）：** 覆盖四类独立校验——**(a) 摆放与分裂**（`-fa on/auto/off` 全程 `splits=['2']`，禁用 `FLASH_ATTN_EXT` / `GATED_DELTA_NET` 干净回退）、**(b) 数值精度**（PPL 与 KLD 对比 CPU）、**(c) `llama-bench` 吞吐**（下表 `pp128` / `tg128` 为启用 `GGML_FLAGOS_AUTOTUNE_CACHE` 后的同条件实测），以及 **(d) 4-slot 串行 server 冒烟**（`llama-server -np 4 --cache-reuse 256`，连续 2 轮串行请求一致性校验；真正的多并发 `c = 1/2` 长上下文服务压测见下方 `§4.1`）。7 档模型合计 `96/96` 联跑通过：
 
 | 模型 | 模型类型 | 验收结果 | 困惑度偏差 vs CPU（`-fa on` / `-fa auto`） | KL 散度均值（512-tok / `-ub 1`） | `llama-bench` (`pp128` / `tg128`) | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Qwen3-0.6B-F16.gguf` | 稠密 FP16 | 通过（40/40 联跑） | `+0.00%`（21.7322 vs 21.7321） / `-0.00%` | `0.000001` / `0.000000` | `10,911.20 t/s` / `199.07 t/s` | Graph 捕获增益 `1.21x`（`199.78` vs `165.21 t/s`），含 4-slot server |
-| `Qwen3-4B-f16.gguf` | 稠密 FP16 | 通过（28/28 联跑） | `+0.00%`（14.6582 vs 14.6579） / `+0.00%` | `0.000002` / `0.000001` | `1,952.18 t/s` / `51.44 t/s` | `splits=['2']`，含 4-slot server（与 `4B-Q4_0` 联跑） |
-| `Qwen3-0.6B-Q4_0-pure.gguf` | 稠密 `Q4_0` | 通过（40/40 联跑） | `-0.13%`（24.5012 vs 24.5341） / `-0.13%` | `0.001519` / `0.001522` | `10,070.39 t/s` / `245.98 t/s` | Graph 捕获增益 `1.31x`（`245.61` vs `187.82 t/s`），含 4-slot server |
-| `Qwen3-4B-Q4_0-pure.gguf` | 稠密 `Q4_0` | 通过（28/28 联跑） | `+0.04%`（15.3267 vs 15.3202） / `+0.03%` | `0.000984` / `0.000986` | `1,552.78 t/s` / `86.09 t/s` | `splits=['2']`，含 4-slot server（与 `4B-f16` 联跑） |
+| `Qwen3-0.6B-F16.gguf` | 稠密 FP16 | 通过（40/40 联跑） | `+0.00%`（21.7322 vs 21.7321） / `-0.00%` | `0.000001` / `0.000000` | `10,911.20 t/s` / `199.07 t/s` | Graph 捕获增益 `1.21x`（`199.78` vs `165.21 t/s`），含 4-slot 串行 server 冒烟 |
+| `Qwen3-4B-f16.gguf` | 稠密 FP16 | 通过（28/28 联跑） | `+0.00%`（14.6582 vs 14.6579） / `+0.00%` | `0.000002` / `0.000001` | `1,952.18 t/s` / `51.44 t/s` | `splits=['2']`，含 4-slot 串行 server 冒烟（与 `4B-Q4_0` 联跑） |
+| `Qwen3-0.6B-Q4_0-pure.gguf` | 稠密 `Q4_0` | 通过（40/40 联跑） | `-0.13%`（24.5012 vs 24.5341） / `-0.13%` | `0.001519` / `0.001522` | `10,070.39 t/s` / `245.98 t/s` | Graph 捕获增益 `1.31x`（`245.61` vs `187.82 t/s`），含 4-slot 串行 server 冒烟 |
+| `Qwen3-4B-Q4_0-pure.gguf` | 稠密 `Q4_0` | 通过（28/28 联跑） | `+0.04%`（15.3267 vs 15.3202） / `+0.03%` | `0.000984` / `0.000986` | `1,552.78 t/s` / `86.09 t/s` | `splits=['2']`，含 4-slot 串行 server 冒烟（与 `4B-f16` 联跑） |
 | `Qwen3-0.6B-Q8_0.gguf` | 稠密 `Q8_0` | 通过（40/40 联跑） | `+0.08%`（21.6725 vs 21.6550） / `+0.08%` | `0.001469` / `0.001474` | `1,699.86 t/s` / `32.01 t/s` | Graph 捕获增益 `1.05x`（`32.17` vs `30.55 t/s`），含 8-chunk PPL/KLD |
 | `OLMoE-1B-7B-Q4_0-pure.gguf` | MoE `Q4_0`（`E=64, top_k=8`） | 通过（28/28 联跑） | `+0.08%`（8.9711 vs 8.9638） / `+0.08%` | `0.006650` / `0.006717` | `797.09 t/s` / `169.80 t/s` | `splits=['2']`，与 `Qwen3.5-0.8B-Q8_0` 联跑（`--chunks 4`） |
-| `Qwen3.5-0.8B-Q8_0.gguf` | 混合 GDN `Q8_0` | 通过（28/28 联跑） | `+0.18%`（16.2124 vs 16.1838） / `+0.18%` | `0.000844` / `0.000843` | `1,301.10 t/s` / `27.11 t/s` | `splits=['2']`，含 `DISABLE_OPS=GATED_DELTA_NET` 回退与 4-slot server |
+| `Qwen3.5-0.8B-Q8_0.gguf` | 混合 GDN `Q8_0` | 通过（28/28 联跑） | `+0.18%`（16.2124 vs 16.1838） / `+0.18%` | `0.000844` / `0.000843` | `1,301.10 t/s` / `27.11 t/s` | `splits=['2']`，含 `DISABLE_OPS=GATED_DELTA_NET` 回退与 4-slot 串行 server 冒烟 |
 
 > **关于 `Q4_0` 模型文件：** 带 imatrix 导出的 `Q4_0` GGUF 通常会把前几层 `ffn_down` 提升为 `Q4_1`、把 `output.weight` 提升为 `Q6_K`，导致这些张量回落至 CPU 并增加图分裂；使用 `llama-quantize --allow-requantize --pure <in.gguf> <out-pure.gguf> Q4_0` 生成纯 `Q4_0` 权重后可实现全量 GPU offload（`splits=[2]`）。
 
@@ -218,7 +218,7 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 
 在 Iluvatar BI-V150（`ivcore11`，CoreX 4.5.0，`llama.cpp` `b13186` / `d317870`，`flag_gems==5.3.5`，`-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`，`cache_prompt=false`，`ignore_eos=true`，`temperature=0`，`stream=true`）上完成 24 组冷启动 `long-ctx-4b` 服务网格验证（`24/24 Cold OK = PASS`，`37/37` 层全卸载，`splits=[2]`；峰值显存 `Qwen3-4B-f16` `c1/c2 = 12,972 / 17,760 MiB`，`Qwen3-4B-Q4_0-pure` `c1/c2 = 7,474 / 12,262 MiB`；完整 24 行表与逐阶段演进见 [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md)）：
 
-| 模型 | 并发 `c` | Prompt | Gen | TTFT p50 (ms) | TPOT p50 (ms/tok) | ITL p99 (ms) | 单请求速率 (`t/s`) | 总输出吞吐 (`t/s`) | 相比 `342k` 基线（TTFT / TPOT） |
+| 模型 | 并发 `c` | Prompt | Gen | TTFT p50 (ms) | TPOT p50 (ms/tok) | ITL p99 (ms) | 单请求速率 (`t/s`) | 总输出吞吐 (`t/s`) | 相比 `342-kernel` 基线（TTFT / TPOT） |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `Qwen3-4B-f16` | 1 | 1024 | 1024 | `180.8` | `20.77` | `21.20` | `48.14` | `47.77` | `12.18x` / `2.66x` |
 | `Qwen3-4B-f16` | 1 | 4096 | 1024 | `885.1` | `22.48` | `23.11` | `44.46` | `42.73` | `11.14x` / `4.82x` |

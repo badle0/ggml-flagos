@@ -3,7 +3,7 @@
 ## 1. Environment & Provenance
 
 - **Hardware:** Iluvatar BI-V150 (`32 GiB` HBM, `ivcore11`, 16 SMs, `128 KiB` shared memory/SM; measured HBM copy ceiling `588.8 GB/s`, FP16 GEMM ceiling `94.6 TFLOPS`, ridge `160.7 FLOP/Byte`).
-- **Software stack:** CoreX `4.5.0` (`libcuda.so` only, zero `libcublas`, zero `libcudart`), `torch==2.10.0+corex.4.5.0`, `triton==3.6.0`, `flag_gems==5.3.5` (`_iluvatar`), unmodified `llama.cpp` `b13186` (`d317870`, `ggml-flagos` `0ba8905`; historical `342k` baseline comparison measured on `b12828`).
+- **Software stack:** CoreX `4.5.0` (`libcuda.so` only, zero `libcublas`, zero `libcudart`), `torch==2.10.0+corex.4.5.0`, `triton==3.6.0`, `flag_gems==5.3.5` (`_iluvatar`), unmodified `llama.cpp` `b13186` (`d317870`, `ggml-flagos` `0ba8905`; historical `342`-kernel baseline comparison measured on `b12828`).
 - **AOT bundle:** `2,812` Triton AOT `.cubin` kernels (`--autotune-mode multi-config --autotune-top-k 3`, combining FlagGems `_iluvatar` + `ggml-flagos/providers/iluvatar/tools/kernels/`).
 - **Workload:** `Qwen3-4B-f16.gguf` (`7.49 GiB`) and `Qwen3-4B-Q4_0-pure.gguf` (`2.11 GiB`), `long-ctx-4b` serving grid (`p ∈ {1024, 2048, 4096, 8192, 16384, 32768}`, `g = 1024`, `c ∈ {1, 2}`), `-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`, `cache_prompt=false`, `ignore_eos=true`, `temperature=0`, `stream=true`.
 
@@ -17,7 +17,7 @@
    - Fixed Triton 3.6.0 `ASTSource` AOT parity with Python JIT by passing `i32` strides, `constexpr` unit inner strides, `tt.divisibility` attributes, and `options["use_sme"]`.
    - Cut 36-layer `linear_f16` (`M = 1024`) from `895.8 ms` to `92.3 ms` (`9.71x`, `80.4 TFLOPS` = `85.0%` of peak).
 3. **GQA-Grouped Masked Split-KV Decode & Scheduled Prefill FlashAttention v2 (`tools/kernels/masked_attn_decode_splitk.py`):**
-   - Replaced per-Q-head decode with GQA-grouped `tl.dot` Split-KV decode (`FLAGOS_ILUVATAR_ATTN_GQA`), cutting decode KV slope `29.8x–31.0x` vs. pre-optimization `main` (`342k`) (`17.95 → 0.60 ms/1k` at `c = 1`, `35.59 → 1.15 ms/1k` at `c = 2`).
+   - Replaced per-Q-head decode with GQA-grouped `tl.dot` Split-KV decode (`FLAGOS_ILUVATAR_ATTN_GQA`), cutting decode KV slope `29.8x–31.0x` vs. pre-optimization `main` (`342`-kernel bundle) (`17.95 → 0.60 ms/1k` at `c = 1`, `35.59 → 1.15 ms/1k` at `c = 2`).
    - Added 2-stage mask tile classifier/scheduler (`attn_mask_classify_v2` + `attn_mask_schedule_v2`) + direct-transposed-K (`dirKT`) CoreX-SME prefill FlashAttention v2 (`FLAGOS_ILUVATAR_ATTN_PREFILL_V2`), cutting 36-layer prefill attention at `n_kv = 16384` from `1,962 ms` to `202.4 ms` (`9.73x`).
 4. **Contiguous Elementwise Fast Paths & Graph-Plan Reuse (`tools/kernels/contig_elemwise.py`, `core/flagos-iluvatar-ops.cpp`):**
    - Added contiguous 1D flat / row-broadcast kernels for `CPY`, `MUL`, `ADD`, and `SWIGLU` (`FLAGOS_ILUVATAR_CONTIG_ELEMWISE`), cutting combined 4-op `rows = 1024` time from `185.45 ms` to `29.24 ms` (`6.34x`).
@@ -39,9 +39,9 @@ All `24/24` runs passed (`Cold OK = PASS`, `37/37` layers offloaded, `Graph Spli
 - `Qwen3-4B-f16`: `c = 1` `12,972 MiB` (`5.0 s`), `c = 2` `17,760 MiB` (`5.0 s`).
 - `Qwen3-4B-Q4_0-pure`: `c = 1` `7,474 MiB` (`4.0 s`), `c = 2` `12,262 MiB` (`4.0 s`).
 
-Speedup columns compare against pre-optimization `main` (`342k` AOT bundle, `b12828`) on the same BI-V150 hardware.
+Speedup columns compare against historical pre-optimization `main` (`342`-kernel AOT bundle on `b12828`) on the same BI-V150 hardware, so they reflect combined kernel optimizations and the `b12828 -> b13186` `llama.cpp` bump rather than kernel-only isolation.
 
-| Model | `c` | Prompt | Rep | TTFT p50 / p95 (ms) | TTFT vs `342k` | TPOT p50 (ms) | TPOT vs `342k` | ITL p50 / p95 / p99 (ms) | E2E p50 (ms) | Per-Req (`t/s`) | Total Out (`t/s`) | Decode BW (`%` of `588.8 GB/s`) |
+| Model | `c` | Prompt | Rep | TTFT p50 / p95 (ms) | TTFT vs `342`-kernel | TPOT p50 (ms) | TPOT vs `342`-kernel | ITL p50 / p95 / p99 (ms) | E2E p50 (ms) | Per-Req (`t/s`) | Total Out (`t/s`) | Decode BW (`%` of `588.8 GB/s`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `Qwen3-4B-f16` | 1 | 1024 | 3 | `180.8 / 257.0` | `12.18x` | `20.77` | `2.66x` | `20.74 / 20.96 / 21.20` | `21434.3` | `48.14` | `47.77` | `398.0 GB/s` (`67.6%`) |
 | `Qwen3-4B-f16` | 1 | 2048 | 3 | `448.0 / 569.5` | `10.21x` | `21.37` | `3.41x` | `21.30 / 21.55 / 22.08` | `22238.8` | `46.80` | `46.04` | `393.8 GB/s` (`66.9%`) |

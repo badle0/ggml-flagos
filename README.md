@@ -187,7 +187,7 @@ python ggml-flagos/providers/iluvatar/tools/compile_kernels.py \
   --out-dir "$HOME/flagos-iluvatar-kernels" --verify
 ```
 
-Pass `--flaggems-src /path/to/FlagGems` if compiling from a local FlagGems source checkout rather than the installed package, `--flaggems-ext-src /path/to/FlagGems-vllm` to also compile extension kernels (`GATED_DELTA_NET` and MoE `moe_align_block_size`), `--no-runtime-dim-shim` to disable the trial runtime-dim AST adapter for dynamic non-tile dims, `--autotune-mode multi-config --autotune-top-k 3` to emit top-K `.cubin` candidates per shape bucket for runtime `cuEvent` tie-breaking (`GGML_FLAGOS_AUTOTUNE=on`), or `--filter-id <prefix1,prefix2> --update-bundle` to incrementally rebuild selected kernel families in an existing bundle. This writes `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json` (`schema_version: 2`) and the verified SHA-256 `.cubin` artifacts (`236` kernels on `flag_gems==5.4.0`; `342` offline / `2,812` multi-config `top-k=3` kernels with the `providers/iluvatar/tools/kernels/` modules).
+Pass `--flaggems-src /path/to/FlagGems` if compiling from a local FlagGems source checkout rather than the installed package, `--flaggems-ext-src /path/to/FlagGems-vllm` to also compile extension kernels (`GATED_DELTA_NET` and MoE `moe_align_block_size`), `--no-runtime-dim-shim` to disable the trial runtime-dim AST adapter for dynamic non-tile dims, `--autotune-mode multi-config --autotune-top-k 3` to emit top-K `.cubin` candidates per shape bucket for runtime `cuEvent` tie-breaking (`GGML_FLAGOS_AUTOTUNE=on`), or `--filter-id <prefix1,prefix2> --update-bundle` to incrementally rebuild selected kernel families in an existing bundle. This writes `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json` (`schema_version: 2`) and the verified SHA-256 `.cubin` artifacts (base FlagGems `5.4.0` offline: `236` kernels; historical offline single-config with `FlagGems-vllm` + `providers/iluvatar/tools/kernels/`: `342` kernels; current measured `multi-config top-k=3` bundle on `flag_gems==5.3.5` + `FlagGems-vllm` + `providers/iluvatar/tools/kernels/`: `2,812` kernels).
 
 **2. Build `ggml-flagos` with the Iluvatar provider:**
 
@@ -273,7 +273,7 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | `GGML_BACKEND_PATH` | `/path/to/libggml-flagos.so` | Tells stock `llama.cpp` to dynamically load the FlagOS backend. |
 | `GGML_FLAGOS_PROVIDER_PATH` | `/path/to/libflagos-provider-*.{so,dylib}` | Global plugin path override (no fallback; per-provider overrides below take precedence). |
 | `GGML_FLAGOS_DISABLE_OPS` | `OP1[,OP2,...]` | Refuse named ggml ops (e.g. `FLASH_ATTN_EXT`) so the scheduler leaves them on CPU. |
-| `GGML_FLAGOS_PLAN` | `uid-trust` (default) \| `none` | Control 1-slot compiled graph plan caching (falls back to `FLAGOS_SPACEMIT_PLAN`). |
+| `GGML_FLAGOS_PLAN` | `uid-trust` (default) \| `none` | Control 1-slot compiled graph plan caching (deprecated fallback: `FLAGOS_SPACEMIT_PLAN`, warns once). |
 | `GGML_FLAGOS_STATS` | `<path>` \| `-` \| `1` | Emit lightweight per-graph JSON execution counters at process exit (including `graph_captures` and `graph_replays`; does not disable CoreX graph capture). |
 | `GGML_FLAGOS_OP_STATS` | `<path>` \| `-` \| `1` | Emit per-op JSON execution counters at exit (enables per-step GPU `cuEvent` timing on Iluvatar, which disables CoreX graph capture). |
 | `GGML_FLAGOS_KERNEL_VARIANTS` | `0` | Force portable scalar reference kernels on SpacemiT K3 (to isolate kernel vs. tiling issues). |
