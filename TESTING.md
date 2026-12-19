@@ -200,17 +200,17 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 - **FlagGems 覆盖算子（31 个 + 5 组 `PREC_SRC1` 精度提示用例）：** `ADD`、`MUL`、`DIV`、`CLAMP`、`RMS_NORM`、`NORM`、`L2_NORM`、`SWIGLU`、`SCALE`、`FILL`、`CPY`、`CONT`、`DUP`、`GET_ROWS`、`SET_ROWS`、`ROPE`（含 `MROPE` / `IMROPE`）、`SOFT_MAX`、`SUM_ROWS`、`ARGSORT`、`MUL_MAT`（`F32`/`F16`/`BF16` + W4A16 `Q4_0` / W8A16 `Q8_0`）、`MUL_MAT_ID`（稠密 + W4A16/W8A16 MoE）、`FLASH_ATTN_EXT`、`GATED_DELTA_NET`、`SSM_CONV`、`SILU`、`SIGMOID`、`SOFTPLUS`、`GELU`、`GELU_ERF`、`RELU`、`CONCAT`（原生或 `_copy_kernel` 回退），另加 `MUL_MAT_PREC_SRC1_{BF16,BF16_SRC0,F32}` 与 `MUL_MAT_ID_PREC_SRC1_{BF16,F32}`
 - **串联 Transformer 图（4 个）：** `RMS_NORM_MUL_ADD`、`ADD_RMS_NORM`、`RMS_NORM_MUL_ROPE`、`ROPE_SET_ROWS`（BI-V150 真机 `b13186` `test-backend-ops` 共 **4,073/4,073** 通过，`b12828` 为 `3,751/3,751`；host mock `test-backend-ops` 覆盖全部算子与图）
 - **链接卫生（`readelf -d` / `ldd`）：** core 不得链接任何厂商 SDK；plugin 仅直接链接 `libcuda`（零 `libcublas`、零 `libcudart`，包括传递依赖）
-- **端到端模型验收（BI-V150 真机，`iluvatar_check.py`，100% FlagGems Triton AOT，零 cuBLAS，CoreX 4.5.0，`llama.cpp` `b12828`）：** `-fa on/auto/off` 全程 `splits=[2]`、禁用 op（`FLASH_ATTN_EXT` / `GATED_DELTA_NET`）干净回退、稠密 FP16 / 稠密 `Q4_0` & `Q8_0` / MoE `Q4_0` / Qwen3.5 混合 GDN 均通过验证：
+- **端到端模型验收（BI-V150 真机，`iluvatar_check.py`，`2,812` 多配置 FlagGems Triton AOT 算子包，零 cuBLAS，CoreX 4.5.0，`llama.cpp` `b13186`）：** `-fa on/auto/off` 全程 `splits=['2']`、禁用 op（`FLASH_ATTN_EXT` / `GATED_DELTA_NET`）干净回退、稠密 FP16 / 稠密 `Q4_0` & `Q8_0` / MoE `Q4_0` / Qwen3.5 混合 GDN 全部通过验证（`96/96` 联跑通过；下表 `llama-bench` `pp128` / `tg128` 为启用 `GGML_FLAGOS_AUTOTUNE_CACHE` 后的同条件实测）：
 
 | 模型 | 模型类型 | 验收结果 | 困惑度偏差 vs CPU（`-fa on` / `-fa auto`） | KL 散度均值（512-tok / `-ub 1`） | `llama-bench` (`pp128` / `tg128`) | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Qwen3-0.6B-F16.gguf` | 稠密 FP16 | 19/19 通过 | `-0.01%`（21.7293 vs 21.7321） / `-0.06%` | `0.000908` / `0.000000` | `2579.31 t/s` / `104.71 t/s` | Graph 捕获增益 `1.12x`（vs `93.78 t/s`），含 4-slot server |
-| `Qwen3-4B-f16.gguf` | 稠密 FP16 | 通过（28/28 联跑） | `+0.00%`（14.6582 vs 14.6579） / `+0.00%` | `0.000002` / `0.000001` | `1838.26 t/s` / `51.62 t/s` | `2,812` 多配置 AOT 算子包，`splits=[2]`，含 4-slot server 与 `4B-Q4_0` 联跑 |
-| `Qwen3-0.6B-Q4_0-pure.gguf` | 稠密 `Q4_0` | 通过（29/29 联跑） | `-0.14%`（24.4989 vs 24.5341） / `-0.14%` | `0.001520` / `0.001520` | `1613.11 t/s` / `37.11 t/s` | `splits=[2]`；与 `Qwen3.5-0.8B-Q8_0` 联跑（`--skip-ops --skip-server`） |
-| `Qwen3-4B-Q4_0-pure.gguf` | 稠密 `Q4_0` | 通过（28/28 联跑） | `+0.04%`（15.3267 vs 15.3202） / `+0.03%` | `0.000984` / `0.000986` | `1743.76 t/s` / `86.30 t/s` | `2,812` 多配置 AOT 算子包，`splits=[2]`，含 4-slot server 与 `4B-f16` 联跑 |
-| `Qwen3-0.6B-Q8_0.gguf` | 稠密 `Q8_0` | 14/14 通过 | —（未跑 PPL） | — | `1273.92 t/s` / `27.59 t/s` | `splits=[2]`（`--skip-ops --skip-server`） |
-| `OLMoE-1B-7B-Q4_0-pure.gguf` | MoE `Q4_0`（`E=64, top_k=8`） | 通过（27/27 联跑） | `+0.13%`（8.9756 vs 8.9638） / `+0.08%` | `0.006650` / `0.006717` | `569.82 t/s` / `174.63 t/s` | `2,812` 多配置 AOT 算子包，`splits=[2]`，与 `Qwen3.5-0.8B-Q8_0` 联跑（`--chunks 4 --skip-ops --skip-server`） |
-| `Qwen3.5-0.8B-Q8_0.gguf` | 混合 GDN `Q8_0` | 通过（27/27 联跑） | `+0.18%`（16.2124 vs 16.1838） / `+0.18%` | `0.000847` / `0.000844` | `1304.43 t/s` / `27.43 t/s` | `2,812` 多配置 AOT 算子包，`splits=[2]`，含 `DISABLE_OPS=GATED_DELTA_NET` 回退检查 |
+| `Qwen3-0.6B-F16.gguf` | 稠密 FP16 | 通过（40/40 联跑） | `+0.00%`（21.7322 vs 21.7321） / `-0.00%` | `0.000001` / `0.000000` | `10,911.20 t/s` / `199.07 t/s` | Graph 捕获增益 `1.21x`（`199.78` vs `165.21 t/s`），含 4-slot server |
+| `Qwen3-4B-f16.gguf` | 稠密 FP16 | 通过（28/28 联跑） | `+0.00%`（14.6582 vs 14.6579） / `+0.00%` | `0.000002` / `0.000001` | `1,952.18 t/s` / `51.44 t/s` | `splits=['2']`，含 4-slot server（与 `4B-Q4_0` 联跑） |
+| `Qwen3-0.6B-Q4_0-pure.gguf` | 稠密 `Q4_0` | 通过（40/40 联跑） | `-0.13%`（24.5012 vs 24.5341） / `-0.13%` | `0.001519` / `0.001522` | `10,070.39 t/s` / `245.98 t/s` | Graph 捕获增益 `1.31x`（`245.61` vs `187.82 t/s`），含 4-slot server |
+| `Qwen3-4B-Q4_0-pure.gguf` | 稠密 `Q4_0` | 通过（28/28 联跑） | `+0.04%`（15.3267 vs 15.3202） / `+0.03%` | `0.000984` / `0.000986` | `1,552.78 t/s` / `86.09 t/s` | `splits=['2']`，含 4-slot server（与 `4B-f16` 联跑） |
+| `Qwen3-0.6B-Q8_0.gguf` | 稠密 `Q8_0` | 通过（40/40 联跑） | `+0.08%`（21.6725 vs 21.6550） / `+0.08%` | `0.001469` / `0.001474` | `1,699.86 t/s` / `32.01 t/s` | Graph 捕获增益 `1.05x`（`32.17` vs `30.55 t/s`），含 8-chunk PPL/KLD |
+| `OLMoE-1B-7B-Q4_0-pure.gguf` | MoE `Q4_0`（`E=64, top_k=8`） | 通过（28/28 联跑） | `+0.08%`（8.9711 vs 8.9638） / `+0.08%` | `0.006650` / `0.006717` | `797.09 t/s` / `169.80 t/s` | `splits=['2']`，与 `Qwen3.5-0.8B-Q8_0` 联跑（`--chunks 4`） |
+| `Qwen3.5-0.8B-Q8_0.gguf` | 混合 GDN `Q8_0` | 通过（28/28 联跑） | `+0.18%`（16.2124 vs 16.1838） / `+0.18%` | `0.000844` / `0.000843` | `1,301.10 t/s` / `27.11 t/s` | `splits=['2']`，含 `DISABLE_OPS=GATED_DELTA_NET` 回退与 4-slot server |
 
 > **关于 `Q4_0` 模型文件：** 带 imatrix 导出的 `Q4_0` GGUF 通常会把前几层 `ffn_down` 提升为 `Q4_1`、把 `output.weight` 提升为 `Q6_K`，导致这些张量回落至 CPU 并增加图分裂；使用 `llama-quantize --allow-requantize --pure <in.gguf> <out-pure.gguf> Q4_0` 生成纯 `Q4_0` 权重后可实现全量 GPU offload（`splits=[2]`）。
 

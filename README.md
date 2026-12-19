@@ -131,7 +131,7 @@ GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
 
 **K3 Performance vs. Stock `llama.cpp` CPU Mode (`-t 8`):**
 
-All metrics below are measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, 100% layer offload, `graph splits = 1`) and reported as percentage throughput gains over stock `llama.cpp` (`b12828`) CPU execution (`-t 8`) on the same board:
+All metrics below are measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, 100% layer offload, `graph splits = 1`) and reported as percentage throughput gains over stock `llama.cpp` (`b13186`) CPU execution (`-t 8`) on the same board:
 
 <p align="center">
   <picture>
@@ -143,9 +143,9 @@ All metrics below are measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v
 
 | Model | `pp128` | `pp512 @ d4096` | `tg128` | `tg32 @ d1024` | `tg32 @ d4096` | PPL Δ vs. CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Qwen3-0.6B-Q4_0` | **+721%** | **+294%** | **+127%** | **+141%** | **+457%** | `-0.06%` |
-| `Qwen3-4B-Q4_0` | **+1,105%** | **+470%** | **+130%** | **+158%** | **+491%** | `-0.39%` |
-| `Qwen3-4B-Q4_K_M` | **+975%** | **+493%** | **+140%** | **+136%** | **+440%** | `+2.94%` |
+| `Qwen3-0.6B-Q4_0` | **+715%** | **+294%** | **+113%** | **+89%** | **+378%** | `-0.06%` |
+| `Qwen3-4B-Q4_0` | **+1,111%** | **+477%** | **+123%** | **+126%** | **+454%** | `-0.39%` |
+| `Qwen3-4B-Q4_K_M` | **+996%** | **+494%** | **+105%** | **+120%** | **+405%** | `+2.94%` |
 
 **K3 End-to-End `llama-server` Serving (`c = 1`, `FlagOS:SpacemiT:0`):**
 
