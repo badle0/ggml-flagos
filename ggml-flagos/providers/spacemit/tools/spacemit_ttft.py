@@ -17,7 +17,7 @@
 # <build-dir>/logs-ttft-<model>/ (or --out-dir). --quick cuts every case down to minutes.
 # Usage: spacemit_ttft.py [--build-dir DIR] [--out-dir DIR] [--model GGUF] [--cases LIST] [--repeats N] [--quick]
 #                         [--decode-depths LIST] [--decode-tail N] [--decode-tokens N] [--decode-repeats N]
-#                         [--ime-build DIR] [--tcm-dir DIR] [--segv SO] [--allow-cpu] [--alongside-no-tcm]
+#                         [--ime-build DIR] [--tcm-dir DIR] [--allow-cpu] [--alongside-no-tcm]
 import argparse
 import csv
 import glob
@@ -128,7 +128,6 @@ def start_server(ctx, tag, flags):
         port = s.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
     env = dict(os.environ)
-    env.update(sc.preload)
     log_path = ctx.logs / f"server-{tag}.log"
     with open(log_path, "w") as log:
         proc = subprocess.Popen([str(ctx.server), "-m", ctx.model, "--host", "127.0.0.1", "--port", str(port), *flags],
@@ -508,7 +507,7 @@ def control(ctx, when):
         sc.run([release, "--apply"], ctx.logs / f"control-{when}-tcmrelease", timeout=120)
     t0 = time.time()
     # the IME build never loads our module: an IME-enabled CPU backend in the same process would share TCM with ours
-    rc, out, err = sc.run([str(ctx.ime_bench), *ime_args(ctx)], ctx.logs / f"control-{when}", env_extra=sc.preload,
+    rc, out, err = sc.run([str(ctx.ime_bench), *ime_args(ctx)], ctx.logs / f"control-{when}",
                           env_drop=("GGML_BACKEND_PATH",), timeout=1800)
     speeds = bench_speeds(out)
     sc.info(f"control ({when})", f"IME llama-bench {speeds_text(speeds)} (rc={rc}, {time.time() - t0:.0f} s)" +
@@ -529,7 +528,6 @@ class ImeLoop(threading.Thread):
         ctx, release = self.ctx, sc.tcm_tool(self.ctx.tcm_dir, "tcmrelease")
         env = dict(os.environ)
         env.pop("GGML_BACKEND_PATH", None)
-        env.update(sc.preload)
         if ctx.alongside_no_tcm:
             env["SPACEMIT_DISABLE_TCM"] = "1"
         try:
@@ -1372,8 +1370,6 @@ def main():
                     help="upstream IME build for the control and alongside (skipped if absent)")
     ap.add_argument("--tcm-dir", default="",
                     help="optional directory with tcmtest and tcmrelease (TCM checks skipped if omitted)")
-    ap.add_argument("--segv", default="",
-                    help="optional crash-reporter shared library to LD_PRELOAD into servers and llama-bench")
     ap.add_argument("--allow-cpu", action="store_true",
                     help="report placement off the provider without stopping the run")
     ap.add_argument("--alongside-no-tcm", action="store_true",
@@ -1401,10 +1397,6 @@ def main():
         ap.error(f"--chat-turns must be from 1 to {len(CHAT_TURNS)}")
     if args.chat_max_tokens is not None and args.chat_max_tokens < 1:
         ap.error("--chat-max-tokens must be at least 1")
-    if args.segv:
-        if not Path(args.segv).is_file():
-            sys.exit(f"--segv: not found: {args.segv}")
-        sc.preload["LD_PRELOAD"] = str(Path(args.segv).resolve())
 
     bdir = Path(args.build_dir).resolve()
     module = bdir / "bin" / "libggml-flagos.so"
@@ -1438,10 +1430,10 @@ def main():
     start = time.strftime("%Y-%m-%d %H:%M:%S")
     env = {k: os.environ[k] for k in sorted(os.environ) if k.startswith(("LLAMA_ARG_", "GGML_FLAGOS_", "FLAGOS_"))}
     sc.say(f"repo {sc.REPO}\nbuild {bdir}\nlogs {ctx.logs}\nmodel {args.model}\ncommit {commit}\nhost {uname}\n"
-           f"start {start}" + (f"\ncrash reporter {sc.preload['LD_PRELOAD']}" if sc.preload else "") +
+           f"start {start}" +
            ("\nenv " + " ".join(f"{k}={v}" for k, v in env.items()) if env else "") + "\n")
     row("meta", repo=str(sc.REPO), build_dir=str(bdir), logs=str(ctx.logs), model=args.model, commit=commit,
-        uname=uname, start=start, crash_reporter=sc.preload.get("LD_PRELOAD"), env=env,
+        uname=uname, start=start, env=env,
         args={**vars(args), "repeats": ctx.repeats, "decode_depths": ctx.decode_depths,
               "decode_tail": ctx.decode_tail, "decode_tokens": ctx.decode_tokens,
               "decode_repeats": ctx.decode_repeats},

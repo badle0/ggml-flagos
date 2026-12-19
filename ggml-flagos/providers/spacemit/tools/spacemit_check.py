@@ -77,7 +77,6 @@ CASE_OPS = {"MUL_MAT_PREC_SRC1_BF16": "MUL_MAT", "MUL_MAT_PREC_SRC1_BF16_SRC0": 
             "MUL_MAT_PREC_SRC1_F32": "MUL_MAT", "CONV_1D_DW": None, "IM2COL_3D": None}
 results = []
 warnings_count = 0
-preload = {}  # Shared hook for sibling tools (spacemit_ttft.py)
 summary = None  # <logs>/summary.txt: every line printed by report and info (the terminal's scrollback is short)
 cooldown_s = 0.0
 cooldown_temp = 0.0
@@ -215,7 +214,7 @@ def tcm_tool(tcm_dir, name):
 def check_spacemit(bdir, logs, name, log, args, env_extra=None, timeout=300):
     # a hang here means tiles did not stop together after a failure
     rc, out, err = run([str(bdir / "bin" / "flagos-check-spacemit"), "--expect-device", *args], logs / log,
-                       env_extra={**(env_extra or {}), **preload}, timeout=timeout)
+                       env_extra=env_extra, timeout=timeout)
     detail = "; ".join(ln for ln in out.splitlines()
                        if ln.startswith(("device", "flagos ", "loader ", "ops ", "abi_v4 ", "matmul   Q4_0",
                                          "matmul   Q4_1", "matmul   Q8_0", "matmul   Q6_K", "q6comp ", "q4_k ",
@@ -242,7 +241,7 @@ def check_tools(bdir, logs):
     path = loader[len("loader "):].split(": api ", 1)[0].strip()
     report("plugin loaded through the loader", bool(path) and Path(path).is_file(), loader or "no loader line")
     rc, out, _ = run([str(bdir / "bin" / "flagos-check-spacemit"), "--expect-none"], logs / "check-spacemit-disabled",
-                     env_extra={"FLAGOS_SPACEMIT_DISABLE": "1", **preload})
+                     env_extra={"FLAGOS_SPACEMIT_DISABLE": "1"})
     report("flagos-check-spacemit (FLAGOS_SPACEMIT_DISABLE=1)", rc == 0, "device absent" if rc == 0 else f"rc={rc}")
 
 
@@ -299,7 +298,7 @@ def op_correctness(bdir, logs, skip_ref_ops=False, all_ref_ops=False):
 
 def bench(bdir, logs):
     rc, out, err = run([str(bdir / "bin" / "flagos-check-spacemit"), "--expect-device", "--bench"], logs / "bench",
-                       env_extra=preload, timeout=900)
+                       timeout=900)
     lines = [ln.split("bench", 1)[1].strip() for ln in out.splitlines() if ln.startswith("bench")]
     report("benchmark ran", rc == 0 and len(lines) >= 3, f"rc={rc}" + ("" if rc == 0 else f": {last_line(err)}"))
     for ln in lines:
@@ -371,8 +370,8 @@ def model_run(bdir, logs, model, lazy_mmap=False):
     extra_args = ["--load-mode", "mmap", "--lazy-mode", "on", "-fit", "off"] if lazy_mmap else []
     cmd = [str(bdir / "bin" / "llama-completion"), "-m", model, *extra_args, "-p", SERVER_PROMPT_A, "-n", "32",
            "--temp", "0", "-no-cnv", "-t", "8", "-c", "4096", "-lv", "4"]
-    rc_on, text_on, log_on = run(cmd, logs / "model-enabled", env_extra=preload, env_drop=("FLAGOS_SPACEMIT_DISABLE",))
-    rc_off, text_off, log_off = run(cmd, logs / "model-disabled", env_extra=preload, env_drop=("GGML_BACKEND_PATH",))
+    rc_on, text_on, log_on = run(cmd, logs / "model-enabled", env_drop=("FLAGOS_SPACEMIT_DISABLE",))
+    rc_off, text_off, log_off = run(cmd, logs / "model-disabled", env_drop=("GGML_BACKEND_PATH",))
     report("model runs", rc_on == 0 and rc_off == 0, f"rc enabled={rc_on}, disabled={rc_off}")
     # the IME kernels quantize activations differently from the CPU, so greedy text may drift; perplexity decides
     same = next((i for i, (a, b) in enumerate(zip(text_on, text_off)) if a != b), min(len(text_on), len(text_off)))
@@ -422,10 +421,10 @@ def cache_runs(bdir, logs, model, lazy_mmap=False):
     for tag, label, args in (
             ("q8", "Q8_0 KV cache", ["-n", "32", "-c", "512", "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on"]),
             ("shift", "context shift", ["-n", "400", "--ignore-eos", "-c", "256", "--context-shift"])):
-        rc_on, text_on, log_on = run([*cmd, *args], logs / f"cache-{tag}-enabled", env_extra=preload,
+        rc_on, text_on, log_on = run([*cmd, *args], logs / f"cache-{tag}-enabled",
                                      env_drop=("FLAGOS_SPACEMIT_DISABLE",))
         rc_off, text_off, log_off = run([*cmd, *args], logs / f"cache-{tag}-disabled",
-                                        env_extra=preload, env_drop=("GGML_BACKEND_PATH",))
+                                        env_drop=("GGML_BACKEND_PATH",))
         if tag == "q8":
             report(f"{label} runs", rc_on == 0 and rc_off == 0, f"rc enabled={rc_on}, disabled={rc_off}")
             info(f"{label} generation speed",
@@ -620,11 +619,10 @@ def server_checks(bdir, logs, model, lazy_mmap=False, ref_run=None):
     else:
         rc_ref, ref_out, ref_err = run([str(bdir / "bin" / "llama-completion"), "-m", model, *extra_args, "-p",
                                         SERVER_PROMPT_A, "-n", "32", "--temp", "0", "-no-cnv", "-t", "8", "-c", "4096"],
-                                       logs / "server-reference", env_extra=preload,
+                                       logs / "server-reference",
                                        env_drop=("FLAGOS_SPACEMIT_DISABLE",))
     # the environment of the model runs, as run() builds it
     env = {k: v for k, v in os.environ.items() if k != "FLAGOS_SPACEMIT_DISABLE"}
-    env.update(preload)
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
@@ -808,7 +806,7 @@ def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0
     else:
         kld_tmp.unlink(missing_ok=True)
         rc, out, err = run([*cmd, "-t", str(cpu_threads), "-fa", "on", "--kl-divergence-base", str(kld_tmp)],
-                           logs / "ppl-disabled", env_extra=preload, env_drop=("GGML_BACKEND_PATH",), timeout=3600)
+                           logs / "ppl-disabled", env_drop=("GGML_BACKEND_PATH",), timeout=3600)
         ppl["disabled"] = parse_ppl_output(out + err) if rc == 0 else None
         if ppl["disabled"] is None:
             problems["disabled"] = (
@@ -825,7 +823,7 @@ def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0
     runs = [("enabled", enabled_flags, {}, ("FLAGOS_SPACEMIT_DISABLE",)),
             ("enabled-fa-auto", ["-t", "8"], {}, ("FLAGOS_SPACEMIT_DISABLE",))]
     for name, fa, extra, drop in runs:
-        rc, out, err = run([*cmd, *fa], logs / f"ppl-{name}", env_extra={**extra, **preload}, env_drop=drop,
+        rc, out, err = run([*cmd, *fa], logs / f"ppl-{name}", env_extra=extra, env_drop=drop,
                            timeout=3600)
         if name == "enabled":
             enabled_log = out + err
@@ -861,7 +859,7 @@ def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0
     # GGML_FLAGOS_DISABLE_OPS=FLASH_ATTN_EXT: self-consistency check (<= 2.0% over 2 chunks vs enabled [2]).
     rc, out, err = run([str(bdir / "bin" / "llama-perplexity"), "-m", model, *extra_args, "-f", text, "-c", "512", "--chunks", "2",
                         "-t", "8", "-fa", "on", "-lv", "4"], logs / "ppl-disabled-ops",
-                       env_extra={"GGML_FLAGOS_DISABLE_OPS": "FLASH_ATTN_EXT", **preload},
+                       env_extra={"GGML_FLAGOS_DISABLE_OPS": "FLASH_ATTN_EXT"},
                        env_drop=("FLAGOS_SPACEMIT_DISABLE",), timeout=3600)
     found = graph_splits(err)
     splits = found[-1] if found else []
@@ -918,7 +916,7 @@ def kl_divergence(bdir, logs, model, text, base, chunks=8, kld_limit=0.05, fast_
     else:
         cases.append(("-ub 1 -b 512", ["-ub", "1", "-b", "512"], "-ub1"))
     for label, ub, tag in cases:
-        rc, out, err = run([*cmd, *ub], logs / f"kld{tag}", env_extra=preload, env_drop=("FLAGOS_SPACEMIT_DISABLE",),
+        rc, out, err = run([*cmd, *ub], logs / f"kld{tag}", env_drop=("FLAGOS_SPACEMIT_DISABLE",),
                            timeout=3600)
         _report_kld_result(label, rc, out, err, kld_limit)
     if not keep_base:
@@ -962,7 +960,7 @@ def llama_bench(bdir, logs, model, depth, perf_baseline="", save_perf_baseline="
 
     def bench_rows(name, bd, extra, drop, bench_args, tag, timeout):
         rc, out, _ = run([str(bd / "bin" / "llama-bench"), *bench_args], logs / f"bench-{name}{tag}",
-                         env_extra={**extra, **preload}, env_drop=drop, timeout=timeout)
+                         env_extra=extra, env_drop=drop, timeout=timeout)
         return rc, list(csv.DictReader(io.StringIO(out)))
 
     temp_before = read_soc_temp_c()
