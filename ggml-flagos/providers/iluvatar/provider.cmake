@@ -17,7 +17,11 @@ list(APPEND FLAGOS_SOURCES
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-manifest.h"
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-manifest.cpp"
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-ops.h"
+    "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-ops-internal.h"
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-ops.cpp"
+    "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-ops-attn.cpp"
+    "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-ops-gemm.cpp"
+    "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-ops-hybrid.cpp"
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-weights.h"
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar-weights.cpp"
     "${FLAGOS_ILUVATAR_DIR}/core/flagos-iluvatar.cpp")

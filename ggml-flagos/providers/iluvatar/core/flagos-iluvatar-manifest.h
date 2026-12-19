@@ -329,6 +329,7 @@ struct iluvatar_manifest {
     std::string                           flaggems_ext_commit;
     std::string                           runtime_dim_shim;
     std::string                           autotune_mode;
+    std::string                           manifest_sha256;
     std::vector<iluvatar_manifest_kernel> kernels;
 };
 

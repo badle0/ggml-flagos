@@ -861,6 +861,7 @@ bool iluvatar_manifest_load(const std::string & manifest_path, const char * expe
     if (text.empty()) {
         return set_error(detail, "manifest is empty: " + manifest_path);
     }
+    out->manifest_sha256 = iluvatar_sha256_hex(reinterpret_cast<const uint8_t *>(text.data()), text.size());
 
     json_parser parser{ text, 0, "" };
     json_value  root;

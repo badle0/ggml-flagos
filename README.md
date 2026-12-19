@@ -303,18 +303,10 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | `GGML_FLAGOS_ILUVATAR_PROVIDER_PATH` | Iluvatar | Override the Iluvatar plugin `.so`/`.dylib` path directly (takes precedence over `GGML_FLAGOS_PROVIDER_PATH`). |
 | `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | Directory containing `manifest.json` (`schema_version: 2`, directly or under `iluvatar/<arch>/`). |
 | `GGML_FLAGOS_AUTOTUNE` | Iluvatar | Runtime `cuEvent` multi-config autotuner: `auto` (default), `on`, or `off`. |
-| `GGML_FLAGOS_AUTOTUNE_CACHE` | Iluvatar | Optional file path to load/save runtime autotuner winners across runs. |
+| `GGML_FLAGOS_AUTOTUNE_CACHE` | Iluvatar | Optional file path to load/save versioned (`v2|<arch>|<bundle>|<group>|<shape>|<stride>`) runtime autotuner winners across runs. |
 | `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX graph capture mode: `auto` (default, hit-gated), `on`, or `off`. |
 | `FLAGOS_ILUVATAR_REPACK` | Iluvatar | Set to `0`/`off`/`false` to disable load-time `Q4_0`/`Q8_0` split weight repacking (falls back to CPU for quantized weights). |
-| `FLAGOS_ILUVATAR_W4_WORDS_V2` | Iluvatar | FP16-VALU dense `Q4_0` decode GEMV (`M <= FLAGOS_ILUVATAR_W4_WORDS_MAX_M`, default `4`): `1` (default) or `0`. |
-| `FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL` | Iluvatar | 2-step `dequant_q4_0_f16` + `linear_f16` prefill (`M >= FLAGOS_ILUVATAR_Q4_DEQUANT_MIN_M`, default `5`): `1` (default) or `0`. |
-| `FLAGOS_ILUVATAR_MV_WS` | Iluvatar | Warp-specialized small-`M` (`M = 1, 2`) FP16/BF16 GEMV: `1` (default) or `0`. |
-| `FLAGOS_ILUVATAR_ATTN_GQA` | Iluvatar | GQA-grouped masked Split-KV decode FlashAttention (`FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE` overrides split count): `1` (default) or `0`. |
-| `FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q` | Iluvatar | Max query length routed to Split-KV decode FlashAttention: integer `1..65536` (default `8`), or `0`/`off` to disable Split-KV decode. |
-| `FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM` | Iluvatar | Custom Triton prefill FlashAttention: `1` (default) or `0`/`off` (falls back to FlagGems `_attn_fwd`). |
-| `FLAGOS_ILUVATAR_ATTN_PREFILL_V2` | Iluvatar | Scheduled `dirKT` CoreX-SME prefill FlashAttention v2: `1` (default) or `0`. |
-| `FLAGOS_ILUVATAR_CONTIG_ELEMWISE` | Iluvatar | Contiguous 1D flat / row-broadcast fast paths for `CPY`, `MUL`, `ADD`, and `SWIGLU`: `1` (default) or `0`. |
-| `FLAGOS_ILUVATAR_PLAN_CACHE_REUSE` | Iluvatar | Reuse `F32 -> F16` activation casts and `KQ_mask` prefill schedules across a compiled graph plan: `1` (default) or `0`. |
+| `GGML_FLAGOS_ROPE_MAX_POS` | Iluvatar | Override precomputed RoPE cos/sin table length: integer `64..131072` (default `65536` on BI-V150). |
 
 ---
 

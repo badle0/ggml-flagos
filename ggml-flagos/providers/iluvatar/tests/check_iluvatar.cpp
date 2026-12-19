@@ -13,6 +13,7 @@
 #include "providers/iluvatar/core/flagos-iluvatar-api.h"
 #include "providers/iluvatar/core/flagos-iluvatar-loader.h"
 #include "providers/iluvatar/core/flagos-iluvatar-manifest.h"
+#include "providers/iluvatar/core/flagos-iluvatar-ops.h"
 #include "providers/iluvatar/core/flagos-iluvatar-weights.h"
 
 #include "ggml-alloc.h"
@@ -25,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1092,17 +1094,113 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         unsetenv("GGML_FLAGOS_AUTOTUNE_CACHE");
 
         // Verify cuEvent autotuner deterministically chose the fast sibling on the host mock multi-config bundle
+        // and wrote a versioned v2|<arch>|<bundle_sha16>|<group>|<shape>|s<stride_hash> cache key
         // (on real hardware with offline-autotuned 1-cubin-per-group bundles, no runtime sibling race occurs).
         {
             const bool    is_host_mock = std::strstr(ggml_backend_dev_description(dev_iluv), "host mock") != nullptr;
             std::ifstream ifs(at_cache_path);
             std::string   cache_text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
             if (is_host_mock) {
+                CHECK(cache_text.find("v2|ivcore11|") != std::string::npos);
+                CHECK(cache_text.find("|linear_f32_out_f32_evenk|") != std::string::npos);
+                CHECK(cache_text.find("|s") != std::string::npos);
                 CHECK(cache_text.find("linear_f32_out_f32_evenk__bm128_fast") != std::string::npos);
             } else if (!cache_text.empty()) {
+                CHECK(cache_text.find("v2|") != std::string::npos);
                 CHECK(cache_text.find("linear_f32_out_f32_evenk") != std::string::npos);
             }
             std::remove(at_cache_path.c_str());
+
+            // Verify invalid GGML_FLAGOS_AUTOTUNE falls back to auto_mode cleanly
+            setenv("GGML_FLAGOS_AUTOTUNE", "bogus_mode", 1);
+            CHECK(iluvatar_get_autotune_mode() == iluvatar_autotune_mode::auto_mode);
+            unsetenv("GGML_FLAGOS_AUTOTUNE");
+
+            // Verify legacy unversioned keys are ignored on load while v2 keys are loaded
+            const std::string ver_cache =
+                "/tmp/flagos-iluvatar-cache-ver-" + std::to_string(::getpid()) + ".cache";
+            {
+                std::ofstream ofs(ver_cache);
+                ofs << "linear_f32_out_f32_evenk|m8_n32_k64_ne256 linear_f32_out_f32_evenk__bm64_slow\n";
+                ofs << "v2|ivcore11|0000000000000000|linear_f32_out_f32_evenk|m8_n32_k64_ne256|s0000000000000001 "
+                       "linear_f32_out_f32_evenk__bm64_slow\n";
+            }
+            iluvatar_runtime_resources tmp_res;
+            setenv("GGML_FLAGOS_AUTOTUNE_CACHE", ver_cache.c_str(), 1);
+            iluvatar_runtime_resources_load_cache(&tmp_res);
+            unsetenv("GGML_FLAGOS_AUTOTUNE_CACHE");
+            CHECK(tmp_res.autotune_cache.size() == 1);
+            CHECK(tmp_res.autotune_cache.count("linear_f32_out_f32_evenk|m8_n32_k64_ne256") == 0);
+            CHECK(tmp_res.autotune_cache.count(
+                      "v2|ivcore11|0000000000000000|linear_f32_out_f32_evenk|m8_n32_k64_ne256|s0000000000000001") == 1);
+            std::remove(ver_cache.c_str());
+
+            // Verify distinct stride layout on identical (M, N, K, ne) produces a distinct v2 cache key
+            if (is_host_mock) {
+                const std::string scache =
+                    "/tmp/flagos-iluvatar-cache-stride-" + std::to_string(::getpid()) + ".cache";
+                std::remove(scache.c_str());
+                constexpr int        N_s     = 12;
+                ggml_backend_t       sbe     = ggml_backend_dev_init(dev_iluv, nullptr);
+                ggml_backend_t       sbes[2] = { sbe, be_cpu };
+                ggml_backend_sched_t ssched  = ggml_backend_sched_new(sbes, nullptr, 2, 256, false, true);
+                CHECK(sbe != nullptr && ssched != nullptr);
+
+                ggml_init_params sp = { 16 * 1024 * 1024, nullptr, true };
+                ggml_context *   sc = ggml_init(sp);
+                ggml_tensor *    sw = ggml_new_tensor_2d(sc, GGML_TYPE_F32, K, M_w);
+                ggml_tensor *    sx1 = ggml_new_tensor_2d(sc, GGML_TYPE_F32, K, N_s);
+                ggml_tensor *    sx_pad = ggml_new_tensor_2d(sc, GGML_TYPE_F32, K + 16, N_s);
+                ggml_backend_buffer_t sbuf = ggml_backend_alloc_ctx_tensors(sc, sbe);
+                CHECK(sbuf != nullptr);
+
+                ggml_init_params sgp = { 16 * 1024 * 1024, nullptr, true };
+                ggml_context *   sgc = ggml_init(sgp);
+                ggml_tensor *    sx2 = ggml_view_2d(sgc, sx_pad, K, N_s, sx_pad->nb[1], 0);
+                ggml_tensor *    sm1 = ggml_mul_mat(sgc, sw, sx1);
+                ggml_tensor *    sm2 = ggml_mul_mat(sgc, sw, sx2);
+                ggml_cgraph *    sgf = ggml_new_graph(sgc);
+                ggml_build_forward_expand(sgf, sm1);
+                ggml_build_forward_expand(sgf, sm2);
+
+                setenv("GGML_FLAGOS_AUTOTUNE", "on", 1);
+                setenv("GGML_FLAGOS_AUTOTUNE_CACHE", scache.c_str(), 1);
+                CHECK(ggml_backend_sched_alloc_graph(ssched, sgf));
+                ggml_backend_tensor_set(sw, hW.data(), 0, hW.size() * sizeof(float));
+                std::vector<float> hXs(static_cast<size_t>(K * N_s), 0.05f);
+                ggml_backend_tensor_set(sx1, hXs.data(), 0, hXs.size() * sizeof(float));
+                std::vector<float> hXpad(static_cast<size_t>((K + 16) * N_s), 0.0f);
+                for (int r = 0; r < N_s; ++r) {
+                    std::memcpy(hXpad.data() + static_cast<size_t>(r * (K + 16)),
+                                hXs.data() + static_cast<size_t>(r * K), static_cast<size_t>(K) * sizeof(float));
+                }
+                ggml_backend_tensor_set(sx_pad, hXpad.data(), 0, hXpad.size() * sizeof(float));
+                CHECK(ggml_backend_sched_graph_compute(ssched, sgf) == GGML_STATUS_SUCCESS);
+                unsetenv("GGML_FLAGOS_AUTOTUNE");
+                unsetenv("GGML_FLAGOS_AUTOTUNE_CACHE");
+
+                std::ifstream sifs(scache);
+                std::string   sline;
+                std::vector<std::string> skeys;
+                while (std::getline(sifs, sline)) {
+                    std::istringstream siss(sline);
+                    std::string        k, v;
+                    if (siss >> k >> v && k.find("|linear_f32_out_f32_evenk|") != std::string::npos) {
+                        skeys.push_back(k);
+                    }
+                }
+                CHECK(skeys.size() == 2);
+                if (skeys.size() == 2) {
+                    CHECK(skeys[0] != skeys[1]);
+                }
+                std::remove(scache.c_str());
+
+                ggml_free(sgc);
+                ggml_backend_buffer_free(sbuf);
+                ggml_free(sc);
+                ggml_backend_sched_free(ssched);
+                ggml_backend_free(sbe);
+            }
         }
 
         // Verify b13186 optional operands fail-closed on otherwise-supported FLASH_ATTN_EXT and MUL_MAT_ID shapes
@@ -1369,7 +1467,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
 
     // Case 10: Quantized Q4_0 & Q8_0 repacked VRAM tensor_set/get (full + partial) + dense MUL_MAT parity vs CPU
     // - Q4_0 tests BOTH K=512 (even_k=1) and K=96, N=13 (even_k=0) on the SAME K-contiguous [E, N, K/2] weight buffer
-    //   across M = 1, 2, 4 (_words path), M = 5, 37 (gptq_awq prefill fallback), and FLAGOS_ILUVATAR_W4_WORDS_MAX_M=0.
+    //   across M = 1, 2, 4 (dense decode) and M = 5, 37 (prefill).
     // - Q8_0 tests M = 1, 37 on K=96, N=13 (unchanged [E, K, N] layout).
     {
         struct dense_q_case {
@@ -1382,15 +1480,13 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             { GGML_TYPE_Q4_0,  96, 13 },
             { GGML_TYPE_Q8_0,  96, 13 },
         };
-        const char * prev_max_m = std::getenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
-        const std::string saved_max_m = prev_max_m != nullptr ? std::string(prev_max_m) : std::string();
 
         for (const dense_q_case & dc : cases) {
             const enum ggml_type qt = dc.qt;
             const int            K  = dc.K;
             const int            N  = dc.N;
 
-            // Allocate weight buffer once so _words (M=1..4) and gptq_awq (M=5, 37 & MAX_M=0) share the same device weights.
+            // Allocate weight buffer once so decode (M=1..4) and prefill (M=5, 37) share the same device weights.
             std::vector<uint8_t> w_ctx_buf(256 * 1024);
             ggml_init_params     pw{ w_ctx_buf.size(), w_ctx_buf.data(), true };
             ggml_context *       ctx_w = ggml_init(pw);
@@ -1419,34 +1515,19 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                 CHECK(std::memcmp(part_rb.data(), w_quant.data() + part_off, part_len) == 0);
             }
 
-            struct dense_run_spec {
-                int  M_tok;
-                bool disable_words;
-            };
-            std::vector<dense_run_spec> runs;
-            if (qt == GGML_TYPE_Q4_0) {
-                runs = { { 1, false }, { 2, false }, { 4, false }, { 5, false }, { 37, false }, { 1, true } };
-            } else {
-                runs = { { 1, false }, { 37, false } };
-            }
+            std::vector<int> runs = (qt == GGML_TYPE_Q4_0) ? std::vector<int>{ 1, 2, 4, 5, 37 } : std::vector<int>{ 1, 37 };
 
-            for (const dense_run_spec & rs : runs) {
-                if (rs.disable_words) {
-                    setenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M", "0", 1);
-                } else {
-                    unsetenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
-                }
-
+            for (int M_tok : runs) {
                 ggml_init_params pin{ ctx_mem, ctx_in_buf.data(), true };
                 ggml_init_params p{ ctx_mem, ctx_buf.data(), true };
                 ggml_context *   ctx_in = ggml_init(pin);
                 ggml_context *   ctx    = ggml_init(p);
 
-                ggml_tensor *         x_dev  = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, rs.M_tok);
+                ggml_tensor *         x_dev  = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, M_tok);
                 ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
                 CHECK(in_buf != nullptr);
 
-                std::vector<float> x_f32(static_cast<size_t>(K * rs.M_tok));
+                std::vector<float> x_f32(static_cast<size_t>(K * M_tok));
                 for (size_t i = 0; i < x_f32.size(); ++i) x_f32[i] = std::cos(float(i) * 0.17f) * x_amp;
                 ggml_backend_tensor_set(x_dev, x_f32.data(), 0, x_f32.size() * sizeof(float));
 
@@ -1462,7 +1543,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                 CHECK(ggml_backend_sched_get_tensor_backend(sched, out_dev) == be_iluv);
                 CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
 
-                std::vector<float> got(static_cast<size_t>(N * rs.M_tok), 0.0f);
+                std::vector<float> got(static_cast<size_t>(N * M_tok), 0.0f);
                 ggml_backend_tensor_get(out_dev, got.data(), 0, got.size() * sizeof(float));
 
                 // CPU golden reference
@@ -1470,7 +1551,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                 ggml_init_params      pc{ cpu_mem.size(), cpu_mem.data(), true };
                 ggml_context *        ctx_c = ggml_init(pc);
                 ggml_tensor *         wc    = ggml_new_tensor_2d(ctx_c, qt, K, N);
-                ggml_tensor *         xc    = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F32, K, rs.M_tok);
+                ggml_tensor *         xc    = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F32, K, M_tok);
                 ggml_tensor *         oc    = ggml_mul_mat(ctx_c, wc, xc);
                 ggml_backend_buffer_t cbuf  = ggml_backend_alloc_ctx_tensors(ctx_c, be_cpu);
                 CHECK(cbuf != nullptr);
@@ -1492,28 +1573,14 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             ggml_backend_buffer_free(w_buf);
             ggml_free(ctx_w);
         }
-
-        if (prev_max_m != nullptr) {
-            setenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M", saved_max_m.c_str(), 1);
-        } else {
-            unsetenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
-        }
     }
 
     // Case 10b: Phase 2.2 Q4_0 Dense Decode FP16-VALU (wna16_dense_fp16) & 2-Step Prefill (dequant_q4_0_f16 + linear)
-    // - Decode: M = 1, 2, 3, 4 across FLAGOS_ILUVATAR_W4_WORDS_V2 in {1, 0} on K=1024 (even_k=1) and K=640 (gen).
-    // - Prefill: M = 5, 37 across FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL in {1, 0} on K=256 (even_k=1) and K=160 (genk).
+    // - Decode: M = 1, 2, 3, 4 on K=1024 (even_k=1) and K=640 (gen).
+    // - Prefill: M = 5, 37 on K=256 (even_k=1) and K=160 (genk).
     {
-        const char *      prev_v2     = std::getenv("FLAGOS_ILUVATAR_W4_WORDS_V2");
-        const std::string saved_v2    = prev_v2 != nullptr ? std::string(prev_v2) : std::string();
-        const char *      prev_max_m  = std::getenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
-        const std::string saved_max_m = prev_max_m != nullptr ? std::string(prev_max_m) : std::string();
-        const char *      prev_dq     = std::getenv("FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL");
-        const std::string saved_dq    = prev_dq != nullptr ? std::string(prev_dq) : std::string();
-        unsetenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
-
         auto run_q4_dense_parity = [&](int K, int N, const std::vector<int> & ms,
-                                       const char * toggle_env, float w_amp, float x_amp, float tol) {
+                                       float w_amp, float x_amp, float tol) {
             std::vector<uint8_t>  w_ctx_buf(256 * 1024);
             ggml_init_params      pw{ w_ctx_buf.size(), w_ctx_buf.data(), true };
             ggml_context *        ctx_w = ggml_init(pw);
@@ -1548,42 +1615,38 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                 ggml_build_forward_expand(gfc, oc);
                 const std::vector<float> ref = run_cpu_graph(gfc, oc);
 
-                for (const char * toggle_val : { "1", "0" }) {
-                    setenv(toggle_env, toggle_val, 1);
+                ggml_init_params pin{ ctx_mem, ctx_in_buf.data(), true };
+                ggml_init_params p{ ctx_mem, ctx_buf.data(), true };
+                ggml_context *   ctx_in = ggml_init(pin);
+                ggml_context *   ctx    = ggml_init(p);
 
-                    ggml_init_params pin{ ctx_mem, ctx_in_buf.data(), true };
-                    ggml_init_params p{ ctx_mem, ctx_buf.data(), true };
-                    ggml_context *   ctx_in = ggml_init(pin);
-                    ggml_context *   ctx    = ggml_init(p);
+                ggml_tensor *         x_dev  = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, M_tok);
+                ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+                CHECK(in_buf != nullptr);
+                ggml_backend_tensor_set(x_dev, x_f32.data(), 0, x_f32.size() * sizeof(float));
 
-                    ggml_tensor *         x_dev  = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, M_tok);
-                    ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
-                    CHECK(in_buf != nullptr);
-                    ggml_backend_tensor_set(x_dev, x_f32.data(), 0, x_f32.size() * sizeof(float));
+                ggml_tensor * out_dev = ggml_mul_mat(ctx, w_dev, x_dev);
+                ggml_set_output(out_dev);
+                CHECK(ggml_backend_dev_supports_op(dev_iluv, out_dev));
 
-                    ggml_tensor * out_dev = ggml_mul_mat(ctx, w_dev, x_dev);
-                    ggml_set_output(out_dev);
-                    CHECK(ggml_backend_dev_supports_op(dev_iluv, out_dev));
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, out_dev);
+                ggml_backend_sched_reset(sched);
+                CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+                CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
+                CHECK(ggml_backend_sched_get_tensor_backend(sched, out_dev) == be_iluv);
+                CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
 
-                    ggml_cgraph * gf = ggml_new_graph(ctx);
-                    ggml_build_forward_expand(gf, out_dev);
-                    ggml_backend_sched_reset(sched);
-                    CHECK(ggml_backend_sched_alloc_graph(sched, gf));
-                    CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
-                    CHECK(ggml_backend_sched_get_tensor_backend(sched, out_dev) == be_iluv);
-                    CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
-
-                    std::vector<float> got(static_cast<size_t>(N * M_tok), 0.0f);
-                    ggml_backend_tensor_get(out_dev, got.data(), 0, got.size() * sizeof(float));
-                    for (float v : got) {
-                        CHECK(!std::isnan(v) && !std::isinf(v));
-                    }
-                    CHECK(max_abs_diff(got, ref) < tol);
-
-                    ggml_backend_buffer_free(in_buf);
-                    ggml_free(ctx);
-                    ggml_free(ctx_in);
+                std::vector<float> got(static_cast<size_t>(N * M_tok), 0.0f);
+                ggml_backend_tensor_get(out_dev, got.data(), 0, got.size() * sizeof(float));
+                for (float v : got) {
+                    CHECK(!std::isnan(v) && !std::isinf(v));
                 }
+                CHECK(max_abs_diff(got, ref) < tol);
+
+                ggml_backend_buffer_free(in_buf);
+                ggml_free(ctx);
+                ggml_free(ctx_in);
 
                 ggml_backend_buffer_free(cbuf);
                 ggml_free(ctx_c);
@@ -1594,37 +1657,17 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         };
 
         // Q4_0 decode (M = 1, 2, 3, 4): K=1024 (k1024 even_k=1) and K=640 (non-1024-multiple gen)
-        run_q4_dense_parity(1024, 20, { 1, 2, 3, 4 }, "FLAGOS_ILUVATAR_W4_WORDS_V2", 0.20f, 0.25f, 5e-2f);
-        run_q4_dense_parity(640,  13, { 1, 2, 3, 4 }, "FLAGOS_ILUVATAR_W4_WORDS_V2", 0.20f, 0.25f, 5e-2f);
-        unsetenv("FLAGOS_ILUVATAR_W4_WORDS_V2");
+        run_q4_dense_parity(1024, 20, { 1, 2, 3, 4 }, 0.20f, 0.25f, 5e-2f);
+        run_q4_dense_parity(640,  13, { 1, 2, 3, 4 }, 0.20f, 0.25f, 5e-2f);
 
         // Q4_0 prefill (M = 5, 37): K=256 (even_k=1) and K=160 (non-128-multiple genk)
-        run_q4_dense_parity(256, 20, { 5, 37 }, "FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL", 0.25f, 0.30f, 5e-2f);
-        run_q4_dense_parity(160, 13, { 5, 37 }, "FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL", 0.25f, 0.30f, 5e-2f);
-
-        if (prev_v2 != nullptr) {
-            setenv("FLAGOS_ILUVATAR_W4_WORDS_V2", saved_v2.c_str(), 1);
-        } else {
-            unsetenv("FLAGOS_ILUVATAR_W4_WORDS_V2");
-        }
-        if (prev_max_m != nullptr) {
-            setenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M", saved_max_m.c_str(), 1);
-        } else {
-            unsetenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
-        }
-        if (prev_dq != nullptr) {
-            setenv("FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL", saved_dq.c_str(), 1);
-        } else {
-            unsetenv("FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL");
-        }
+        run_q4_dense_parity(256, 20, { 5, 37 }, 0.25f, 0.30f, 5e-2f);
+        run_q4_dense_parity(160, 13, { 5, 37 }, 0.25f, 0.30f, 5e-2f);
     }
 
-    // Case 10c: Phase 2.2 F16 & BF16 Dense Small-Batch MUL_MAT (mv_ws vs mv/linear fallback)
-    // - M = 1, 2 across FLAGOS_ILUVATAR_MV_WS in {1, 0} on K=512 (even_k=1, K % 256 == 0) and K=150 (non-multiple genk).
+    // Case 10c: Phase 2.2 F16 & BF16 Dense Small-Batch MUL_MAT (mv_ws)
+    // - M = 1, 2 on K=512 (even_k=1, K % 256 == 0) and K=150 (non-multiple genk).
     {
-        const char *      prev_mv_ws  = std::getenv("FLAGOS_ILUVATAR_MV_WS");
-        const std::string saved_mv_ws = prev_mv_ws != nullptr ? std::string(prev_mv_ws) : std::string();
-
         struct float_mm_shape {
             int K;
             int N;
@@ -1677,42 +1720,38 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                     ggml_build_forward_expand(gfc, oc);
                     const std::vector<float> ref = run_cpu_graph(gfc, oc);
 
-                    for (const char * mv_ws_val : { "1", "0" }) {
-                        setenv("FLAGOS_ILUVATAR_MV_WS", mv_ws_val, 1);
+                    ggml_init_params pin{ ctx_mem, ctx_in_buf.data(), true };
+                    ggml_init_params p{ ctx_mem, ctx_buf.data(), true };
+                    ggml_context *   ctx_in = ggml_init(pin);
+                    ggml_context *   ctx    = ggml_init(p);
 
-                        ggml_init_params pin{ ctx_mem, ctx_in_buf.data(), true };
-                        ggml_init_params p{ ctx_mem, ctx_buf.data(), true };
-                        ggml_context *   ctx_in = ggml_init(pin);
-                        ggml_context *   ctx    = ggml_init(p);
+                    ggml_tensor *         x_dev  = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, M_tok);
+                    ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
+                    CHECK(in_buf != nullptr);
+                    ggml_backend_tensor_set(x_dev, x_f32.data(), 0, x_f32.size() * sizeof(float));
 
-                        ggml_tensor *         x_dev  = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F32, K, M_tok);
-                        ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
-                        CHECK(in_buf != nullptr);
-                        ggml_backend_tensor_set(x_dev, x_f32.data(), 0, x_f32.size() * sizeof(float));
+                    ggml_tensor * out_dev = ggml_mul_mat(ctx, w_dev, x_dev);
+                    ggml_set_output(out_dev);
+                    CHECK(ggml_backend_dev_supports_op(dev_iluv, out_dev));
 
-                        ggml_tensor * out_dev = ggml_mul_mat(ctx, w_dev, x_dev);
-                        ggml_set_output(out_dev);
-                        CHECK(ggml_backend_dev_supports_op(dev_iluv, out_dev));
+                    ggml_cgraph * gf = ggml_new_graph(ctx);
+                    ggml_build_forward_expand(gf, out_dev);
+                    ggml_backend_sched_reset(sched);
+                    CHECK(ggml_backend_sched_alloc_graph(sched, gf));
+                    CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
+                    CHECK(ggml_backend_sched_get_tensor_backend(sched, out_dev) == be_iluv);
+                    CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
 
-                        ggml_cgraph * gf = ggml_new_graph(ctx);
-                        ggml_build_forward_expand(gf, out_dev);
-                        ggml_backend_sched_reset(sched);
-                        CHECK(ggml_backend_sched_alloc_graph(sched, gf));
-                        CHECK(ggml_backend_sched_get_n_splits(sched) == 1);
-                        CHECK(ggml_backend_sched_get_tensor_backend(sched, out_dev) == be_iluv);
-                        CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
-
-                        std::vector<float> got(static_cast<size_t>(N * M_tok), 0.0f);
-                        ggml_backend_tensor_get(out_dev, got.data(), 0, got.size() * sizeof(float));
-                        for (float v : got) {
-                            CHECK(!std::isnan(v) && !std::isinf(v));
-                        }
-                        CHECK(max_abs_diff(got, ref) < tol);
-
-                        ggml_backend_buffer_free(in_buf);
-                        ggml_free(ctx);
-                        ggml_free(ctx_in);
+                    std::vector<float> got(static_cast<size_t>(N * M_tok), 0.0f);
+                    ggml_backend_tensor_get(out_dev, got.data(), 0, got.size() * sizeof(float));
+                    for (float v : got) {
+                        CHECK(!std::isnan(v) && !std::isinf(v));
                     }
+                    CHECK(max_abs_diff(got, ref) < tol);
+
+                    ggml_backend_buffer_free(in_buf);
+                    ggml_free(ctx);
+                    ggml_free(ctx_in);
 
                     ggml_backend_buffer_free(cbuf);
                     ggml_free(ctx_c);
@@ -1721,12 +1760,6 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                 ggml_backend_buffer_free(w_buf);
                 ggml_free(ctx_w);
             }
-        }
-
-        if (prev_mv_ws != nullptr) {
-            setenv("FLAGOS_ILUVATAR_MV_WS", saved_mv_ws.c_str(), 1);
-        } else {
-            unsetenv("FLAGOS_ILUVATAR_MV_WS");
         }
     }
 
@@ -1852,7 +1885,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
     }
 
     // Case 11b: MoE Q4_0 MUL_MAT_ID with -1 skipped expert slots across M = 1, 2 (_words) & M = 5 (align + gptq_awq)
-    // plus FLAGOS_ILUVATAR_W4_WORDS_MAX_M=0 kill-switch, on both K=512 (even_k=1) and K=96, N=13 (even_k=0).
+    // on both K=512 (even_k=1) and K=96, N=13 (even_k=0).
     {
         struct moe_q4_shape {
             int K;
@@ -1861,9 +1894,6 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         const moe_q4_shape shapes[] = { { 512, 13 }, { 96, 13 } };
         constexpr int      E        = 4;
         constexpr int      TOP_K    = 4;
-
-        const char *      prev_max_m  = std::getenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
-        const std::string saved_max_m = prev_max_m != nullptr ? std::string(prev_max_m) : std::string();
 
         for (const moe_q4_shape & sh : shapes) {
             const int   K     = sh.K;
@@ -1887,32 +1917,21 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             ggml_quantize_chunk(GGML_TYPE_Q4_0, w_f32.data(), w_quant.data(), 0, N * E, K, nullptr);
             ggml_backend_tensor_set(w_exp, w_quant.data(), 0, qbytes);
 
-            struct moe_run_spec {
-                int  M_tok;
-                bool disable_words;
-            };
-            const moe_run_spec runs[] = { { 1, false }, { 2, false }, { 5, false }, { 1, true } };
-            for (const moe_run_spec & rs : runs) {
-                if (rs.disable_words) {
-                    setenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M", "0", 1);
-                } else {
-                    unsetenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
-                }
-
+            for (int M_tok : { 1, 2, 5 }) {
                 ggml_init_params pin{ ctx_mem, ctx_in_buf.data(), true };
                 ggml_init_params p{ ctx_mem, ctx_buf.data(), true };
                 ggml_context *   ctx_in = ggml_init(pin);
                 ggml_context *   ctx    = ggml_init(p);
 
-                ggml_tensor *         x_dev  = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, K, 1, rs.M_tok);
-                ggml_tensor *         ids    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, TOP_K, rs.M_tok);
+                ggml_tensor *         x_dev  = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, K, 1, M_tok);
+                ggml_tensor *         ids    = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, TOP_K, M_tok);
                 ggml_backend_buffer_t in_buf = ggml_backend_alloc_ctx_tensors(ctx_in, be_iluv);
                 CHECK(in_buf != nullptr);
 
-                std::vector<float> hX(static_cast<size_t>(K * rs.M_tok));
+                std::vector<float> hX(static_cast<size_t>(K * M_tok));
                 for (size_t i = 0; i < hX.size(); ++i) hX[i] = std::cos(float(i + 3) * 0.19f) * x_amp;
-                std::vector<int32_t> hIds(static_cast<size_t>(TOP_K * rs.M_tok));
-                for (int t = 0; t < rs.M_tok; ++t) {
+                std::vector<int32_t> hIds(static_cast<size_t>(TOP_K * M_tok));
+                for (int t = 0; t < M_tok; ++t) {
                     for (int r = 0; r < TOP_K; ++r) {
                         const size_t idx = static_cast<size_t>(t * TOP_K + r);
                         hIds[idx]        = ((r + t) % 3 == 1) ? -1 : ((r + 2 * t) % E);
@@ -1933,11 +1952,11 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                 CHECK(ggml_backend_sched_get_tensor_backend(sched, out_dev) == be_iluv);
                 CHECK(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
 
-                std::vector<float> got(static_cast<size_t>(N * TOP_K * rs.M_tok), -1.0f);
+                std::vector<float> got(static_cast<size_t>(N * TOP_K * M_tok), -1.0f);
                 ggml_backend_tensor_get(out_dev, got.data(), 0, got.size() * sizeof(float));
 
                 // Verify every -1 skipped expert slot produces exact 0.0f
-                for (int t = 0; t < rs.M_tok; ++t) {
+                for (int t = 0; t < M_tok; ++t) {
                     for (int r = 0; r < TOP_K; ++r) {
                         const size_t route = static_cast<size_t>(t * TOP_K + r);
                         if (hIds[route] < 0) {
@@ -1953,8 +1972,8 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                 ggml_init_params      pc{ cpu_mem.size(), cpu_mem.data(), true };
                 ggml_context *        ctx_c = ggml_init(pc);
                 ggml_tensor *         wc    = ggml_new_tensor_3d(ctx_c, GGML_TYPE_Q4_0, K, N, E);
-                ggml_tensor *         xc    = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F32, K, 1, rs.M_tok);
-                ggml_tensor *         idsc  = ggml_new_tensor_2d(ctx_c, GGML_TYPE_I32, TOP_K, rs.M_tok);
+                ggml_tensor *         xc    = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F32, K, 1, M_tok);
+                ggml_tensor *         idsc  = ggml_new_tensor_2d(ctx_c, GGML_TYPE_I32, TOP_K, M_tok);
                 ggml_tensor *         oc    = ggml_mul_mat_id(ctx_c, wc, xc, idsc);
                 ggml_backend_buffer_t cbuf  = ggml_backend_alloc_ctx_tensors(ctx_c, be_cpu);
                 CHECK(cbuf != nullptr);
@@ -1976,12 +1995,6 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
 
             ggml_backend_buffer_free(w_buf);
             ggml_free(ctx_w);
-        }
-
-        if (prev_max_m != nullptr) {
-            setenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M", saved_max_m.c_str(), 1);
-        } else {
-            unsetenv("FLAGOS_ILUVATAR_W4_WORDS_MAX_M");
         }
     }
 
@@ -2145,11 +2158,11 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_free(ctx_in);
     }
 
-    // Case 13: Masked Split-KV Decode FlashAttention (Commit 2)
+    // Case 13: Masked Split-KV Decode & Prefill FlashAttention
     // - Q_CTX = 1 and Q_CTX = 2 (llama-server c=2 unified KV cache with opposite halves masked to -inf)
-    //   across n_kv = 128, 512, 2048 (SPLIT_K = 1, 4, 8), GQA Hq=8 / Hkv=2 (g=4), D=128, F16 KV + F16 mask vs CPU.
+    //   across n_kv = 128, 512, 2048 (SPLIT_K = 1, 4, 16), GQA Hq=8 / Hkv=2 (g=4), D=128, F16 KV + F16 mask vs CPU.
     // - Unmasked decode (mask = nullptr), all-masked split & all-masked query edge cases (zero NaNs),
-    //   FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q=0 fallback toggle, and prefill (Q_CTX = 16 > max_q) -> _attn_fwd.
+    //   per-head mask (ne[2] == Hq) fallback to per-Q-head Split-KV, and prefill (Q_CTX = 16, 128, 130, 256).
     {
         constexpr int   D   = 128;
         constexpr int   Hq  = 8;
@@ -2157,22 +2170,6 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         const float     sc  = 1.0f / std::sqrt(static_cast<float>(D));
         const ggml_fp16_t neg_inf_f16 = ggml_fp32_to_fp16(-INFINITY);
         const ggml_fp16_t zero_f16    = ggml_fp32_to_fp16(0.0f);
-
-        const char *      prev_max_q   = std::getenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
-        const std::string saved_max_q  = prev_max_q != nullptr ? std::string(prev_max_q) : std::string();
-        const char *      prev_sk_frc  = std::getenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
-        const std::string saved_sk_frc = prev_sk_frc != nullptr ? std::string(prev_sk_frc) : std::string();
-        const char *      prev_gqa      = std::getenv("FLAGOS_ILUVATAR_ATTN_GQA");
-        const std::string saved_gqa     = prev_gqa != nullptr ? std::string(prev_gqa) : std::string();
-        const char *      prev_prefill  = std::getenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM");
-        const std::string saved_prefill = prev_prefill != nullptr ? std::string(prev_prefill) : std::string();
-        const char *      prev_pref_v2  = std::getenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2");
-        const std::string saved_pref_v2 = prev_pref_v2 != nullptr ? std::string(prev_pref_v2) : std::string();
-        unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
-        unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
-        unsetenv("FLAGOS_ILUVATAR_ATTN_GQA");
-        unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM");
-        unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2");
 
         auto run_fa_check = [&](int n_q, int n_kv, const std::vector<ggml_fp16_t> * hMask,
                                 float tol, int all_masked_q_slot) {
@@ -2314,24 +2311,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             run_fa_check(2, n_kv, &hMaskAll, 1e-3f, /*all_masked_q_slot=*/0);
         }
 
-        // 13c. FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q=0 fallback toggle (routes to _attn_fwd / legacy decode;
-        //      both rows keep valid leading prefix tokens so upstream _attn_fwd does not hit an all--inf first tile)
-        {
-            constexpr int            n_kv = 512;
-            std::vector<ggml_fp16_t> hMask(static_cast<size_t>(2 * n_kv), neg_inf_f16);
-            for (int ki = 0; ki < n_kv / 2; ++ki) {
-                hMask[static_cast<size_t>(ki)] = zero_f16;
-            }
-            for (int ki = 0; ki < (3 * n_kv) / 4; ++ki) {
-                hMask[static_cast<size_t>(n_kv + ki)] = zero_f16;
-            }
-            setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q", "0", 1);
-            run_fa_check(2, n_kv, &hMask, 5e-3f, -1);
-            run_fa_check(1, n_kv, nullptr, 1e-3f, -1);
-            unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
-        }
-
-        // 13d. Prefill (Q_CTX = 16 > max_q=8) continues routing to _attn_fwd with causal mask
+        // 13c. Prefill (Q_CTX = 16 > max_q=8) with causal mask
         {
             constexpr int            n_q  = 16;
             constexpr int            n_kv = 128;
@@ -2345,53 +2325,9 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             run_fa_check(n_q, n_kv, &hMask, 5e-3f, -1);
         }
 
-        // 13e. FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE runtime SPLIT_K override (n_kv=512 -> force 1, 8, auto;
-        //      n_kv=2048 -> force 64, 128 on GQA Stage 1 + Stage 2 reduce)
+        // 13d. Per-head mask (mask->ne[2] == Hq) fallback to per-Q-head Split-KV
         {
-            constexpr int            n_kv = 512;
-            std::vector<ggml_fp16_t> hMask(static_cast<size_t>(2 * n_kv), neg_inf_f16);
-            for (int ki = 0; ki < n_kv / 2; ++ki) {
-                hMask[static_cast<size_t>(ki)] = zero_f16;
-            }
-            for (int ki = n_kv / 2; ki < n_kv; ++ki) {
-                hMask[static_cast<size_t>(n_kv + ki)] = ggml_fp32_to_fp16(-0.125f * static_cast<float>(ki % 4));
-            }
-            for (const char * force_val : { "1", "8", "auto" }) {
-                setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE", force_val, 1);
-                run_fa_check(1, n_kv, nullptr, 1e-3f, -1);
-                run_fa_check(2, n_kv, &hMask, 1e-3f, -1);
-            }
-
-            constexpr int            n_kv_long = 2048;
-            std::vector<ggml_fp16_t> hMaskLong(static_cast<size_t>(2 * n_kv_long), neg_inf_f16);
-            for (int ki = 0; ki < n_kv_long / 2; ++ki) {
-                hMaskLong[static_cast<size_t>(ki)] = zero_f16;
-            }
-            for (int ki = n_kv_long / 2; ki < n_kv_long; ++ki) {
-                hMaskLong[static_cast<size_t>(n_kv_long + ki)] = zero_f16;
-            }
-            for (const char * force_val : { "64", "128" }) {
-                setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE", force_val, 1);
-                run_fa_check(1, n_kv_long, nullptr, 1e-3f, -1);
-                run_fa_check(2, n_kv_long, &hMaskLong, 1e-3f, -1);
-            }
-            unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
-        }
-
-        // 13f. FLAGOS_ILUVATAR_ATTN_GQA=0 fallback toggle + per-head mask (mask->ne[2] == Hq) fallback to per-Q-head Split-KV
-        {
-            constexpr int            n_kv = 512;
-            std::vector<ggml_fp16_t> hMask(static_cast<size_t>(2 * n_kv), neg_inf_f16);
-            for (int ki = 0; ki < n_kv / 2; ++ki) {
-                hMask[static_cast<size_t>(ki)] = zero_f16;
-            }
-            for (int ki = n_kv / 2; ki < n_kv; ++ki) {
-                hMask[static_cast<size_t>(n_kv + ki)] = zero_f16;
-            }
-            setenv("FLAGOS_ILUVATAR_ATTN_GQA", "0", 1);
-            run_fa_check(1, n_kv, nullptr, 1e-3f, -1);
-            run_fa_check(2, n_kv, &hMask, 1e-3f, -1);
-            unsetenv("FLAGOS_ILUVATAR_ATTN_GQA");
+            constexpr int n_kv = 512;
 
             // Per-head mask (ne[2] == Hq): GQA path must fall back to per-Q-head masked_decode_splitk
             ggml_init_params pin{ ctx_mem, ctx_in_buf.data(), true };
@@ -2575,7 +2511,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
             ggml_free(ctx);
             ggml_free(ctx_in);
 
-            // Causal mask (50% tile-skip) on Q_CTX=128, KV=256, plus PREFILL_CUSTOM=0 fallback toggle
+            // Causal mask (50% tile-skip) on Q_CTX=128, KV=256
             std::vector<ggml_fp16_t> hCausal(static_cast<size_t>(128 * 256), neg_inf_f16);
             for (int qi = 0; qi < 128; ++qi) {
                 const int limit = 256 - 128 + qi + 1;
@@ -2584,26 +2520,14 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                 }
             }
             run_fa_check(128, 256, &hCausal, 2e-3f, -1);
-
-            std::vector<ggml_fp16_t> hSmall(static_cast<size_t>(16 * 128), neg_inf_f16);
-            for (int qi = 0; qi < 16; ++qi) {
-                const int limit = 128 - 16 + qi + 1;
-                for (int ki = 0; ki < limit; ++ki) {
-                    hSmall[static_cast<size_t>(qi * 128 + ki)] = zero_f16;
-                }
-            }
-            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM", "0", 1);
-            run_fa_check(16, 128, &hSmall, 5e-3f, -1);
-            unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM");
         }
 
         // 13h. Scheduled dirKT + CoreX SME Prefill FlashAttention v2 (classify -> schedule -> masked_prefill_v2):
         //      - Odd causal Q=130, KV=257 (F16 KV, F16 mask, D=128, Hq=8, Hkv=2, G=4)
         //      - c=2 disjoint 2-slot mask (Q=256, KV=512) exercising per-Q-block ZeroRange + PartialIdx schedules
         //      - Leading all-masked 128x128 block + finite ALiBi-like non-zero bias + all-masked row (zero NaNs)
-        //      - FLAGOS_ILUVATAR_ATTN_PREFILL_V2=0 fallback check (verifying parity when v2 is disabled)
         {
-            // (a) Odd causal Q=130, KV=257 (both v2=1 default and v2=0 fallback)
+            // (a) Odd causal Q=130, KV=257
             constexpr int            q_odd  = 130;
             constexpr int            kv_odd = 257;
             std::vector<ggml_fp16_t> hOddCausal(static_cast<size_t>(q_odd * kv_odd), neg_inf_f16);
@@ -2613,9 +2537,6 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                     hOddCausal[static_cast<size_t>(qi * kv_odd + ki)] = zero_f16;
                 }
             }
-            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2", "1", 1);
-            run_fa_check(q_odd, kv_odd, &hOddCausal, 2e-3f, -1);
-            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2", "0", 1);
             run_fa_check(q_odd, kv_odd, &hOddCausal, 2e-3f, -1);
 
             // (b) c=2 disjoint 2-slot mask: Q=256, KV=512
@@ -2638,9 +2559,6 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                     hC2Disjoint[static_cast<size_t>(qi * kv_c2 + ki)] = zero_f16;
                 }
             }
-            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2", "1", 1);
-            run_fa_check(q_c2, kv_c2, &hC2Disjoint, 2e-3f, -1);
-            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2", "0", 1);
             run_fa_check(q_c2, kv_c2, &hC2Disjoint, 2e-3f, -1);
 
             // (c) Leading all-masked 128x128 block + finite non-zero ALiBi-like bias + all-masked last row
@@ -2657,45 +2575,14 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                     hAlibi[static_cast<size_t>(qi * kv_alibi + ki)] = ggml_fp32_to_fp16(bias);
                 }
             }
-            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2", "1", 1);
             run_fa_check(q_alibi, kv_alibi, &hAlibi, 2e-3f, /*all_masked_q_slot=*/q_alibi - 1);
-            unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2");
-        }
-
-        if (prev_max_q != nullptr) {
-            setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q", saved_max_q.c_str(), 1);
-        } else {
-            unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q");
-        }
-        if (prev_sk_frc != nullptr) {
-            setenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE", saved_sk_frc.c_str(), 1);
-        } else {
-            unsetenv("FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE");
-        }
-        if (prev_gqa != nullptr) {
-            setenv("FLAGOS_ILUVATAR_ATTN_GQA", saved_gqa.c_str(), 1);
-        } else {
-            unsetenv("FLAGOS_ILUVATAR_ATTN_GQA");
-        }
-        if (prev_prefill != nullptr) {
-            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM", saved_prefill.c_str(), 1);
-        } else {
-            unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM");
-        }
-        if (prev_pref_v2 != nullptr) {
-            setenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2", saved_pref_v2.c_str(), 1);
-        } else {
-            unsetenv("FLAGOS_ILUVATAR_ATTN_PREFILL_V2");
         }
     }
 
-    // Case 14: Contiguous 1D / row-broadcast elementwise fast paths (FLAGOS_ILUVATAR_CONTIG_ELEMWISE=1 vs =0):
+    // Case 14: Contiguous 1D / row-broadcast elementwise fast paths:
     //          cpy_f32_to_f16_flat, cpy_f32_to_f32_flat, add_f32_rowbcast, mul_f32_rowbcast (odd ne0=131, nrows=17),
     //          swiglu_f32_split_flat (odd ne=197), and single-tensor ggml_glu(..., swapped=true) vs CPU parity.
     {
-        const char *      prev_ce  = std::getenv("FLAGOS_ILUVATAR_CONTIG_ELEMWISE");
-        const std::string saved_ce = prev_ce != nullptr ? std::string(prev_ce) : std::string();
-
         constexpr int NE0    = 131;
         constexpr int NROWS  = 17;
         constexpr int N      = NE0 * NROWS;
@@ -2767,9 +2654,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_backend_tensor_get(rglu0, ref_glu0.data(), 0, ref_glu0.size() * sizeof(float));
         ggml_backend_tensor_get(rglu1, ref_glu1.data(), 0, ref_glu1.size() * sizeof(float));
 
-        for (const char * ce_val : { "1", "0" }) {
-            setenv("FLAGOS_ILUVATAR_CONTIG_ELEMWISE", ce_val, 1);
-
+        {
             ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
             ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
             ggml_context *        ctx_in = ggml_init(pin);
@@ -2849,23 +2734,14 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
 
         ggml_backend_buffer_free(cbuf);
         ggml_free(ctx_c);
-
-        if (prev_ce != nullptr) {
-            setenv("FLAGOS_ILUVATAR_CONTIG_ELEMWISE", saved_ce.c_str(), 1);
-        } else {
-            unsetenv("FLAGOS_ILUVATAR_CONTIG_ELEMWISE");
-        }
     }
 
-    // Case 14b: Multi-node plan cache reuse (FLAGOS_ILUVATAR_PLAN_CACHE_REUSE=1 vs =0):
+    // Case 14b: Multi-node plan cache reuse:
     //           - Two F16 MUL_MAT nodes (gate & up, M=32, K=128, N=16) sharing the same F32 input X
     //             (deduplicating F32->F16 activation cast in persistent workspace)
     //           - Two FLASH_ATTN_EXT nodes (Q=130, KV=257, D=128, Hq=8, Hkv=2) sharing the same KQ_mask
     //             (deduplicating mask_classify_v2 + mask_schedule_v2 in persistent workspace)
     {
-        const char *      prev_pcr  = std::getenv("FLAGOS_ILUVATAR_PLAN_CACHE_REUSE");
-        const std::string saved_pcr = prev_pcr != nullptr ? std::string(prev_pcr) : std::string();
-
         constexpr int M_MM = 32, K_MM = 128, N_MM = 16;
         constexpr int D_FA = 128, Hq_FA = 8, Hkv_FA = 2, Q_FA = 130, KV_FA = 257;
         const float   sc_fa = 1.0f / std::sqrt(static_cast<float>(D_FA));
@@ -2945,9 +2821,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         ggml_backend_tensor_get(c_glu, ref_glu.data(), 0, ref_glu.size() * sizeof(float));
         ggml_backend_tensor_get(c_fas, ref_fas.data(), 0, ref_fas.size() * sizeof(float));
 
-        for (const char * pcr_val : { "1", "0" }) {
-            setenv("FLAGOS_ILUVATAR_PLAN_CACHE_REUSE", pcr_val, 1);
-
+        {
             ggml_init_params      pin{ ctx_mem, ctx_in_buf.data(), true };
             ggml_init_params      p{ ctx_mem, ctx_buf.data(), true };
             ggml_context *        ctx_in = ggml_init(pin);
@@ -3008,12 +2882,6 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
 
         ggml_backend_buffer_free(cbuf);
         ggml_free(ctx_c);
-
-        if (prev_pcr != nullptr) {
-            setenv("FLAGOS_ILUVATAR_PLAN_CACHE_REUSE", saved_pcr.c_str(), 1);
-        } else {
-            unsetenv("FLAGOS_ILUVATAR_PLAN_CACHE_REUSE");
-        }
     }
 
     ggml_backend_sched_free(sched);

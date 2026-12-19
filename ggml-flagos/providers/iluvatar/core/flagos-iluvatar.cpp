@@ -56,6 +56,11 @@ iluvatar_graph_capture_mode get_graph_capture_mode() {
         std::strcmp(v, "true") == 0) {
         return iluvatar_graph_capture_mode::on;
     }
+    static std::string last_warned;
+    if (last_warned != v) {
+        last_warned = v;
+        GGML_LOG_WARN("FlagOS Iluvatar: GGML_FLAGOS_GRAPH_CAPTURE=%s is not auto, on, or off; using auto\n", v);
+    }
     return iluvatar_graph_capture_mode::auto_mode;
 }
 
@@ -1130,7 +1135,11 @@ bool iluvatar_probe_impl(ggml_backend_reg_t owner_reg) {
     g_device.resources.dense_num_padded_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(table->buffer_base(dense_num_padded_buf)));
     g_device.resources.dense_max_tokens      = k_dense_max_tokens;
     const bool is_mock_dev = std::strstr(info.name, "mock") != nullptr;
-    g_device.resources.default_max_pos = (!is_mock_dev && total_mem >= (4ULL << 30)) ? 65536 : 16384;
+    g_device.resources.default_max_pos  = (!is_mock_dev && total_mem >= (4ULL << 30)) ? 65536 : 16384;
+    g_device.resources.cache_arch       = g_device.arch;
+    g_device.resources.cache_bundle_tag = manifest.manifest_sha256.size() >= 16
+                                              ? manifest.manifest_sha256.substr(0, 16)
+                                              : manifest.manifest_sha256;
     iluvatar_runtime_resources_load_cache(&g_device.resources);
 
     GGML_LOG_INFO("FlagOS Iluvatar: loaded %zu FlagGems (%s, commit=%s, autotune=%s) AOT kernels for %s\n",

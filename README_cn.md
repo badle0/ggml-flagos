@@ -285,18 +285,10 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 | `GGML_FLAGOS_ILUVATAR_PROVIDER_PATH` | Iluvatar | 直接覆盖 Iluvatar 插件 `.so`/`.dylib` 路径（优先级高于 `GGML_FLAGOS_PROVIDER_PATH`）。 |
 | `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | 包含 `manifest.json`（`schema_version: 2`）的目录（可直接指向或位于 `iluvatar/<arch>/` 下）。 |
 | `GGML_FLAGOS_AUTOTUNE` | Iluvatar | 运行时 `cuEvent` 多配置自动调优开关：`auto`（默认）、`on` 或 `off`。 |
-| `GGML_FLAGOS_AUTOTUNE_CACHE` | Iluvatar | 可选文件路径，用于在多次运行间持久化运行时调优胜出配置。 |
+| `GGML_FLAGOS_AUTOTUNE_CACHE` | Iluvatar | 可选文件路径，用于在多次运行间持久化带版本的（`v2|<arch>|<bundle>|<group>|<shape>|<stride>`）运行时调优胜出配置。 |
 | `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX Graph 捕获模式：`auto`（默认，命中后触发捕获）、`on` 或 `off`。 |
 | `FLAGOS_ILUVATAR_REPACK` | Iluvatar | 设为 `0`/`off`/`false` 可禁用加载期 `Q4_0`/`Q8_0` 权重无损重排（量化权重回退至 CPU）。 |
-| `FLAGOS_ILUVATAR_W4_WORDS_V2` | Iluvatar | FP16-VALU 稠密 `Q4_0` decode GEMV（`M <= FLAGOS_ILUVATAR_W4_WORDS_MAX_M`，默认 `4`）：`1`（默认）或 `0`。 |
-| `FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL` | Iluvatar | 两步 `dequant_q4_0_f16` + `linear_f16` prefill（`M >= FLAGOS_ILUVATAR_Q4_DEQUANT_MIN_M`，默认 `5`）：`1`（默认）或 `0`。 |
-| `FLAGOS_ILUVATAR_MV_WS` | Iluvatar | Warp 专用小 `M`（`M = 1, 2`）FP16/BF16 GEMV：`1`（默认）或 `0`。 |
-| `FLAGOS_ILUVATAR_ATTN_GQA` | Iluvatar | GQA 分组掩码 Split-KV decode FlashAttention（`FLAGOS_ILUVATAR_ATTN_SPLITK_FORCE` 可强制指定分块数）：`1`（默认）或 `0`。 |
-| `FLAGOS_ILUVATAR_ATTN_SPLITK_MAX_Q` | Iluvatar | 走 Split-KV decode FlashAttention 的最大 query 长度：整数 `1..65536`（默认 `8`），设为 `0`/`off` 禁用 Split-KV decode。 |
-| `FLAGOS_ILUVATAR_ATTN_PREFILL_CUSTOM` | Iluvatar | 自定义 Triton prefill FlashAttention 开关：`1`（默认）或 `0`/`off`（回退至 FlagGems `_attn_fwd`）。 |
-| `FLAGOS_ILUVATAR_ATTN_PREFILL_V2` | Iluvatar | 掩码调度 `dirKT` CoreX-SME prefill FlashAttention v2：`1`（默认）或 `0`。 |
-| `FLAGOS_ILUVATAR_CONTIG_ELEMWISE` | Iluvatar | `CPY`、`MUL`、`ADD`、`SWIGLU` 连续 1D 扁平与行广播快路径：`1`（默认）或 `0`。 |
-| `FLAGOS_ILUVATAR_PLAN_CACHE_REUSE` | Iluvatar | 图计划内复用 `F32 -> F16` 激活转换与 `KQ_mask` prefill 调度表：`1`（默认）或 `0`。 |
+| `GGML_FLAGOS_ROPE_MAX_POS` | Iluvatar | 覆盖预计算 RoPE cos/sin 表长度：整数 `64..131072`（BI-V150 默认 `65536`）。 |
 
 ---
 

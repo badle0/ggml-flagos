@@ -89,9 +89,11 @@ struct iluvatar_runtime_resources {
 
     mutable std::mutex                                                                     mu;
     std::unordered_map<iluvatar_rope_table_key, iluvatar_rope_table_entry, iluvatar_rope_table_key_hash> rope_tables;
-    // Key: "<tune_group>|<shape_key>" -> winning kernel id
+    // Key: "v2|<arch>|<bundle_sha16>|<tune_group>|<shape_key>|s<stride_hash>" -> winning kernel id
     std::unordered_map<std::string, std::string>                                           autotune_cache;
     std::string                                                                            autotune_cache_path;
+    std::string                                                                            cache_arch;
+    std::string                                                                            cache_bundle_tag;
 
     // Read-only pre-sorted kernel lookup index built once at device init to avoid O(N_kernels) scans per op.
     std::array<std::vector<const iluvatar_bound_kernel *>, GGML_OP_COUNT>                  op_kernels;
@@ -163,7 +165,7 @@ struct iluvatar_tune_candidate_plan {
 
 struct iluvatar_pending_tune {
     size_t                                     step_idx = 0;
-    std::string                                cache_key;  // "<tune_group>|<shape_key>"
+    std::string                                cache_key;  // "v2|<arch>|<bundle_sha16>|<tune_group>|<shape_key>|s<stride_hash>"
     std::vector<iluvatar_tune_candidate_plan>  candidates;
 };
 

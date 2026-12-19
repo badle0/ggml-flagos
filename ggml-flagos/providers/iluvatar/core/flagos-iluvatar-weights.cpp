@@ -1,7 +1,9 @@
 #include "flagos-iluvatar-weights.h"
+#include "ggml-impl.h"
 
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace {
 
@@ -16,7 +18,21 @@ size_t align_up_sz(size_t value, size_t align) {
 
 bool repack_disabled_by_env() {
     const char * v = std::getenv("FLAGOS_ILUVATAR_REPACK");
-    return v != nullptr && (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 ||
+        std::strcmp(v, "ON") == 0 || std::strcmp(v, "true") == 0) {
+        return false;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0 ||
+        std::strcmp(v, "false") == 0) {
+        return true;
+    }
+    static std::string last_warned;
+    if (last_warned != v) {
+        last_warned = v;
+        GGML_LOG_WARN("FlagOS Iluvatar: FLAGOS_ILUVATAR_REPACK=%s is not 0/off/false or 1/on/true; keeping repack enabled\n",
+                      v);
+    }
+    return false;
 }
 
 bool is_plain_only_name(const char * name) {
