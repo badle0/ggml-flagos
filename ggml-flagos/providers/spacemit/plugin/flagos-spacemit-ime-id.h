@@ -23,3 +23,4 @@ size_t spacemit_mul_mat_id_workspace(const ggml_tensor * node, uint32_t n_tiles)
 // checks on several tokens, step 2 on one
 bool   spacemit_mul_mat_id_quantize(spacemit_tile * tile, ggml_tensor * node);
 bool   spacemit_mul_mat_id_gemm(spacemit_tile * tile, ggml_tensor * node);
+bool   spacemit_mul_mat_id_gemm_reuse(spacemit_tile * tile, ggml_tensor * node);

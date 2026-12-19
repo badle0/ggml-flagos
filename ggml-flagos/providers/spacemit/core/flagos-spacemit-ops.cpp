@@ -641,6 +641,7 @@ bool spacemit_ops_bind(const spacemit_plugin_v1 * table, spacemit_ops * out, std
     out->state_direct       = {};
     out->state_start        = {};
     out->rms_norm_mul       = {};
+    out->mmid_reuse         = {};
 
     const auto bind_required = [&](const char * name) -> const spacemit_plugin_kernel * {
         const spacemit_plugin_kernel * found = spacemit_find_kernel(kernels, n_kernels, name);
@@ -672,6 +673,7 @@ bool spacemit_ops_bind(const spacemit_plugin_v1 * table, spacemit_ops * out, std
     bind_optional("gated_delta_net.f32.direct", out->state_direct);
     bind_optional("cpy.f32.state_start", out->state_start);
     bind_optional("rms_norm_mul.f32", out->rms_norm_mul);
+    bind_optional("mul_mat_id.gemm_reuse", out->mmid_reuse);
 
     for (uint32_t k = 0; k < n_kernels; k++) {
         const spacemit_plugin_kernel & entry = kernels[k];
@@ -1131,6 +1133,26 @@ static bool spacemit_spans_overlap(const ggml_tensor * a, const ggml_tensor * b)
     span(a, a0, a1);
     span(b, b0, b1);
     return a0 < b1 && b0 < a1;
+}
+
+bool spacemit_mmid_pair(const spacemit_ops & ops, const spacemit_op * op, const ggml_tensor * a, const ggml_tensor * b) {
+    if (ops.table == nullptr || ops.mmid_reuse.n_steps != 1 || ops.mmid_reuse.steps[0] == nullptr ||
+        op == nullptr || op->n_steps != 2 || op->steps[0] == nullptr || op->steps[1] == nullptr ||
+        std::strcmp(op->steps[0]->name, "mul_mat_id.quantize") != 0 ||
+        std::strcmp(op->steps[1]->name, "mul_mat_id.gemm") != 0 ||
+        a == nullptr || b == nullptr || a->op != GGML_OP_MUL_MAT_ID || b->op != GGML_OP_MUL_MAT_ID ||
+        a->src[0] == nullptr || b->src[0] == nullptr || a->src[1] == nullptr || a->src[2] == nullptr) {
+        return false;
+    }
+    if (ops.mmid_reuse.steps[0]->supports != nullptr && !ops.mmid_reuse.steps[0]->supports(b)) {
+        return false;
+    }
+    const ggml_tensor * wa = a->src[0];
+    const ggml_tensor * wb = b->src[0];
+    return a->src[1] == b->src[1] && a->src[2] == b->src[2] && a->src[1]->ne[1] == 1 &&
+           wa->type == wb->type && ggml_are_same_shape(wa, wb) &&
+           ops.table->tensor_layout(wa) == ops.table->tensor_layout(wb) &&
+           !spacemit_spans_overlap(a, a->src[1]) && !spacemit_spans_overlap(a, a->src[2]);
 }
 
 bool spacemit_rms_norm_mul_pair(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g,

@@ -11000,6 +11000,447 @@ static int check_mul_mat_id_q4_0s(ggml_backend_dev_t dev, bool host) {
 // twice through the backend (8 tiles) and its two kernel entries directly on 1 and on 8 tiles: the four outputs bit
 // for bit. An id outside the experts fails the graph.
 // --full adds the model's shapes for Q8_0, Q6_K and Q5_0
+// Gate/up MUL_MAT_ID packed-input reuse (mul_mat_id.gemm_reuse):
+// 1. Mixed multi-expert routing (active/empty experts, repeats, -1 skips, 1/4/8-row boundaries) across Q4_0, Q4_K,
+//    and Q8_0 at 1, 4, 16, and 128 tokens, verifying byte-for-byte parity vs separate runs, actual uid-trust plan
+//    cache hits with mutated x and ids between replays, and GGML_FLAGOS_SYNC_LAUNCH=1 per-step mode.
+// 2. Rejection guards (different ids, different x, ne11 > 1, different weight type/shape, intervening computed op,
+//    intervening empty VIEW allowed, 3-op chain pairs only first two) and direct spacemit_mmid_pair unit checks
+//    (overlap with src[1]/src[2], non-int8 2-step contract, missing optional kernel, supports() refusal, layout mismatch).
+// 3. Failure recovery on a paired graph with invalid expert IDs (-2 and n_as) at tokens = 1 and tokens = 4.
+static int check_mul_mat_id_reuse(ggml_backend_dev_t dev) {
+    const ggml_backend_buffer_type_t buft  = ggml_backend_dev_buffer_type(dev);
+    const spacemit_plugin_v1 *       table = spacemit_plugin_table(spacemit_device_plugin(dev));
+    REQUIRE(table != nullptr);
+    spacemit_ops ops;
+    std::string  detail;
+    REQUIRE(spacemit_ops_bind(table, &ops, &detail));
+    REQUIRE(ops.mmid_reuse.n_steps == 1 && ops.mmid_reuse.steps[0] != nullptr);
+
+    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+    REQUIRE(backend != nullptr);
+
+    int n_total = 0, n_ok = 0;
+    const auto note = [&](bool cond, const char * what) {
+        n_total++;
+        if (cond) {
+            n_ok++;
+        } else {
+            std::fprintf(stderr, "FAIL: mmid_reuse: %s\n", what);
+            g_failures++;
+        }
+    };
+
+    // Mixed multi-expert routing builder: covers active experts, empty experts between active ones,
+    // repeated experts within a token, -1 skips, and 1/4/8-row group counts when tokens >= 16.
+    const auto make_route = [](int tokens, int n_ids, int phase) {
+        std::vector<int32_t> r((size_t) (tokens * n_ids), 0);
+        // phase 0 leaves experts 3 and 5 empty; phase 1 activates 3 and 5 and shifts patterns
+        const int32_t pat0[16] = { -1, 0, 0, 2, 2, 2, 2, 1, 4, 4, 4, 4, 4, 2, -1, 4 };
+        const int32_t pat1[16] = { 3, 5, -1, 3, 5, 5, 5, 5, 1, 3, 3, -1, 5, 0, 5, 5 };
+        const int32_t * pat    = phase == 0 ? pat0 : pat1;
+        for (int t = 0; t < tokens; t++) {
+            for (int s = 0; s < n_ids; s++) {
+                r[(size_t) (t * n_ids + s)] = pat[(t * n_ids + s) % 16];
+            }
+        }
+        return r;
+    };
+
+    // 1. Paired execution with mixed routing, actual UID plan-cache hits with mutated x & ids, and sync-launch parity
+    {
+        struct pair_case {
+            ggml_type type;
+            int       tokens;
+            bool      check_sync;
+        };
+        const pair_case cases[] = {
+            { GGML_TYPE_Q4_0, 1, true },
+            { GGML_TYPE_Q4_0, 4, false },
+            { GGML_TYPE_Q4_0, 16, true },
+            { GGML_TYPE_Q4_0, 128, false },
+            { GGML_TYPE_Q4_K, 1, true },
+            { GGML_TYPE_Q4_K, 4, false },
+            { GGML_TYPE_Q4_K, 16, true },
+            { GGML_TYPE_Q4_K, 128, false },
+            { GGML_TYPE_Q8_0, 16, false },
+        };
+        uint64_t uid_seq = 0x4d4d494400000100ULL;
+        for (const pair_case & c : cases) {
+            const int      k = 256, n = 64, n_as = 6, n_ids = 4;
+            ggml_context * ctx = ggml_init({ 16 * ggml_tensor_overhead() + 4 * ggml_graph_overhead(), nullptr, true });
+            REQUIRE(ctx != nullptr);
+            ggml_tensor * wa  = ggml_new_tensor_3d(ctx, c.type, k, n, n_as);
+            ggml_tensor * wb  = ggml_new_tensor_3d(ctx, c.type, k, n, n_as);
+            ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, c.tokens);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, c.tokens);
+            ggml_tensor * a   = ggml_mul_mat_id(ctx, wa, x, ids);
+            ggml_tensor * b   = ggml_mul_mat_id(ctx, wb, x, ids);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            REQUIRE(buf != nullptr);
+
+            const auto qa = quantize_weights(c.type, k, n * n_as, 800 + (int) c.type + c.tokens);
+            const auto qb = quantize_weights(c.type, k, n * n_as, 900 + (int) c.type + c.tokens);
+            ggml_backend_tensor_set(wa, qa.data(), 0, qa.size());
+            ggml_backend_tensor_set(wb, qb.data(), 0, qb.size());
+
+            const auto xv0    = random_values(ggml_nelements(x), 701 + c.tokens, 2.0f);
+            const auto xv1    = random_values(ggml_nelements(x), 751 + c.tokens, 2.0f);
+            const auto route0 = make_route(c.tokens, n_ids, 0);
+            const auto route1 = make_route(c.tokens, n_ids, 1);
+
+            ggml_cgraph * ga   = ggml_new_graph(ctx);
+            ggml_cgraph * gb   = ggml_new_graph(ctx);
+            ggml_cgraph * both = ggml_new_graph(ctx);
+            ggml_build_forward_expand(ga, a);
+            ggml_build_forward_expand(gb, b);
+            ggml_build_forward_expand(both, a);
+            ggml_build_forward_expand(both, b);
+            both->uid = uid_seq++;
+
+            const auto run_separate = [&](const std::vector<float> & xv, const std::vector<int32_t> & rv,
+                                          std::vector<float> & out_a, std::vector<float> & out_b) -> int {
+                ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+                ggml_backend_tensor_set(ids, rv.data(), 0, ggml_nbytes(ids));
+                REQUIRE(ggml_backend_graph_compute(backend, ga) == GGML_STATUS_SUCCESS);
+                out_a.resize(ggml_nelements(a));
+                ggml_backend_tensor_get(a, out_a.data(), 0, ggml_nbytes(a));
+                REQUIRE(ggml_backend_graph_compute(backend, gb) == GGML_STATUS_SUCCESS);
+                out_b.resize(ggml_nelements(b));
+                ggml_backend_tensor_get(b, out_b.data(), 0, ggml_nbytes(b));
+                return 0;
+            };
+            std::vector<float> ref0_a, ref0_b, ref1_a, ref1_b;
+            REQUIRE(run_separate(xv0, route0, ref0_a, ref0_b) == 0);
+            REQUIRE(run_separate(xv1, route1, ref1_a, ref1_b) == 0);
+
+            const std::vector<float> poison(ggml_nelements(a), NAN);
+            std::vector<float>       got_a(ggml_nelements(a)), got_b(ggml_nelements(b));
+            {
+                env_override plan_switch("GGML_FLAGOS_PLAN", "uid-trust");
+                env_override trace("GGML_FLAGOS_TRACE_LAUNCH", "1");
+                log_capture  log;
+
+                // Run 0: plan miss, populates cache for both->uid
+                ggml_backend_tensor_set(x, xv0.data(), 0, ggml_nbytes(x));
+                ggml_backend_tensor_set(ids, route0.data(), 0, ggml_nbytes(ids));
+                ggml_backend_tensor_set(a, poison.data(), 0, ggml_nbytes(a));
+                ggml_backend_tensor_set(b, poison.data(), 0, ggml_nbytes(b));
+                spacemit_plan_counters_take();
+                const bool                   ok0 = ggml_backend_graph_compute(backend, both) == GGML_STATUS_SUCCESS;
+                const spacemit_plan_counters pc0 = spacemit_plan_counters_take();
+                const std::string            t0  = log.take();
+                ggml_backend_tensor_get(a, got_a.data(), 0, ggml_nbytes(a));
+                ggml_backend_tensor_get(b, got_b.data(), 0, ggml_nbytes(b));
+                const bool match0 = ok0 && pc0.misses == 1 && pc0.hits_uid == 0 &&
+                                    count_lines_with(t0, " mul_mat_id.quantize ") == 1 &&
+                                    count_lines_with(t0, " mul_mat_id.gemm ") == 1 &&
+                                    count_lines_with(t0, " mul_mat_id.gemm_reuse ") == 1 &&
+                                    std::memcmp(got_a.data(), ref0_a.data(), ggml_nbytes(a)) == 0 &&
+                                    std::memcmp(got_b.data(), ref0_b.data(), ggml_nbytes(b)) == 0;
+                note(match0, "paired run0 miss + mixed routing byte-exact");
+
+                // Run 1: actual UID plan-cache hit with mutated x and ids
+                ggml_backend_tensor_set(x, xv1.data(), 0, ggml_nbytes(x));
+                ggml_backend_tensor_set(ids, route1.data(), 0, ggml_nbytes(ids));
+                ggml_backend_tensor_set(a, poison.data(), 0, ggml_nbytes(a));
+                ggml_backend_tensor_set(b, poison.data(), 0, ggml_nbytes(b));
+                spacemit_plan_counters_take();
+                const bool                   ok1 = ggml_backend_graph_compute(backend, both) == GGML_STATUS_SUCCESS;
+                const spacemit_plan_counters pc1 = spacemit_plan_counters_take();
+                const std::string            t1  = log.take();
+                ggml_backend_tensor_get(a, got_a.data(), 0, ggml_nbytes(a));
+                ggml_backend_tensor_get(b, got_b.data(), 0, ggml_nbytes(b));
+                const bool match1 = ok1 && pc1.hits_uid == 1 && pc1.misses == 0 &&
+                                    count_lines_with(t1, " mul_mat_id.quantize ") == 1 &&
+                                    count_lines_with(t1, " mul_mat_id.gemm ") == 1 &&
+                                    count_lines_with(t1, " mul_mat_id.gemm_reuse ") == 1 &&
+                                    std::memcmp(got_a.data(), ref1_a.data(), ggml_nbytes(a)) == 0 &&
+                                    std::memcmp(got_b.data(), ref1_b.data(), ggml_nbytes(b)) == 0;
+                note(match1, "paired run1 uid-cache hit with mutated x & ids byte-exact");
+            }
+
+            if (c.check_sync) {
+                env_override sync("GGML_FLAGOS_SYNC_LAUNCH", "1");
+                env_override trace("GGML_FLAGOS_TRACE_LAUNCH", "1");
+                log_capture  log;
+                ggml_backend_tensor_set(x, xv0.data(), 0, ggml_nbytes(x));
+                ggml_backend_tensor_set(ids, route0.data(), 0, ggml_nbytes(ids));
+                ggml_backend_tensor_set(a, poison.data(), 0, ggml_nbytes(a));
+                ggml_backend_tensor_set(b, poison.data(), 0, ggml_nbytes(b));
+                const bool        ok_s = ggml_backend_graph_compute(backend, both) == GGML_STATUS_SUCCESS;
+                const std::string ts   = log.take();
+                ggml_backend_tensor_get(a, got_a.data(), 0, ggml_nbytes(a));
+                ggml_backend_tensor_get(b, got_b.data(), 0, ggml_nbytes(b));
+                const bool match_s = ok_s && count_lines_with(ts, " mul_mat_id.quantize ") == 1 &&
+                                     count_lines_with(ts, " mul_mat_id.gemm_reuse ") == 1 &&
+                                     std::memcmp(got_a.data(), ref0_a.data(), ggml_nbytes(a)) == 0 &&
+                                     std::memcmp(got_b.data(), ref0_b.data(), ggml_nbytes(b)) == 0;
+                note(match_s, "paired sync-launch per-step byte-exact");
+            }
+
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+
+    // 2. Graph-level rejection guards, intervening empty VIEW (allowed), and 3-op chain (pairs first two only)
+    {
+        const int k = 256, n_as = 4, n_ids = 2, tokens = 8;
+        enum class guard_kind { diff_ids, diff_x, non_bcast, diff_type, diff_shape, mid_compute, mid_view, chain3 };
+        struct guard_spec {
+            guard_kind   kind;
+            int          want_q;
+            int          want_reuse;
+            const char * name;
+        };
+        const guard_spec specs[] = {
+            { guard_kind::diff_ids, 2, 0, "reject different ids tensor" },
+            { guard_kind::diff_x, 2, 0, "reject different x tensor" },
+            { guard_kind::non_bcast, 2, 0, "reject non-broadcast ne11>1" },
+            { guard_kind::diff_type, 2, 0, "reject different weight type" },
+            { guard_kind::diff_shape, 2, 0, "reject different weight shape N" },
+            { guard_kind::mid_compute, 2, 0, "reject intervening computed op" },
+            { guard_kind::mid_view, 1, 1, "allow intervening non-computed VIEW" },
+            { guard_kind::chain3, 2, 1, "3-op chain pairs only first two" },
+        };
+        for (const guard_spec & sp : specs) {
+            ggml_context * ctx = ggml_init({ 24 * ggml_tensor_overhead() + 5 * ggml_graph_overhead(), nullptr, true });
+            REQUIRE(ctx != nullptr);
+            const int       ne11 = sp.kind == guard_kind::non_bcast ? n_ids : 1;
+            const int       nb   = sp.kind == guard_kind::diff_shape ? 96 : 64;
+            const ggml_type tb   = sp.kind == guard_kind::diff_type ? GGML_TYPE_Q8_0 : GGML_TYPE_Q4_0;
+
+            ggml_tensor * wa   = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, k, 64, n_as);
+            ggml_tensor * wb   = ggml_new_tensor_3d(ctx, tb, k, nb, n_as);
+            ggml_tensor * wc   = sp.kind == guard_kind::chain3 ? ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, k, 64, n_as) : nullptr;
+            ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, ne11, tokens);
+            ggml_tensor * x2   = sp.kind == guard_kind::diff_x ? ggml_dup_tensor(ctx, x) : x;
+            ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, tokens);
+            ggml_tensor * ids2 = sp.kind == guard_kind::diff_ids ? ggml_dup_tensor(ctx, ids) : ids;
+            ggml_tensor * mid_in =
+                sp.kind == guard_kind::mid_compute ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, tokens) : nullptr;
+            ggml_tensor * a = ggml_mul_mat_id(ctx, wa, x, ids);
+            ggml_tensor * mid =
+                sp.kind == guard_kind::mid_compute ? ggml_rms_norm(ctx, mid_in, 1e-5f) :
+                sp.kind == guard_kind::mid_view    ? ggml_view_1d(ctx, a, 64, 0) :
+                                                     nullptr;
+            ggml_tensor * b = ggml_mul_mat_id(ctx, wb, x2, ids2);
+            ggml_tensor * c = wc != nullptr ? ggml_mul_mat_id(ctx, wc, x, ids) : nullptr;
+
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            REQUIRE(buf != nullptr);
+
+            const auto qa = quantize_weights(GGML_TYPE_Q4_0, k, 64 * n_as, 811);
+            const auto qb = quantize_weights(tb, k, nb * n_as, 812);
+            ggml_backend_tensor_set(wa, qa.data(), 0, qa.size());
+            ggml_backend_tensor_set(wb, qb.data(), 0, qb.size());
+            if (wc != nullptr) {
+                const auto qc = quantize_weights(GGML_TYPE_Q4_0, k, 64 * n_as, 813);
+                ggml_backend_tensor_set(wc, qc.data(), 0, qc.size());
+            }
+            const auto xv = random_values(ggml_nelements(x), 821, 1.5f);
+            ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+            if (x2 != x) {
+                const auto xv2 = random_values(ggml_nelements(x2), 822, 1.5f);
+                ggml_backend_tensor_set(x2, xv2.data(), 0, ggml_nbytes(x2));
+            }
+            const std::vector<int32_t> rv  = { -1, 0, 1, 2, 2, 2, 3, 1, 0, 0, 3, -1, 1, 2, 3, 0 };
+            const std::vector<int32_t> rv2 = { 3, 2, 1, 0, -1, 1, 0, 2, 3, 3, 1, 0, 2, -1, 0, 1 };
+            ggml_backend_tensor_set(ids, rv.data(), 0, ggml_nbytes(ids));
+            if (ids2 != ids) {
+                ggml_backend_tensor_set(ids2, rv2.data(), 0, ggml_nbytes(ids2));
+            }
+            if (mid_in != nullptr) {
+                const auto mv = random_values(ggml_nelements(mid_in), 823, 1.0f);
+                ggml_backend_tensor_set(mid_in, mv.data(), 0, ggml_nbytes(mid_in));
+            }
+
+            // Compute separate references
+            std::vector<ggml_tensor *> outs = { a, b };
+            if (c != nullptr) {
+                outs.push_back(c);
+            }
+            std::vector<std::vector<float>> refs(outs.size());
+            for (size_t oi = 0; oi < outs.size(); oi++) {
+                ggml_cgraph * one = ggml_new_graph(ctx);
+                ggml_build_forward_expand(one, outs[oi]);
+                REQUIRE(ggml_backend_graph_compute(backend, one) == GGML_STATUS_SUCCESS);
+                refs[oi].resize(ggml_nelements(outs[oi]));
+                ggml_backend_tensor_get(outs[oi], refs[oi].data(), 0, ggml_nbytes(outs[oi]));
+            }
+
+            ggml_cgraph * g = ggml_new_graph(ctx);
+            ggml_build_forward_expand(g, a);
+            if (mid != nullptr) {
+                ggml_build_forward_expand(g, mid);
+            }
+            ggml_build_forward_expand(g, b);
+            if (c != nullptr) {
+                ggml_build_forward_expand(g, c);
+            }
+
+            env_override trace("GGML_FLAGOS_TRACE_LAUNCH", "1");
+            log_capture  log;
+            for (ggml_tensor * y : outs) {
+                std::vector<float> p(ggml_nelements(y), NAN);
+                ggml_backend_tensor_set(y, p.data(), 0, ggml_nbytes(y));
+            }
+            const bool        ok_g = ggml_backend_graph_compute(backend, g) == GGML_STATUS_SUCCESS;
+            const std::string tr   = log.take();
+            bool              same = ok_g && count_lines_with(tr, " mul_mat_id.quantize ") == sp.want_q &&
+                                     count_lines_with(tr, " mul_mat_id.gemm_reuse ") == sp.want_reuse;
+            for (size_t oi = 0; oi < outs.size(); oi++) {
+                std::vector<float> got(ggml_nelements(outs[oi]));
+                ggml_backend_tensor_get(outs[oi], got.data(), 0, ggml_nbytes(outs[oi]));
+                same = same && std::memcmp(got.data(), refs[oi].data(), ggml_nbytes(outs[oi])) == 0;
+            }
+            note(same, sp.name);
+
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+
+    // 3. Direct spacemit_mmid_pair unit checks: overlap guards, contract identity, missing kernel, supports() refusal, layout mismatch
+    {
+        ggml_context * ctx = ggml_init({ 12 * ggml_tensor_overhead(), nullptr, true });
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * wa  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, 256, 64, 4);
+        ggml_tensor * wb  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, 256, 64, 4);
+        ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, 4);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 4);
+        ggml_tensor * a   = ggml_mul_mat_id(ctx, wa, x, ids);
+        ggml_tensor * b   = ggml_mul_mat_id(ctx, wb, x, ids);
+
+        const spacemit_op * mmid_op = spacemit_find_op(ops, a, buft);
+        REQUIRE(mmid_op != nullptr && mmid_op->n_steps == 2);
+
+        std::vector<uint8_t> mem_a(ggml_nbytes(a), 0);
+        std::vector<uint8_t> mem_b(ggml_nbytes(b), 0);
+        std::vector<uint8_t> mem_x(ggml_nbytes(x), 0);
+        std::vector<uint8_t> mem_ids(ggml_nbytes(ids), 0);
+        a->data   = mem_a.data();
+        b->data   = mem_b.data();
+        x->data   = mem_x.data();
+        ids->data = mem_ids.data();
+
+        note(spacemit_mmid_pair(ops, mmid_op, a, b), "direct predicate accepts clean pair");
+
+        // Overlap a with x (src[1])
+        a->data = mem_x.data() + 64;
+        note(!spacemit_mmid_pair(ops, mmid_op, a, b), "direct predicate rejects a overlapping src[1]");
+
+        // Overlap a with ids (src[2])
+        a->data = mem_ids.data();
+        note(!spacemit_mmid_pair(ops, mmid_op, a, b), "direct predicate rejects a overlapping src[2]");
+        a->data = mem_a.data();
+
+        // Non-int8 2-step contract rejected even with n_steps == 2
+        spacemit_plugin_kernel fake_q = *mmid_op->steps[0];
+        fake_q.name                   = "mul_mat_id.f16.products";
+        spacemit_op fake_op           = *mmid_op;
+        fake_op.steps[0]              = &fake_q;
+        note(!spacemit_mmid_pair(ops, &fake_op, a, b), "direct predicate rejects non-int8 2-step contract");
+
+        // Missing optional kernel (legacy plugin without mul_mat_id.gemm_reuse)
+        spacemit_ops ops_no_reuse = ops;
+        ops_no_reuse.mmid_reuse   = {};
+        note(!spacemit_mmid_pair(ops_no_reuse, mmid_op, a, b), "direct predicate rejects absent optional kernel");
+
+        // Optional kernel supports() predicate refusal and acceptance
+        spacemit_plugin_kernel reuse_k = *ops.mmid_reuse.steps[0];
+        spacemit_ops           ops_sup = ops;
+        reuse_k.supports               = [](const ggml_tensor *) { return false; };
+        ops_sup.mmid_reuse.steps[0]    = &reuse_k;
+        note(!spacemit_mmid_pair(ops_sup, mmid_op, a, b), "direct predicate honors optional kernel supports()==false");
+        reuse_k.supports               = [](const ggml_tensor *) { return true; };
+        note(spacemit_mmid_pair(ops_sup, mmid_op, a, b), "direct predicate honors optional kernel supports()==true");
+
+        // Different tensor layouts (same type and shape, different physical layout)
+        static const ggml_tensor * s_wa_ptr = nullptr;
+        s_wa_ptr                            = wa;
+        spacemit_plugin_v1 fake_table       = *table;
+        fake_table.tensor_layout            = [](const ggml_tensor * t) -> uint32_t { return t == s_wa_ptr ? 1u : 2u; };
+        spacemit_ops ops_lay                = ops;
+        ops_lay.table                       = &fake_table;
+        note(!spacemit_mmid_pair(ops_lay, mmid_op, a, b), "direct predicate rejects mismatched weight layouts");
+
+        ggml_free(ctx);
+    }
+
+    // 4. Failure recovery on a paired graph with invalid expert IDs (-2 and n_as) at tokens = 1 and tokens = 4
+    for (int tokens : { 1, 4 }) {
+        const int      k = 256, n = 64, n_as = 4, n_ids = 2;
+        ggml_context * ctx = ggml_init({ 12 * ggml_tensor_overhead() + 4 * ggml_graph_overhead(), nullptr, true });
+        REQUIRE(ctx != nullptr);
+        ggml_tensor * wa  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, k, n, n_as);
+        ggml_tensor * wb  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, k, n, n_as);
+        ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, tokens);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_ids, tokens);
+        ggml_tensor * a   = ggml_mul_mat_id(ctx, wa, x, ids);
+        ggml_tensor * b   = ggml_mul_mat_id(ctx, wb, x, ids);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        REQUIRE(buf != nullptr);
+
+        const auto qa = quantize_weights(GGML_TYPE_Q4_0, k, n * n_as, 840 + tokens);
+        const auto qb = quantize_weights(GGML_TYPE_Q4_0, k, n * n_as, 850 + tokens);
+        const auto xv = random_values(ggml_nelements(x), 860 + tokens, 1.5f);
+        ggml_backend_tensor_set(wa, qa.data(), 0, qa.size());
+        ggml_backend_tensor_set(wb, qb.data(), 0, qb.size());
+        ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+
+        std::vector<int32_t> good((size_t) (n_ids * tokens));
+        for (size_t idx = 0; idx < good.size(); idx++) {
+            good[idx] = (int32_t) (idx % (size_t) n_as);
+        }
+        ggml_backend_tensor_set(ids, good.data(), 0, ggml_nbytes(ids));
+
+        ggml_cgraph * ga   = ggml_new_graph(ctx);
+        ggml_cgraph * gb   = ggml_new_graph(ctx);
+        ggml_cgraph * both = ggml_new_graph(ctx);
+        ggml_build_forward_expand(ga, a);
+        ggml_build_forward_expand(gb, b);
+        ggml_build_forward_expand(both, a);
+        ggml_build_forward_expand(both, b);
+
+        REQUIRE(ggml_backend_graph_compute(backend, ga) == GGML_STATUS_SUCCESS);
+        std::vector<float> ref_a(ggml_nelements(a));
+        ggml_backend_tensor_get(a, ref_a.data(), 0, ggml_nbytes(a));
+        REQUIRE(ggml_backend_graph_compute(backend, gb) == GGML_STATUS_SUCCESS);
+        std::vector<float> ref_b(ggml_nelements(b));
+        ggml_backend_tensor_get(b, ref_b.data(), 0, ggml_nbytes(b));
+
+        for (int32_t bad_id : { -2, n_as }) {
+            std::vector<int32_t> bad = good;
+            bad.back()               = bad_id;
+            ggml_backend_tensor_set(ids, bad.data(), 0, ggml_nbytes(ids));
+            const bool failed = ggml_backend_graph_compute(backend, both) != GGML_STATUS_SUCCESS;
+
+            const std::vector<float> poison(ggml_nelements(a), NAN);
+            ggml_backend_tensor_set(ids, good.data(), 0, ggml_nbytes(ids));
+            ggml_backend_tensor_set(a, poison.data(), 0, ggml_nbytes(a));
+            ggml_backend_tensor_set(b, poison.data(), 0, ggml_nbytes(b));
+            const bool recovered = ggml_backend_graph_compute(backend, both) == GGML_STATUS_SUCCESS;
+            std::vector<float> got_a(ggml_nelements(a)), got_b(ggml_nelements(b));
+            ggml_backend_tensor_get(a, got_a.data(), 0, ggml_nbytes(a));
+            ggml_backend_tensor_get(b, got_b.data(), 0, ggml_nbytes(b));
+            const bool exact = recovered && std::memcmp(got_a.data(), ref_a.data(), ggml_nbytes(a)) == 0 &&
+                               std::memcmp(got_b.data(), ref_b.data(), ggml_nbytes(b)) == 0;
+            note(failed && exact, "paired invalid-id failure and byte-exact recovery");
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+
+    ggml_backend_free(backend);
+    std::printf("mmid     gate/up packed-input reuse (mixed routing, uid-cache hit + mutated inputs, sync-launch, "
+                "rejection/overlap/contract/supports guards, invalid-id recovery): %d/%d\n",
+                n_ok, n_total);
+    return n_ok == n_total ? 0 : 1;
+}
+
 static int check_mul_mat_id(ggml_backend_dev_t dev, bool host, bool full) {
     // the direct calls run on the calling core: on the K3 that is an X100 core, which has no IME instructions, so
     // they run there only with the reference kernels
@@ -11389,8 +11830,9 @@ static int check_mul_mat_id(ggml_backend_dev_t dev, bool host, bool full) {
                 "Q8_0, what test-backend-ops' CPU computes with): max NMSE %.2e, at test-backend-ops' three Q6_K "
                 "shapes quantized with an imatrix %.2e (bound %.0e)\n",
                 worst_readback[0], worst_readback[1], k_mul_mat_max_nmse);
-    return check_mul_mat_id_groups(dev, host) != 0 || check_mul_mat_id_queue(dev, host) != 0 ||
-                   check_mul_mat_id_q4_1(dev, host) != 0 || check_mul_mat_id_q4_0s(dev, host) != 0 ?
+    return check_mul_mat_id_reuse(dev) != 0 || check_mul_mat_id_groups(dev, host) != 0 ||
+                   check_mul_mat_id_queue(dev, host) != 0 || check_mul_mat_id_q4_1(dev, host) != 0 ||
+                   check_mul_mat_id_q4_0s(dev, host) != 0 ?
                1 :
                0;
 }

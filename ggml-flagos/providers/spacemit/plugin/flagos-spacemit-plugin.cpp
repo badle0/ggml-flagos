@@ -414,6 +414,8 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
           spacemit_mul_mat_id_workspace },
         { "mul_mat_id.gemm", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_mul_mat_id_gemm, nullptr,
           spacemit_mul_mat_id_workspace },
+        { "mul_mat_id.gemm_reuse", -1, SPACEMIT_KERNEL_FLAG_FUSION_PASS, spacemit_mul_mat_id_gemm_reuse, nullptr,
+          spacemit_mul_mat_id_workspace },
         { "flash_attn", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_flash_attn,
           spacemit_flash_attn_one_step_supported, nullptr },
         { "flash_attn.split.partial", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_flash_attn_split_partial,

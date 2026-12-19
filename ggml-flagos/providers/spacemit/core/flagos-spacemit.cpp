@@ -319,6 +319,20 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool want
             continue;
         }
         ggml_tensor * node  = ggml_graph_node(cgraph, i);
+        if (node->op == GGML_OP_MUL_MAT_ID && op->n_steps == 2 && d->ops.mmid_reuse.n_steps != 0) {
+            int j = i + 1;
+            while (j < n_nodes && pl->node_op[j] == nullptr) {
+                ++j;
+            }
+            if (j < n_nodes && pl->node_op[j] == op &&
+                spacemit_mmid_pair(d->ops, op, node, ggml_graph_node(cgraph, j))) {
+                ggml_tensor * other = ggml_graph_node(cgraph, j);
+                expand(node, op, node);
+                expand(other, &d->ops.mmid_reuse, other);
+                i = j;
+                continue;
+            }
+        }
         const int32_t state = pl->state_role.empty() ? SPACEMIT_STATE_NONE : pl->state_role[i];
         if (state == SPACEMIT_STATE_SKIP) {
             continue;

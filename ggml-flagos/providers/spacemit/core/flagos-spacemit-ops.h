@@ -44,6 +44,7 @@ struct spacemit_ops {
     spacemit_op                  state_direct       = {};
     spacemit_op                  state_start        = {};
     spacemit_op                  rms_norm_mul       = {};
+    spacemit_op                  mmid_reuse         = {};
 };
 
 // binds every contract's step names and optional passes to table->kernels(); false, with detail naming the step, when a
@@ -58,6 +59,9 @@ const spacemit_op * spacemit_find_op(const spacemit_ops & ops, const ggml_tensor
 
 // the shared workspace the op needs for node on n_tiles tiles: the largest of its steps' workspace_size(node, n_tiles)
 size_t spacemit_op_workspace(const spacemit_op * op, const ggml_tensor * node, uint32_t n_tiles);
+
+// Two validated, consecutive int8 MUL_MAT_ID nodes can share packed inputs and tile-local routing.
+bool spacemit_mmid_pair(const spacemit_ops & ops, const spacemit_op * op, const ggml_tensor * a, const ggml_tensor * b);
 
 // A convolution pair, by the graph's structure alone (no data address): node ci of g is a CONCAT along dimension 0 of
 // F32 [3, C, 1] state columns and F32 [n, C, 1] tokens (any strides) into a contiguous F32 [n + 3, C, 1, 1], not an
