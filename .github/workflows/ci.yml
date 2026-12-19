@@ -81,14 +81,32 @@ jobs:
         run: |
           set -e
           cd "$RUNNER_TEMP"
-          rm -rf ggml-flagos-src
+          cloned=0
           for i in 1 2 3 4 5; do
-            git -c http.version=HTTP/1.1 clone "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" ggml-flagos-src && break
+            rm -rf ggml-flagos-src
+            if git -c http.version=HTTP/1.1 clone "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" ggml-flagos-src; then
+              cloned=1
+              break
+            fi
+            echo "git clone attempt $i/5 failed; retrying in 10s"
             sleep 10
           done
+          [ "$cloned" -eq 1 ]
           cd ggml-flagos-src
-          # GITHUB_SHA is the exact commit (merge commit for PRs) this workflow run tests
-          git -c http.version=HTTP/1.1 fetch --depth 1 origin "$GITHUB_SHA"
+          # GITHUB_SHA is the exact commit (merge commit for PRs) this workflow run tests;
+          # skip the extra fetch when the clone already contains it
+          if ! git cat-file -e "${GITHUB_SHA}^{commit}" 2>/dev/null; then
+            fetched=0
+            for i in 1 2 3 4 5; do
+              if git -c http.version=HTTP/1.1 fetch --depth 1 origin "$GITHUB_SHA"; then
+                fetched=1
+                break
+              fi
+              echo "git fetch attempt $i/5 failed; retrying in 10s"
+              sleep 10
+            done
+            [ "$fetched" -eq 1 ]
+          fi
           git checkout -f "$GITHUB_SHA"
           # llama.cpp submodule: use a local tarball cache when the pin matches, so the
           # ~40min flaky network clone is skipped; fall back to the network otherwise
@@ -97,10 +115,16 @@ jobs:
             mkdir -p llama.cpp
             tar xzf "$HOME/ci-cache/llamacpp-$SHA.tar.gz" -C llama.cpp
           else
+            sub_ok=0
             for i in 1 2 3 4 5; do
-              git -c http.version=HTTP/1.1 submodule update --init && break
+              if git -c http.version=HTTP/1.1 submodule update --init; then
+                sub_ok=1
+                break
+              fi
+              echo "submodule update attempt $i/5 failed; retrying in 10s"
               sleep 10
             done
+            [ "$sub_ok" -eq 1 ]
           fi
           [ -f llama.cpp/CMakeLists.txt ]
           echo "SRC_DIR=$PWD" >> "$GITHUB_ENV"

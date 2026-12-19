@@ -43,7 +43,7 @@ push 到 main 时自动触发（双模型全跑；连续 push 时旧的排队运
 commit，正在跑的手动运行不受影响）；也可手动 `workflow_dispatch`，输入 `model`
 可选择单跑一档（`Qwen3-0.6B-Q4_0` / `Qwen3-4B-Q4_0`）或全部（`all`）。
 对每个模型跑 `spacemit_check.py --model-only`（算子矩阵已由 `ci.yml` 的 `--quick` 在同一 commit 验证，避免在单块 K3 上重复 3 遍）；模型需预先放置在板子上
-（`~/models/`）；日志保留在 `~/ci-acceptance-logs-$MODEL`。单次 `--quick` 为 **60 项**，单模型 `--model-only`（`--fast-ppl`）为 **19 项**（完整合一运行共 **79 项**）：
+（`~/models/`）；日志保留在 `~/ci-acceptance-logs-$MODEL`。单次 `--quick` 为 **60 项**，单模型 `--model-only`（`--fast-ppl`，未启用 `--perf-baseline`）为 **18 项**（完整合一运行共 **78 项**）：
 
 **工具 / ABI（10 项）：** `flagos-check-core`、`-provider`、`-registry`、`-target`、
 `-spacemit`（含参考内核与 `FLAGOS_SPACEMIT_DISABLE=1`、插件加载器检查）、`list-devices`、
@@ -66,13 +66,13 @@ commit，正在跑的手动运行不受影响）；也可手动 `workflow_dispat
 | SWIGLU | 12 | FILL | 10 | SIGMOID / SOFTPLUS | 8 / 8 |
 | SILU / ABS / SGN | 7 / 7 / 7 | SQRT / CLAMP | 3 / 3 | SCALE / DUP | 2 / 2 |
 
-**模型端到端（约 22 项，速率优先验收规则）：** provider 与纯 CPU 各跑一遍 `llama-completion`：权重与
-KV cache 摆放到 provider（每一层 IGPU offload）、`-fa auto` 时 flash attention 留在
+**模型端到端（`--fast-ppl` 18 项 / 完整模式 19 项，速率优先验收规则）：** provider 与纯 CPU 各跑一遍 `llama-completion`（`-c 4096`）：全层 offload 且模型权重与
+KV cache 摆放到 provider（IGPU offload）、`-fa auto` 时 flash attention 留在
 provider 上、每个 token 占 1 个图分裂、贪心生成速度；Q8_0 KV cache 与 context shift
 运行；多 slot `llama-server`（4 slot 统一 KV cache、prompt cache 复用、
-`--cache-reuse` KV 平移、短追问一致性、贪心回复与 `llama-completion` 一致）；
+`--cache-reuse` KV 平移、短追问一致性、贪心回复直接复用 provider 侧 `model-enabled` 的 `llama-completion` 输出作一致性校验）；
 **速率优先的 PPL / KLD / 吞吐门禁**：
-- **单侧 PPL 门禁**：相对 CPU 困惑度仅对升高设限——硬阈值 `≤ +5.0%`（`--ppl-tol`）、告警区 `+2.0% ~ +5.0%`（`--ppl-warn`，`[WARN]` 不阻塞 CI），低于 CPU 从不判失败；自洽性（`-fa auto` vs `-fa on` 及按名禁用 op）放宽至 `≤ 2.0%`；支持 `--cpu-ppl-cache DIR` 缓存单线程 CPU 基线与 `kld-base.bin`，`--fast-ppl`（4 chunk、跳过 `-ub 1` KLD）供每次 push 快速验收；
+- **单侧 PPL 门禁**：相对 CPU 困惑度仅对升高设限——硬阈值 `≤ +5.0%`（`--ppl-tol`）、告警区 `+2.0% ~ +5.0%`（`--ppl-warn`，`[WARN]` 不阻塞 CI），低于 CPU 从不判失败；自洽性（`-fa auto` vs `-fa on` 及按名禁用 op）放宽至 `≤ 2.0%`；支持 `--cpu-ppl-cache DIR` 缓存 CPU 基线与 `kld-base.bin`，`--fast-ppl`（4 chunk、跳过 `-ub 1` KLD）供每次 push 快速验收；当 `kld-base.bin` 可用时，`ppl-enabled`（`-fa on`）在单次 `llama-perplexity --kl-divergence` 中同时产出 `-fa on` PPL、前 2 chunk 累计 PPL 与 512-token 批 KLD；
 - **数值化 KLD 门禁**：`mean KLD ≤ 0.05`（`--kld-limit`）为硬失败线，`≤ 0.01` 为参考目标（超出时输出信息提示）；
 - **吞吐速率门禁（Rate Summary）**：`llama-bench` 输出 `pp128` / `tg128`（及 `--depth` 下的 `tg32@d0/1024/4096`、`pp512@d4096`）汇总表并采集 SoC 温度（>75°C 告警）；配合 `--perf-baseline JSON` / `--save-perf-baseline JSON` 与 `--perf-floor 0.95`，任一指标低于基线 `0.95x` 即判失败。
 

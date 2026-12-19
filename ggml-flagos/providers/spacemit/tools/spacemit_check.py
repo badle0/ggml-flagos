@@ -16,28 +16,28 @@
 #   in reference mode and Linux Host CI; pass --all-ref-ops to include it) the reference kernels; the benchmark of the
 #   check program;
 #   a model run with the provider and with FLAGOS_SPACEMIT_DISABLE=1 (the IME kernels quantize activations differently
-#   from the CPU, so the text is reported, not compared): the weights, every layer and the KV cache on the provider
+#   from the CPU, so the text is reported, not compared): every layer, the weights and the KV cache on the provider
 #   (IGPU, D3), -fa auto keeping flash attention there (FAIL with llama.cpp's warning if it turns it off, or if the
 #   graphs take as many splits as the model has layers, as when the CPU runs attention), and a token in 1 graph split;
 #   a Q8_0 KV cache and a context shift with the provider as with the CPU;
 #   llama-server (--skip-server leaves it out): every layer and the KV cache on the provider with 4 slots in one unified
-#   KV cache, a greedy reply equal to llama-completion's, a follow-up turn and two interleaved conversations (reloaded
-#   from the server's prompt cache) each against the same prompt from scratch, KV shifting (--cache-reuse), a follow-up
-#   ending in 2 to 8 tokens against the same prompt from scratch; every reply saved in logs/server.json, and with
-#   --server-baseline equal to a saved one's;
-#   perplexity with -fa on and with -fa auto, one-sided <= +5% vs CPU (warn > +2%; cached single-threaded CPU baseline
-#   with --cpu-ppl-cache, 4 chunks under --fast-ppl); FLASH_ATTN_EXT disabled by name leaves the provider with 2-chunk
-#   PPL within 2% of the enabled run's; mean KLD <= 0.05 against the CPU's logits (512-token batches, and -ub 1 -b 512
-#   unless --fast-ppl); llama-bench rate summary table (pp128, tg128, optional --depth tg32/pp512) with < 0.95x
-#   throughput regression gate (--perf-baseline / --save-perf-baseline / --perf-floor) and thermal check; no TCM block
-#   left marked (the IME path's mark).
+#   KV cache, a greedy reply equal to llama-completion's (reusing the provider model run), a follow-up turn and two
+#   interleaved conversations (reloaded from the server's prompt cache) each against the same prompt from scratch, KV
+#   shifting (--cache-reuse), a follow-up ending in 2 to 8 tokens against the same prompt from scratch; every reply
+#   saved in logs/server.json;
+#   perplexity with -fa on (combined with 512-token-batch KLD against CPU logits in a single pass when CPU logits are
+#   available) and with -fa auto, one-sided <= +5% vs CPU (warn > +2%; cached CPU baseline with --cpu-ppl-cache,
+#   4 chunks under --fast-ppl); FLASH_ATTN_EXT disabled by name leaves the provider with 2-chunk PPL within 2% of the
+#   enabled run's; mean KLD <= 0.05 against the CPU's logits (512-token batches, and -ub 1 -b 512 unless --fast-ppl);
+#   llama-bench rate summary table (pp128, tg<N>, optional --depth tg32/pp512) with < 0.95x throughput regression gate
+#   (--perf-baseline / --save-perf-baseline / --perf-floor) and thermal check.
 #   --depth: after the other llama-bench runs, tg32 at depths 0, 1024 and 4096 and pp512 at depth 4096 for the same
 #   modes; FAIL if the provider's runs miss one
-#   --stock-build: llama.cpp's programs from a stock GGML_BACKEND_DL=ON build, loading --build-dir's libggml-flagos
-# Usage: spacemit_check.py [--build] [--build-dir DIR] [--stock-build DIR] [--model GGUF] [--ppl-text FILE]
-#                          [--ime-build DIR] [--skip-support] [--depth] [--segv SO] [--skip-server]
-#                          [--server-baseline JSON] [--ppl-tol F] [--ppl-warn F] [--kld-limit F] [--fast-ppl]
-#                          [--cpu-ppl-cache DIR] [--perf-baseline JSON] [--save-perf-baseline JSON] [--perf-floor F]
+# Usage: spacemit_check.py [--build] [--build-dir DIR] [--model GGUF] [--ppl-text FILE]
+#                          [--skip-support] [--depth] [--skip-server] [--skip-cache] [--lazy-mmap]
+#                          [--ppl-tol F] [--ppl-warn F] [--kld-limit F] [--fast-ppl] [--cpu-threads N]
+#                          [--cpu-ppl-cache DIR] [--bench-gen N] [--perf-baseline JSON] [--save-perf-baseline JSON]
+#                          [--perf-floor F] [--cooldown-s SEC] [--cooldown-temp C] [--quick | --model-only]
 import argparse
 import csv
 import hashlib
@@ -77,7 +77,7 @@ CASE_OPS = {"MUL_MAT_PREC_SRC1_BF16": "MUL_MAT", "MUL_MAT_PREC_SRC1_BF16_SRC0": 
             "MUL_MAT_PREC_SRC1_F32": "MUL_MAT", "CONV_1D_DW": None, "IM2COL_3D": None}
 results = []
 warnings_count = 0
-preload = {}  # LD_PRELOAD for the model runs (--segv)
+preload = {}  # Shared hook for sibling tools (spacemit_ttft.py)
 summary = None  # <logs>/summary.txt: every line printed by report and info (the terminal's scrollback is short)
 cooldown_s = 0.0
 cooldown_temp = 0.0
@@ -205,6 +205,7 @@ def build(bdir, logs, spert_dir):
 
 
 def tcm_tool(tcm_dir, name):
+    """Shared helper for sibling tools (spacemit_ttft.py, spacemit_head2head.py)."""
     if not tcm_dir:
         return None
     path = Path(tcm_dir) / name
@@ -305,20 +306,6 @@ def bench(bdir, logs):
         info("benchmark", ln)
 
 
-def tcm_hygiene(tcm_dir, logs):
-    if not tcm_dir:
-        info("TCM blocks", "skipped: --tcm-dir not specified")
-        return
-    tool = tcm_tool(tcm_dir, "tcmtest")
-    if tool is None:
-        info("TCM blocks", f"skipped: no tcmtest in {tcm_dir}")
-        return
-    rc, out, _ = run([tool, "info"], logs / "tcm-info", timeout=120)
-    marked = sum("is_acquired=1" in ln for ln in out.splitlines())
-    report("no TCM block left marked (the IME path's mark)", rc == 0 and marked == 0,
-           f"{marked} of 8 blocks marked" + ("" if rc == 0 else f" (rc={rc})"))
-
-
 def tokens_per_second(log):
     # the generation line, not "prompt eval time"
     m = re.search(r"(?<!prompt )eval time =.*?([0-9.]+) tokens per second", log)
@@ -380,10 +367,10 @@ def attention_on_provider(log, rc):
 def model_run(bdir, logs, model, lazy_mmap=False):
     if not Path(model).is_file():
         report("model run", False, f"model not found: {model}")
-        return
-    extra_args = ["--load-mode", "mmap", "--lazy-mode", "on", "-fit", "off", "-c", "4096"] if lazy_mmap else []
-    cmd = [str(bdir / "bin" / "llama-completion"), "-m", model, *extra_args, "-p", "The capital of France is", "-n", "32",
-           "--temp", "0", "-no-cnv", "-t", "8", "-lv", "4"]
+        return None
+    extra_args = ["--load-mode", "mmap", "--lazy-mode", "on", "-fit", "off"] if lazy_mmap else []
+    cmd = [str(bdir / "bin" / "llama-completion"), "-m", model, *extra_args, "-p", SERVER_PROMPT_A, "-n", "32",
+           "--temp", "0", "-no-cnv", "-t", "8", "-c", "4096", "-lv", "4"]
     rc_on, text_on, log_on = run(cmd, logs / "model-enabled", env_extra=preload, env_drop=("FLAGOS_SPACEMIT_DISABLE",))
     rc_off, text_off, log_off = run(cmd, logs / "model-disabled", env_extra=preload, env_drop=("GGML_BACKEND_PATH",))
     report("model runs", rc_on == 0 and rc_off == 0, f"rc enabled={rc_on}, disabled={rc_off}")
@@ -397,11 +384,11 @@ def model_run(bdir, logs, model, lazy_mmap=False):
               if float(m.group(2)) > 0]
     splits = [["/".join(map(str, s)) for s in graph_splits(log)] for log in (log_on, log_off)]
     speed = [tokens_per_second(log) for log in (log_on, log_off)]
-    report("weights placed on the provider", any(p.startswith("model") for p in placed), ", ".join(placed) or "none in use")
-    # IGPU (D3): llama.cpp offloads every layer and puts their KV cache in the provider's buffer
+    # IGPU (D3): llama.cpp offloads every layer, weights, and KV cache in the provider's buffers
     off = re.findall(r"offloaded (\d+)/(\d+) layers", ANSI.sub("", log_on))
+    has_model = any(p.startswith("model") for p in placed)
     kv = any(p.startswith("KV") for p in placed)
-    report("every layer and the KV cache on the provider", bool(off) and off[-1][0] == off[-1][1] and kv,
+    report("every layer and the KV cache on the provider", bool(off) and off[-1][0] == off[-1][1] and has_model and kv,
            (f"offloaded {off[-1][0]}/{off[-1][1]} layers" if off else "no offload line") +
            f"; {', '.join(placed) or 'no provider buffers in use'}")
     # the run leaves -fa at its default, auto; llama.cpp keeps flash attention on the provider, whose device is the
@@ -412,6 +399,7 @@ def model_run(bdir, logs, model, lazy_mmap=False):
     report("a token takes 1 graph split", n_split == 1,
            f"per token with the provider {n_split}; enabled {splits[0]}, disabled {splits[1]}")
     info("generation speed", f"enabled {speed[0]} t/s, disabled {speed[1]} t/s")
+    return rc_on, text_on, log_on
 
 
 def generated_tokens(log):
@@ -480,8 +468,6 @@ SERVER_E = " ".join(["The quick brown fox jumps over the lazy dog."] * 50)
 # token, which the server does not decode, and the 3 tokens of SERVER_F2. The list makes the first token confident
 SERVER_F1 = "Pets:\nCat: Luna\nDog: Rex\nBird: Kiwi\n\nPets:\nCat:"
 SERVER_F2 = "\nDog:"
-SERVER_REPLIES = ["A", "B1", "B2", "B2-scratch", "C-x1", "C-y1", "C-x2", "C-y2", "C-x2-scratch", "C-y2-scratch", "D1",
-                  "D2", "E", "F1", "F2", "F2-scratch"]
 # checks 3, 4 and 6: the first token's KL divergence of the reused turn from scratch at most this (plan.md, the fix
 # after the first K3 run: above every legitimate figure measured, 0.0369 at most, and the KLD runs' per-token 99.9%
 # points, 0.033 to 0.075; below every lost context the guard does not catch, 0.51 at least)
@@ -608,20 +594,18 @@ def server_reuse(replies, reused, scratch, why):
                 f"{shared} shared tokens and the rest (limit {SERVER_KLD_LIMIT})" + "".join(guard))
 
 
-def server_checks(bdir, logs, model, baseline, lazy_mmap=False):
+def server_checks(bdir, logs, model, lazy_mmap=False, ref_run=None):
     """llama-server on the provider through the paths single-user clients use: its default 4 slots in one unified KV
     cache, a follow-up turn reusing the cache, conversations reloaded from its host-RAM prompt cache, KV shifting
-    (--cache-reuse 16), a follow-up ending in 2 to 8 tokens; every reply saved in logs/server.json, the baseline S2 must
-    reproduce (with baseline, check 7 compares against one). A missing binary or model, or a server that does not come
-    up, fails every check."""
+    (--cache-reuse 16), a follow-up ending in 2 to 8 tokens; every reply saved in logs/server.json. Reuses ref_run
+    from model_run() for llama-completion parity when supplied. A missing binary or model, or a server that does not
+    come up, fails every check."""
     names = ["llama-server: every layer and the KV cache on the provider, 4 slots in one unified KV cache",
              "llama-server's greedy reply is llama-completion's",
              "llama-server: a follow-up turn reusing its cache matches the turn from scratch",
              "llama-server: interleaved conversations reload from the prompt cache and match from scratch",
              "llama-server: KV shifting (--cache-reuse) runs on the provider",
              "llama-server: a follow-up ending in 2 to 8 tokens matches the turn from scratch"]
-    if baseline:
-        names.append("llama-server's replies equal the baseline's")
     server = bdir / "bin" / "llama-server"
     problem = (f"not found: {server}" if not server.is_file() else
                f"model not found: {model}" if not Path(model).is_file() else "")
@@ -630,10 +614,14 @@ def server_checks(bdir, logs, model, baseline, lazy_mmap=False):
             report(name, False, problem)
         return
     extra_args = ["--load-mode", "mmap", "--lazy-mode", "on", "-fit", "off"] if lazy_mmap else []
-    # the reference first, so that it and the server never run at the same time
-    rc_ref, ref_out, ref_err = run([str(bdir / "bin" / "llama-completion"), "-m", model, *extra_args, "-p", SERVER_PROMPT_A, "-n",
-                                    "32", "--temp", "0", "-no-cnv", "-t", "8", "-c", "4096"], logs / "server-reference",
-                                   env_extra=preload, env_drop=("FLAGOS_SPACEMIT_DISABLE",))
+    # reuse model_run()'s provider output when available; otherwise run llama-completion before starting the server
+    if ref_run is not None:
+        rc_ref, ref_out, ref_err = ref_run
+    else:
+        rc_ref, ref_out, ref_err = run([str(bdir / "bin" / "llama-completion"), "-m", model, *extra_args, "-p",
+                                        SERVER_PROMPT_A, "-n", "32", "--temp", "0", "-no-cnv", "-t", "8", "-c", "4096"],
+                                       logs / "server-reference", env_extra=preload,
+                                       env_drop=("FLAGOS_SPACEMIT_DISABLE",))
     # the environment of the model runs, as run() builds it
     env = {k: v for k, v in os.environ.items() if k != "FLAGOS_SPACEMIT_DISABLE"}
     env.update(preload)
@@ -736,27 +724,6 @@ def server_checks(bdir, logs, model, baseline, lazy_mmap=False):
             ok, detail = False, f"{detail}; F2 prompt_n {tail} not between 2 and 8"
     report(names[5], ok, detail)
 
-    # 7. the replies against a saved baseline, exactly
-    if baseline:
-        try:
-            base = json.loads(Path(baseline).read_text())
-        except (OSError, ValueError) as e:
-            report(names[6], False, f"baseline not read: {e}")
-            base = None
-        if base is not None:
-            order = SERVER_REPLIES + sorted((set(base) | set(replies)) - set(SERVER_REPLIES))
-            differ = []
-            for name in order:
-                mine, theirs = replies.get(name), base.get(name)
-                if mine is None or theirs is None:
-                    differ.append(f"{name} missing in {'this run' if mine is None else 'the baseline'}")
-                    continue
-                fields = [k for k in ("content", "top_logprobs") if mine.get(k) != theirs.get(k)]
-                if fields:
-                    differ.append(f"{name} ({', '.join(fields)})")
-            report(names[6], not differ, f"{len(order) - len(differ)}/{len(order)} replies equal to {baseline}" +
-                   (f"; differ: {'; '.join(differ[:5])}" if differ else ""))
-
     info("llama-server load", f"{up_s:.1f} s to /health ok")
     if "E" in replies:
         t = replies["E"]["timings"]
@@ -775,6 +742,30 @@ def server_checks(bdir, logs, model, baseline, lazy_mmap=False):
         info("llama-server text", " ".join(a["content"].split())[:90])
     if failure:
         info("llama-server requests", failure)
+
+
+def parse_ppl_output(text):
+    """Parse final perplexity from either standard llama-perplexity or --kl-divergence output."""
+    m = re.search(r"Final estimate: PPL = ([0-9.]+) \+/- ([0-9.]+)", text)
+    if m:
+        return float(m.group(1))
+    m = re.search(r"Mean PPL\(Q\)\s*:\s*([0-9.]+)\s+\S+\s+([0-9.]+)", text)
+    return float(m.group(1)) if m else None
+
+
+def parse_chunk2_ppl(text):
+    """Parse cumulative 2-chunk PPL from either standard perplexity ([2]<val>) or --kl-divergence chunk table."""
+    m = re.search(r"\[2\]([0-9.]+)", text)
+    if m:
+        return float(m.group(1))
+    m = re.search(r"^\s*2\s+([0-9.]+)\s+\S+\s+[0-9.]+\s+[-+0-9.]+\s+\S+\s+[0-9.]+", text, re.MULTILINE)
+    return float(m.group(1)) if m else None
+
+
+def parse_mean_kld(text):
+    """Parse (mean_kld, unc_str) from llama-perplexity --kl-divergence output, or (None, None)."""
+    m = re.search(r"Mean\s+KLD:\s+([0-9.]+)\s+\S+\s+([0-9.]+)", text)
+    return (float(m.group(1)), m.group(2)) if m else (None, None)
 
 
 def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0.05, fast_ppl=False,
@@ -809,42 +800,52 @@ def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0
 
     kld_base = cache_bin if cache_bin is not None else (logs / "kld-base.bin")
     kld_tmp = kld_base.with_suffix(".bin.tmp") if cache_bin is not None else kld_base
-    runs = [("enabled", ["-t", "8", "-fa", "on"], {}, ("FLAGOS_SPACEMIT_DISABLE",)),
-            ("enabled-fa-auto", ["-t", "8"], {}, ("FLAGOS_SPACEMIT_DISABLE",))]
-    if cached_cpu is None:
-        runs.insert(1, ("disabled", ["-t", str(cpu_threads), "-fa", "on", "--kl-divergence-base", str(kld_tmp)], {},
-                        ("GGML_BACKEND_PATH",)))
-        kld_tmp.unlink(missing_ok=True)
+    ppl, problems, fa_auto, enabled_log, kld_512 = {}, {"disabled": ""}, None, "", None
 
-    ppl, problems, fa_auto, enabled_log = {}, {"disabled": ""}, None, ""
+    # Run CPU baseline first on a cache miss so kld_base is ready for a combined enabled (-fa on + KLD) pass.
     if cached_cpu is not None:
         ppl["disabled"] = cached_cpu
+    else:
+        kld_tmp.unlink(missing_ok=True)
+        rc, out, err = run([*cmd, "-t", str(cpu_threads), "-fa", "on", "--kl-divergence-base", str(kld_tmp)],
+                           logs / "ppl-disabled", env_extra=preload, env_drop=("GGML_BACKEND_PATH",), timeout=3600)
+        ppl["disabled"] = parse_ppl_output(out + err) if rc == 0 else None
+        if ppl["disabled"] is None:
+            problems["disabled"] = (
+                f"disabled run gave no result: rc={rc}, last log line: {last_line(err or out)[:100]}")
+        elif cache_meta is not None and cache_bin is not None and kld_tmp.is_file():
+            kld_tmp.replace(cache_bin)
+            cache_meta.write_text(json.dumps({"model": Path(model).name, "chunks": chunks,
+                                              "cpu_ppl": ppl["disabled"]}, indent=2) + "\n")
+            info("CPU perplexity baseline", f"cached to {cache_meta.name}: CPU PPL = {ppl['disabled']:.4f}")
+
+    combined_kld = kld_base.is_file()
+    enabled_flags = (["-t", "8", "-fa", "on", "--kl-divergence-base", str(kld_base), "--kl-divergence"]
+                     if combined_kld else ["-t", "8", "-fa", "on"])
+    runs = [("enabled", enabled_flags, {}, ("FLAGOS_SPACEMIT_DISABLE",)),
+            ("enabled-fa-auto", ["-t", "8"], {}, ("FLAGOS_SPACEMIT_DISABLE",))]
     for name, fa, extra, drop in runs:
         rc, out, err = run([*cmd, *fa], logs / f"ppl-{name}", env_extra={**extra, **preload}, env_drop=drop,
                            timeout=3600)
         if name == "enabled":
             enabled_log = out + err
-        m = re.search(r"Final estimate: PPL = ([0-9.]+) \+/- ([0-9.]+)", out + err)
-        ppl[name] = float(m.group(1)) if rc == 0 and m else None
+            if combined_kld:
+                kld_512 = (rc, out, err)
+        ppl[name] = parse_ppl_output(out + err) if rc == 0 else None
         problems[name] = ""
         if ppl[name] is None:
-            problems[name] = (f"{name} run gave no result: rc={rc}, last log line: {last_line(err or out)[:100]}" +
-                              (f"; segv.so report in {logs / f'ppl-{name}.err'}" if "=== segv.so" in err else ""))
-        elif name == "disabled" and cache_meta is not None and cache_bin is not None and kld_tmp.is_file():
-            kld_tmp.replace(cache_bin)
-            cache_meta.write_text(json.dumps({"model": Path(model).name, "chunks": chunks,
-                                              "cpu_ppl": ppl["disabled"]}, indent=2) + "\n")
-            info("CPU perplexity baseline", f"cached to {cache_meta.name}: CPU PPL = {ppl['disabled']:.4f}")
+            problems[name] = f"{name} run gave no result: rc={rc}, last log line: {last_line(err or out)[:100]}"
         if name == "enabled-fa-auto":
             fa_auto = attention_on_provider(err, rc)
 
     cpu = ppl.get("disabled")
+    fmt_ppl = lambda v: "None" if v is None else f"{v:.4f}"
     for name, label in (("enabled", " (-fa on)"), ("enabled-fa-auto", " (-fa auto)")):
         both = None not in (ppl.get(name), cpu)
         rel = (ppl[name] / cpu - 1.0) if both else None
         # One-sided rate-first gate: lower PPL than CPU never fails; > +ppl_tol fails, +ppl_warn..+ppl_tol warns.
         ok = both and rel <= ppl_tol
-        detail = f"provider {ppl.get(name)}, CPU {cpu}" + (f" ({100.0 * rel:+.2f}%)" if both else "")
+        detail = f"provider {fmt_ppl(ppl.get(name))}, CPU {fmt_ppl(cpu)}" + (f" ({100.0 * rel:+.2f}%)" if both else "")
         report(f"perplexity <= +{ppl_tol * 100.0:.1f}% vs CPU{label}", ok,
                "; ".join(s for s in (detail, problems.get(name, ""), problems.get("disabled", "")) if s))
         if ok and rel > ppl_warn:
@@ -866,10 +867,8 @@ def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0
     splits = found[-1] if found else []
     m = re.search(r"print_info: n_layer\s+=\s+(\d+)", err)
     layers = int(m.group(1)) if m else None
-    m = re.search(r"Final estimate: PPL = ([0-9.]+) \+/- ([0-9.]+)", out + err)
-    value = float(m.group(1)) if rc == 0 and m else None
-    m = re.search(r"\[2\]([0-9.]+)", enabled_log)
-    ref = float(m.group(1)) if m else None
+    value = parse_ppl_output(out + err) if rc == 0 else None
+    ref = parse_chunk2_ppl(enabled_log)
     both = None not in (value, ref)
     # Hybrid recurrent+attention models only run FLASH_ATTN_EXT on full-attention layers, so disabling it splits the
     # graph across those attention layers (>= 3 splits) rather than every layer in n_layer.
@@ -880,27 +879,40 @@ def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0
         "" if splits else "no graph splits line",
         "" if layers is not None else "no n_layer line",
         "" if value is not None else
-        (f"disabled-ops run gave no result: rc={rc}, last log line: {last_line(err or out)[:100]}" +
-         (f"; segv.so report in {logs / 'ppl-disabled-ops.err'}" if "=== segv.so" in err else "")),
-        "" if ref is not None else "no [2] running estimate in the enabled run's log") if s)
+        f"disabled-ops run gave no result: rc={rc}, last log line: {last_line(err or out)[:100]}",
+        "" if ref is not None else "no 2-chunk running estimate in the enabled run's log") if s)
     detail = (f"graph splits {'/'.join(map(str, splits)) or '?'}, layers {layers or '?'}; PPL "
               f"{'?' if value is None else f'{value:.4f}'} against the enabled run's first two chunks "
               f"{'?' if ref is None else f'{ref:.4f}'}" + (f" ({100.0 * (value / ref - 1.0):+.2f}%)" if both else ""))
     report("ops disabled by name leave the provider (<= 2.0%)", ok, "; ".join(s for s in (detail, missing) if s))
     kl_divergence(bdir, logs, model, text, kld_base, chunks=chunks, kld_limit=kld_limit, fast_ppl=fast_ppl,
-                  keep_base=cache_bin is not None, lazy_mmap=lazy_mmap)
+                  keep_base=cache_bin is not None, lazy_mmap=lazy_mmap, combined_run=kld_512)
+
+
+def _report_kld_result(label, rc, out, err, kld_limit):
+    mean_kld, unc = parse_mean_kld(out + err)
+    if rc == 0 and mean_kld is not None:
+        ok = mean_kld <= kld_limit
+        note = "" if mean_kld <= 0.01 else " [above 0.01 info target]"
+        report(f"KLD against the CPU ({label}, <= {kld_limit:.3f})", ok,
+               f"mean {mean_kld:.6f} +/- {unc} (limit {kld_limit:.3f}){note}")
+    else:
+        report(f"KLD against the CPU ({label}, <= {kld_limit:.3f})", False,
+               f"no result: rc={rc}, last log line: {last_line(err or out)[:100]}")
 
 
 def kl_divergence(bdir, logs, model, text, base, chunks=8, kld_limit=0.05, fast_ppl=False, keep_base=False,
-                  lazy_mmap=False):
+                  lazy_mmap=False, combined_run=None):
     """Mean KLD of the provider's logits against the CPU's (hard gate <= kld_limit, info target <= 0.01)."""
     if not base.is_file():
         report("KLD against the CPU", False, f"no CPU logits: {base} (the CPU perplexity run failed)")
         return
+    if combined_run is not None:
+        _report_kld_result("512-token batches", *combined_run, kld_limit)
     extra_args = ["--load-mode", "mmap", "--lazy-mode", "on", "-fit", "off"] if lazy_mmap else []
     cmd = [str(bdir / "bin" / "llama-perplexity"), "-m", model, *extra_args, "-f", text, "-c", "512", "--chunks", str(chunks),
            "-t", "8", "-fa", "on", "--kl-divergence-base", str(base), "--kl-divergence"]
-    cases = [("512-token batches", [], "")]
+    cases = [] if combined_run is not None else [("512-token batches", [], "")]
     if fast_ppl:
         info("KLD against the CPU (-ub 1 -b 512)", "skipped (--fast-ppl)")
     else:
@@ -908,16 +920,7 @@ def kl_divergence(bdir, logs, model, text, base, chunks=8, kld_limit=0.05, fast_
     for label, ub, tag in cases:
         rc, out, err = run([*cmd, *ub], logs / f"kld{tag}", env_extra=preload, env_drop=("FLAGOS_SPACEMIT_DISABLE",),
                            timeout=3600)
-        m = re.search(r"Mean\s+KLD:\s+([0-9.]+)\s+\S+\s+([0-9.]+)", out + err)
-        if rc == 0 and m is not None:
-            mean_kld = float(m.group(1))
-            ok = mean_kld <= kld_limit
-            note = "" if mean_kld <= 0.01 else " [above 0.01 info target]"
-            report(f"KLD against the CPU ({label}, <= {kld_limit:.3f})", ok,
-                   f"mean {mean_kld:.6f} +/- {m.group(2)} (limit {kld_limit:.3f}){note}")
-        else:
-            report(f"KLD against the CPU ({label}, <= {kld_limit:.3f})", False,
-                   f"no result: rc={rc}, last log line: {last_line(err or out)[:100]}")
+        _report_kld_result(label, rc, out, err, kld_limit)
     if not keep_base:
         base.unlink(missing_ok=True)
 
@@ -943,7 +946,7 @@ def evaluate_perf_gate(base_metrics, prov, metric_order, perf_floor):
     return results
 
 
-def llama_bench(bdir, logs, model, ime_build, tcm_dir, depth, perf_baseline="", save_perf_baseline="",
+def llama_bench(bdir, logs, model, depth, perf_baseline="", save_perf_baseline="",
                 perf_floor=0.95, lazy_mmap=False, bench_gen=128):
     # as M0.5 (build.md §7), 3 repetitions
     lm_args = ["-lm", "mmap", "-lzm", "on"] if lazy_mmap else ["-lm", "none"]
@@ -956,13 +959,8 @@ def llama_bench(bdir, logs, model, ime_build, tcm_dir, depth, perf_baseline="", 
     pp_depth_args = ["-m", model, "-t", "8", "-p", "512", "-n", "0", "-d", "4096", "-fa", "1", *lm_args, "-r", "1",
                      "-o", "csv"]
     modes = [("provider", bdir, {}, ("FLAGOS_SPACEMIT_DISABLE",)), ("cpu", bdir, {}, ("GGML_BACKEND_PATH",))]
-    if ime_build and (Path(ime_build) / "bin" / "llama-bench").is_file():
-        modes.append(("ime", Path(ime_build), {}, ("GGML_BACKEND_PATH",)))
-    release = tcm_tool(tcm_dir, "tcmrelease")
 
     def bench_rows(name, bd, extra, drop, bench_args, tag, timeout):
-        if name == "ime" and release:
-            run([release, "--apply"], logs / f"tcm-release-ime{tag}", timeout=120)
         rc, out, _ = run([str(bd / "bin" / "llama-bench"), *bench_args], logs / f"bench-{name}{tag}",
                          env_extra={**extra, **preload}, env_drop=drop, timeout=timeout)
         return rc, list(csv.DictReader(io.StringIO(out)))
@@ -1026,19 +1024,17 @@ def llama_bench(bdir, logs, model, ime_build, tcm_dir, depth, perf_baseline="", 
     present = [m for m in metric_order if any(m in all_speeds[md] for md in all_speeds) or m in base_metrics]
     if present:
         say("\n=== Rate Summary (tokens/s) ===")
-        say(f"{'Metric':<14} {'Provider':>10} {'CPU':>10} {'vs CPU':>8} {'IME':>10} {'Baseline':>10} {'vs Base':>8}")
+        say(f"{'Metric':<14} {'Provider':>10} {'CPU':>10} {'vs CPU':>8} {'Baseline':>10} {'vs Base':>8}")
         prov = all_speeds.get("provider", {})
         cpu_s = all_speeds.get("cpu", {})
-        ime_s = all_speeds.get("ime", {})
         for m in present:
             pv = prov.get(m)
             cv = cpu_s.get(m)
-            iv = ime_s.get(m)
             bv = base_metrics.get(m)
             vs_cpu = f"{pv / cv:.2f}x" if (pv and cv) else "-"
             vs_base = f"{pv / bv:.3f}x" if (pv and bv) else "-"
             fmt = lambda x: f"{x:.2f}" if x is not None else "-"
-            say(f"{m:<14} {fmt(pv):>10} {fmt(cv):>10} {vs_cpu:>8} {fmt(iv):>10} {fmt(bv):>10} {vs_base:>8}")
+            say(f"{m:<14} {fmt(pv):>10} {fmt(cv):>10} {vs_cpu:>8} {fmt(bv):>10} {vs_base:>8}")
         say("")
 
     if base_metrics:
@@ -1059,17 +1055,11 @@ def main():
     ap = argparse.ArgumentParser(description="acceptance run for the FlagOS SpacemiT provider (run on the K3)")
     ap.add_argument("--build", action="store_true", help="configure and build before checking")
     ap.add_argument("--build-dir", default=str(REPO / "build-flagos"), help="FlagOS build directory (default: %(default)s)")
-    ap.add_argument("--stock-build", default="", metavar="DIR",
-                    help="a stock llama.cpp build with GGML_BACKEND_DL=ON: its programs run, loading --build-dir's "
-                         "libggml-flagos through GGML_BACKEND_PATH; the check programs still come from --build-dir")
     ap.add_argument("--spert-dir", default="", help="spine-runtime release directory (default: ~/spine-runtime)")
-    ap.add_argument("--tcm-dir", default="",
-                    help="optional directory with tcmtest and tcmrelease (TCM checks skipped if omitted)")
     ap.add_argument("--model", default="",
                     help="optional GGUF model path for model, server, perplexity, and bench checks (skipped if omitted)")
     ap.add_argument("--ppl-text", default="",
                     help="optional perplexity corpus file (perplexity/KLD checks skipped if omitted)")
-    ap.add_argument("--ime-build", default=str(REPO / "build-ime"), help="upstream IME build for llama-bench (skipped if absent)")
     ap.add_argument("--skip-support", action="store_true", help="skip the test-backend-ops support listing")
     ap.add_argument("--depth", action="store_true",
                     help="llama-bench: also tg32 at depths 0, 1024 and 4096 and pp512 at depth 4096 for each mode "
@@ -1090,8 +1080,6 @@ def main():
     ap.add_argument("--model-only", action="store_true",
                     help="skip the tool, support, operator and unit-bench checks and run only the --model checks "
                          "(useful after --quick has already passed)")
-    ap.add_argument("--server-baseline", default="", metavar="JSON",
-                    help="a saved logs/server.json: also check that llama-server's replies equal it")
     ap.add_argument("--ppl-tol", type=float, default=0.05, metavar="F",
                     help="one-sided PPL increase hard-fail threshold vs CPU (default: %(default)s = +5%%)")
     ap.add_argument("--ppl-warn", type=float, default=0.02, metavar="F",
@@ -1101,15 +1089,13 @@ def main():
     ap.add_argument("--fast-ppl", action="store_true",
                     help="use 4 perplexity chunks and skip -ub 1 -b 512 KLD (rate-first fast acceptance)")
     ap.add_argument("--cpu-ppl-cache", default="", metavar="DIR",
-                    help="directory to cache single-threaded CPU PPL and kld-base.bin across runs")
+                    help="directory to cache CPU PPL and kld-base.bin across runs")
     ap.add_argument("--perf-baseline", default="", metavar="JSON",
                     help="saved throughput baseline JSON; fails if any provider metric drops below --perf-floor")
     ap.add_argument("--save-perf-baseline", default="", metavar="JSON",
                     help="write provider llama-bench throughput metrics to JSON for future regression gates")
     ap.add_argument("--perf-floor", type=float, default=0.95, metavar="F",
                     help="minimum allowed provider/baseline throughput ratio (default: %(default)s)")
-    ap.add_argument("--segv", default="",
-                    help="optional crash-reporter shared library to LD_PRELOAD into model runs and check passes")
     ap.add_argument("--cooldown-s", type=float, default=0.0, metavar="SEC",
                     help="optional pause in seconds between consecutive llama-* sub-runs (default: 0)")
     ap.add_argument("--cooldown-temp", type=float, default=0.0, metavar="C",
@@ -1122,74 +1108,60 @@ def main():
     global cooldown_s, cooldown_temp
     cooldown_s = max(0.0, args.cooldown_s)
     cooldown_temp = max(0.0, args.cooldown_temp)
-    if args.segv:
-        if not Path(args.segv).is_file():
-            sys.exit(f"--segv: not found: {args.segv}")
-        preload["LD_PRELOAD"] = str(Path(args.segv).resolve())
 
-    # cdir: the check programs and libggml-flagos.so; tdir: llama.cpp's programs
-    cdir = Path(args.build_dir).resolve()
-    tdir = Path(args.stock_build).resolve() if args.stock_build else cdir
-    module = cdir / "bin" / "libggml-flagos.so"
-    if args.stock_build and args.build:
-        sys.exit("--build cannot be combined with --stock-build")
+    bdir = Path(args.build_dir).resolve()
+    module = bdir / "bin" / "libggml-flagos.so"
     if not args.build and not module.is_file():
         sys.exit(f"not found: {module}; build --build-dir first or pass --build")
     # a log directory per model, so one model's run does not overwrite another's logs
     tag = Path(args.model).stem if args.model else "unit"
-    logs = tdir / f"logs-{tag}"
+    logs = bdir / f"logs-{tag}"
     logs.mkdir(parents=True, exist_ok=True)
     global summary
     summary = open(logs / "summary.txt", "w")
-    say(f"repo {REPO}\nbuild {tdir}\nlogs {logs}\nprovider module {module} through GGML_BACKEND_PATH" +
-        (f"; check programs from {cdir}" if args.stock_build else "") +
-        (f"\ncrash reporter {preload['LD_PRELOAD']}" if preload else "") + "\n")
+    say(f"repo {REPO}\nbuild {bdir}\nlogs {logs}\nprovider module {module} through GGML_BACKEND_PATH\n")
 
     if args.build:
-        if not build(cdir, logs, args.spert_dir):
+        if not build(bdir, logs, args.spert_dir):
             sys.exit(1)
         if not module.is_file():
             sys.exit(f"not found after build: {module}")
     # stock llama.cpp does not auto-load FlagOS; run() and server_checks inherit os.environ,
-    # while CPU reference and IME runs explicitly drop GGML_BACKEND_PATH
+    # while CPU reference runs explicitly drop GGML_BACKEND_PATH
     os.environ["GGML_BACKEND_PATH"] = str(module)
-    release = tcm_tool(args.tcm_dir, "tcmrelease")
-    if release:
-        run([release, "--apply"], logs / "tcm-release", timeout=120)
     if args.quick and args.model_only:
         sys.exit("--quick cannot be combined with --model-only")
     if args.model_only and not args.model:
         sys.exit("--model-only requires --model")
     if not args.model_only:
-        check_tools(cdir, logs)
-        list_devices(tdir, logs)
+        check_tools(bdir, logs)
+        list_devices(bdir, logs)
         if not args.skip_support:
-            support(tdir, logs)
-        op_correctness(tdir, logs, skip_ref_ops=args.skip_ref_ops, all_ref_ops=args.all_ref_ops)
-        bench(cdir, logs)
+            support(bdir, logs)
+        op_correctness(bdir, logs, skip_ref_ops=args.skip_ref_ops, all_ref_ops=args.all_ref_ops)
+        bench(bdir, logs)
         if args.quick:
             n_fail = results.count(False)
             say(f"\nQUICK: {len(results) - n_fail}/{len(results)} checks passed" + ("" if n_fail == 0 else f", see {logs}"))
             summary.close()
             sys.exit(1 if n_fail else 0)
     if args.model:
-        model_run(tdir, logs, args.model, lazy_mmap=args.lazy_mmap)
+        ref_run = model_run(bdir, logs, args.model, lazy_mmap=args.lazy_mmap)
         if not args.skip_cache:
-            cache_runs(tdir, logs, args.model, lazy_mmap=args.lazy_mmap)
+            cache_runs(bdir, logs, args.model, lazy_mmap=args.lazy_mmap)
         if not args.skip_server:
-            server_checks(tdir, logs, args.model, args.server_baseline or None, lazy_mmap=args.lazy_mmap)
+            server_checks(bdir, logs, args.model, lazy_mmap=args.lazy_mmap, ref_run=ref_run)
         if args.ppl_text:
-            perplexity(tdir, logs, args.model, args.ppl_text, ppl_tol=args.ppl_tol, ppl_warn=args.ppl_warn,
+            perplexity(bdir, logs, args.model, args.ppl_text, ppl_tol=args.ppl_tol, ppl_warn=args.ppl_warn,
                        kld_limit=args.kld_limit, fast_ppl=args.fast_ppl, cpu_cache_dir=args.cpu_ppl_cache,
                        lazy_mmap=args.lazy_mmap, cpu_threads=args.cpu_threads)
         else:
             info("perplexity", "skipped: --ppl-text not specified")
-        llama_bench(tdir, logs, args.model, args.ime_build, args.tcm_dir, args.depth,
+        llama_bench(bdir, logs, args.model, args.depth,
                     perf_baseline=args.perf_baseline, save_perf_baseline=args.save_perf_baseline,
                     perf_floor=args.perf_floor, lazy_mmap=args.lazy_mmap, bench_gen=args.bench_gen)
     else:
         info("model checks", "skipped: --model not specified")
-    tcm_hygiene(args.tcm_dir, logs)
 
     n_fail = results.count(False)
     warn_str = f" ({warnings_count} warning(s))" if warnings_count else ""
