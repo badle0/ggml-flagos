@@ -594,11 +594,11 @@ void apply_tune_winner_to_step(iluvatar_plan_payload * pl, size_t step_idx,
     m.profile_scratch_off    = win.profile_scratch_off;
 }
 
-void benchmark_and_select_candidate(iluvatar_adapter_context * d, iluvatar_stream_wrap * sw,
-                                    iluvatar_plan_payload * pl, size_t tune_idx, uint64_t ws_addr) {
+enum flagos_core_status benchmark_and_select_candidate(iluvatar_adapter_context * d, iluvatar_stream_wrap * sw,
+                                                       iluvatar_plan_payload * pl, size_t tune_idx, uint64_t ws_addr) {
     iluvatar_pending_tune & pt = pl->pending_tunes[tune_idx];
     if (d->profile == nullptr || pt.candidates.size() <= 1) {
-        return;
+        return FLAGOS_CORE_STATUS_SUCCESS;
     }
 
     // Check whether an earlier step in this same plan already cached the winner.
@@ -609,7 +609,7 @@ void benchmark_and_select_candidate(iluvatar_adapter_context * d, iluvatar_strea
             for (const iluvatar_tune_candidate_plan & cp : pt.candidates) {
                 if (cp.bound->spec.id == it->second) {
                     apply_tune_winner_to_step(pl, pt.step_idx, cp);
-                    return;
+                    return FLAGOS_CORE_STATUS_SUCCESS;
                 }
             }
         }
@@ -621,11 +621,17 @@ void benchmark_and_select_candidate(iluvatar_adapter_context * d, iluvatar_strea
         d->profile->event_create(d->dev, &ev_end) != ILUVATAR_STATUS_SUCCESS) {
         if (ev_start != nullptr) { d->profile->event_destroy(ev_start); }
         if (ev_end != nullptr)   { d->profile->event_destroy(ev_end); }
-        return;
+        GGML_LOG_WARN("FlagOS Iluvatar autotune: profiling events unavailable for %s; retaining default kernel without caching\n",
+                      pt.cache_key.c_str());
+        return FLAGOS_CORE_STATUS_SUCCESS;
     }
 
-    size_t best_idx = 0;
-    float  best_ms  = 1e30f;
+    size_t               best_idx        = 0;
+    float                best_ms         = 1e30f;
+    bool                 any_ok          = false;
+    bool                 launch_failed   = false;
+    enum iluvatar_status last_launch_err = ILUVATAR_STATUS_SUCCESS;
+    enum iluvatar_status sync_err        = ILUVATAR_STATUS_SUCCESS;
 
     for (size_t c = 0; c < pt.candidates.size(); ++c) {
         iluvatar_tune_candidate_plan & cp = pt.candidates[c];
@@ -646,7 +652,10 @@ void benchmark_and_select_candidate(iluvatar_adapter_context * d, iluvatar_strea
         desc.flags                = 0;
 
         // 1 warmup + 3 timed iterations on live tensor/workspace inputs.
-        if (d->table->launch_batch(sw->stream, &desc, 1) != ILUVATAR_STATUS_SUCCESS) {
+        const enum iluvatar_status st_warm = d->table->launch_batch(sw->stream, &desc, 1);
+        if (st_warm != ILUVATAR_STATUS_SUCCESS) {
+            launch_failed   = true;
+            last_launch_err = st_warm;
             continue;
         }
         if (d->profile->event_record(ev_start, sw->stream) != ILUVATAR_STATUS_SUCCESS) {
@@ -654,26 +663,54 @@ void benchmark_and_select_candidate(iluvatar_adapter_context * d, iluvatar_strea
         }
         bool ok = true;
         for (int rep = 0; rep < 3; ++rep) {
-            if (d->table->launch_batch(sw->stream, &desc, 1) != ILUVATAR_STATUS_SUCCESS) {
-                ok = false;
+            const enum iluvatar_status st_rep = d->table->launch_batch(sw->stream, &desc, 1);
+            if (st_rep != ILUVATAR_STATUS_SUCCESS) {
+                launch_failed   = true;
+                last_launch_err = st_rep;
+                ok              = false;
                 break;
             }
         }
-        if (!ok || d->profile->event_record(ev_end, sw->stream) != ILUVATAR_STATUS_SUCCESS ||
-            d->table->stream_synchronize(sw->stream) != ILUVATAR_STATUS_SUCCESS) {
+        if (!ok) {
             continue;
         }
+        if (d->profile->event_record(ev_end, sw->stream) != ILUVATAR_STATUS_SUCCESS) {
+            continue;
+        }
+        const enum iluvatar_status st_sync = d->table->stream_synchronize(sw->stream);
+        if (st_sync != ILUVATAR_STATUS_SUCCESS) {
+            sync_err = st_sync;
+            break;
+        }
         float ms = 0.0f;
-        if (d->profile->event_elapsed_ms(ev_start, ev_end, &ms) == ILUVATAR_STATUS_SUCCESS && ms >= 0.0f) {
-            if (ms < best_ms) {
+        if (d->profile->event_elapsed_ms(ev_start, ev_end, &ms) == ILUVATAR_STATUS_SUCCESS &&
+            std::isfinite(ms) && ms >= 0.0f) {
+            if (!any_ok || ms < best_ms) {
                 best_ms  = ms;
                 best_idx = c;
+                any_ok   = true;
             }
         }
     }
 
     d->profile->event_destroy(ev_start);
     d->profile->event_destroy(ev_end);
+
+    if (sync_err != ILUVATAR_STATUS_SUCCESS) {
+        GGML_LOG_ERROR("FlagOS Iluvatar autotune: stream synchronization failed during %s; aborting without caching\n",
+                       pt.cache_key.c_str());
+        return to_core_status(sync_err);
+    }
+    if (!any_ok) {
+        if (launch_failed) {
+            GGML_LOG_ERROR("FlagOS Iluvatar autotune: all %zu candidates failed to launch for %s; aborting without caching\n",
+                           pt.candidates.size(), pt.cache_key.c_str());
+            return to_core_status(last_launch_err);
+        }
+        GGML_LOG_WARN("FlagOS Iluvatar autotune: timing unavailable for %s; retaining default kernel without caching\n",
+                      pt.cache_key.c_str());
+        return FLAGOS_CORE_STATUS_SUCCESS;
+    }
 
     const iluvatar_tune_candidate_plan & winner = pt.candidates[best_idx];
     apply_tune_winner_to_step(pl, pt.step_idx, winner);
@@ -683,6 +720,7 @@ void benchmark_and_select_candidate(iluvatar_adapter_context * d, iluvatar_strea
         GGML_LOG_INFO("FlagOS Iluvatar autotune: %s -> %s (%.3f ms / 3 reps)\n",
                       pt.cache_key.c_str(), winner.bound->spec.id.c_str(), static_cast<double>(best_ms));
     }
+    return FLAGOS_CORE_STATUS_SUCCESS;
 }
 
 enum flagos_core_status replay_steps_direct(iluvatar_adapter_context * d, iluvatar_stream_wrap * sw,
@@ -733,7 +771,11 @@ enum flagos_core_status replay_steps_direct(iluvatar_adapter_context * d, iluvat
                 if (f_st != FLAGOS_CORE_STATUS_SUCCESS) {
                     return f_st;
                 }
-                benchmark_and_select_candidate(d, sw, pl, tune_cursor, ws_addr);
+                const enum flagos_core_status t_st =
+                    benchmark_and_select_candidate(d, sw, pl, tune_cursor, ws_addr);
+                if (t_st != FLAGOS_CORE_STATUS_SUCCESS) {
+                    return t_st;
+                }
                 ++tune_cursor;
             }
         }

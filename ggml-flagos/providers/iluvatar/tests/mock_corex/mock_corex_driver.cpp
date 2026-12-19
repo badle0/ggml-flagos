@@ -58,7 +58,8 @@ struct mock_captured_op {
 };
 
 struct mock_stream {
-    bool                          capturing = false;
+    bool                          capturing  = false;
+    uint64_t                      sync_calls = 0;
     std::vector<mock_captured_op> captured;
 };
 
@@ -3476,10 +3477,27 @@ CUresult cuStreamDestroy(CUstream hStream) {
     return CUDA_SUCCESS;
 }
 
-CUresult cuStreamSynchronize(CUstream) { return CUDA_SUCCESS; }
+CUresult cuStreamSynchronize(CUstream hStream) {
+    if (hStream != nullptr) {
+        auto * st = static_cast<mock_stream *>(hStream);
+        ++st->sync_calls;
+        const char * fail_on = std::getenv("FLAGOS_ILUVATAR_TEST_FAIL_SYNC_ON_CALL");
+        if (fail_on != nullptr && fail_on[0] != '\0') {
+            const uint64_t target = static_cast<uint64_t>(std::strtoull(fail_on, nullptr, 10));
+            if (target > 0 && st->sync_calls == target) {
+                return CUDA_ERROR_UNKNOWN;
+            }
+        }
+    }
+    return CUDA_SUCCESS;
+}
 
 CUresult cuEventCreate(CUevent * phEvent, unsigned int) {
     if (phEvent == nullptr) return CUDA_ERROR_INVALID_VALUE;
+    const char * fail_ev = std::getenv("FLAGOS_ILUVATAR_TEST_FAIL_EVENT");
+    if (fail_ev != nullptr && std::strcmp(fail_ev, "1") == 0) {
+        return CUDA_ERROR_UNKNOWN;
+    }
     *phEvent = new mock_event;
     return CUDA_SUCCESS;
 }
@@ -3600,6 +3618,10 @@ CUresult cuLaunchKernel(CUfunction f,
     if (f == nullptr || hStream == nullptr || kernelParams == nullptr || gridDimX == 0 || gridDimY == 0 ||
         gridDimZ == 0 || blockDimX == 0 || blockDimY == 0 || blockDimZ == 0) {
         return CUDA_ERROR_INVALID_VALUE;
+    }
+    const char * fail_launch = std::getenv("FLAGOS_ILUVATAR_TEST_FAIL_LAUNCH");
+    if (fail_launch != nullptr && std::strcmp(fail_launch, "1") == 0) {
+        return CUDA_ERROR_UNKNOWN;
     }
     std::lock_guard<std::mutex> lock(g_mu);
     if (g_current_ctx == nullptr) return CUDA_ERROR_UNKNOWN;

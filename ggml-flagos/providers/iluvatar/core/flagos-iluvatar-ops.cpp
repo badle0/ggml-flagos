@@ -1,5 +1,6 @@
 #include "flagos-iluvatar-ops.h"
 #include "flagos-iluvatar-weights.h"
+#include "core/flagos-core-diagnostics.h"
 
 #include "ggml-impl.h"
 
@@ -148,33 +149,6 @@ bool is_2d_row_flattenable(const ggml_tensor * t) {
     }
     return t->nb[2] == static_cast<size_t>(t->ne[1]) * t->nb[1] &&
            t->nb[3] == static_cast<size_t>(t->ne[2]) * t->nb[2];
-}
-
-bool is_op_disabled_by_env(enum ggml_op op) {
-    const char * env = std::getenv("GGML_FLAGOS_DISABLE_OPS");
-    if (env == nullptr || env[0] == '\0') {
-        return false;
-    }
-    const char * name = ggml_op_name(op);
-    if (name == nullptr) {
-        return false;
-    }
-    const size_t nlen = std::strlen(name);
-    const char * p    = env;
-    while (*p != '\0') {
-        while (*p == ',' || *p == ' ' || *p == '\t') {
-            ++p;
-        }
-        const char * start = p;
-        while (*p != '\0' && *p != ',' && *p != ' ' && *p != '\t') {
-            ++p;
-        }
-        const size_t len = static_cast<size_t>(p - start);
-        if (len == nlen && std::memcmp(start, name, nlen) == 0) {
-            return true;
-        }
-    }
-    return false;
 }
 
 bool tensor_on_own_buffer(ggml_backend_buffer_type_t own_buft, const ggml_tensor * t) {
@@ -1753,7 +1727,8 @@ bool supports_flash_attn(const std::vector<iluvatar_bound_kernel> & kernels,
     const ggml_tensor * v    = op->src[2];
     const ggml_tensor * mask = op->src[3];
     const ggml_tensor * sink = op->src[4];
-    if (q == nullptr || k == nullptr || v == nullptr || sink != nullptr) {
+    if (q == nullptr || k == nullptr || v == nullptr || sink != nullptr ||
+        op->src[5] != nullptr || op->src[6] != nullptr || op->src[7] != nullptr) {
         return false;
     }
     if (op->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || k->type != v->type) {
@@ -2427,7 +2402,8 @@ bool supports_mul_mat_id(const std::vector<iluvatar_bound_kernel> & kernels,
     const ggml_tensor * w   = op->src[0];
     const ggml_tensor * x   = op->src[1];
     const ggml_tensor * ids = op->src[2];
-    if (w == nullptr || x == nullptr || ids == nullptr || op->src[3] != nullptr || op->type != GGML_TYPE_F32) {
+    if (w == nullptr || x == nullptr || ids == nullptr || op->src[3] != nullptr || op->src[4] != nullptr ||
+        op->type != GGML_TYPE_F32) {
         return false;
     }
     if (w->view_src != nullptr || w->ne[3] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
@@ -3467,7 +3443,7 @@ bool iluvatar_supports_op(const std::vector<iluvatar_bound_kernel> & kernels,
     if (ggml_op_is_empty(op->op) || ggml_is_empty(op)) {
         return true;
     }
-    if (is_op_disabled_by_env(op->op)) {
+    if (flagos_core_op_disabled(op->op, "FlagOS Iluvatar")) {
         return false;
     }
     if (!node_buffers_ok(own_buft, op) || !node_layouts_ok(op)) {

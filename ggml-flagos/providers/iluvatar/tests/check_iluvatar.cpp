@@ -580,10 +580,16 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         CHECK(ggml_backend_dev_supports_op(dev_iluv, t1));
         CHECK(ggml_backend_dev_supports_op(dev_iluv, out));
 
-        // GGML_FLAGOS_DISABLE_OPS check
+        // GGML_FLAGOS_DISABLE_OPS check (unified comma-only core parser: comma lists disable, spaces do not)
         setenv("GGML_FLAGOS_DISABLE_OPS", "ADD", 1);
         flagos_core_diagnostics_reset();
         CHECK(!ggml_backend_dev_supports_op(dev_iluv, t1));
+        setenv("GGML_FLAGOS_DISABLE_OPS", "MUL,ADD", 1);
+        flagos_core_diagnostics_reset();
+        CHECK(!ggml_backend_dev_supports_op(dev_iluv, t1));
+        setenv("GGML_FLAGOS_DISABLE_OPS", "ADD MUL", 1);
+        flagos_core_diagnostics_reset();
+        CHECK(ggml_backend_dev_supports_op(dev_iluv, t1));
         unsetenv("GGML_FLAGOS_DISABLE_OPS");
         flagos_core_diagnostics_reset();
         CHECK(ggml_backend_dev_supports_op(dev_iluv, t1));
@@ -1097,6 +1103,106 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
                 CHECK(cache_text.find("linear_f32_out_f32_evenk") != std::string::npos);
             }
             std::remove(at_cache_path.c_str());
+        }
+
+        // Verify b13186 optional operands fail-closed on otherwise-supported FLASH_ATTN_EXT and MUL_MAT_ID shapes
+        {
+            ggml_tensor * kv_rows   = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, KV_DEC, 1);
+            ggml_tensor * mask_f16  = ggml_new_tensor_2d(ctx_in, GGML_TYPE_F16, KV_DEC, 1);
+            ggml_tensor * bias_tbl  = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, 4, H_DEC, 1);
+            ggml_tensor * bias_idxs = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, KV_DEC, 1);
+            ggml_tensor * fa_base   = ggml_flash_attn_ext(ctx, q_dec, k_dec, v_dec, mask_f16,
+                                                          1.0f / std::sqrt(float(D_DEC)), 0.0f, 0.0f);
+            CHECK(ggml_backend_dev_supports_op(dev_iluv, fa_base));
+
+            ggml_tensor * fa_rows = ggml_flash_attn_ext_rows(ctx, q_dec, k_dec, v_dec, mask_f16, kv_rows,
+                                                             1.0f / std::sqrt(float(D_DEC)), 0.0f, 0.0f);
+            CHECK(!ggml_backend_dev_supports_op(dev_iluv, fa_rows));
+
+            ggml_tensor * fa_bias = ggml_flash_attn_ext(ctx, q_dec, k_dec, v_dec, mask_f16,
+                                                        1.0f / std::sqrt(float(D_DEC)), 0.0f, 0.0f);
+            ggml_flash_attn_ext_set_bias(fa_bias, bias_tbl, bias_idxs);
+            CHECK(!ggml_backend_dev_supports_op(dev_iluv, fa_bias));
+
+            // MUL_MAT_ID positive control + src[4] (scale_b) without src[3] (scalar & per-expert)
+            ggml_tensor * mw       = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F16, 64, 32, 4);
+            ggml_tensor * mx       = ggml_new_tensor_3d(ctx_in, GGML_TYPE_F32, 64, 1, 2);
+            ggml_tensor * mids     = ggml_new_tensor_2d(ctx_in, GGML_TYPE_I32, 2, 2);
+            ggml_tensor * mmid_ok  = ggml_mul_mat_id(ctx, mw, mx, mids);
+            CHECK(ggml_backend_dev_supports_op(dev_iluv, mmid_ok));
+            ggml_tensor * scale_scalar = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 1);
+            ggml_tensor * scale_exp    = ggml_new_tensor_1d(ctx_in, GGML_TYPE_F32, 4);
+            ggml_tensor * mmid_sb_s    = ggml_mul_mat_id_ext(ctx, mw, mx, mids, nullptr, scale_scalar);
+            CHECK(!ggml_backend_dev_supports_op(dev_iluv, mmid_sb_s));
+            ggml_tensor * mmid_sb_e    = ggml_mul_mat_id_ext(ctx, mw, mx, mids, nullptr, scale_exp);
+            CHECK(!ggml_backend_dev_supports_op(dev_iluv, mmid_sb_e));
+        }
+
+        // Verify autotune fault-injection outcomes on host mock:
+        // (1) profiling event failure -> retains default uncached, succeeds;
+        // (2) all candidate launches fail -> propagates error, skips caching;
+        // (3) candidate 0 succeeds then candidate 1 stream_synchronize fails -> propagates error, skips caching.
+        if (std::strstr(ggml_backend_dev_description(dev_iluv), "host mock") != nullptr) {
+            auto run_autotune_fault = [&](int nx_val, const char * fault_env, const char * fault_val,
+                                          enum ggml_status expect_status) {
+                const std::string fcache =
+                    "/tmp/flagos-iluvatar-autotune-fault-" + std::to_string(::getpid()) + "-" +
+                    std::to_string(nx_val) + ".cache";
+                std::remove(fcache.c_str());
+
+                ggml_backend_t fbe = ggml_backend_dev_init(dev_iluv, nullptr);
+                CHECK(fbe != nullptr);
+                ggml_backend_t       fbes[2] = { fbe, be_cpu };
+                ggml_backend_sched_t fsched  = ggml_backend_sched_new(fbes, nullptr, 2, 256, false, true);
+                CHECK(fsched != nullptr);
+
+                std::vector<uint8_t> fin_mem(ctx_mem), fg_mem(ctx_mem);
+                ggml_init_params     fpin{ fin_mem.size(), fin_mem.data(), true };
+                ggml_init_params     fpg{ fg_mem.size(), fg_mem.data(), true };
+                ggml_context *       fctx_in = ggml_init(fpin);
+                ggml_context *       fctx    = ggml_init(fpg);
+
+                ggml_tensor *         fw  = ggml_new_tensor_2d(fctx_in, GGML_TYPE_F32, K, M_w);
+                ggml_tensor *         fx  = ggml_new_tensor_2d(fctx_in, GGML_TYPE_F32, K, nx_val);
+                ggml_backend_buffer_t fbf = ggml_backend_alloc_ctx_tensors(fctx_in, fbe);
+                CHECK(fbf != nullptr);
+
+                ggml_tensor * fmm = ggml_mul_mat(fctx, fw, fx);
+                ggml_set_output(fmm);
+                ggml_cgraph * fgf = ggml_new_graph(fctx);
+                ggml_build_forward_expand(fgf, fmm);
+
+                std::vector<float> fhw(static_cast<size_t>(K * M_w), 0.1f);
+                std::vector<float> fhx(static_cast<size_t>(K * nx_val), 0.2f);
+                ggml_backend_tensor_set(fw, fhw.data(), 0, fhw.size() * sizeof(float));
+                ggml_backend_tensor_set(fx, fhx.data(), 0, fhx.size() * sizeof(float));
+
+                setenv("GGML_FLAGOS_AUTOTUNE", "on", 1);
+                setenv("GGML_FLAGOS_AUTOTUNE_CACHE", fcache.c_str(), 1);
+                setenv(fault_env, fault_val, 1);
+
+                CHECK(ggml_backend_sched_alloc_graph(fsched, fgf));
+                const enum ggml_status got_st = ggml_backend_sched_graph_compute(fsched, fgf);
+
+                unsetenv(fault_env);
+                unsetenv("GGML_FLAGOS_AUTOTUNE");
+                unsetenv("GGML_FLAGOS_AUTOTUNE_CACHE");
+
+                CHECK(got_st == expect_status);
+                std::ifstream fcheck(fcache);
+                CHECK(!fcheck.good());
+                std::remove(fcache.c_str());
+
+                ggml_backend_sched_free(fsched);
+                ggml_backend_buffer_free(fbf);
+                ggml_free(fctx);
+                ggml_free(fctx_in);
+                ggml_backend_free(fbe);
+            };
+
+            run_autotune_fault(6,  "FLAGOS_ILUVATAR_TEST_FAIL_EVENT",        "1", GGML_STATUS_SUCCESS);
+            run_autotune_fault(10, "FLAGOS_ILUVATAR_TEST_FAIL_LAUNCH",       "1", GGML_STATUS_FAILED);
+            run_autotune_fault(12, "FLAGOS_ILUVATAR_TEST_FAIL_SYNC_ON_CALL", "2", GGML_STATUS_FAILED);
         }
 
         // Verify 0-row CPY into a pre-allocated device view is claimed & skipped cleanly as a no-op
