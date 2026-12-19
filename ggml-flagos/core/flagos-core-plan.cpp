@@ -26,8 +26,12 @@ flagos_core_plan_mode flagos_core_plan_mode_get() {
             const char * var_name = "GGML_FLAGOS_PLAN";
             const char * v        = std::getenv("GGML_FLAGOS_PLAN");
             if (v == nullptr || *v == '\0') {
-                var_name = "FLAGOS_SPACEMIT_PLAN";
-                v        = std::getenv("FLAGOS_SPACEMIT_PLAN");
+                const char * legacy = std::getenv("FLAGOS_SPACEMIT_PLAN");
+                if (legacy != nullptr && *legacy != '\0') {
+                    var_name = "FLAGOS_SPACEMIT_PLAN";
+                    v        = legacy;
+                    GGML_LOG_WARN("%s: FLAGOS_SPACEMIT_PLAN is deprecated; use GGML_FLAGOS_PLAN instead\n", __func__);
+                }
             }
             if (v == nullptr || *v == '\0' || std::strcmp(v, "uid-trust") == 0) {
                 g_mode = flagos_core_plan_mode::uid_trust;

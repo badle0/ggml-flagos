@@ -215,7 +215,8 @@ flagos_core_stats_file * flagos_core_stats_file::get(const char * log_prefix) {
 }
 
 void flagos_core_stats_file::add(const char * launch, int64_t rows, int64_t n_kv, const flagos_core_run_stats & run,
-                                 double graph_us, flagos_core_plan_result plan, double lookup_us, double key_us) {
+                                 double graph_us, flagos_core_plan_result plan, double lookup_us, double key_us,
+                                 const char * device) {
     double kernel_ns = 0.0, busy_ns = 0.0, barrier_ns = 0.0;
     if (run.n_tiles > 0 && run.kernel_ns != nullptr) {
         for (size_t s = 0; s < run.n_steps; s++) {
@@ -234,8 +235,9 @@ void flagos_core_stats_file::add(const char * launch, int64_t rows, int64_t n_kv
         }
     }
     const int64_t               kv_class = n_kv < 0 ? -1 : n_kv < 1024 ? 0 : n_kv < 4096 ? 1024 : 4096;
+    const std::string           dev_key  = device != nullptr && *device != '\0' ? std::string(device) : log_prefix;
     std::lock_guard<std::mutex> lock(mutex);
-    totals & k = kinds[std::make_tuple(std::string(launch), rows, kv_class)];
+    totals & k = kinds[std::make_tuple(dev_key, std::string(launch), rows, kv_class)];
     k.graphs++;
     k.steps += run.n_steps;
     k.launches += run.launches;
@@ -263,15 +265,16 @@ flagos_core_stats_file::~flagos_core_stats_file() {
     }
     for (const auto & [key, k] : kinds) {
         std::fprintf(f,
-                     "{\"launch\":\"%s\",\"rows\":%lld,\"kv\":%lld,\"graphs\":%llu,\"steps\":%llu,\"launches\":%llu,"
-                     "\"tiles\":%u,\"graph_us\":%.3f,\"launch_us\":%.3f,\"kernel_us\":%.3f,\"busy_us\":%.3f,"
-                     "\"barrier_us\":%.3f,\"plan_hits_uid\":%llu,\"plan_misses\":%llu,\"plan_lookup_us\":%.3f,"
-                     "\"plan_key_us\":%.3f,\"graph_captures\":%llu,\"graph_replays\":%llu}\n",
-                     std::get<0>(key).c_str(), (long long) std::get<1>(key), (long long) std::get<2>(key),
-                     (unsigned long long) k.graphs, (unsigned long long) k.steps, (unsigned long long) k.launches,
-                     k.tiles, k.graph_us, k.launch_us, k.kernel_us, k.busy_us, k.barrier_us,
-                     (unsigned long long) k.plan_hits_uid, (unsigned long long) k.plan_misses, k.plan_lookup_us,
-                     k.plan_key_us, (unsigned long long) k.graph_captures, (unsigned long long) k.graph_replays);
+                     "{\"device\":\"%s\",\"launch\":\"%s\",\"rows\":%lld,\"kv\":%lld,\"graphs\":%llu,\"steps\":%llu,"
+                     "\"launches\":%llu,\"tiles\":%u,\"graph_us\":%.3f,\"launch_us\":%.3f,\"kernel_us\":%.3f,"
+                     "\"busy_us\":%.3f,\"barrier_us\":%.3f,\"plan_hits_uid\":%llu,\"plan_misses\":%llu,"
+                     "\"plan_lookup_us\":%.3f,\"plan_key_us\":%.3f,\"graph_captures\":%llu,\"graph_replays\":%llu}\n",
+                     std::get<0>(key).c_str(), std::get<1>(key).c_str(), (long long) std::get<2>(key),
+                     (long long) std::get<3>(key), (unsigned long long) k.graphs, (unsigned long long) k.steps,
+                     (unsigned long long) k.launches, k.tiles, k.graph_us, k.launch_us, k.kernel_us, k.busy_us,
+                     k.barrier_us, (unsigned long long) k.plan_hits_uid, (unsigned long long) k.plan_misses,
+                     k.plan_lookup_us, k.plan_key_us, (unsigned long long) k.graph_captures,
+                     (unsigned long long) k.graph_replays);
     }
     if (to_stderr) {
         std::fflush(f);
@@ -326,15 +329,16 @@ void flagos_core_op_stats_file::sums::add(const flagos_core_run_stats & run, siz
 
 void flagos_core_op_stats_file::add(const char * launch, int64_t rows, int64_t n_kv,
                                     const std::vector<flagos_core_diag_step> & steps, const flagos_core_run_stats & run,
-                                    flagos_core_step_label_fn step_label) {
+                                    flagos_core_step_label_fn step_label, const char * device) {
     const size_t   n     = steps.size();
     const uint32_t tiles = run.n_tiles;
     if (run.n_steps != n || tiles == 0 || run.kernel_ns == nullptr || run.step_barrier_ns == nullptr) {
         return;
     }
-    const uint64_t              shape = structure_of(steps);
+    const uint64_t              shape   = structure_of(steps);
+    const std::string           dev_key = device != nullptr && *device != '\0' ? std::string(device) : log_prefix;
     std::lock_guard<std::mutex> lock(mutex);
-    totals &                    k = kinds[std::make_tuple(std::string(launch), rows, n_kv, shape)];
+    totals &                    k = kinds[std::make_tuple(dev_key, std::string(launch), rows, n_kv, shape)];
     if (!k.seen) {
         k.seen  = true;
         k.tiles = tiles;
@@ -353,7 +357,8 @@ void flagos_core_op_stats_file::add(const char * launch, int64_t rows, int64_t n
     k.later.add(run, n, tiles);
 }
 
-void flagos_core_op_stats_file::write_kind(FILE * f, const std::tuple<std::string, int64_t, int64_t, uint64_t> & key,
+void flagos_core_op_stats_file::write_kind(FILE * f,
+                                           const std::tuple<std::string, std::string, int64_t, int64_t, uint64_t> & key,
                                            const totals & k, const sums & sum, uint64_t graphs, bool first) {
     std::vector<std::string>                   names;
     std::map<std::string, std::vector<size_t>> steps_of;
@@ -391,11 +396,11 @@ void flagos_core_op_stats_file::write_kind(FILE * f, const std::tuple<std::strin
             slowest_n += v;
         }
         std::fprintf(f,
-                     "{\"launch\":\"%s\",\"rows\":%lld,\"n_kv\":%lld,\"structure\":\"%016llx\",\"steps\":%zu,"
-                     "\"tiles\":%u,\"graphs\":%llu,%s\"label\":\"%s\",\"n\":%zu,\"wall_us\":%.3f,\"kernel_us\":%.3f,"
-                     "\"busy_us\":%.3f,\"launch_us\":%.3f,\"tile_us\":[%s],\"slowest\":[%s]}\n",
-                     std::get<0>(key).c_str(), static_cast<long long>(std::get<1>(key)),
-                     static_cast<long long>(std::get<2>(key)), static_cast<unsigned long long>(std::get<3>(key)),
+                     "{\"device\":\"%s\",\"launch\":\"%s\",\"rows\":%lld,\"n_kv\":%lld,\"structure\":\"%016llx\","
+                     "\"steps\":%zu,\"tiles\":%u,\"graphs\":%llu,%s\"label\":\"%s\",\"n\":%zu,\"wall_us\":%.3f,"
+                     "\"kernel_us\":%.3f,\"busy_us\":%.3f,\"launch_us\":%.3f,\"tile_us\":[%s],\"slowest\":[%s]}\n",
+                     std::get<0>(key).c_str(), std::get<1>(key).c_str(), static_cast<long long>(std::get<2>(key)),
+                     static_cast<long long>(std::get<3>(key)), static_cast<unsigned long long>(std::get<4>(key)),
                      k.labels.size(), k.tiles, static_cast<unsigned long long>(graphs), first ? "\"first\":1," : "",
                      name.c_str(), steps_of[name].size(), wall / k.tiles / per, kernel / k.tiles / per, busy / per,
                      name == "(all)" ? 1e3 * sum.launch_us / per : 0.0, tile_us.c_str(), slowest_n.c_str());

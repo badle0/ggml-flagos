@@ -12,7 +12,7 @@ enum class flagos_core_plan_mode {
     uid_trust,  // default: 1-slot key checked before contract expansion; hit reuses plan
 };
 
-// Reads GGML_FLAGOS_PLAN (when non-empty), falling back to FLAGOS_SPACEMIT_PLAN.
+// Reads GGML_FLAGOS_PLAN (when non-empty), falling back to deprecated FLAGOS_SPACEMIT_PLAN with a warning.
 // Unset/empty/"uid-trust" -> uid_trust; "none" -> none; unknown values warn once and keep uid_trust.
 flagos_core_plan_mode flagos_core_plan_mode_get();
 

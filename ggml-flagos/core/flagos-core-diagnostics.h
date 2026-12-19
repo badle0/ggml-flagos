@@ -74,7 +74,7 @@ class flagos_core_stats_file {
     static flagos_core_stats_file * get(const char * log_prefix = "FlagOS");
 
     void add(const char * launch, int64_t rows, int64_t n_kv, const flagos_core_run_stats & run, double graph_us,
-             flagos_core_plan_result plan, double lookup_us, double key_us);
+             flagos_core_plan_result plan, double lookup_us, double key_us, const char * device = nullptr);
 
     ~flagos_core_stats_file();
 
@@ -94,11 +94,11 @@ class flagos_core_stats_file {
         double   plan_lookup_us = 0.0, plan_key_us = 0.0;
     };
 
-    std::string                                                 log_prefix;
-    std::string                                                 path;
-    bool                                                        to_stderr = false;
-    std::mutex                                                  mutex;
-    std::map<std::tuple<std::string, int64_t, int64_t>, totals> kinds;
+    std::string                                                              log_prefix;
+    std::string                                                              path;
+    bool                                                                     to_stderr = false;
+    std::mutex                                                               mutex;
+    std::map<std::tuple<std::string, std::string, int64_t, int64_t>, totals> kinds;
 };
 
 class flagos_core_op_stats_file {
@@ -106,7 +106,8 @@ class flagos_core_op_stats_file {
     static flagos_core_op_stats_file * get(const char * log_prefix = "FlagOS");
 
     void add(const char * launch, int64_t rows, int64_t n_kv, const std::vector<flagos_core_diag_step> & steps,
-             const flagos_core_run_stats & run, flagos_core_step_label_fn step_label = nullptr);
+             const flagos_core_run_stats & run, flagos_core_step_label_fn step_label = nullptr,
+             const char * device = nullptr);
 
     ~flagos_core_op_stats_file();
 
@@ -137,12 +138,12 @@ class flagos_core_op_stats_file {
         sums                     later;
     };
 
-    static void write_kind(FILE * f, const std::tuple<std::string, int64_t, int64_t, uint64_t> & key,
+    static void write_kind(FILE * f, const std::tuple<std::string, std::string, int64_t, int64_t, uint64_t> & key,
                            const totals & k, const sums & s, uint64_t graphs, bool first);
 
-    std::string                                                           log_prefix;
-    std::string                                                           path;
-    bool                                                                  to_stderr = false;
-    std::mutex                                                            mutex;
-    std::map<std::tuple<std::string, int64_t, int64_t, uint64_t>, totals> kinds;
+    std::string                                                                        log_prefix;
+    std::string                                                                        path;
+    bool                                                                               to_stderr = false;
+    std::mutex                                                                         mutex;
+    std::map<std::tuple<std::string, std::string, int64_t, int64_t, uint64_t>, totals> kinds;
 };

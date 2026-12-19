@@ -573,10 +573,10 @@ ggml_status core_backend_graph_compute(ggml_backend_t backend, ggml_cgraph * cgr
         const char * launch   = mode == flagos_core_launch_kind::per_step ? "per-step" : "per-split";
         const double graph_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
         if (stats != nullptr) {
-            stats->add(launch, rows, n_kv, ctx->run_stats, graph_us, plan_res, lookup_us, key_us);
+            stats->add(launch, rows, n_kv, ctx->run_stats, graph_us, plan_res, lookup_us, key_us, dev->name.c_str());
         }
         if (counted_ops) {
-            op_stats->add(launch, rows, n_kv, diag_steps, ctx->run_stats, dev->ops.step_label);
+            op_stats->add(launch, rows, n_kv, diag_steps, ctx->run_stats, dev->ops.step_label, dev->name.c_str());
         }
     }
     return ok ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;

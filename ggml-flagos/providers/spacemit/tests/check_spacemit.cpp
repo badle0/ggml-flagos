@@ -4496,7 +4496,7 @@ static int check_embedding(ggml_backend_dev_t dev) {
     uint64_t             hits = 0;
     for (int i = 0; i < 2; i++) {
         env_override         switch_off("GGML_FLAGOS_DISABLE_OPS", i == 1 ? "GET_ROWS" : nullptr);
-        env_override         plan_switch("FLAGOS_SPACEMIT_PLAN", "uid-trust");
+        env_override         plan_switch("GGML_FLAGOS_PLAN", "uid-trust");
         lookup_graph         l;
         REQUIRE(l.init(dev, t, 7));
         ggml_backend_t       both[2] = { backend, cpu };
@@ -9063,7 +9063,7 @@ static int check_conv_pair(ggml_backend_dev_t dev) {
     const spacemit_plugin_kernel * k_stash = entry("ssm_conv.f32.stashed");
     REQUIRE(k_tail != nullptr && k_stash != nullptr && k_stash->workspace_size != nullptr);
     const ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
-    env_override                     plan_default("FLAGOS_SPACEMIT_PLAN", nullptr);
+    env_override                     plan_default("GGML_FLAGOS_PLAN", nullptr);
 
     const conv_pair_case cases[] = {
   // what,                                          n,    C, n_s, kw, variant, fused
@@ -9465,7 +9465,7 @@ static int check_rms_norm_mul_pair(ggml_backend_dev_t dev) {
     }
     // Scheduler + plan cache: miss (1 pair) -> trusted hit (0 pairs, identical bytes) -> off (miss, 0 pairs)
     {
-        env_override     plan_sw("FLAGOS_SPACEMIT_PLAN", "uid-trust");
+        env_override     plan_sw("GGML_FLAGOS_PLAN", "uid-trust");
         env_override     sw_on("FLAGOS_SPACEMIT_RMS_NORM_MUL", "on");
         ggml_init_params params = { ggml_tensor_overhead() * 12 + ggml_graph_overhead(), nullptr, true };
         ggml_context *   ctx    = ggml_init(params);
@@ -12269,7 +12269,7 @@ static int check_state_pass(ggml_backend_dev_t dev) {
     REQUIRE(k_direct != nullptr && k_direct->fn != nullptr && k_direct->workspace_size != nullptr);
     REQUIRE(k_start != nullptr && k_start->fn != nullptr && k_start->workspace_size == nullptr);
     const ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
-    env_override                     plan_default("FLAGOS_SPACEMIT_PLAN", nullptr);
+    env_override                     plan_default("GGML_FLAGOS_PLAN", nullptr);
     // the direct calls run on the calling core: its bytes are the device's only where both run the same kernels
 #if defined(__riscv)
     const bool exact_direct = *reference_label() != '\0';
@@ -12753,7 +12753,7 @@ static int check_layer(ggml_backend_dev_t dev) {
 
 //
 // S1 steps 3, 3b and 3c (plan.md "S1 step 3 spec" §3, "S1 step 3b spec" §3, "S1 step 3c spec" §3): the plan cache's
-// probes under FLAGOS_SPACEMIT_PLAN=none and uid-trust (the default)
+// probes under GGML_FLAGOS_PLAN=none and uid-trust (the default)
 //
 
 // one Qwen3-like layer (build_layer, down projection Q4_0) built once on the provider and on the CPU, computed as often
@@ -12956,7 +12956,7 @@ static bool plan_key_probe(const ggml_cgraph * g) {
 }
 
 // The probes of plan.md "S1 design" §3 ("S1 step 3b spec" §3, "S1 step 3c spec" §3) under each setting of
-// FLAGOS_SPACEMIT_PLAN, none and uid-trust, each on a fresh backend (an empty cache and workspace), with the counters
+// GGML_FLAGOS_PLAN, none and uid-trust, each on a fresh backend (an empty cache and workspace), with the counters
 // read around every graph (hits by uid / misses under uid-trust): (a) one layer graph computed twice as the same object
 // (stamped with a uid): a miss, then a hit; (e) the same structure built again as new objects with the same uid: a
 // miss (the key's pointer walk); (b) the same structure as new objects, uid 0: a miss; (c) RoPE's base changed and (d)
@@ -12990,30 +12990,31 @@ static int check_plan(ggml_backend_dev_t dev) {
     // restores the switch after)
     bool default_ok = true;
     {
-        env_override             unset("FLAGOS_SPACEMIT_PLAN", nullptr);
+        env_override             unset("GGML_FLAGOS_PLAN", nullptr);
+        env_override             unset_legacy("FLAGOS_SPACEMIT_PLAN", nullptr);
         const spacemit_plan_mode got = spacemit_plan_mode_get();
         if (got != spacemit_plan_mode::uid_trust) {
-            std::fprintf(stderr, "FAIL: plan, probe (n): FLAGOS_SPACEMIT_PLAN unset gave mode %d, not uid-trust\n",
+            std::fprintf(stderr, "FAIL: plan, probe (n): GGML_FLAGOS_PLAN unset gave mode %d, not uid-trust\n",
                          (int) got);
             g_failures++;
             default_ok = false;
         }
     }
     {
-        env_override             none("FLAGOS_SPACEMIT_PLAN", "none");
+        env_override             none("GGML_FLAGOS_PLAN", "none");
         const spacemit_plan_mode got = spacemit_plan_mode_get();
         if (got != spacemit_plan_mode::none) {
-            std::fprintf(stderr, "FAIL: plan, probe (n): FLAGOS_SPACEMIT_PLAN=none gave mode %d, not none\n", (int) got);
+            std::fprintf(stderr, "FAIL: plan, probe (n): GGML_FLAGOS_PLAN=none gave mode %d, not none\n", (int) got);
             g_failures++;
             default_ok = false;
         }
     }
     {
         // the setting removed in step 3c: unknown now, so the default, with one warning
-        env_override             old("FLAGOS_SPACEMIT_PLAN", "uid");
+        env_override             old("GGML_FLAGOS_PLAN", "uid");
         const spacemit_plan_mode got = spacemit_plan_mode_get();
         if (got != spacemit_plan_mode::uid_trust) {
-            std::fprintf(stderr, "FAIL: plan, probe (n): FLAGOS_SPACEMIT_PLAN=uid gave mode %d, not uid-trust\n",
+            std::fprintf(stderr, "FAIL: plan, probe (n): GGML_FLAGOS_PLAN=uid gave mode %d, not uid-trust\n",
                          (int) got);
             g_failures++;
             default_ok = false;
@@ -13021,7 +13022,7 @@ static int check_plan(ggml_backend_dev_t dev) {
     }
 
     for (const char * setting : { "none", "uid-trust" }) {
-        env_override   plan_switch("FLAGOS_SPACEMIT_PLAN", setting);
+        env_override   plan_switch("GGML_FLAGOS_PLAN", setting);
         const bool     on      = std::strcmp(setting, "none") != 0;  // uid-trust: the cache on, a hit trusted
         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
         REQUIRE(backend != nullptr);
@@ -13063,7 +13064,7 @@ static int check_plan(ggml_backend_dev_t dev) {
             n_compared++;
             const auto it = none_outputs.find(name);
             if (it == none_outputs.end() || !same_bytes(it->second, out)) {
-                std::fprintf(stderr, "FAIL: plan %s: output %s differs from FLAGOS_SPACEMIT_PLAN=none's\n", setting, name);
+                std::fprintf(stderr, "FAIL: plan %s: output %s differs from GGML_FLAGOS_PLAN=none's\n", setting, name);
                 g_failures++;
                 return false;
             }
@@ -13303,7 +13304,7 @@ static int check_plan(ggml_backend_dev_t dev) {
         }
         probe("(n)", default_ok, true);
         ggml_backend_free(backend);
-        std::printf("plan     FLAGOS_SPACEMIT_PLAN=%s: probes %d/%d passed (a same object twice, b same structure as "
+        std::printf("plan     GGML_FLAGOS_PLAN=%s: probes %d/%d passed (a same object twice, b same structure as "
                     "new objects, c RoPE base changed, d 7 tokens, e a stamped uid on other objects, f "
                     "FLAGOS_SPACEMIT_ATTN flipped, l the same value set again, g replay after a larger graph, h a graph "
                     "view, j a refusal%s, o a node unflagged after the store, m another uid on the same objects%s, "
@@ -13772,7 +13773,7 @@ static int check_diagnostics(ggml_backend_dev_t dev) {
                 run.reset(2, 1);
                 run.n_steps = 2;
                 run.n_tiles = 1;
-                counters.add("per-split", 1, -1, run, 123.0, spacemit_plan_result::off, 1.0, 1.0);
+                counters.add("per-split", 1, -1, run, 123.0, spacemit_plan_result::off, 1.0, 1.0, "FlagOS:SpacemiT:0");
             }  // the destructor writes
             std::fflush(stderr);
             dup2(saved, fileno(stderr));
@@ -13787,7 +13788,7 @@ static int check_diagnostics(ggml_backend_dev_t dev) {
                     all = line;
                 }
             }
-            stats_stderr = lines == 1 && all.rfind("{\"launch\":\"per-split\",\"rows\":1,\"kv\":-1,\"graphs\":1,", 0) == 0;
+            stats_stderr = lines == 1 && all.rfind("{\"device\":\"FlagOS:SpacemiT:0\",\"launch\":\"per-split\",\"rows\":1,\"kv\":-1,\"graphs\":1,", 0) == 0;
         }
         if (!stats_stderr) {
             std::fprintf(stderr, "FAIL: diagnostics, GGML_FLAGOS_STATS=-: no single JSON line on stderr (%s)\n",

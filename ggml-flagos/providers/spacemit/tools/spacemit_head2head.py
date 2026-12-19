@@ -1355,7 +1355,7 @@ def parse_op_stats_top(path: Path, top_k: int = 10) -> dict[str, Any]:
             continue
         if rec.get("first") == 1:
             continue
-        key = (rec.get("launch"), rec.get("rows"), rec.get("n_kv"), rec.get("structure"))
+        key = (rec.get("device"), rec.get("launch"), rec.get("rows"), rec.get("n_kv"), rec.get("structure"))
         by_kind.setdefault(key, []).append(rec)
 
     if not by_kind:
@@ -1380,6 +1380,7 @@ def parse_op_stats_top(path: Path, top_k: int = 10) -> dict[str, Any]:
     steps.sort(key=lambda r: float(r.get("wall_us", 0.0)), reverse=True)
     total_wall = float(all_rec.get("wall_us", 0.0)) or 1.0
     return {
+        "device": all_rec.get("device"),
         "rows": all_rec.get("rows"),
         "n_kv": all_rec.get("n_kv"),
         "graphs": all_rec.get("graphs"),

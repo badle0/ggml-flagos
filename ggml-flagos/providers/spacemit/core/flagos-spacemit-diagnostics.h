@@ -109,8 +109,8 @@ class spacemit_stats_file {
     }
 
     void add(const char * launch, int64_t rows, int64_t n_kv, const spacemit_run_stats & run, double graph_us,
-             spacemit_plan_result plan, double lookup_us, double key_us) {
-        impl_->add(launch, rows, n_kv, spacemit_run_stats_to_core(run), graph_us, plan, lookup_us, key_us);
+             spacemit_plan_result plan, double lookup_us, double key_us, const char * device = nullptr) {
+        impl_->add(launch, rows, n_kv, spacemit_run_stats_to_core(run), graph_us, plan, lookup_us, key_us, device);
     }
 
     explicit spacemit_stats_file(const char * value)
@@ -138,10 +138,11 @@ class spacemit_op_stats_file {
     }
 
     void add(const char * launch, int64_t rows, int64_t n_kv, const std::vector<spacemit_plugin_step> & steps,
-             const std::vector<const char *> & names, const spacemit_run_stats & run) {
+             const std::vector<const char *> & names, const spacemit_run_stats & run,
+             const char * device = nullptr) {
         GGML_ASSERT(names.size() == steps.size());
         impl_->add(launch, rows, n_kv, spacemit_diag_steps_from(steps, names), spacemit_run_stats_to_core(run),
-                   spacemit_step_label);
+                   spacemit_step_label, device);
     }
 
     explicit spacemit_op_stats_file(const char * value)

@@ -1129,28 +1129,93 @@ void test_graph_compute_sync_workspace_and_teardown() {
 }
 
 void test_host_only_stats_and_loader_helpers() {
-    // Host-only GGML_FLAGOS_STATS (n_tiles = 0, kernel_ns = nullptr) writes valid JSON without crashing.
+    // Multi-device GGML_FLAGOS_STATS: separate device keys preserve distinct tile counts and metrics.
     const std::string path = "/tmp/flagos-check-core-stats.jsonl";
     std::remove(path.c_str());
     {
         flagos_core_stats_file sf(path.c_str(), "FlagOS MockDiscrete");
-        flagos_core_run_stats  run = {};
-        run.n_steps                = 3;
-        run.launches               = 1;
-        run.graph_captures         = 1;
-        run.graph_replays          = 2;
-        run.n_tiles                = 0;
-        sf.add("per-split", 1, -1, run, 42.5, flagos_core_plan_result::miss, 5.0, 2.0);
+        flagos_core_run_stats  run_a = {};
+        run_a.n_steps                = 3;
+        run_a.launches               = 1;
+        run_a.graph_captures         = 1;
+        run_a.graph_replays          = 2;
+        run_a.n_tiles                = 0;
+        sf.add("per-split", 1, -1, run_a, 42.5, flagos_core_plan_result::miss, 5.0, 2.0, "FlagOS:Iluvatar:0");
+
+        flagos_core_run_stats run_b = {};
+        run_b.n_steps               = 4;
+        run_b.launches              = 1;
+        run_b.n_tiles               = 8;
+        sf.add("per-split", 1, -1, run_b, 17.5, flagos_core_plan_result::hit_uid, 1.0, 0.5, "FlagOS:SpacemiT:0");
     }
     {
-        std::ifstream in(path);
-        std::string   line;
-        CHECK(std::getline(in, line).good());
-        CHECK(line.find("\"graphs\":1,\"steps\":3,\"launches\":1,\"tiles\":0") != std::string::npos);
-        CHECK(line.find("\"graph_us\":42.500") != std::string::npos);
-        CHECK(line.find("\"graph_captures\":1,\"graph_replays\":2") != std::string::npos);
+        std::ifstream            in(path);
+        std::vector<std::string> lines;
+        std::string              line;
+        while (std::getline(in, line)) {
+            if (!line.empty()) {
+                lines.push_back(line);
+            }
+        }
+        CHECK(lines.size() == 2);
+        CHECK(lines[0].find("\"device\":\"FlagOS:Iluvatar:0\"") != std::string::npos);
+        CHECK(lines[0].find("\"graphs\":1,\"steps\":3,\"launches\":1,\"tiles\":0") != std::string::npos);
+        CHECK(lines[0].find("\"graph_us\":42.500") != std::string::npos);
+        CHECK(lines[0].find("\"graph_captures\":1,\"graph_replays\":2") != std::string::npos);
+        CHECK(lines[1].find("\"device\":\"FlagOS:SpacemiT:0\"") != std::string::npos);
+        CHECK(lines[1].find("\"graphs\":1,\"steps\":4,\"launches\":1,\"tiles\":8") != std::string::npos);
+        CHECK(lines[1].find("\"graph_us\":17.500") != std::string::npos);
     }
     std::remove(path.c_str());
+
+    // Multi-device GGML_FLAGOS_OP_STATS: identical step shape on two devices stays partitioned by device name.
+    const std::string op_path = "/tmp/flagos-check-core-op-stats.jsonl";
+    std::remove(op_path.c_str());
+    {
+        flagos_core_op_stats_file      osf(op_path.c_str(), "FlagOS Multi");
+        std::vector<flagos_core_diag_step> steps = { { 1, nullptr, "add.f32" } };
+        uint32_t                       k_a[2] = { 1000, 2000 };
+        uint32_t                       b_a[2] = { 100, 100 };
+        flagos_core_run_stats          run_a  = {};
+        run_a.n_steps                         = 1;
+        run_a.stride                          = 1;
+        run_a.n_tiles                         = 2;
+        run_a.kernel_ns                       = k_a;
+        run_a.step_barrier_ns                 = b_a;
+        osf.add("per-split", 1, -1, steps, run_a, nullptr, "FlagOS:DevA:0");
+
+        uint32_t              k_b[4] = { 3000, 4000, 5000, 6000 };
+        uint32_t              b_b[4] = { 50, 50, 50, 50 };
+        flagos_core_run_stats run_b  = {};
+        run_b.n_steps                = 1;
+        run_b.stride                 = 1;
+        run_b.n_tiles                = 4;
+        run_b.kernel_ns              = k_b;
+        run_b.step_barrier_ns        = b_b;
+        osf.add("per-split", 1, -1, steps, run_b, nullptr, "FlagOS:DevB:0");
+    }
+    {
+        std::ifstream in(op_path);
+        std::string   all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(all.find("\"device\":\"FlagOS:DevA:0\"") != std::string::npos);
+        CHECK(all.find("\"tiles\":2") != std::string::npos);
+        CHECK(all.find("\"device\":\"FlagOS:DevB:0\"") != std::string::npos);
+        CHECK(all.find("\"tiles\":4") != std::string::npos);
+    }
+    std::remove(op_path.c_str());
+
+    // GGML_FLAGOS_PLAN vs deprecated FLAGOS_SPACEMIT_PLAN precedence check.
+    unsetenv("GGML_FLAGOS_PLAN");
+    setenv("FLAGOS_SPACEMIT_PLAN", "none", 1);
+    flagos_core_plan_mode_reset();
+    CHECK(flagos_core_plan_mode_get() == flagos_core_plan_mode::none);
+    setenv("GGML_FLAGOS_PLAN", "uid-trust", 1);
+    flagos_core_plan_mode_reset();
+    CHECK(flagos_core_plan_mode_get() == flagos_core_plan_mode::uid_trust);
+    unsetenv("GGML_FLAGOS_PLAN");
+    unsetenv("FLAGOS_SPACEMIT_PLAN");
+    flagos_core_plan_mode_reset();
+    CHECK(flagos_core_plan_mode_get() == flagos_core_plan_mode::uid_trust);
 
     // Loader default path: single-file GGML_FLAGOS_PROVIDER_PATH override applies to every provider
     // (non-matching providers get no_entry cleanly), while a per-provider override takes precedence

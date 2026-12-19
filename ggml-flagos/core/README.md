@@ -93,7 +93,7 @@ overflow-safe bounds, and non-overlapping same-buffer ranges, returning
 - `GGML_FLAGOS_OP_STATS=<path>|-|1`: emit per-op JSON counters at exit (when
   per-tile step clocks are attached).
 - `GGML_FLAGOS_PLAN=uid-trust|none`: control 1-slot plan caching (falls back
-  to `FLAGOS_SPACEMIT_PLAN` when unset).
+  to deprecated `FLAGOS_SPACEMIT_PLAN` with a warning when unset).
 - `GGML_FLAGOS_<VENDOR>_PROVIDER_PATH=<path>`: per-provider plugin path
   override (`GGML_FLAGOS_SPACEMIT_PROVIDER_PATH`,
   `GGML_FLAGOS_ILUVATAR_PROVIDER_PATH`; takes precedence over
