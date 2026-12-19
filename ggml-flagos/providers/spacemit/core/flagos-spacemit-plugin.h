@@ -31,7 +31,7 @@ typedef struct spacemit_plugin_buffer spacemit_plugin_buffer;
 
 struct ggml_tensor;  // crosses as a pointer (in-tree plugin, one build)
 
-// the mentor's spelling (flagos_status, flagos-registry.h:23-30), our meanings
+// plugin status codes matching flagos_status (flagos-registry.h)
 enum spacemit_status {
     SPACEMIT_STATUS_SUCCESS = 0,
     SPACEMIT_STATUS_FAILED,            // a kernel returned false, or the runtime failed the launch
@@ -112,10 +112,10 @@ typedef struct {
 
 // flags of replay()
 enum {
-    SPACEMIT_REPLAY_SYNC_LAUNCH = 1u << 0,  // one step per launch, the host waiting for each (E3a, test-only)
+    SPACEMIT_REPLAY_SYNC_LAUNCH = 1u << 0,  // one step per launch, the host waiting for each (diagnostic/test mode)
 };
 
-struct spacemit_run_stats;  // test-only (E3c): the core's per-step clock reads, filled by the plugin's tiles
+struct spacemit_run_stats;  // diagnostic per-step clock reads, filled by the plugin's tiles
 
 // Test/diagnostic extensions (not part of the stable contract): test counters and per-tile clock reads, resolved by
 // name through get_proc_address, one typedef per name. NULL for every name in a release plugin. Here the two the
@@ -126,7 +126,7 @@ typedef void (*spacemit_run_stats_attach_fn)(spacemit_plugin_stream * stream, st
 typedef uint32_t (*spacemit_switches_generation_fn)(void);
 
 typedef struct {
-    uint32_t api_version;  // the mentor's fields (flagos-provider.h:66-67)
+    uint32_t api_version;  // ABI version and struct size header (matches flagos_provider_v1)
     uint32_t struct_size;
     /* device */
     uint32_t (*device_count)(void);

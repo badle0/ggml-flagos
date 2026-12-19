@@ -136,5 +136,5 @@ uint64_t spacemit_rms_norm_mul_pairs_take();
 void     spacemit_rms_norm_mul_pairs_add(uint64_t n);
 
 // the kernels spacemit_ops_bind binds, each name once: every step of the contracts, then the passes' steps; *n their
-// count. The loader refuses a plugin whose kernels() misses one (plan.md "S1 design" section 6)
+// count. The loader refuses a plugin whose kernels() misses a required entry.
 const char * const * spacemit_required_kernels(size_t * n);

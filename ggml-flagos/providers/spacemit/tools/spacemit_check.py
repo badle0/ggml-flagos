@@ -766,6 +766,73 @@ def parse_mean_kld(text):
     return (float(m.group(1)), m.group(2)) if m else (None, None)
 
 
+def perplexity_binary_fingerprint(bdir):
+    """Hash llama-perplexity and its linked llama/ggml libraries (handles .so, .so.*, .dylib, and static builds)."""
+    lib_stems = ("libllama-perplexity-impl", "libllama-common", "libllama", "libggml-base", "libggml-cpu")
+    candidates = []
+    exe = Path(bdir) / "bin" / "llama-perplexity"
+    if exe.is_file():
+        candidates.append(exe)
+    for sub in ("bin", "lib"):
+        d = Path(bdir) / sub
+        if not d.is_dir():
+            continue
+        for stem in lib_stems:
+            for pat in (f"{stem}.so", f"{stem}.so.*", f"{stem}.dylib"):
+                for p in d.glob(pat):
+                    if p.is_file():
+                        candidates.append(p)
+    seen = {}
+    for p in candidates:
+        try:
+            rp = p.resolve()
+        except OSError:
+            continue
+        if rp not in seen:
+            seen[rp] = p.name
+    if not seen:
+        return "nobin"
+    h = hashlib.sha256()
+    for rp, name in sorted(seen.items(), key=lambda kv: (kv[1], str(kv[0]))):
+        h.update(name.encode("utf-8"))
+        h.update(b"\0")
+        with open(rp, "rb") as f:
+            while True:
+                buf = f.read(1 << 20)
+                if not buf:
+                    break
+                h.update(buf)
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
+def model_shards_fingerprint(model):
+    """Hash size and mtime across the model file and any sibling GGUF shards (*-00001-of-NNNNN.gguf)."""
+    mp = Path(model)
+    m = re.match(r"^(.*)-(\d+)-of-(\d+)(\.gguf)$", mp.name)
+    files = []
+    if m:
+        prefix, _, total, ext = m.groups()
+        pat = re.compile(rf"^{re.escape(prefix)}-\d+-of-{re.escape(total)}{re.escape(ext)}$")
+        if mp.parent.is_dir():
+            files = sorted(p for p in mp.parent.iterdir() if p.is_file() and pat.match(p.name))
+    if not files:
+        files = [mp]
+    h = hashlib.sha256()
+    for p in files:
+        st = p.stat()
+        h.update(f"{p.name}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def build_cpu_ppl_cache_key(bdir, model, text, chunks, cpu_threads=1, lazy_mmap=False):
+    """Build a cache key covering model shards, corpus, perplexity binary/libs, chunks, threads, and lazy_mmap."""
+    model_fp = model_shards_fingerprint(model)
+    bin_fp = perplexity_binary_fingerprint(bdir)
+    corpus_hash = hashlib.sha256(Path(text).read_bytes()).hexdigest()[:16]
+    return f"{Path(model).name}-{model_fp}-{bin_fp}-{corpus_hash}-c{chunks}-t{cpu_threads}-lm{1 if lazy_mmap else 0}"
+
+
 def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0.05, fast_ppl=False,
                cpu_cache_dir="", lazy_mmap=False, cpu_threads=1):
     if not Path(text).is_file():
@@ -781,10 +848,7 @@ def perplexity(bdir, logs, model, text, ppl_tol=0.05, ppl_warn=0.02, kld_limit=0
     cache_meta = None
     cache_bin = None
     if cpu_cache_dir:
-        st_m = Path(model).stat()
-        corpus_hash = hashlib.sha256(Path(text).read_bytes()).hexdigest()[:16]
-        t_tag = "" if cpu_threads == 1 else f"-t{cpu_threads}"
-        cache_key = f"{Path(model).name}-{st_m.st_size}-{st_m.st_mtime_ns}-{corpus_hash}-c{chunks}{t_tag}"
+        cache_key = build_cpu_ppl_cache_key(bdir, model, text, chunks, cpu_threads=cpu_threads, lazy_mmap=lazy_mmap)
         cache_root = Path(cpu_cache_dir)
         cache_root.mkdir(parents=True, exist_ok=True)
         cache_meta = cache_root / f"{cache_key}.json"
@@ -923,25 +987,68 @@ def kl_divergence(bdir, logs, model, text, base, chunks=8, kld_limit=0.05, fast_
         base.unlink(missing_ok=True)
 
 
-def evaluate_perf_gate(base_metrics, prov, metric_order, perf_floor):
-    """Evaluate all baseline metrics against provider speeds; never silently skip mismatched keys."""
-    results = []
+def parse_positive_float(raw):
+    """Parse raw into a finite float > 0.0, rejecting bools, NaN, inf, <= 0, and non-numeric strings."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) and val > 0.0 else None
+
+
+def load_perf_baseline(path, model_name):
+    """Load and validate a perf baseline JSON; returns (ok, metrics_dict, error_detail)."""
+    try:
+        raw_base = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as e:
+        return False, {}, f"cannot read {path}: {e}"
+    if not isinstance(raw_base, dict):
+        return False, {}, f"malformed baseline in {path}: expected JSON object"
+    base_model = raw_base.get("model")
+    if base_model is not None and base_model != model_name:
+        return False, {}, f"baseline model {base_model!r} does not match current model {model_name!r}"
+    metrics = raw_base["metrics"] if "metrics" in raw_base else raw_base
+    if not isinstance(metrics, dict) or not metrics:
+        return False, {}, f"empty or malformed metrics in {path}"
+    return True, metrics, ""
+
+
+def evaluate_perf_gate(base_metrics, prov, metric_order, perf_floor, required_metrics=()):
+    """Evaluate all baseline metrics and required primary metrics against provider speeds."""
+    verdicts = []
     if not base_metrics:
-        return results
+        return verdicts
+    required_set = set(required_metrics)
     ordered = list(metric_order) + [m for m in base_metrics if m not in metric_order]
+    for m in required_metrics:
+        if m not in ordered:
+            ordered.append(m)
     for m in ordered:
-        if m not in base_metrics:
-            continue
-        base_val = float(base_metrics[m])
         label = f"throughput rate gate ({m} >= {perf_floor:.2f}x baseline)"
-        if m in prov:
-            ratio = prov[m] / base_val
-            results.append((label, ratio >= perf_floor,
-                            f"provider {prov[m]:.2f} vs baseline {base_val:.2f} t/s ({ratio:.3f}x)"))
-        else:
-            results.append((label, False,
-                            f"missing provider metric '{m}' (baseline has {base_val:.2f} t/s; check --bench-gen)"))
-    return results
+        if m not in base_metrics:
+            if m in required_set:
+                verdicts.append((label, False, f"missing baseline metric '{m}' (required primary metric)"))
+            continue
+        base_val = parse_positive_float(base_metrics[m])
+        if base_val is None:
+            verdicts.append((label, False,
+                             f"invalid baseline metric '{m}': {base_metrics[m]!r} (expected finite > 0)"))
+            continue
+        if m not in prov:
+            verdicts.append((label, False,
+                             f"missing provider metric '{m}' (baseline has {base_val:.2f} t/s; check --bench-gen)"))
+            continue
+        prov_val = parse_positive_float(prov[m])
+        if prov_val is None:
+            verdicts.append((label, False,
+                             f"invalid provider metric '{m}': {prov[m]!r} (expected finite > 0)"))
+            continue
+        ratio = prov_val / base_val
+        verdicts.append((label, ratio >= perf_floor,
+                         f"provider {prov_val:.2f} vs baseline {base_val:.2f} t/s ({ratio:.3f}x)"))
+    return verdicts
 
 
 def llama_bench(bdir, logs, model, depth, perf_baseline="", save_perf_baseline="",
@@ -965,36 +1072,73 @@ def llama_bench(bdir, logs, model, depth, perf_baseline="", save_perf_baseline="
 
     temp_before = read_soc_temp_c()
     all_speeds = {name: {} for name, _, _, _ in modes}
+    bench_ok = False
+    depth_ok = not depth
     for name, bd, extra, drop in modes:
         rc, rows = bench_rows(name, bd, extra, drop, args, "", 1800)
         speeds = all_speeds[name]
+        invalid = []
         for row in rows:
             if row.get("n_prompt") == "128" and row.get("n_gen") == "0":
-                speeds["pp128"] = float(row["avg_ts"])
+                val = parse_positive_float(row.get("avg_ts"))
+                if val is not None:
+                    speeds["pp128"] = val
+                else:
+                    invalid.append(f"pp128={row.get('avg_ts')!r}")
             elif row.get("n_prompt") == "0" and row.get("n_gen") == str(bench_gen):
-                speeds[tg_key] = float(row["avg_ts"])
-        info(f"llama-bench {name}", ", ".join(f"{k} {v:.2f} t/s" for k, v in speeds.items()) or f"no result (rc={rc})")
+                val = parse_positive_float(row.get("avg_ts"))
+                if val is not None:
+                    speeds[tg_key] = val
+                else:
+                    invalid.append(f"{tg_key}={row.get('avg_ts')!r}")
+        missing = [k for k in ("pp128", tg_key) if k not in speeds]
+        ok = rc == 0 and not missing and not invalid
+        parts = [", ".join(f"{k} {v:.2f} t/s" for k, v in speeds.items()) if speeds else ""]
+        if not ok:
+            bad = ([f"missing {', '.join(missing)}"] if missing else []) + ([f"invalid {', '.join(invalid)}"] if invalid else [])
+            parts.append(f"{'; '.join(bad) or 'failed'} (rc={rc})")
+        detail = "; ".join(p for p in parts if p) or f"no result (rc={rc})"
+        if name == "provider":
+            bench_ok = ok
+            report("llama-bench provider", ok, detail)
+        else:
+            info(f"llama-bench {name}", detail)
 
     if depth:
         for name, bd, extra, drop in modes:
             rc, rows = bench_rows(name, bd, extra, drop, depth_args, "-depth", 3600)
-            tg = {int(row["n_depth"]): float(row["avg_ts"]) for row in rows
-                  if row.get("n_prompt") == "0" and row.get("n_gen") == "32" and row.get("n_depth", "").isdigit()}
+            tg = {}
+            invalid = []
+            for row in rows:
+                depth_str = row.get("n_depth") or ""
+                if row.get("n_prompt") == "0" and row.get("n_gen") == "32" and depth_str.isdigit():
+                    val = parse_positive_float(row.get("avg_ts"))
+                    if val is not None:
+                        tg[int(depth_str)] = val
+                    else:
+                        invalid.append(f"tg32_d{depth_str}={row.get('avg_ts')!r}")
             rc_pp, rows = bench_rows(name, bd, extra, drop, pp_depth_args, "-depth-pp", 3600)
-            pp = next((float(row["avg_ts"]) for row in rows
-                       if row.get("n_prompt") == "512" and row.get("n_gen") == "0" and row.get("n_depth") == "4096"),
-                      None)
+            pp = None
+            for row in rows:
+                if row.get("n_prompt") == "512" and row.get("n_gen") == "0" and row.get("n_depth") == "4096":
+                    val = parse_positive_float(row.get("avg_ts"))
+                    if val is not None:
+                        pp = val
+                    else:
+                        invalid.append(f"pp512_d4096={row.get('avg_ts')!r}")
             for d_val, ts in tg.items():
                 all_speeds[name][f"tg32_d{d_val}"] = ts
             if pp is not None:
                 all_speeds[name]["pp512_d4096"] = pp
             missing = [f"tg32 d{d}" for d in depths if d not in tg] + (["pp512 d4096"] if pp is None else [])
-            complete = not missing and rc == 0 and rc_pp == 0
+            complete = not missing and not invalid and rc == 0 and rc_pp == 0
+            bad = ([f"missing {', '.join(missing)}"] if missing else []) + ([f"invalid {', '.join(invalid)}"] if invalid else [])
             detail = "; ".join(s for s in (
                 ("tg32 " + ", ".join(f"d{d} {v:.2f}" for d, v in sorted(tg.items())) + " t/s") if tg else "",
                 f"pp512 d4096 {pp:.2f} t/s" if pp is not None else "",
-                "" if complete else f"missing {', '.join(missing) or 'none'} (rc={rc}, {rc_pp})") if s)
+                "" if complete else f"{'; '.join(bad) or 'failed'} (rc={rc}, {rc_pp})") if s)
             if name == "provider":
+                depth_ok = complete
                 report(f"llama-bench depth {name}", complete, detail)
             else:
                 info(f"llama-bench depth {name}", detail)
@@ -1010,12 +1154,12 @@ def llama_bench(bdir, logs, model, depth, perf_baseline="", save_perf_baseline="
 
     # Load optional performance baseline for rate-first regression gate.
     base_metrics = {}
+    baseline_ok = True
+    gate_ok = True
     if perf_baseline:
-        try:
-            raw_base = json.loads(Path(perf_baseline).read_text())
-            base_metrics = raw_base.get("metrics", raw_base)
-        except (OSError, ValueError) as e:
-            report("throughput baseline loaded", False, f"cannot read {perf_baseline}: {e}")
+        baseline_ok, base_metrics, err_msg = load_perf_baseline(perf_baseline, Path(model).name)
+        if not baseline_ok:
+            report("throughput baseline loaded", False, err_msg)
 
     # Prominent Rate Summary Table
     metric_order = ["pp128", tg_key] + (["tg32_d0", "tg32_d1024", "tg32_d4096", "pp512_d4096"] if depth else [])
@@ -1026,9 +1170,9 @@ def llama_bench(bdir, logs, model, depth, perf_baseline="", save_perf_baseline="
         prov = all_speeds.get("provider", {})
         cpu_s = all_speeds.get("cpu", {})
         for m in present:
-            pv = prov.get(m)
-            cv = cpu_s.get(m)
-            bv = base_metrics.get(m)
+            pv = parse_positive_float(prov.get(m))
+            cv = parse_positive_float(cpu_s.get(m))
+            bv = parse_positive_float(base_metrics.get(m))
             vs_cpu = f"{pv / cv:.2f}x" if (pv and cv) else "-"
             vs_base = f"{pv / bv:.3f}x" if (pv and bv) else "-"
             fmt = lambda x: f"{x:.2f}" if x is not None else "-"
@@ -1037,16 +1181,26 @@ def llama_bench(bdir, logs, model, depth, perf_baseline="", save_perf_baseline="
 
     if base_metrics:
         prov = all_speeds.get("provider", {})
-        for label, passed, detail in evaluate_perf_gate(base_metrics, prov, metric_order, perf_floor):
+        verdicts = evaluate_perf_gate(base_metrics, prov, metric_order, perf_floor, required_metrics=("pp128", tg_key))
+        gate_ok = all(passed for _, passed, _ in verdicts)
+        for label, passed, detail in verdicts:
             report(label, passed, detail)
 
     if save_perf_baseline:
-        out_path = Path(save_perf_baseline)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"model": Path(model).name, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                   "metrics": all_speeds.get("provider", {})}
-        out_path.write_text(json.dumps(payload, indent=2) + "\n")
-        info("perf baseline saved", f"{out_path} ({len(payload['metrics'])} metrics)")
+        prov = all_speeds.get("provider", {})
+        if bench_ok and depth_ok and baseline_ok and gate_ok and "pp128" in prov and tg_key in prov:
+            out_path = Path(save_perf_baseline)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = out_path.with_name(out_path.name + ".tmp")
+            payload = {"model": Path(model).name, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                       "metrics": prov}
+            tmp_path.write_text(json.dumps(payload, indent=2) + "\n")
+            tmp_path.replace(out_path)
+            info("perf baseline saved", f"{out_path} ({len(payload['metrics'])} metrics)")
+        else:
+            report("perf baseline saved", False,
+                   f"refused to overwrite {save_perf_baseline}: benchmark or regression gate failed "
+                   f"(bench_ok={bench_ok}, depth_ok={depth_ok}, baseline_ok={baseline_ok}, gate_ok={gate_ok})")
 
 
 def main():

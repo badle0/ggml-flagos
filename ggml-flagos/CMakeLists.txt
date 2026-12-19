@@ -123,6 +123,13 @@ if (GGML_FLAGOS_SPACEMIT)
         add_test(NAME flagos-check-spacemit COMMAND flagos-check-spacemit)
     endif()
     set_tests_properties(flagos-check-spacemit PROPERTIES LABELS "flagos")
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if (Python3_Interpreter_FOUND)
+        add_test(NAME flagos-check-spacemit-tool
+            COMMAND "${Python3_EXECUTABLE}" -m unittest discover
+                -s "${CMAKE_CURRENT_SOURCE_DIR}/providers/spacemit/tools" -p "test_*.py")
+        set_tests_properties(flagos-check-spacemit-tool PROPERTIES LABELS "flagos")
+    endif()
 
     add_executable(flagos-spacemit-op-bench EXCLUDE_FROM_ALL
         providers/spacemit/tools/spacemit_op_bench.cpp)
