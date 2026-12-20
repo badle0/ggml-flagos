@@ -166,6 +166,8 @@ void   i8_quantize_row(const float * a, size_t count_k, uint8_t * qa, bool refer
 void   i8_quantize_4rows(const float * a, size_t count_k, uint8_t * qa, bool reference);
 size_t q8_0_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count_m, size_t count_n, size_t k_blocks,
                  size_t ldc, bool reference);
+void   q8_0_gemm_m8(const uint8_t * qa, const uint8_t * qb, float * c, size_t count_n, size_t k_blocks, size_t ldc,
+                    bool reference);
 // the q4_1 min layout: the q4_0 activations (q4_0_quantize_row, q4_0_quantize_4rows) and q4_0_gemm's contract, count_n
 // a multiple of row_tile
 size_t q4_1_min_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count_m, size_t count_n,

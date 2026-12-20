@@ -1930,6 +1930,136 @@ void gemm_kernel_i8i8_m4(size_t          blk_len,
     }
 }
 
+// Ported verbatim from spacemit-com/llama.cpp@a6d4a241 (v0.2.7, ime2_kernels.cpp:4801-4937): pairs two contiguous
+// r4_al 192B M4 activation packs against pre-arranged q8_0x32 weight panels.
+void gemm_i8i8_m8_k32(const uint8_t * quant_a_ptr,
+                      const uint8_t * quant_b_data,
+                      float *         c_ptr,
+                      size_t          count_n,
+                      size_t          k_blks,
+                      size_t          ldc) {
+    const size_t b_stride = k_blks * (sizeof(ggml_fp16_t) + 32);
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const size_t    nb_real = std::min<size_t>(count_n - ni, 32);
+        const uint8_t * b_data  = quant_b_data + ni * b_stride;
+        const uint8_t * a_data  = quant_a_ptr;
+        const uint8_t * a_data2 = a_data + q8_m4al_blk_size * k_blks;
+        float *         dst_c   = c_ptr + ni;
+        size_t          bk      = k_blks;
+
+        // Pair two packed M4 groups. Each vmadot produces both halves of an 8x8 tile in adjacent registers.
+        asm volatile(
+            "vsetvli        t0, zero, e32, m8, ta, ma\n\t"
+            "vmv.v.i        v24, 0                 \n\t"
+            "vsetvli        t0, zero, e32, m1, ta, ma\n\t"
+            "vmv.v.i        v12, 0                 \n\t"
+            "vmv.v.i        v13, 0                 \n\t"
+
+            ".align         4                      \n\t"
+            "1:                                    \n\t"
+            "vle16.v        v15, (%[B])            \n\t"
+            "addi           t1, %[A], %[AHDR]      \n\t"
+            "addi           t2, %[A2], %[AHDR]     \n\t"
+            "vl1r.v         v0, (t1)               \n\t"
+            "vl1r.v         v1, (t2)               \n\t"
+            "vupack.vv      v2, v0, v1, 1          \n\t"
+            "addi           t1, %[B], 64           \n\t"
+            "addi           t2, %[B], 576          \n\t"
+            "vl4r.v         v4, (t1)               \n\t"
+            "vl4r.v         v8, (t2)               \n\t"
+            "flw            fa0, 0(%[A])           \n\t"
+            "flw            fa1, 4(%[A])           \n\t"
+            "flw            fa2, 8(%[A])           \n\t"
+            "flw            fa3, 12(%[A])          \n\t"
+
+            "vmv2r.v        v16, v12               \n\t"
+            "vmv2r.v        v18, v12               \n\t"
+            "vmv2r.v        v20, v12               \n\t"
+            "vmv2r.v        v22, v12               \n\t"
+            "vmadot         v16, v2, v4, i8        \n\t"
+            "vmadot         v18, v2, v6, i8        \n\t"
+            "vmadot         v20, v2, v8, i8        \n\t"
+            "vmadot         v22, v2, v10, i8       \n\t"
+            "flw            fa4, 0(%[A2])          \n\t"
+            "flw            fa5, 4(%[A2])          \n\t"
+            "flw            fa6, 8(%[A2])          \n\t"
+            "flw            fa7, 12(%[A2])         \n\t"
+            "vmadot         v16, v3, v5, i8        \n\t"
+            "vmadot         v18, v3, v7, i8        \n\t"
+            "vmadot         v20, v3, v9, i8        \n\t"
+            "vmadot         v22, v3, v11, i8       \n\t"
+
+            "vsetvli        t0, zero, e16, mf2, ta, ma\n\t"
+            "vfwcvt.f.f.v   v14, v15               \n\t"
+            "vsetvli        t0, zero, e32, m1, ta, ma\n\t"
+
+            "vpack.vv       v0, v16, v18, 2        \n\t"
+            "vpack.vv       v2, v20, v22, 2        \n\t"
+            "vpack.vv       v4, v17, v19, 2        \n\t"
+            "vpack.vv       v6, v21, v23, 2        \n\t"
+            "vpack.vv       v16, v0, v2, 3         \n\t"
+            "vpack.vv       v18, v1, v3, 3         \n\t"
+            "vpack.vv       v20, v4, v6, 3         \n\t"
+            "vpack.vv       v22, v5, v7, 3         \n\t"
+
+            "vfcvt.f.x.v    v16, v16               \n\t"
+            "vfcvt.f.x.v    v17, v17               \n\t"
+            "vfcvt.f.x.v    v18, v18               \n\t"
+            "vfcvt.f.x.v    v19, v19               \n\t"
+            "vfcvt.f.x.v    v20, v20               \n\t"
+            "vfcvt.f.x.v    v21, v21               \n\t"
+            "vfcvt.f.x.v    v22, v22               \n\t"
+            "vfcvt.f.x.v    v23, v23               \n\t"
+            "addi           %[A], %[A], %[ASTEP]   \n\t"
+            "addi           %[B], %[B], 1088       \n\t"
+            "addi           %[A2], %[A2], %[ASTEP] \n\t"
+            "addi           %[BK], %[BK], -1       \n\t"
+
+            // Reuse v0-v7 after packing to round the combined scales before the FMA, as in M4.
+            "vfmul.vf       v0, v14, fa0           \n\t"
+            "vfmul.vf       v1, v14, fa1           \n\t"
+            "vfmul.vf       v2, v14, fa2           \n\t"
+            "vfmul.vf       v3, v14, fa3           \n\t"
+            "vfmul.vf       v4, v14, fa4           \n\t"
+            "vfmul.vf       v5, v14, fa5           \n\t"
+            "vfmul.vf       v6, v14, fa6           \n\t"
+            "vfmul.vf       v7, v14, fa7           \n\t"
+
+            "vfmacc.vv      v24, v0, v16           \n\t"
+            "vfmacc.vv      v25, v1, v17           \n\t"
+            "vfmacc.vv      v26, v2, v18           \n\t"
+            "vfmacc.vv      v27, v3, v19           \n\t"
+            "vfmacc.vv      v28, v4, v20           \n\t"
+            "vfmacc.vv      v29, v5, v21           \n\t"
+            "vfmacc.vv      v30, v6, v22           \n\t"
+            "vfmacc.vv      v31, v7, v23           \n\t"
+            "bnez           %[BK], 1b              \n\t"
+
+            "vsetvli        t0, %[NBLKS], e32, m1, ta, ma\n\t"
+            "vse32.v        v24, (%[DST])          \n\t"
+            "add            t2, %[DST], %[LDC]     \n\t"
+            "vse32.v        v25, (t2)              \n\t"
+            "add            t2, t2, %[LDC]         \n\t"
+            "vse32.v        v26, (t2)              \n\t"
+            "add            t2, t2, %[LDC]         \n\t"
+            "vse32.v        v27, (t2)              \n\t"
+            "add            t2, t2, %[LDC]         \n\t"
+            "vse32.v        v28, (t2)              \n\t"
+            "add            t2, t2, %[LDC]         \n\t"
+            "vse32.v        v29, (t2)              \n\t"
+            "add            t2, t2, %[LDC]         \n\t"
+            "vse32.v        v30, (t2)              \n\t"
+            "add            t2, t2, %[LDC]         \n\t"
+            "vse32.v        v31, (t2)              \n\t"
+            : [A] "+&r"(a_data), [A2] "+&r"(a_data2), [B] "+&r"(b_data), [BK] "+&r"(bk)
+            : [DST] "r"(dst_c), [LDC] "r"(ldc * sizeof(float)), [NBLKS] "r"(nb_real),
+              [AHDR] "i"(q8_m4al_hdr_size), [ASTEP] "i"(q8_m4al_blk_size)
+            : "t0", "t1", "t2", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12",
+              "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+              "v28", "v29", "v30", "v31", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7", "memory");
+    }
+}
+
 void quantize_a_row_i8(size_t blk_len, const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr) {
     GGML_ASSERT(blk_len == 32);
     int64_t a_blk_stride = q8_blk_size(blk_len, true);
@@ -2901,8 +3031,26 @@ void i8_quantize_4rows(const float * a, size_t count_k, uint8_t * qa, bool refer
 // and the assert keeps it so. gemm_kernel_i8i8_m1 copies its counter into t3 and may take all columns, but its asm
 // does not declare the vector registers it uses: call it only from functions like this one, which hold no vector
 // values (as copy() does for memcpy1d)
+void q8_0_gemm_m8(const uint8_t * qa, const uint8_t * qb, float * c, size_t count_n, size_t k_blocks, size_t ldc,
+                  bool reference) {
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+    if (!reference) {
+        gemm_i8i8_m8_k32(qa, qb, c, count_n, k_blocks, ldc);
+        return;
+    }
+#endif
+    (void) reference;
+    gemm_kernel_i8i8_mrow_ref<4, row_tile>(q8_0_k_block, qa, qb, nullptr, c, 4, count_n, k_blocks, ldc);
+    gemm_kernel_i8i8_mrow_ref<4, row_tile>(q8_0_k_block, qa + q8_m4al_blk_size * k_blocks, qb, nullptr, c + 4 * ldc, 4,
+                                           count_n, k_blocks, ldc);
+}
+
 size_t q8_0_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count_m, size_t count_n, size_t k_blocks,
                  size_t ldc, bool reference) {
+    if (count_m >= 8) {
+        q8_0_gemm_m8(qa, qb, c, count_n, k_blocks, ldc, reference);
+        return 8;
+    }
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)
     if (!reference) {
         if (count_m >= 4) {
