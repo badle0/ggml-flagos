@@ -2191,6 +2191,57 @@ static int check_mm_paths(ggml_backend_dev_t dev, bool host) {
     return 0;
 }
 
+// Dense Q8_0 prefill M8/tiling/partial-N32 verification with 8 tiles and 384 KiB TCM (covers M=1..128, M%8 tails,
+// partial-N32 N=260, and large-K path A overflow shapes)
+static int check_q8_dense_m8(ggml_backend_dev_t dev, bool host) {
+    env_override mm("FLAGOS_SPACEMIT_MM", nullptr);
+    ggml_backend_t cpu = cpu_init();
+    REQUIRE(cpu != nullptr);
+    cpu_set_n_threads(cpu, 1);
+
+    struct q8_case { int64_t k, n; std::vector<int64_t> rows; };
+    const q8_case cases[] = {
+        { 256, 260, { 1, 4, 8, 32, 64, 68, 71, 128 } },       // partial-N32 (hc_attn_down_inject N=260)
+        { 2048, 256, { 1, 16, 32, 48, 64, 96, 128 } },        // wide K overflowing fit_b at M=128
+        { 256, 512, { 1, 8, 32, 64, 128 } },                  // small K fitting in TCM (hc_attn_up / shexp style)
+        { 2048, 128, { 64, 128 } },                           // n_parts=4 / multi-panel candidate
+    };
+    int    n_ok     = 0;
+    int    n_total  = 0;
+    double max_nmse = 0.0;
+    for (const char * threads : { (const char *) nullptr, "1" }) {
+        if (threads != nullptr && !host) {
+            break;
+        }
+        ggml_backend_t backend = tcm_backend(dev, threads);
+        REQUIRE(backend != nullptr);
+        for (const q8_case & c : cases) {
+            mm_weight w;
+            REQUIRE(w.init(dev, c.k, c.n, (uint32_t) (c.k * 3 + c.n), GGML_TYPE_Q8_0, false));
+            for (int64_t m : c.rows) {
+                mm_run run;
+                REQUIRE(run.init(dev, w, m, (uint32_t) (m * 7 + c.n)));
+                const double e = run.compare(dev, backend, cpu);
+                n_total++;
+                if (e < 0.0 || e > k_mul_mat_max_nmse) {
+                    std::fprintf(stderr, "FAIL: q8_dense_m8 k=%lld n=%lld m=%lld: %s %.3e%s\n", (long long) c.k,
+                                 (long long) c.n, (long long) m, e < 0.0 ? "failed" : "NMSE", e,
+                                 threads != nullptr ? " (tiles on threads)" : "");
+                    g_failures++;
+                } else {
+                    n_ok++;
+                    max_nmse = std::max(max_nmse, e);
+                }
+            }
+        }
+        ggml_backend_free(backend);
+    }
+    ggml_backend_free(cpu);
+    std::printf("q8m8     dense Q8_0 prefill M1..128 + N=260 partial-N32 + tails with 384 KiB TCM: %d/%d ok (max NMSE %.2e)%s\n",
+                n_ok, n_total, max_nmse, reference_label());
+    return 0;
+}
+
 //
 // M2e.1: FLASH_ATTN_EXT over the KV cache, against the CPU backend
 //
@@ -20229,6 +20280,7 @@ int main(int argc, char ** argv) {
     if (check_registry(dev, global_index) != 0 || check_loader(dev, global_index) != 0 || check_contracts(dev) != 0 ||
         check_abi_v4(dev, host) != 0 || check_buffer(dev) != 0 || check_ops(dev) != 0 ||
         check_mul_mat(dev, full) != 0 || check_repack_threads(dev, !host) != 0 || check_gemv(dev, host) != 0 || check_mm_paths(dev, host) != 0 ||
+        check_q8_dense_m8(dev, host) != 0 ||
         check_rows(dev) != 0 || check_embedding(dev) != 0 || check_cache_ops(dev) != 0 ||
         check_state_ops(dev) != 0 || check_mul_mat_id(dev, host, full) != 0 || check_gdn(dev) != 0 ||
         check_state_pass(dev) != 0 || check_seq_ops(dev) != 0 || check_mul_mat_f32_split(dev) != 0 ||

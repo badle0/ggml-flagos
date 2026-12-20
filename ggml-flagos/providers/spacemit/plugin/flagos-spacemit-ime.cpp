@@ -497,8 +497,23 @@ bool spacemit_mul_mat_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
         const int64_t m4 = d.m - d.m % row_align;  // the rows in groups of 4
         const int64_t r  = d.m - m4;               // the rows left over
         const int64_t g  = m4 / row_align % nth;   // the tile after the last group
-        for (int64_t m0 = ith * row_align; m0 < m4; m0 += row_align * nth) {
-            multiply(m0, row_align);
+        // Dense Q8_0 8-row staging (Exp B): stage two contiguous 4-row packs in TCM so each weight slab is
+        // streamed once per 8 rows instead of once per 4 rows, while preserving exact M4 compute and tails.
+        const bool stage_m8 = fit && d.f == &k_q8_0_32x32 && d.m >= 2 * row_align * nth &&
+                              (size_t) (2 * row_align * d.a_row_bytes) <= tile.tcm_size;
+        if (stage_m8) {
+            const int64_t group8 = 2 * row_align;
+            const int64_t m8     = d.m - d.m % group8;
+            for (int64_t m0 = ith * group8; m0 < m8; m0 += group8 * nth) {
+                multiply(m0, group8);
+            }
+            if (m4 > m8 && ith == (m8 / group8) % nth) {
+                multiply(m8, row_align);
+            }
+        } else {
+            for (int64_t m0 = ith * row_align; m0 < m4; m0 += row_align * nth) {
+                multiply(m0, row_align);
+            }
         }
         // the leftover rows in runs of the same tile, each run in one call (with the rule above, one run per tile)
         for (int64_t j = 0; j < r;) {
