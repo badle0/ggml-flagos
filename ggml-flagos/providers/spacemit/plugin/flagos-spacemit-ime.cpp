@@ -31,7 +31,8 @@ const mm_format k_q4_0_32x256     = { (int64_t) spacemit_ime::q4_0_k_block,
                                       0,
                                       0,
                                       0,
-                                      nullptr };
+                                      nullptr,
+                                      false };
 // Q8_0 weights, Q4_1 and Q6_K weights requantized to Q8_0 at load, and Q5_0 weights stored as Q8_0 exactly: the same
 // layout and kernels (4-row r4_al uses 48 B/row/32w stride; 1-row uses 38 B/row/32w)
 const mm_format k_q8_0_32x32      = { (int64_t) spacemit_ime::q8_0_k_block,
@@ -47,7 +48,8 @@ const mm_format k_q8_0_32x32      = { (int64_t) spacemit_ime::q8_0_k_block,
                                       0,
                                       0,
                                       0,
-                                      nullptr };
+                                      nullptr,
+                                      false };
 // 3-D Q4_1 experts (the default): the q4_0 activations and kernels on the tile's q4_0 part, plus the minimum's
 // correction (q4_1_min_gemm); only MUL_MAT_ID reaches this layout
 const mm_format k_q4_1_min_32x256 = { (int64_t) spacemit_ime::q4_0_k_block,
@@ -63,7 +65,8 @@ const mm_format k_q4_1_min_32x256 = { (int64_t) spacemit_ime::q4_0_k_block,
                                       0,
                                       0,
                                       0,
-                                      nullptr };
+                                      nullptr,
+                                      false };
 // 3-D Q4_0 experts (unless FLAGOS_SPACEMIT_EXPERT_Q4_0=plain): SpacemiT's fork's signed kernels on groups of 8, 4 or
 // 1 rows; one row is the q4_0 1-row pack (the fork's quantize_a_i8_r1_hp writes the same bytes). Only MUL_MAT_ID
 // reaches this layout, and every one of its multiplies goes by group
@@ -80,7 +83,8 @@ const mm_format k_q4_0s_32x256    = { (int64_t) spacemit_ime::q4_0_k_block,
                                       spacemit_ime::q4_0s_group_blk_bytes(4),
                                       spacemit_ime::q4_0s_group_blk_bytes(1),
                                       spacemit_ime::q8_hp_al_align,
-                                      spacemit_ime::q4_0s_gemm };
+                                      spacemit_ime::q4_0s_gemm,
+                                      false };
 
 // Q4_K weights in mtmd-backend's 608-byte Q41Block<32, 32, 2> layout: reuses the i8 activation quantizers
 // (1-row 38B/32w, 4-row r4_al 192B/32w) with per-row uint8 zero-point correction
@@ -97,7 +101,8 @@ const mm_format k_q4_k_q41_32x32  = { (int64_t) spacemit_ime::q4_k_q41_k_block,
                                       0,
                                       0,
                                       0,
-                                      nullptr };
+                                      nullptr,
+                                      false };
 
 // Q5_K weights in mtmd-backend's 736-byte nrow_block_q5_1<32> layout: reuses the i8 activation quantizers
 // (1-row 38B/32w, 4-row r4_al 192B/32w) with per-row uint8 zero-point correction
@@ -114,7 +119,8 @@ const mm_format k_q5_k_q51_32x32  = { (int64_t) spacemit_ime::q5_k_q51_k_block,
                                       0,
                                       0,
                                       0,
-                                      nullptr };
+                                      nullptr,
+                                      false };
 
 const mm_format k_q4_k_native_32x256 = { (int64_t) spacemit_ime::q4_k_native_k_block,
                                          spacemit_ime::i8_act_row_stride_bytes,
@@ -129,7 +135,8 @@ const mm_format k_q4_k_native_32x256 = { (int64_t) spacemit_ime::q4_k_native_k_b
                                          0,
                                          0,
                                          0,
-                                         nullptr };
+                                         nullptr,
+                                         true };
 
 }  // namespace
 

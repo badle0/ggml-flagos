@@ -55,7 +55,9 @@ struct mmid_dims {
     int64_t           a_row_bytes;   // quantized activation row
     int64_t           b_row_bytes;   // repacked weight row
     bool              sgroups;       // the q4_0s layout: groups of 8, 4 or 1 rows (mm_format::gemm_group)
-    int64_t           g_rows;        // rows of the largest group: 8 with sgroups, else 4
+    bool              m8_pair;       // format supports 8-row gemm over two contiguous 4-row packs
+    int64_t           g_rows;        // rows of the largest gathered group: 8 with sgroups, else 4
+    int64_t           result_rows;   // rows of one tile's result slab: 8 with sgroups or m8_pair, else 4
     int64_t           g8_bytes;      // sgroups: one packed group of 8, 4 and 1 rows, each padded to group_align
     int64_t           g4_bytes;
     int64_t           g1_bytes;
@@ -87,7 +89,9 @@ mmid_dims mmid_dims_of(const ggml_tensor * node) {
     d.a_row_bytes = (int64_t) d.f->act_row_bytes((size_t) d.k);
     d.b_row_bytes = (int64_t) d.f->weight_row_bytes((size_t) d.k);
     d.sgroups     = d.f->gemm_group != nullptr;
+    d.m8_pair     = !d.sgroups && d.f->supports_m8;
     d.g_rows      = d.sgroups ? 8 : row_align;
+    d.result_rows = (d.sgroups || d.m8_pair) ? 8 : row_align;
     // a row per activation row (one token) or a row per pair, whichever is larger
     size_t act = (size_t) (std::max(d.ne11, d.n_ids) * d.ne12 * d.a_row_bytes);
     d.g8_bytes = d.g4_bytes = d.g1_bytes = 0;
@@ -107,7 +111,7 @@ mmid_dims mmid_dims_of(const ggml_tensor * node) {
     d.offs_bytes   = d.sgroups ? d.start_bytes : 0;
     d.group_bytes  = d.start_bytes + d.offs_bytes + GGML_PAD((size_t) (d.n_ids * d.ne12) * sizeof(mmid_row), 64);
     d.gather_bytes = GGML_PAD((size_t) (d.g_rows * d.k) * sizeof(float), 64);
-    d.tile_bytes   = d.group_bytes + d.gather_bytes + GGML_PAD((size_t) (d.g_rows * nb_cols) * sizeof(float), 64);
+    d.tile_bytes   = d.group_bytes + d.gather_bytes + GGML_PAD((size_t) (d.result_rows * nb_cols) * sizeof(float), 64);
     return d;
 }
 
@@ -560,7 +564,14 @@ static bool mmid_gemm(spacemit_tile * tile_p, ggml_tensor * node, bool reuse) {
         for (int64_t g = 0; g < count && !d.sgroups; g++) {
             const int64_t   off = group_start(g, r);
             const uint8_t * a   = acts + off * d.a_row_bytes;
-            if (group_size(g, r) == row_align) {
+            if (d.m8_pair && g + 1 < count && group_size(g, r) == row_align && group_size(g + 1, r) == row_align) {
+                d.f->gemm(a, b, w.result, 8, (size_t) nb_cols, (size_t) d.k_blocks, (size_t) nb_cols, reference);
+                for (int64_t t = 0; t < 8; t++) {
+                    std::memcpy(out_row(node, w.rows[w.start[e] + off + t], s * nb_cols), w.result + t * nb_cols,
+                                (size_t) nb_cols * sizeof(float));
+                }
+                g++;
+            } else if (group_size(g, r) == row_align) {
                 d.f->gemm(a, b, w.result, row_align, (size_t) nb_cols, (size_t) d.k_blocks, (size_t) nb_cols,
                           reference);
                 for (int64_t t = 0; t < row_align; t++) {

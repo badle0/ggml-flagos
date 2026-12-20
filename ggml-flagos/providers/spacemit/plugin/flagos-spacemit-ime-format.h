@@ -31,6 +31,8 @@ struct mm_format {
     size_t group_align;
     size_t (*gemm_group)(const uint8_t * qa, const uint8_t * qb, float * c, size_t rows, size_t count_n,
                          size_t k_blocks, size_t ldc, bool reference);
+    // true when gemm() accepts count_m == 8 over two contiguous 4-row packs (e.g. lossless native Q4_K M8)
+    bool supports_m8;
 };
 
 // the format of a weight's layout; aborts for a weight without one (spacemit_find_op admits only weights with one)
