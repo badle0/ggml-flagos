@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 
@@ -378,6 +379,108 @@ void gemm_slabs(const spacemit_tile & tile, const uint8_t * qa, const uint8_t * 
     }
 }
 
+// K3 critical-worker cost model and prefill planner adapted from spacemit-com/llama.cpp@a6d4a241 (v0.2.7,
+// ime.cpp:542-705). Searches n_parts in {1,2,4,8} x weight-panel width in {direct, 32, 64, 128} x tile_m in
+// {8,16,32,64} for dense Q8_0 prefill batches where M is divisible by (nth * 8).
+struct q8_ime2_cost_model {
+    static constexpr int64_t bytes_per_kib               = 1024;
+    static constexpr int64_t half_ns_per_ns              = 2;
+    static constexpr int64_t ps_per_ns                   = 1000;
+    static constexpr int64_t excess_bytes_per_ns         = 32;
+    static constexpr int64_t pp_quant_ns_per_k32         = 36;
+    static constexpr int64_t pp_tcm_ns_per_k32           = 86;
+    static constexpr int64_t pp_direct_half_ns_per_k32   = 197;
+    static constexpr int64_t pp_dot_fixed_ns             = 120;
+    static constexpr int64_t pp_scan_ns_per_k32          = 26;
+    static constexpr int64_t pp_copy_fixed_ns            = 610;
+    static constexpr int64_t pp_copy_ps_per_byte         = 90;
+    static constexpr int64_t pp_extra_stream_ps_per_byte = 12;
+    static constexpr int64_t pp_startup_ns_per_stream    = 12000;
+    static constexpr int64_t pp_burst_bytes              = 256 * bytes_per_kib;
+};
+
+struct q8_ime2_prefill_plan {
+    static constexpr int64_t kernel_rows = 8;
+    static constexpr int64_t panel_cols  = nb_cols;
+    static constexpr int64_t unsplit_n   = 1;
+
+    int64_t n_parts  = unsplit_n;
+    int64_t tile_m   = 0;
+    int64_t tile_n   = panel_cols;
+    bool    direct_b = false;
+
+    bool valid() const { return tile_m != 0; }
+};
+
+q8_ime2_prefill_plan plan_q8_ime2_prefill(int64_t m, int64_t n, int64_t k_blocks, int64_t nth, int64_t a_stride,
+                                          int64_t b_stride, int64_t tcm) {
+    using model = q8_ime2_cost_model;
+    constexpr int64_t panel            = q8_ime2_prefill_plan::panel_cols;
+    constexpr int64_t mr               = q8_ime2_prefill_plan::kernel_rows;
+    constexpr int64_t growth           = 2;
+    constexpr int64_t max_tile_m       = 64;
+    constexpr int64_t direct_a_divisor = 2;
+    constexpr int     direct_width     = 0;
+    constexpr int     single_panel     = 1;
+    constexpr int     double_panel     = 2;
+    constexpr int     quad_panel       = 4;
+
+    q8_ime2_prefill_plan plan;
+    const bool           pow2_nth = nth >= 1 && nth <= 8 && (nth & (nth - 1)) == 0;
+    if (!pow2_nth || tcm <= 0 || n <= 0 || k_blocks <= 0 || m <= 0 || m % (nth * mr) != 0) {
+        return plan;
+    }
+
+    const int64_t panel_bytes = panel * b_stride;
+    const int64_t rows        = m / nth;
+    const int64_t panels      = div_up(n, panel);
+    const int64_t calls       = (rows / mr) * panels;
+    int64_t       best        = INT64_MAX;
+    for (int64_t n_parts = q8_ime2_prefill_plan::unsplit_n; n_parts <= nth; n_parts *= growth) {
+        const int64_t local_m = rows * n_parts;
+        for (int64_t width : { direct_width, single_panel, double_panel, quad_panel }) {
+            const bool    direct = width == direct_width;
+            const int64_t tile_n = direct ? panel : width * panel;
+            if (direct ? n_parts != q8_ime2_prefill_plan::unsplit_n : n % (tile_n * n_parts) != 0) {
+                continue;
+            }
+            const int64_t b_bytes = width * panel_bytes;
+            if (mr * a_stride + b_bytes > tcm) {
+                continue;
+            }
+            const int64_t budget = direct ? tcm / direct_a_divisor : tcm - b_bytes;
+            int64_t       tile_m = mr;
+            while (tile_m < max_tile_m && local_m % (growth * tile_m) == 0 && growth * tile_m * a_stride <= budget) {
+                tile_m *= growth;
+            }
+            const int64_t quant  = local_m * k_blocks * model::pp_quant_ns_per_k32;
+            const int64_t sweeps = (local_m / tile_m) * (panels / n_parts);
+            int64_t       cost;
+            if (direct) {
+                const int64_t dot = model::pp_direct_half_ns_per_k32 * k_blocks / model::half_ns_per_ns;
+                cost              = quant + calls * (dot + model::pp_dot_fixed_ns) +
+                       sweeps * model::pp_scan_ns_per_k32 * k_blocks;
+            } else {
+                const int64_t burst         = std::max(panel_bytes, model::pp_burst_bytes / n_parts);
+                const int64_t excess        = std::max<int64_t>(0, b_bytes - burst);
+                const int64_t extra_streams = n_parts - q8_ime2_prefill_plan::unsplit_n;
+                const int64_t ps_per_byte   = model::pp_copy_ps_per_byte +
+                                            model::pp_extra_stream_ps_per_byte * extra_streams;
+                const int64_t copy = model::pp_copy_fixed_ns + b_bytes * ps_per_byte / model::ps_per_ns +
+                                     excess / model::excess_bytes_per_ns;
+                const int64_t startup = model::pp_startup_ns_per_stream * n_parts;
+                const int64_t dot     = model::pp_tcm_ns_per_k32 * k_blocks + model::pp_dot_fixed_ns;
+                cost                  = quant + calls * dot + startup + sweeps / width * copy;
+            }
+            if (cost < best) {
+                best = cost;
+                plan = { n_parts, tile_m, tile_n, direct };
+            }
+        }
+    }
+    return plan;
+}
+
 }  // namespace
 
 bool spacemit_mul_mat_int8_plugin_supported(const ggml_tensor * op) {
@@ -466,6 +569,48 @@ bool spacemit_mul_mat_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
         return gemv(tile, w, out, d, reference);
     }
 
+    const bool fit = mm_setting_from_env() == mm_setting::fit_staged;
+    // Dense Q8_0 prefill cost-model tiling (Exp D): tile M up to 64 rows in TCM and either stage 1x/2x/4x N32
+    // weight panels into remaining TCM or stream N32 panels directly while sharing L2/L3 across cores.
+    if (fit && d.f == &k_q8_0_32x32 && tcm != nullptr) {
+        const q8_ime2_prefill_plan plan =
+            plan_q8_ime2_prefill(d.m, d.n, d.k_blocks, nth, d.a_row_bytes, d.b_row_bytes, (int64_t) tile.tcm_size);
+        if (plan.valid()) {
+            if (ith == 0) {
+                g_path_a.fetch_add(1, std::memory_order_relaxed);
+            }
+            const bool    direct_b = plan.direct_b;
+            const int64_t n_parts  = plan.n_parts;
+            const int64_t rows     = d.m / (nth / n_parts);
+            const int64_t tile_m   = plan.tile_m;
+            const int64_t tile_n   = plan.tile_n;
+            const int64_t a_bytes  = tile_m * d.a_row_bytes;
+            const int64_t b_bytes  = direct_b ? 0 : tile_n * d.b_row_bytes;
+            uint8_t *     a        = tcm;
+            uint8_t *     b        = a + a_bytes;
+            const int64_t n0       = (ith % n_parts) * tile_n;
+            const int64_t m0       = (ith / n_parts) * (direct_b ? tile_m : rows);
+            const int64_t step     = direct_b ? nth : 1;
+            for (int64_t offset = 0; offset < rows; offset += tile_m) {
+                const int64_t m = m0 + offset * step;
+                spacemit_ime::copy(a, qa + m * d.a_row_bytes, (size_t) a_bytes);
+                for (int64_t n = n0; n < d.n; n += n_parts * tile_n) {
+                    const int64_t   count = std::min(tile_n, d.n - n);
+                    const uint8_t * panel = w + n * d.b_row_bytes;
+                    if (!direct_b) {
+                        spacemit_ime::copy(b, panel, (size_t) b_bytes);
+                        panel = b;
+                    }
+                    for (int64_t i = 0; i < tile_m; i += q8_ime2_prefill_plan::kernel_rows) {
+                        spacemit_ime::q8_0_gemm_m8(a + i * d.a_row_bytes, panel, out + (m + i) * d.n + n,
+                                                   (size_t) count, (size_t) d.k_blocks, (size_t) d.n, reference);
+                    }
+                }
+            }
+            return true;
+        }
+    }
+
     // ime.cpp's split: blocks of rows when there are enough for every tile, otherwise columns
     const int64_t m_stride     = d.n / d.m > 64 ? d.m : 16;
     const int64_t m_blocks     = div_up(d.m, m_stride);
@@ -479,7 +624,6 @@ bool spacemit_mul_mat_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
     // past them, the groups of 4 dealt round-robin to the tiles, the last m % 4 rows one per idle tile, a tile's in
     // one call (path_a_tail_tile). By default whenever every tile gets 4 rows, unless path B holds the activations in
     // TCM; with split only where ime.cpp's split gives every tile all columns
-    const bool fit    = mm_setting_from_env() == mm_setting::fit_staged;
     const bool fit_b  = fit && tcm != nullptr && slabs_hold_activations(d, tile.tcm_size);
     const bool rows_a = fit && !fit_b && d.m >= row_align * nth;
     if (!fit_b && (n_stride == d.n || rows_a) && tcm != nullptr &&

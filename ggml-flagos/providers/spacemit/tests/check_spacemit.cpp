@@ -2088,7 +2088,8 @@ static int check_mm_paths(ggml_backend_dev_t dev, bool host) {
         const bool    fit_b    = (int64_t) GGML_PAD(c.m * ime_act_row_bytes(c.type, c.k), 64) +
                                   32 * (int64_t) ime_row_bytes(c.type, c.k) <=
                               393216;
-        const char    expect[n_set] = { split_a ? 'A' : 'C', fit_b ? 'B' : c.m >= 32 ? 'A' : 'C' };
+        const bool    q8_prefill = (c.type == GGML_TYPE_Q8_0 || stored_as_q8_0(c.type, c.k)) && c.m % 64 == 0;
+        const char    expect[n_set] = { split_a ? 'A' : 'C', q8_prefill ? 'A' : fit_b ? 'B' : c.m >= 32 ? 'A' : 'C' };
         // path A's last m % 4 rows by tile, dealt: one to each tile from g, the tile after the last group, to tile 7,
         // then once more over those tiles, then to tile 0 onwards
         constexpr int tiles = 8;
