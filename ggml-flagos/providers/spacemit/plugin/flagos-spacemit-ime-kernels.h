@@ -164,6 +164,7 @@ size_t q4_0_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count
                  size_t ldc, bool reference);
 void   i8_quantize_row(const float * a, size_t count_k, uint8_t * qa, bool reference);
 void   i8_quantize_4rows(const float * a, size_t count_k, uint8_t * qa, bool reference);
+void   q8_0_quantize_4rows_sym(const float * a, size_t count_k, uint8_t * qa, bool reference);
 size_t q8_0_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count_m, size_t count_n, size_t k_blocks,
                  size_t ldc, bool reference);
 void   q8_0_gemm_m8(const uint8_t * qa, const uint8_t * qb, float * c, size_t count_n, size_t k_blocks, size_t ldc,

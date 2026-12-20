@@ -2201,6 +2201,47 @@ void quantize_a_4row_i8(size_t blk_len, const float * a_ptr, size_t count_k, uin
     }
 }
 
+// Ported verbatim from spacemit-com/llama.cpp@a6d4a241 (v0.2.7, rvv_kernels.cpp:6633-6673): symmetric 4-row Q8_0
+// activation quantizer for vlenb == 128; keeps four independent row reductions in flight and omits unused row sums.
+void quantize_q8_0_m4(const float * a_ptr, size_t count_k, uint8_t * quant_a_ptr) {
+    constexpr size_t vl   = 32;
+    const auto       zero = __riscv_vfmv_v_f_f32m1(0.0f, vl);
+    auto             scale = [&](vfloat32m1_t x) {
+        const auto peak = __riscv_vfredmax_vs_f32m1_f32m1(__riscv_vfabs_v_f32m1(x, vl), zero, vl);
+        return __riscv_vfmv_f_s_f32m1_f32(peak) / 127.0f;
+    };
+    auto pack = [&](int8_t * dst, vfloat32m1_t x, float inv) {
+        const auto scaled = __riscv_vfmul_vf_f32m1(x, inv, vl);
+        const auto quant  = __riscv_vfncvt_x_f_w_i16mf2(scaled, vl);
+        __riscv_vse8_v_i8mf4(dst, __riscv_vncvt_x_x_w_i8mf4(quant, vl), vl);
+    };
+
+    for (size_t k = 0; k < count_k; k += vl, quant_a_ptr += q8_m4al_blk_size) {
+        auto *      scales = reinterpret_cast<float *>(quant_a_ptr);
+        auto *      values = reinterpret_cast<int8_t *>(quant_a_ptr + q8_m4al_hdr_size);
+        const auto  x0     = __riscv_vle32_v_f32m1(a_ptr + k, vl);
+        const auto  x1     = __riscv_vle32_v_f32m1(a_ptr + k + count_k, vl);
+        const auto  x2     = __riscv_vle32_v_f32m1(a_ptr + k + 2 * count_k, vl);
+        const auto  x3     = __riscv_vle32_v_f32m1(a_ptr + k + 3 * count_k, vl);
+        const float d0     = scale(x0);
+        const float d1     = scale(x1);
+        const float d2     = scale(x2);
+        const float d3     = scale(x3);
+        scales[0]          = d0;
+        scales[1]          = d1;
+        scales[2]          = d2;
+        scales[3]          = d3;
+        const float i0     = d0 ? 1.0f / d0 : 0.0f;
+        const float i1     = d1 ? 1.0f / d1 : 0.0f;
+        const float i2     = d2 ? 1.0f / d2 : 0.0f;
+        const float i3     = d3 ? 1.0f / d3 : 0.0f;
+        pack(values, x0, i0);
+        pack(values + vl, x1, i1);
+        pack(values + 2 * vl, x2, i2);
+        pack(values + 3 * vl, x3, i3);
+    }
+}
+
 // copied: the q4_0s layout's kernels and packs (SpacemiT's fork, mtmd-backend b847bf396; origin and changes: the
 // file's head). The m8 kernel leaves the vector state at e32, m2: its accumulators are copied out by the fork's
 // volatile scalar loop
@@ -3020,6 +3061,16 @@ void i8_quantize_4rows(const float * a, size_t count_k, uint8_t * qa, bool refer
     }
 #endif
     quantize_a_nrow_i8_ref<4>(i8_k_block, a, count_k, qa);
+}
+
+void q8_0_quantize_4rows_sym(const float * a, size_t count_k, uint8_t * qa, bool reference) {
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+    if (!reference && __riscv_vlenb() == 128) {
+        quantize_q8_0_m4(a, count_k, qa);
+        return;
+    }
+#endif
+    i8_quantize_4rows(a, count_k, qa, reference);
 }
 
 // same contract as gemm_kernel_i8i8 (ime2_kernels.cpp:5652); the weight blocks have no zero points.

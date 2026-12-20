@@ -534,6 +534,14 @@ bool spacemit_mul_mat_quantize(spacemit_tile * tile_p, ggml_tensor * node) {
         return true;
     }
 
+    // Fused TCM quantization (Exp E): when dense Q8_0 prefill takes plan_q8_ime2_prefill in step 2, each tile
+    // quantizes its private M-tile directly from FP32 into TCM, avoiding DRAM workspace writes and reads.
+    if (mm_setting_from_env() == mm_setting::fit_staged && d.f == &k_q8_0_32x32 && tile.tcm != nullptr &&
+        plan_q8_ime2_prefill(d.m, d.n, d.k_blocks, tile.nth, d.a_row_bytes, d.b_row_bytes, (int64_t) tile.tcm_size)
+            .valid()) {
+        return true;
+    }
+
     const int64_t row_blocks = div_up(d.m, row_align);
     const int64_t per_tile   = div_up(row_blocks, tile.nth);
     const int64_t rb_end     = std::min((tile.ith + 1) * per_tile, row_blocks);
@@ -591,9 +599,13 @@ bool spacemit_mul_mat_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
             const int64_t n0       = (ith % n_parts) * tile_n;
             const int64_t m0       = (ith / n_parts) * (direct_b ? tile_m : rows);
             const int64_t step     = direct_b ? nth : 1;
+            const float * feature  = static_cast<const float *>(node->src[1]->data);
             for (int64_t offset = 0; offset < rows; offset += tile_m) {
                 const int64_t m = m0 + offset * step;
-                spacemit_ime::copy(a, qa + m * d.a_row_bytes, (size_t) a_bytes);
+                for (int64_t i = 0; i < tile_m; i += row_align) {
+                    spacemit_ime::q8_0_quantize_4rows_sym(feature + (m + i) * d.k, (size_t) d.k,
+                                                          a + i * d.a_row_bytes, reference);
+                }
                 for (int64_t n = n0; n < d.n; n += n_parts * tile_n) {
                     const int64_t   count = std::min(tile_n, d.n - n);
                     const uint8_t * panel = w + n * d.b_row_bytes;
