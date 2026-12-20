@@ -66,7 +66,7 @@ struct mmid_dims {
     size_t            offs_bytes;    // sgroups: the experts' byte offsets in the packed groups, n_as + 1, padded
     size_t            group_bytes;   // one tile's grouping: the starts, the offsets, then n_ids * ne12 pairs, padded
     size_t            gather_bytes;  // one tile's gathered g_rows float rows, padded
-    size_t            tile_bytes;    // one tile's part: its grouping, its gathered rows and its g_rows x 32 result
+    size_t            tile_bytes;    // one tile's part: its grouping, its gathered rows and its result_rows x 32 result
 };
 
 int64_t pad_to(int64_t a, int64_t b) {
@@ -225,7 +225,7 @@ struct mmid_work {
     int64_t *  offs;    // sgroups: the experts' byte offsets in the packed groups (offs[e], n_as + 1 of them)
     mmid_row * rows;    // the grouping's pairs
     float *    gather;  // a group's g_rows source rows, for quantize_4rows or quantize_8rows (row stride k)
-    float *    result;  // a group's g_rows x 32 output slab (ldc 32)
+    float *    result;  // a group's result_rows x 32 output slab (ldc 32)
 };
 
 mmid_work mmid_work_of(const spacemit_tile & tile, const mmid_dims & d) {
@@ -275,6 +275,9 @@ void gemm_one_row(const mmid_dims & d, const uint8_t * a, const uint8_t * b, flo
 float * out_row(const ggml_tensor * node, const mmid_row & r, int64_t n0) {
     return (float *) ((char *) node->data + r.i1 * node->nb[1] + r.i2 * node->nb[2]) + n0;
 }
+
+// test-only (spacemit_mmid_m8_take): tile calls that dispatched an 8-row m8_pair kernel, updated once per tile call
+std::atomic<uint64_t> g_mmid_m8_calls{ 0 };
 
 }  // namespace
 
@@ -523,6 +526,7 @@ static bool mmid_gemm(spacemit_tile * tile_p, ggml_tensor * node, bool reuse) {
         n1         = r - 8 * n8 - row_align * n4;
         held       = false;
     };
+    bool            used_m8  = false;
     // the unit (e, slab s): the slab staged, then every group of the expert
     const auto unit = [&](int64_t s) {
         const uint8_t * b = weights + (e * d.n + s * nb_cols) * d.b_row_bytes;
@@ -535,7 +539,7 @@ static bool mmid_gemm(spacemit_tile * tile_p, ggml_tensor * node, bool reuse) {
             spacemit_ime::copy(slab_buf, b, (size_t) slab_bytes);
             b = slab_buf;
         }
-        // sgroups: the groups in order with a running pair and byte offset, a group of 8 or 4 into the g_rows x 32
+        // sgroups: the groups in order with a running pair and byte offset, a group of 8 or 4 into the result_rows x 32
         // temporary and its rows scattered, a single straight out
         if (d.sgroups) {
             const int64_t    col  = s * nb_cols;
@@ -564,17 +568,18 @@ static bool mmid_gemm(spacemit_tile * tile_p, ggml_tensor * node, bool reuse) {
         for (int64_t g = 0; g < count && !d.sgroups; g++) {
             const int64_t   off = group_start(g, r);
             const uint8_t * a   = acts + off * d.a_row_bytes;
-            if (d.m8_pair && g + 1 < count && group_size(g, r) == row_align && group_size(g + 1, r) == row_align) {
-                d.f->gemm(a, b, w.result, 8, (size_t) nb_cols, (size_t) d.k_blocks, (size_t) nb_cols, reference);
-                for (int64_t t = 0; t < 8; t++) {
-                    std::memcpy(out_row(node, w.rows[w.start[e] + off + t], s * nb_cols), w.result + t * nb_cols,
-                                (size_t) nb_cols * sizeof(float));
+            if (group_size(g, r) == row_align) {
+                const bool    pair_m8 = d.m8_pair && g + 1 < count && group_size(g + 1, r) == row_align;
+                const int64_t rows    = pair_m8 ? 8 : row_align;
+                if (pair_m8) {
+                    g++;
                 }
-                g++;
-            } else if (group_size(g, r) == row_align) {
-                d.f->gemm(a, b, w.result, row_align, (size_t) nb_cols, (size_t) d.k_blocks, (size_t) nb_cols,
-                          reference);
-                for (int64_t t = 0; t < row_align; t++) {
+                const size_t done = d.f->gemm(a, b, w.result, (size_t) rows, (size_t) nb_cols, (size_t) d.k_blocks,
+                                              (size_t) nb_cols, reference);
+                if (done >= 8) {
+                    used_m8 = true;
+                }
+                for (int64_t t = 0; t < rows; t++) {
                     std::memcpy(out_row(node, w.rows[w.start[e] + off + t], s * nb_cols), w.result + t * nb_cols,
                                 (size_t) nb_cols * sizeof(float));
                 }
@@ -618,7 +623,14 @@ static bool mmid_gemm(spacemit_tile * tile_p, ggml_tensor * node, bool reuse) {
             unit(s);
         }
     }
+    if (used_m8) {
+        g_mmid_m8_calls.fetch_add(1, std::memory_order_relaxed);
+    }
     return true;
+}
+
+uint64_t spacemit_mmid_m8_take() {
+    return g_mmid_m8_calls.exchange(0, std::memory_order_relaxed);
 }
 
 bool spacemit_mul_mat_id_gemm(spacemit_tile * tile, ggml_tensor * node) {
