@@ -18,8 +18,9 @@ per-vendor provider adapters under `ggml-flagos/providers/<vendor>/`.
      callback table using opaque handles (`dev`, `buf`, `stream`, `plan`).
    - `flagos-core-plan.{h,cpp}`: 1-slot `uid_trust` / `none` graph plan key
      and hit/miss counters.
-   - `flagos-core-diagnostics.{h,cpp}`: `GGML_FLAGOS_*` switches, launch
-     step tracing, and per-graph / per-op JSON counter writers.
+   - `flagos-core-diagnostics.{h,cpp}`: diagnostic `GGML_FLAGOS_*` switches
+     (`DISABLE_OPS`, `TRACE_LAUNCH`, `SYNC_LAUNCH`, `STATS`, `OP_STATS`),
+     launch step tracing, and per-graph / per-op JSON counter writers.
    - `flagos-core-loader.{h,cpp}`: `dlopen` / `dlsym` / `dlclose` helper,
      per-provider (`GGML_FLAGOS_<VENDOR>_PROVIDER_PATH`) and global
      (`GGML_FLAGOS_PROVIDER_PATH`) overrides + sibling `dladdr` discovery, and
@@ -87,11 +88,15 @@ overflow-safe bounds, and non-overlapping same-buffer ranges, returning
   scheduler leaves them on CPU.
 - `GGML_FLAGOS_TRACE_LAUNCH=1`: log each step and launch status.
 - `GGML_FLAGOS_SYNC_LAUNCH=1`: execute one step per launch.
-- `GGML_FLAGOS_STATS=<path>|-|1`: emit per-graph JSON counters at exit
-  (works with host-only metrics when `stats_attach == nullptr` and
+- `GGML_FLAGOS_STATS=<path>|-|1`: emit per-graph JSON counters at exit,
+  keyed per `"device"` (including `graph_captures` and `graph_replays`; works
+  with host-only metrics when `stats_attach == nullptr` and
   `require_step_counters_for_stats == false`).
-- `GGML_FLAGOS_OP_STATS=<path>|-|1`: emit per-op JSON counters at exit (when
-  per-tile step clocks are attached).
+- `GGML_FLAGOS_OP_STATS=<path>|-|1`: emit per-op JSON counters at exit, keyed
+  per `"device"`, requesting `FLAGOS_CORE_REPLAY_STEP_TIMING` when
+  provider-attached step timing is available (multi-tile clocks on SpacemiT,
+  or single-stream `cuEvent` timing on Iluvatar, which disables CoreX graph
+  capture while enabled).
 - `GGML_FLAGOS_PLAN=uid-trust|none`: control 1-slot plan caching (falls back
   to deprecated `FLAGOS_SPACEMIT_PLAN` with a warning when unset).
 - `GGML_FLAGOS_<VENDOR>_PROVIDER_PATH=<path>`: per-provider plugin path
@@ -101,16 +106,8 @@ overflow-safe bounds, and non-overlapping same-buffer ranges, returning
 - `GGML_FLAGOS_PROVIDER_PATH=<path>`: global plugin library path override
   (no fallback).
 
-Provider-specific switches (handled in `providers/<vendor>/`):
-- `FLAGOS_SPACEMIT_DISABLE=1` / `FLAGOS_ILUVATAR_DISABLE=1`: disable a
-  provider at probe time.
-- `GGML_FLAGOS_KERNEL_DIR=<dir>`: Iluvatar AOT `manifest.json` root directory.
-- `GGML_FLAGOS_AUTOTUNE=auto|on|off`: Iluvatar runtime `cuEvent` multi-config
-  autotuner mode (default `auto`).
-- `GGML_FLAGOS_AUTOTUNE_CACHE=<path>`: optional file path for persisting
-  Iluvatar runtime autotuner winners across runs.
-- `GGML_FLAGOS_GRAPH_CAPTURE=auto|on|off`: Iluvatar CoreX stream graph capture
-  mode (default `auto`, hit-gated).
+For provider-specific switches handled in `providers/<vendor>/`, see
+[README.md](../../README.md#provider-switches).
 
 ## Deferred Scope (Future Stages)
 
@@ -119,8 +116,12 @@ multiple GPU providers with concrete hardware measurements:
 - Promoting Iluvatar's provider-local C11 typed-launch plugin ABI, AOT kernel
   manifest schema, cuEvent profiling, and stream graph capture extensions into
   a cross-vendor GPU layer inside `core/`.
-- Asynchronous cross-stream GPU execution (`allow_async`, `async_pending`,
-  copy vs compute stream overlap, pinned host buffers).
+- Asynchronous cross-stream GPU execution (`flagos_core_exec_caps`:
+  `async_ggml_cap`, `host_buffer_cap`, `events_cap`,
+  `fast_async_host_input_cap`, and the currently null `ggml_backend_i` vtable
+  slots `set_tensor_async`, `get_tensor_async`, `cpy_tensor_async`,
+  `event_record`, `event_wait`; copy vs compute stream overlap, pinned host
+  buffers).
 - Multi-slot plan cache resizing.
 - Multi-GPU enumeration and arbitrary third-party dynamic plugin discovery.
 

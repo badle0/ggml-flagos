@@ -131,7 +131,7 @@ GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
 
 **K3 Performance vs. Stock `llama.cpp` CPU Mode (`-t 8`):**
 
-All metrics below are measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, 100% layer offload, `graph splits = 1`) and reported as percentage throughput gains over stock `llama.cpp` (`b13186`) CPU execution (`-t 8`) on the same board:
+All metrics below are measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, 100% layer offload, `graph splits = 1`, `eef0d2c` `--depth` `llama-bench` run) and reported as percentage throughput gains over stock `llama.cpp` (`b13186`) CPU execution (`-t 8`) on the same board:
 
 <p align="center">
   <picture>
@@ -149,7 +149,7 @@ All metrics below are measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v
 
 **K3 End-to-End `llama-server` Serving (`c = 1`, `FlagOS:SpacemiT:0`):**
 
-Measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, `-t 8 -np 1 -c 8704 --cache-ram 0`, 100% layer offload, `graph splits = 1`, `repeats = 3`) via `spacemit_ttft.py` (`grid` `239/239` PASS, `decode` `9/9` PASS). All three models are measured on `llama.cpp` `b13186` (`d3178706c`; `Qwen3.6-35B-A3B-UD-Q4_K_M` uses `Q5_K` `i8i5`). `pp` rates are computed from `grid` (`d = 0`) server `prompt_ms p50`; `tg128` and decode latencies are from `decode` (`tail = 4`, `n_predict = 128`, `cache_prompt = True`, `ignore_eos = True`). Full per-depth latency tables are in [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测):
+Measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, `-t 8 -np 1 -c 8704 --cache-ram 0`, 100% layer offload, `graph splits = 1`, `repeats = 3`) via `spacemit_ttft.py` (`grid` `239/239` PASS, `decode` `9/9` PASS). All three models are measured on `llama.cpp` `b13186` (`d3178706c`; `Qwen3.6-35B-A3B-UD-Q4_K_M` uses `Q5_K` `i8i5`, and its `llama-server` rows were measured `2026-12-16`–`17`, prior to the `2026-12-18` lossless 3-D `q4_k_native_32x256` and chunk-32 IME2 `GATED_DELTA_NET` updates). `pp` rates are computed from `grid` (`d = 0`) server `prompt_ms p50`; `tg128` and decode latencies are from `decode` (`tail = 4`, `n_predict = 128`, `cache_prompt = True`, `ignore_eos = True`). Full per-depth latency tables are in [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测):
 
 | Model | `llama.cpp` | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | KV Buffer | Peak SoC |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -164,7 +164,7 @@ Measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, `-t 8 -np 1 -c 8704
 | `Qwen3.6-35B-A3B-UD-Q4_K_M` | `118.29 / 119.53 / 122.66 ms` | `121.5 / 126.3 / 130.1 ms` | `15.26 / 15.46 / 15.89 s` | `1,130.7 / 2,433.0 ms` |
 
 - **Plugin ABI v4:** Whole-graph single-launch execution with intra-step `tile->sync()`, `n_tiles`-aware workspace sizing, and plugin-registered `PRIMARY_OP` dispatch so new kernels and weight layouts (`BF16` IME2, lossless 3-D `q4_k_native_32x256`, `Q4_K`, `Q5_K`, compact `Q6_K` LM-head, direct FP16, chunk-32 IME2 `GATED_DELTA_NET`, `D=256` pipelined FlashAttention, and Qwen4 sparse attention / `LIGHTNING_INDEXER` / `TOP_K` / `DSV4_HC_*`) live strictly inside `providers/spacemit/plugin/` with zero `core/` changes.
-- **Broad model offload (`llama.cpp` `b13186`):** All three dense models above pass full acceptance (`graph splits = 1`), alongside Hybrid GDN (`Qwen3.5`), 35B MoE (`Qwen3.6-35B-A3B-Q4_0` `11/11` PASS, `pp128 +512%` / `tg32 +110%` vs. CPU `-t 8`, KLD `0.0065`; `Qwen3.6-35B-A3B-UD-Q4_K_M` `11/11` PASS, `pp128 +517%` / `tg32 +131%` vs. CPU `-t 8`, KLD `0.0117`), and **Qwen4-35B-A3B** (`qwen4exp`, `--load-mode mmap --lazy-mode on -fit off` on 32 GB K3: `Q4_0` `11/11` PASS, `pp128 +688%` / `tg32 +117%` vs. CPU `-t 8`, PPL `-0.57%`, KLD `0.0399`; `Q4_K_M` `11/11` PASS, `pp128 +747%` / `tg32 +105%` vs. CPU `-t 8`, PPL `-1.04%`, KLD `0.0239`). Full Qwen4 and cross-model regression logs are in [`docs/spacemit-qwen4-results.md`](docs/spacemit-qwen4-results.md).
+- **Broad model offload (`llama.cpp` `b13186`):** The three dense models in the CPU-comparison table above (`Qwen3-0.6B-Q4_0`, `Qwen3-4B-Q4_0`, `Qwen3-4B-Q4_K_M`) pass full acceptance (`graph splits = 1`), as do Hybrid GDN (`Qwen3.5`), 35B MoE (`Qwen3.6-35B-A3B-Q4_0` `11/11` PASS, `pp128 +512%` / `tg32 +110%` vs. CPU `-t 8`, KLD `0.0065`; `Qwen3.6-35B-A3B-UD-Q4_K_M` `11/11` PASS, `pp128 +517%` / `tg32 +131%` vs. CPU `-t 8`, KLD `0.0117`), and **Qwen4-35B-A3B** (`qwen4exp`, `--load-mode mmap --lazy-mode on -fit off` on 32 GB K3: `Q4_0` `11/11` PASS, `pp128 +688%` / `tg32 +117%` vs. CPU `-t 8`, PPL `-0.57%`, KLD `0.0399`; `Q4_K_M` `11/11` PASS, `pp128 +747%` / `tg32 +105%` vs. CPU `-t 8`, PPL `-1.04%`, KLD `0.0239`). Full Qwen4 and cross-model regression logs are in [`docs/spacemit-qwen4-results.md`](docs/spacemit-qwen4-results.md).
 
 > For our empirical evaluation comparing FlagGems AOT (`spine-triton`) against native RVV 1.0 + IME2 kernels on K3 (and why native RVV/IME2 remains the default for this release), see [`docs/spacemit-flaggems-aot-investigation.md`](docs/spacemit-flaggems-aot-investigation.md).
 
@@ -173,7 +173,7 @@ Measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, `-t 8 -np 1 -c 8704
 **Requirements:**
 - Iluvatar CoreX SDK (default `/usr/local/corex`, tested against `4.5.0`; override with
   `-DFLAGOS_ILUVATAR_COREX_DIR=/path/to/corex`) — the plugin links only `libcuda.so` (zero `libcublas`, zero `libcudart`)
-- [FlagTree](https://github.com/flagos-ai/FlagTree) + [FlagGems](https://github.com/flagos-ai/FlagGems) (`_iluvatar` backend; optionally `FlagGems-vllm` `release/mr100-w4a16-r2` for `GATED_DELTA_NET` and MoE routing) + PyTorch in a Python environment on the
+- [FlagTree](https://github.com/flagos-ai/FlagTree) + [FlagGems](https://github.com/flagos-ai/FlagGems) (`_iluvatar` backend; optionally `FlagGems-vllm` for `GATED_DELTA_NET` and MoE routing) + PyTorch in a Python environment on the
   CoreX host (matching the [FlagOS `iluvatar-corex4.5.0` runtime](https://flagos-ai.github.io/release-info/runtime/iluvatar-corex4.5.0/): `torch==2.10.0+corex.4.5.0`, `flag_gems==5.4.0`, `flagtree==0.7.1a1+iluvatar3.6` / `triton==3.6.0`, or upstream `FlagGems` `master`) to compile & autotune the offline AOT `.cubin` kernel bundle via `triton.compile`
 
 **1. Compile & autotune the FlagGems (`_iluvatar`) AOT kernel bundle:**
@@ -183,11 +183,12 @@ Measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, `-t 8 -np 1 -c 8704
 unset PYTHONPATH && source /opt/flagos-venv/bin/activate && export PYTHONPATH=/opt/flagtree
 
 python ggml-flagos/providers/iluvatar/tools/compile_kernels.py \
-  --autotune-mode offline \
+  --flaggems-ext-src <path-to-FlagGems-vllm> \
+  --autotune-mode multi-config --autotune-top-k 3 \
   --out-dir "$HOME/flagos-iluvatar-kernels" --verify
 ```
 
-Pass `--flaggems-src /path/to/FlagGems` if compiling from a local FlagGems source checkout rather than the installed package, `--flaggems-ext-src /path/to/FlagGems-vllm` to also compile extension kernels (`GATED_DELTA_NET` and MoE `moe_align_block_size`), `--no-runtime-dim-shim` to disable the trial runtime-dim AST adapter for dynamic non-tile dims, `--autotune-mode multi-config --autotune-top-k 3` to emit top-K `.cubin` candidates per shape bucket for runtime `cuEvent` tie-breaking (`GGML_FLAGOS_AUTOTUNE=on`), or `--filter-id <prefix1,prefix2> --update-bundle` to incrementally rebuild selected kernel families in an existing bundle. This writes `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json` (`schema_version: 2`) and the verified SHA-256 `.cubin` artifacts (base FlagGems `5.4.0` offline: `236` kernels; historical offline single-config with `FlagGems-vllm` + `providers/iluvatar/tools/kernels/`: `342` kernels; current measured `multi-config top-k=3` bundle on `flag_gems==5.3.5` + `FlagGems-vllm` + `providers/iluvatar/tools/kernels/`: `2,812` kernels).
+Pass `--flaggems-src /path/to/FlagGems` if compiling from a local FlagGems source checkout rather than the installed package, omit `--flaggems-ext-src` if you do not need extension kernels (`GATED_DELTA_NET` and MoE `moe_align_block_size`), use `--autotune-mode offline` for a smaller single-config bundle instead of `multi-config --autotune-top-k 3` (which emits top-K `.cubin` candidates per shape bucket for runtime `cuEvent` tie-breaking under `GGML_FLAGOS_AUTOTUNE=on`), pass `--no-runtime-dim-shim` to disable the trial runtime-dim AST adapter for dynamic non-tile dims, or pass `--filter-id <prefix1,prefix2> --update-bundle` to incrementally rebuild selected kernel families in an existing bundle. This writes `$HOME/flagos-iluvatar-kernels/iluvatar/ivcore11/manifest.json` (`schema_version: 2`) and the verified SHA-256 `.cubin` artifacts (the measured `multi-config top-k=3` bundle built on `flag_gems==5.3.5` + `FlagGems-vllm` + `providers/iluvatar/tools/kernels/` contains `2,812` kernels; current FlagOS `iluvatar-corex4.5.0` containers ship `flag_gems==5.4.0`), and `--verify` validates the compiled kernels against PyTorch reference outputs on the GPU.
 
 **2. Build `ggml-flagos` with the Iluvatar provider:**
 
@@ -219,7 +220,7 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 
 **BI-V150 End-to-End `llama-server` Serving (`FlagOS:Iluvatar:0`, `2,812` AOT kernels):**
 
-Measured on Iluvatar BI-V150 (`ivcore11`, CoreX 4.5.0, `llama.cpp` `b13186`, `flag_gems==5.3.5`, zero `libcublas`, `-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`, `g = 1024`, `24/24` cold-start runs PASS, `37/37` layers offloaded, `graph splits = [2]`). Full 24-row tables are in [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md) and [`TESTING.md`](TESTING.md#41-iluvatar-bi-v150-长上下文-llama-server-服务评测2812-多配置-aot-算子包):
+Measured on Iluvatar BI-V150 (`ivcore11`, CoreX 4.5.0, `llama.cpp` `b13186`, `flag_gems==5.3.5`, zero `libcublas`, `-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`, `g = 1024`, `24/24` cold-start runs PASS, `37/37` layers offloaded, `graph splits = [2]`). Full 24-row tables are in [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md):
 
 <p align="center">
   <picture>
@@ -247,20 +248,20 @@ Measured on Iluvatar BI-V150 (`ivcore11`, CoreX 4.5.0, `llama.cpp` `b13186`, `fl
 | **SpacemiT K3** (A100 AI cores) | `FlagOS:SpacemiT:0` | `spine-runtime` (`libspert`) + RVV 1.0 / IME2 (INT8/INT4/INT5 + FP16 dense `Q4_0`/`Q4_1`/`Q4_K` + lossless `BF16` & 3-D `q4_k_native_32x256` + compact `Q6_K` LM-head, ABI v4) | `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_K`, `Q8_0`, `Q6_K`, `BF16`, `F32` (plus 3-D expert `MUL_MAT_ID` for MoE) | Dense `Q4_0` / `Q4_K_M` (Llama / Qwen3), Hybrid GDN (Qwen3.5), MoE (`Qwen3.6-35B-A3B`), QSA + Hybrid GDN + MoE (`Qwen4-35B-A3B` `Q4_0` / `Q4_K_M`; MTP replay functional at `splits = 1`) |
 | **Iluvatar BI-V150** (`ivcore11`) | `FlagOS:Iluvatar:0` | CoreX Driver API (`libcuda.so` only) + FlagGems (`_iluvatar`), `FlagGems-vllm` & `tools/kernels/` AOT `.cubin` (`triton.compile` + CoreX SME + autotune) + CoreX graph capture | `F32`, `F16`, `BF16` (`linear_kernel` with CoreX SME, `mv_ws` small-M GEMV, `mv_kernel`, `bmm_kernel`), plus `Q4_0` (W4A16 decode & 2-step dequant+linear prefill) & `Q8_0` (W8A16) via load-time lossless repacking (and 3-D expert `MUL_MAT_ID` for MoE) | Dense FP16 (`Qwen3-0.6B/4B-F16`), Dense `Q4_0`/`Q8_0` (`Qwen3-0.6B/4B-Q4_0`, `Qwen3-0.6B-Q8_0`), MoE `Q4_0` (`OLMoE-1B-7B-Q4_0`), Hybrid GDN (`Qwen3.5-0.8B-Q8_0`) |
 
-> **SpacemiT K3 load-time weight conversion behavior:** `Q4_0`, `Q5_0`, `Q8_0`, and `BF16` (`bf16_32x8` with static-scale panel trailer) repack losslessly. `Q4_1` is lossless in `q4_1_min_32x256` (3-D experts and 2-D weights with `K % 256 == 0` unless `FLAGOS_SPACEMIT_DENSE_Q4_1=q8`) and lossy (`Q8_0` requantization) otherwise. `Q4_K` defaults to lossless `q4_k_native_32x256` (`4736 B` per `32x256` tile) for 3-D `MUL_MAT_ID` experts (`FLAGOS_SPACEMIT_Q4_K_LAYOUT=native`, opt-out `=q41`), and uses lossy `Q41Block<32, 32, 2>` for 2-D dense `Q4_K`; `Q5_K` uses lossy integer zero-point conversion (`nrow_block_q5_1<32>`). `Q6_K` uses lossless `q6_k_compact_32x256` for LM-head / `N >= 32768` weights under default `FLAGOS_SPACEMIT_Q6_COMPACT=auto` (or all 2-D `Q6_K` under `=all`), and lossy `Q8_0` requantization otherwise. `F32` MoE router weights (`*ffn_gate_inp*.weight`) are quantized to `Q8_0` by default (lossy; set `FLAGOS_SPACEMIT_ROUTER=f32` to keep plain `F32`).
+> **SpacemiT K3 load-time weight conversion behavior:** `Q4_0`, `Q5_0`, `Q8_0`, and `BF16` (`bf16_32x8` with static-scale panel trailer) repack losslessly. `Q4_1` is lossless in `q4_1_min_32x256` for 3-D experts with `K % 256 == 0` (falling back to `plain` otherwise) and for 2-D weights with `K % 256 == 0` (unless `FLAGOS_SPACEMIT_DENSE_Q4_1=q8`); 2-D `Q4_1` weights with `N % 32 == 0, K % 32 == 0` otherwise use lossy `Q8_0` requantization (`q4_1_q8_0_32x32`). `Q4_K` defaults to lossless `q4_k_native_32x256` (`4736 B` per `32x256` tile) for 3-D `MUL_MAT_ID` experts (`FLAGOS_SPACEMIT_Q4_K_LAYOUT=native`, opt-out `=q41`), and uses lossy `Q41Block<32, 32, 2>` for 2-D dense `Q4_K`; `Q5_K` uses lossy integer zero-point conversion (`nrow_block_q5_1<32>`). `Q6_K` uses lossless `q6_k_compact_32x256` for `output.weight` / `token_embd.weight` or `N >= 32768` weights under default `FLAGOS_SPACEMIT_Q6_COMPACT=auto` (or all 2-D `Q6_K` under `=all`), and lossy `Q8_0` requantization otherwise. 2-D `F32` MoE router weights (`*ffn_gate_inp*.weight`, excluding `shexp`, with `N % 32 == 0, K % 32 == 0`) are quantized to `Q8_0` by default (lossy; set `FLAGOS_SPACEMIT_ROUTER=f32` to keep plain `F32`).
 
 ### Operator coverage
 
-| Category | SpacemiT K3 (`FlagOS:SpacemiT:0`, 40 ops) | Iluvatar BI-V150 (`FlagOS:Iluvatar:0`, FlagGems `_iluvatar`) |
+| Category | SpacemiT K3 (`FlagOS:SpacemiT:0`, 40 ops) | Iluvatar BI-V150 (`FlagOS:Iluvatar:0`, 31 ops, FlagGems `_iluvatar`) |
 | --- | --- | --- |
 | **Elementwise & activations** | `ADD`, `MUL`, `SCALE`, `FILL` (`F32`/`F16`), `CLAMP`, `DIV`, `ABS`, `SQRT`, `SGN`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS` | `ADD`, `MUL`, `SCALE`, `FILL`, `CLAMP`, `DIV`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS`, `GELU`, `GELU_ERF`, `RELU` |
 | **Normalization & softmax** | `RMS_NORM` (+ fused `RMS_NORM+MUL`), `L2_NORM`, `SOFT_MAX`, `SUM_ROWS`, `DSV4_HC_PRE`, `DSV4_HC_POST` | `RMS_NORM`, `NORM` (LayerNorm), `L2_NORM`, `SOFT_MAX`, `SUM_ROWS` |
-| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256, IME2 `vfwmadot` tiled prefill, `D=256` KV prepack & pipelined decode, QSA `kv_rows`), `LIGHTNING_INDEXER` (head-folded IME2), `TOP_K`, `TOP_K_MASK`, `ggml_internal_top_k_rows` | `ROPE` (`NORMAL`, `NEOX`, `MROPE`, `IMROPE`), `FLASH_ATTN_EXT` (`F16`/`F32` K/V `d=64, 128, 256`; `BF16` K/V `d=64, 128`; scheduled CoreX-SME prefill v2 + GQA-grouped masked Split-KV decode) |
+| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256, IME2 `vfwmadot` tiled prefill, `D=256` KV prepack & pipelined decode, QSA `kv_rows`), `LIGHTNING_INDEXER` (head-folded IME2), `TOP_K`, `TOP_K_MASK`, `ggml_internal_top_k_rows` | `ROPE` (`NORMAL`, `NEOX`, `MROPE`, `IMROPE`), `FLASH_ATTN_EXT` (`F16` K/V `d=64, 128, 256`; `BF16` K/V `d=64, 128`; `F32` K/V `d=64, 128` (`g=1, 2, 4`); mask-scheduled CoreX-SME prefill v2 for `F16`/`BF16` `d=64, 128` + GQA-grouped masked Split-KV decode for `F16`/`BF16`) |
 | **Recurrent / state-space** | `SSM_CONV`, `CONV_2D_DW`, `GATED_DELTA_NET` (chunk-32 IME2 `c_qk` prefill, delayed-update RVV, 10-input replay for MTP/rollback) | `SSM_CONV`, `GATED_DELTA_NET` (via FlagGems `_iluvatar` + `FlagGems-vllm`) |
 | **Projections & MoE** | `MUL_MAT`, `MUL_MAT_ID`, `MUL_MAT_HADAMARD`, `ARGSORT` | `MUL_MAT` (`F32`/`F16`/`BF16` + W4A16 `Q4_0` / W8A16 `Q8_0`), `MUL_MAT_ID` (dense + W4A16/W8A16 MoE), `ARGSORT` |
 | **Tensor & indexing** | `GET_ROWS` (`F32`/`F16`/`BF16`/quantized incl. `IQ4_NL`), `SET_ROWS`, `CPY`, `CONT` (`F32`/`F16`/`BF16`/`I32`/`I16`), `DUP`, `CONCAT` (dim `0`/`1`), `REPEAT`, `PAD` | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` (native or `_copy_kernel` fallback) |
 
-Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
+Operator names above follow `test-backend-ops` case naming. Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 
 ---
 
@@ -276,7 +277,6 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | `GGML_FLAGOS_PLAN` | `uid-trust` (default) \| `none` | Control 1-slot compiled graph plan caching (deprecated fallback: `FLAGOS_SPACEMIT_PLAN`, warns once). |
 | `GGML_FLAGOS_STATS` | `<path>` \| `-` \| `1` | Emit lightweight per-graph JSON execution counters at process exit (including `graph_captures` and `graph_replays`; does not disable CoreX graph capture). |
 | `GGML_FLAGOS_OP_STATS` | `<path>` \| `-` \| `1` | Emit per-op JSON execution counters at exit (enables per-step GPU `cuEvent` timing on Iluvatar, which disables CoreX graph capture). |
-| `GGML_FLAGOS_KERNEL_VARIANTS` | `0` | Force portable scalar reference kernels on SpacemiT K3 (to isolate kernel vs. tiling issues). |
 | `GGML_FLAGOS_TRACE_LAUNCH` | `1` | Log each dispatched step and launch status. |
 | `GGML_FLAGOS_SYNC_LAUNCH` | `1` | Execute and synchronize one step per launch (for isolation/debugging). |
 
@@ -286,16 +286,19 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | --- | --- | --- |
 | `FLAGOS_SPACEMIT_DISABLE` | SpacemiT | Set to `1` to disable the SpacemiT provider at probe time. |
 | `GGML_FLAGOS_SPACEMIT_PROVIDER_PATH` | SpacemiT | Override the SpacemiT plugin `.so`/`.dylib` path directly (takes precedence over `GGML_FLAGOS_PROVIDER_PATH`). |
+| `GGML_FLAGOS_KERNEL_VARIANTS` | SpacemiT | Set to `0` to force portable scalar reference kernels on SpacemiT K3 (to isolate kernel vs. tiling issues). |
 | `FLAGOS_SPACEMIT_DENSE_Q4_0` | SpacemiT | Dense `Q4_0` route: `f16` (default, FP16 prefill from 16 rows), `f16:<rows>` (`1..4096`), or `int8`. |
 | `FLAGOS_SPACEMIT_DENSE_Q4_1` | SpacemiT | Dense `Q4_1` (`K % 256 == 0`) layout/route: `f16` (default, lossless `q4_1_min_32x256` with FP16 from 16 rows), `f16:<rows>`, `int8`, or `q8` (legacy `q4_1_q8_0_32x32`). |
 | `FLAGOS_SPACEMIT_DENSE_Q4_K` | SpacemiT | 2-D `Q4_K` execution route (`Q41Block<32, 32, 2>`): `f16` (default, FP16 prefill from 16 rows), `f16:<rows>`, `int8`, or `off` (setting `off` also moves 3-D `Q4_K` experts to CPU). |
 | `FLAGOS_SPACEMIT_Q4_K_LAYOUT` | SpacemiT | 3-D `Q4_K` MoE expert layout: `native` (default, lossless `q4_k_native_32x256`) or `q41` (legacy lossy `Q41Block<32, 32, 2>`). |
 | `FLAGOS_SPACEMIT_EXPERT_Q4_0` | SpacemiT | 3-D `Q4_0` MoE expert layout/route: `m8` (default, signed `q4_0s_32x256`) or `plain` (`q4_0_32x256`). |
 | `FLAGOS_SPACEMIT_ROUTER` | SpacemiT | `F32` MoE router weight layout: `q8` (default, quantized to `Q8_0` at load) or `f32` (plain `F32`). |
-| `FLAGOS_SPACEMIT_Q6_COMPACT` | SpacemiT | Lossless compact `Q6_K` LM-head layout: `auto` (default, `N >= 32768` or output/embedding weights), `all`, or `off`. |
-| `FLAGOS_SPACEMIT_BF16` | SpacemiT | 2-D `BF16` matmul route (`bf16_32x8`): `ime2` (default, `vfwmadot` IME2 prefill + RVV decode) or `rvv`. |
+| `FLAGOS_SPACEMIT_Q6_COMPACT` | SpacemiT | Lossless compact `Q6_K` LM-head layout: `auto` (default, `output.weight` / `token_embd.weight` or `N >= 32768`), `all`, or `off`. |
+| `FLAGOS_SPACEMIT_BF16` | SpacemiT | 2-D `BF16` matmul route (`bf16_32x8`): `ime2` (default, `vfwmadot` IME2 prefill + RVV decode), `rvv`, or `ref`. |
 | `FLAGOS_SPACEMIT_GDN_CHUNK` | SpacemiT | `GATED_DELTA_NET` prefill chunk-32 IME2 mode: `c_qk` (default, `2^11` scaled Q/K residual), `c_s`, `d_qks`, or `off` (RVV delayed-update). |
-| `FLAGOS_SPACEMIT_INDEXER` | SpacemiT | `LIGHTNING_INDEXER` route: `ime2` (default, head-folded IME2) or `rvv`. |
+| `FLAGOS_SPACEMIT_INDEXER` | SpacemiT | `LIGHTNING_INDEXER` route: `ime2` (default, head-folded IME2), `rvv`, or `ref`. |
+| `FLAGOS_SPACEMIT_HC` | SpacemiT | `DSV4_HC_PRE` / `DSV4_HC_POST` RVV path: `opt` / `128` (default), `opt256` / `256`, or `legacy` / `64`. |
+| `FLAGOS_SPACEMIT_TOP_K` | SpacemiT | `TOP_K` / `TOP_K_MASK` route: `rvv` / `on` (default) or `ref` / `off`. |
 | `FLAGOS_SPACEMIT_QSA_KV_ROWS` | SpacemiT | `FLASH_ATTN_EXT` `kv_rows` policy: `qsa` (default, QSA custom `kv_rows` only; preserves dense unified-KV `llama-server` parity), `supported`, `all`, or `off`. |
 | `FLAGOS_SPACEMIT_F16_ROUTE` | SpacemiT | Dense FP16 matmul route: `auto` (default, 1-step direct FP32 for `K < 2048`), `pairs`, `plain`, or `direct`. |
 | `FLAGOS_SPACEMIT_RMS_NORM_MUL` | SpacemiT | Fused `RMS_NORM+MUL` pass: `on` (default) or `off`. |
@@ -306,7 +309,7 @@ Unsupported ops automatically fall back to `ggml-cpu` via `ggml_backend_sched`.
 | `GGML_FLAGOS_AUTOTUNE_CACHE` | Iluvatar | Optional file path to load/save versioned (`v2|<arch>|<bundle>|<group>|<shape>|<stride>`) runtime autotuner winners across runs. |
 | `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX graph capture mode: `auto` (default, hit-gated), `on`, or `off`. |
 | `FLAGOS_ILUVATAR_REPACK` | Iluvatar | Set to `0`/`off`/`false` to disable load-time `Q4_0`/`Q8_0` split weight repacking (falls back to CPU for quantized weights). |
-| `GGML_FLAGOS_ROPE_MAX_POS` | Iluvatar | Override precomputed RoPE cos/sin table length: integer `64..131072` (default `65536` on BI-V150). |
+| `GGML_FLAGOS_ROPE_MAX_POS` | Iluvatar | Override precomputed RoPE cos/sin table length: integer `64..131072` (default `65536` on BI-V150; `16384` on mock or `< 4 GiB` devices). |
 
 ---
 
@@ -385,6 +388,7 @@ cmake --install build-spacemit --prefix /path/to/prefix
 
 Apache License 2.0. See [`LICENSE`](LICENSE).
 
-Ported SpacemiT / ggml kernel routines under `ggml-flagos/providers/spacemit/plugin/` follow
-upstream [`llama.cpp`](https://github.com/ggml-org/llama.cpp)'s MIT License (see
+Ported SpacemiT / ggml kernel routines under `ggml-flagos/providers/spacemit/plugin/` from
+upstream `llama.cpp` / `spacemit-com/llama.cpp` follow upstream
+[`llama.cpp`](https://github.com/ggml-org/llama.cpp)'s MIT License (see
 [`licenses/LICENSE-llama.cpp`](licenses/LICENSE-llama.cpp)).
