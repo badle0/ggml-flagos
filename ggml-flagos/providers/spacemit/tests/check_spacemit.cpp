@@ -15770,6 +15770,83 @@ static const spacemit_plugin_kernel * abi_v4_syn_kernels_fn(uint32_t * count) {
     return g_abi_v4_syn_kernels;
 }
 
+static struct {
+    spacemit_step_fn      fn          = nullptr;
+    size_t                tcm_size    = 0;
+    size_t                offsets[64] = {};
+    std::atomic<uint64_t> seen_mask{ 0 };
+    std::atomic<bool>     align_ok{ true };
+} g_q6c_align_cfg;
+
+struct q6c_align_sync_wrap {
+    spacemit_tile_sync_fn orig_sync     = nullptr;
+    void *                orig_sync_ctx = nullptr;
+    size_t                orig_tcm_size = 0;
+};
+
+static bool q6c_align_apply(spacemit_tile * tile, size_t orig_tcm_size) {
+    if (g_q6c_align_cfg.tcm_size == 0) {
+        tile->tcm      = nullptr;
+        tile->tcm_size = 0;
+        return true;
+    }
+    if (tile->tcm == nullptr) {
+        g_q6c_align_cfg.align_ok.store(false, std::memory_order_relaxed);
+        return false;
+    }
+    const uintptr_t raw     = reinterpret_cast<uintptr_t>(tile->tcm);
+    const uintptr_t aligned = (raw + 127u) & ~uintptr_t{ 127u };
+    const size_t    off     = g_q6c_align_cfg.offsets[tile->ith];
+    const uintptr_t target  = aligned + off;
+    const size_t    delta   = static_cast<size_t>(target - raw);
+    if (delta + g_q6c_align_cfg.tcm_size > orig_tcm_size || (target % 128u) != off) {
+        g_q6c_align_cfg.align_ok.store(false, std::memory_order_relaxed);
+        return false;
+    }
+    tile->tcm      = reinterpret_cast<void *>(target);
+    tile->tcm_size = g_q6c_align_cfg.tcm_size;
+    return true;
+}
+
+static bool q6c_align_sync(spacemit_tile * tile) {
+    auto * const wrap  = static_cast<q6c_align_sync_wrap *>(tile->sync_ctx);
+    tile->sync         = wrap->orig_sync;
+    tile->sync_ctx     = wrap->orig_sync_ctx;
+    tile->tcm_size     = wrap->orig_tcm_size;
+    const bool ok      = wrap->orig_sync(tile);
+    tile->sync         = q6c_align_sync;
+    tile->sync_ctx     = wrap;
+    if (ok && !q6c_align_apply(tile, wrap->orig_tcm_size)) {
+        return false;
+    }
+    return ok;
+}
+
+static bool q6c_align_step(spacemit_tile * tile, ggml_tensor * node) {
+    void * const                orig_tcm      = tile->tcm;
+    const size_t                orig_tcm_size = tile->tcm_size;
+    const spacemit_tile_sync_fn orig_sync     = tile->sync;
+    void * const                orig_sync_ctx = tile->sync_ctx;
+
+    q6c_align_sync_wrap wrap = { orig_sync, orig_sync_ctx, orig_tcm_size };
+    if (!q6c_align_apply(tile, orig_tcm_size)) {
+        return false;
+    }
+    if (orig_sync != nullptr) {
+        tile->sync     = q6c_align_sync;
+        tile->sync_ctx = &wrap;
+    }
+    if (tile->ith < 64u) {
+        g_q6c_align_cfg.seen_mask.fetch_or(uint64_t{ 1 } << tile->ith, std::memory_order_relaxed);
+    }
+    const bool ok = g_q6c_align_cfg.fn(tile, node);
+    tile->tcm      = orig_tcm;
+    tile->tcm_size = orig_tcm_size;
+    tile->sync     = orig_sync;
+    tile->sync_ctx = orig_sync_ctx;
+    return ok;
+}
+
 // Generalized q6_compact (Phase 2B): FLAGOS_SPACEMIT_Q6_COMPACT switch (auto/all/off/bad), bit-exact lossless repack
 // and unpack (whole, partial RMW, and threaded repack), precision contracts, and 1-step mul_mat.q6_compact accuracy +
 // determinism across TCM sizes and concurrent/serial executors.
@@ -15896,6 +15973,10 @@ static int check_q6_compact(ggml_backend_dev_t dev) {
         };
         const q6c_case cases[] = {
             {  256,  32,  1, "393216" },  // 1 tile (< 8 workers) with TCM paired staging
+            {  256,  32,  1, "6784"   },  // exact 1-panel TCM threshold (0 mod 128 on host)
+            {  256,  32,  1, "6785"   },  // mixed 0/64 mod 128 TCM alignment on host 64 B stride
+            {  256,  32,  1, "6912"   },  // 1-panel + 128 B
+            {  256,  32,  1, "6720"   },  // below-threshold TCM (< 6784 B) -> direct DRAM path
             {  256,  32,  4, "393216" },  // multi-row on 1 tile
             {  512,  96,  1, "393216" },  // 3 tiles (partial pair + idle tiles)
             {  512,  96,  7, "393216" },  // 7 rows
@@ -15932,10 +16013,121 @@ static int check_q6_compact(ggml_backend_dev_t dev) {
             ggml_backend_free(be0);
             CHECK(std::memcmp(out_mt.data(), out_st.data(), out_mt.size() * sizeof(float)) == 0);
         }
+
+        // 4. Deterministic mixed-alignment pair-participation matrix (forced base % 128 offsets in both orders,
+        //    2 workers, multi-round both-partner work, idle pair, and odd worker count)
+        spacemit_plugin_device * pdev = spacemit_device_plugin_device(dev);
+        REQUIRE(pdev != nullptr);
+        spacemit_plugin_device_props props = {};
+        props.struct_size                  = sizeof(props);
+        REQUIRE(table->device_props(pdev, &props) == SPACEMIT_STATUS_SUCCESS);
+
+        struct q6c_mixed_case {
+            uint32_t nth;
+            int64_t  k, n, m;
+            size_t   tcm_size;
+            size_t   off[4];
+        };
+        const q6c_mixed_case mixed[] = {
+            // 2 workers, K=256, N=32, M=1 across 6784, 6785, 6912, and below-threshold 6720 in both (0,64)/(64,0) orders
+            { 2, 256,  32, 1, 6784, {  0, 64,  0,  0 } },
+            { 2, 256,  32, 1, 6784, { 64,  0,  0,  0 } },
+            { 2, 256,  32, 1, 6785, {  0, 64,  0,  0 } },
+            { 2, 256,  32, 1, 6785, { 64,  0,  0,  0 } },
+            { 2, 256,  32, 1, 6912, {  0, 64,  0,  0 } },
+            { 2, 256,  32, 1, 6912, { 64,  0,  0,  0 } },
+            { 2, 256,  32, 1, 6720, {  0, 64,  0,  0 } },
+            { 2, 256,  32, 1, 6720, { 64,  0,  0,  0 } },
+            // 2 workers, work on both partners + multiple rounds + partial final round (5 tiles = 3 rounds)
+            { 2, 256, 160, 1, 6785, {  0, 64,  0,  0 } },
+            { 2, 256, 160, 1, 6785, { 64,  0,  0,  0 } },
+            // 4 workers with idle pair (2 tiles -> pair 0 active, pair 1 idle)
+            { 4, 256,  64, 1, 6785, {  0, 64,  0, 64 } },
+            { 4, 256,  64, 1, 6785, { 64,  0, 64,  0 } },
+            // Odd worker count (3 workers -> pair (0,1) + unpaired tile 2 across 5 tiles)
+            { 3, 256, 160, 1, 6785, {  0, 64, 64,  0 } },
+            { 3, 256, 160, 1, 6785, { 64,  0,  0,  0 } },
+        };
+        size_t mixed_eligible = 0;
+        size_t mixed_ran      = 0;
+        for (size_t mi = 0; mi < sizeof(mixed) / sizeof(mixed[0]); mi++) {
+            const q6c_mixed_case & mc = mixed[mi];
+            if (mc.nth > props.n_tiles) {
+                continue;
+            }
+            mixed_eligible++;
+            mm_weight w;
+            REQUIRE(w.init(dev, mc.k, mc.n, (uint32_t) (9500 + mi), GGML_TYPE_Q6_K, false));
+            mm_run run;
+            REQUIRE(run.init(dev, w, mc.m, (uint32_t) (9600 + mi)));
+            REQUIRE(ggml_backend_graph_compute(cpu, run.g_cpu) == GGML_STATUS_SUCCESS);
+            const std::vector<float> ref(static_cast<const float *>(run.y_ref->data),
+                                         static_cast<const float *>(run.y_ref->data) + (size_t) (mc.n * mc.m));
+
+            const spacemit_op * op = spacemit_find_op(ops, run.y, buft);
+            REQUIRE(op != nullptr && op->n_steps == 1 && std::strcmp(op->steps[0]->name, "mul_mat.q6_compact") == 0);
+            const size_t ws_bytes =
+                op->steps[0]->workspace_size != nullptr ? op->steps[0]->workspace_size(run.y, mc.nth) : 0;
+            std::vector<uint8_t> ws(std::max<size_t>(ws_bytes, 64), 0);
+
+            g_q6c_align_cfg.fn       = op->steps[0]->fn;
+            g_q6c_align_cfg.tcm_size = mc.tcm_size;
+            for (uint32_t t = 0; t < mc.nth; t++) {
+                g_q6c_align_cfg.offsets[t] = mc.off[t];
+            }
+            const uint64_t       want_mask = (uint64_t{ 1 } << mc.nth) - 1u;
+            spacemit_plugin_step step      = { q6c_align_step, run.y };
+
+            env_override tcm_ov("FLAGOS_SPACEMIT_TEST_TCM", "16384");
+            std::vector<float> out_mt((size_t) (mc.n * mc.m), NAN);
+            {
+                env_override             thr1("FLAGOS_SPACEMIT_TEST_THREADS", "1");
+                spacemit_plugin_stream * stream = nullptr;
+                REQUIRE(table->stream_create(pdev, mc.nth, &stream) == SPACEMIT_STATUS_SUCCESS);
+                ggml_backend_tensor_set(run.y, out_mt.data(), 0, ggml_nbytes(run.y));
+                g_q6c_align_cfg.seen_mask.store(0, std::memory_order_relaxed);
+                g_q6c_align_cfg.align_ok.store(true, std::memory_order_relaxed);
+                const auto t0 = std::chrono::steady_clock::now();
+                const enum spacemit_status st = table->replay(stream, &step, 1, ws.data(), ws.size(), 0);
+                const double elapsed_s        = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                table->stream_destroy(stream);
+                CHECK(st == SPACEMIT_STATUS_SUCCESS);
+                CHECK(elapsed_s < 5.0);
+                CHECK(g_q6c_align_cfg.align_ok.load(std::memory_order_relaxed));
+                CHECK(g_q6c_align_cfg.seen_mask.load(std::memory_order_relaxed) == want_mask);
+                ggml_backend_tensor_get(run.y, out_mt.data(), 0, ggml_nbytes(run.y));
+                const double e = nmse(out_mt.data(), ref.data(), out_mt.size());
+                worst_nmse     = std::max(worst_nmse, e);
+                CHECK(e >= 0.0 && e <= k_mul_mat_max_nmse);
+            }
+
+            std::vector<float> out_st((size_t) (mc.n * mc.m), NAN);
+            {
+                env_override             thr0("FLAGOS_SPACEMIT_TEST_THREADS", "0");
+                spacemit_plugin_stream * stream = nullptr;
+                REQUIRE(table->stream_create(pdev, mc.nth, &stream) == SPACEMIT_STATUS_SUCCESS);
+                ggml_backend_tensor_set(run.y, out_st.data(), 0, ggml_nbytes(run.y));
+                g_q6c_align_cfg.seen_mask.store(0, std::memory_order_relaxed);
+                g_q6c_align_cfg.align_ok.store(true, std::memory_order_relaxed);
+                const enum spacemit_status st = table->replay(stream, &step, 1, ws.data(), ws.size(), 0);
+                table->stream_destroy(stream);
+                CHECK(st == SPACEMIT_STATUS_SUCCESS);
+                CHECK(g_q6c_align_cfg.align_ok.load(std::memory_order_relaxed));
+                CHECK(g_q6c_align_cfg.seen_mask.load(std::memory_order_relaxed) == want_mask);
+                ggml_backend_tensor_get(run.y, out_st.data(), 0, ggml_nbytes(run.y));
+                CHECK(std::memcmp(out_mt.data(), out_st.data(), out_mt.size() * sizeof(float)) == 0);
+            }
+            mixed_ran++;
+        }
+        CHECK(mixed_ran == mixed_eligible);
+        if (props.n_tiles >= 2) {
+            CHECK(mixed_eligible > 0);
+        }
+
         ggml_backend_free(cpu);
         std::printf("q6comp   FLAGOS_SPACEMIT_Q6_COMPACT (auto/all/off/bad), lossless round-trip + threaded repack, "
-                    "8 shapes (max NMSE %.2e, bound %.0e, mt==st): checked\n",
-                    worst_nmse, k_mul_mat_max_nmse);
+                    "%zu shapes + %zu mixed-alignment cases (max NMSE %.2e, bound %.0e, mt==st): checked\n",
+                    sizeof(cases) / sizeof(cases[0]), mixed_ran, worst_nmse, k_mul_mat_max_nmse);
     }
     return 0;
 }

@@ -624,28 +624,9 @@ bool spacemit_mul_mat_q6_compact(spacemit_tile * tile_p, ggml_tensor * node) {
     }
 
     const spacemit_tile & tile       = *tile_p;
-    uint8_t *             stage      = static_cast<uint8_t *>(tile.tcm);
-    size_t                stage_size = tile.tcm_size;
-    if (stage != nullptr) {
-        const size_t padding = (128u - (reinterpret_cast<uintptr_t>(stage) % 128u)) % 128u;
-        if (padding <= stage_size) {
-            stage += padding;
-            stage_size -= padding;
-        } else {
-            stage_size = 0;
-        }
-    }
-
-    const size_t n_tiles = div_up(n, spacemit_ime::row_tile);
-    const size_t ith     = tile.ith;
-    const size_t nth     = tile.nth;
-    const bool   staged  = stage != nullptr && tile_bytes <= stage_size;
-    if (staged && a_padded <= stage_size - tile_bytes) {
-        spacemit_ime::copy(stage, a, a_bytes);
-        a = stage;
-        stage += a_padded;
-        stage_size -= a_padded;
-    }
+    const size_t          n_tiles    = div_up(n, spacemit_ime::row_tile);
+    const size_t          ith        = tile.ith;
+    const size_t          nth        = tile.nth;
 
     const auto emit_tile = [&](size_t t, const uint8_t * b) {
         const size_t col0 = t * spacemit_ime::row_tile;
@@ -663,14 +644,35 @@ bool spacemit_mul_mat_q6_compact(spacemit_tile * tile_p, ggml_tensor * node) {
         }
     };
 
-    if (!staged) {
+    // Decide pair-wait participation from the launch-wide raw tcm_size (identical across all tiles), not from
+    // per-tile post-alignment usable bytes, so paired tiles never diverge on spacemit_pair_wait() counts.
+    if (tile.tcm == nullptr || tile.tcm_size < tile_bytes) {
         for (size_t t = ith; t < n_tiles; t += nth) {
             emit_tile(t, weights + t * tile_bytes);
         }
         return true;
     }
 
+    uint8_t * stage      = static_cast<uint8_t *>(tile.tcm);
+    size_t    stage_size = tile.tcm_size;
+    const size_t padding = (128u - (reinterpret_cast<uintptr_t>(stage) % 128u)) % 128u;
+    if (padding <= stage_size) {
+        stage += padding;
+        stage_size -= padding;
+    } else {
+        stage_size = 0;
+    }
+
+    const bool stage_weights = tile_bytes <= stage_size;
+    if (stage_weights && a_padded <= stage_size - tile_bytes) {
+        spacemit_ime::copy(stage, a, a_bytes);
+        a = stage;
+        stage += a_padded;
+        stage_size -= a_padded;
+    }
+
     // Paired TCM weight staging: even and odd tiles of each pair alternate memcpy1d and q6_compact_dot_tile.
+    // A tile whose aligned TCM cannot fit a panel still participates in every pair wait and reads weights directly.
     const size_t first   = ith & ~size_t{ 1 };
     const size_t rounds  = first < n_tiles ? div_up(n_tiles - first, nth) : 0;
     const bool   even    = (ith % 2) == 0;
@@ -680,13 +682,13 @@ bool spacemit_mul_mat_q6_compact(spacemit_tile * tile_p, ggml_tensor * node) {
         return true;
     }
     const auto copy_tile = [&](size_t t) {
-        if (t < n_tiles) {
+        if (stage_weights && t < n_tiles) {
             spacemit_ime::copy(stage, weights + t * tile_bytes, tile_bytes);
         }
     };
     const auto dot_tile = [&](size_t t) {
         if (t < n_tiles) {
-            emit_tile(t, stage);
+            emit_tile(t, stage_weights ? stage : (weights + t * tile_bytes));
         }
     };
 
