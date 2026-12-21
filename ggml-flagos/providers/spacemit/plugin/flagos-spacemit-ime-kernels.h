@@ -191,6 +191,8 @@ size_t q5_k_q51_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t c
 // q4_k_native: i8 quantized activations times lossless 4736B N32/K256 Q4_K weights (k_blocks = K / 256)
 size_t q4_k_native_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_t count_m, size_t count_n,
                         size_t k_blocks, size_t ldc, bool reference);
+void   q4_k_native_gemm_m2(const uint8_t * qa0, const uint8_t * qa1, const uint8_t * qb, float * c0, float * c1,
+                           size_t count_n, size_t k_blocks, bool reference);
 // bytes per 256 values of a group of rows (8, 4 or 1) in the q4_0s layout's packs
 constexpr size_t q4_0s_group_blk_bytes(size_t rows) {
     return rows == 8 ? q8_hp_m8_blk_size : rows == 4 ? q8_hp_m4al_blk_size : q8_hp_blk_size(q4_0_k_block, true, true);

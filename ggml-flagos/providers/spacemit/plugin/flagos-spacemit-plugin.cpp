@@ -564,6 +564,9 @@ void * plugin_get_proc_address(const char * name) {
     if (std::strcmp(name, "spacemit_mmid_m8_take") == 0) {
         return reinterpret_cast<void *>(static_cast<spacemit_mmid_m8_take_fn>(spacemit_mmid_m8_take));
     }
+    if (std::strcmp(name, "spacemit_mmid_m2_take") == 0) {
+        return reinterpret_cast<void *>(static_cast<spacemit_mmid_m2_take_fn>(spacemit_mmid_m2_take));
+    }
     if (std::strcmp(name, "spacemit_attn_paths_take") == 0) {
         return reinterpret_cast<void *>(static_cast<spacemit_attn_paths_take_fn>(spacemit_attn_paths_take));
     }

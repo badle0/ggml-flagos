@@ -3632,6 +3632,131 @@ static void gemm_kernel_i8i4_m1_q4k_native(const uint8_t * quant_a_ptr,
     }
 }
 
+static void gemm_kernel_i8i4_m2_q4k_native(const uint8_t * quant_a0,
+                                           const uint8_t * quant_a1,
+                                           const uint8_t * quant_b_data,
+                                           float *         c0_ptr,
+                                           float *         c1_ptr,
+                                           size_t          count_n,
+                                           size_t          k_sblks) {
+    GGML_ASSERT(k_sblks > 0);
+    constexpr size_t a_sum_off     = sizeof(float);
+    constexpr size_t a_data_off    = a_sum_off + sizeof(int16_t);
+    constexpr size_t a_block_bytes = a_data_off + 32 * sizeof(int8_t);
+    const size_t     tile_bytes    = sizeof(block_q4k_native_32x256);
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const size_t    nb_real = std::min<size_t>(32, count_n - ni);
+        const uint8_t * b       = quant_b_data + (ni / 32) * k_sblks * tile_bytes;
+        float *         c0      = c0_ptr + ni;
+        float *         c1      = c1_ptr + ni;
+        // Pair two 1-row 38B i8 activation rows into rows 0..1 of one 4-row IME2 tile so each 512B Q4_K
+        // weight subblock and its d/dmin/sc/m FP32 vectors are loaded once for both rows.
+        // clang-format off
+        __asm__ volatile(
+            "mv t5, %[SBLKS]\n\t"
+            "mv s2, %[A0]\n\t"
+            "mv s3, %[A1]\n\t"
+            "mv s5, %[B]\n\t"
+            "vsetvli t0, x0, e32, m1\n\t"
+            "vxor.vv v28, v28, v28\n\t"
+            "vxor.vv v29, v29, v29\n\t"
+            ".align 4\n\t"
+            "Q4KN_M2_SB%=:\n\t"
+            "vsetvli t0, x0, e16, mf2\n\t"
+            "vle16.v v24, (s5)\n\t"
+            "vfwcvt.f.f.v v8, v24\n\t"
+            "addi s4, s5, %[dmin_off]\n\t"
+            "vle16.v v24, (s4)\n\t"
+            "vfwcvt.f.f.v v9, v24\n\t"
+            "addi s7, s5, %[sc_off]\n\t"
+            "addi s8, s5, %[m_off]\n\t"
+            "addi s9, s5, %[qs_off]\n\t"
+            "li t3, 8\n\t"
+            ".align 4\n\t"
+            "Q4KN_M2_SUB%=:\n\t"
+            "flw fa0, 0(s2)\n\t"
+            "lh t1, %[a_sum_off](s2)\n\t"
+            "flw fa1, 0(s3)\n\t"
+            "lh t2, %[a_sum_off](s3)\n\t"
+            "addi s4, s2, %[a_data_off]\n\t"
+            "addi s6, s3, %[a_data_off]\n\t"
+            "addi s2, s2, %[a_block_bytes]\n\t"
+            "addi s3, s3, %[a_block_bytes]\n\t"
+            "vsetvli t0, x0, e8, mf4\n\t"
+            "vle8.v v0, (s4)\n\t"
+            "vle8.v v1, (s6)\n\t"
+            "vsetvli t0, x0, e32, m1, tu, mu\n\t"
+            "vslideup.vi v0, v1, 8\n\t"
+            "vsetvli t0, x0, e8, m1\n\t"
+            "vl4r.v v4, (s9)\n\t"
+            "addi s9, s9, 512\n\t"
+            "vsrl.vi v1, v0, 4\n\t"
+            "vnpack4.vv v12, v0, v1, 3\n\t"
+            "vupack.vv v2, v12, v12, 2\n\t"
+            "vsetvli t0, x0, e32, m1\n\t"
+            "vxor.vv v16, v16, v16\n\t"
+            "vxor.vv v18, v18, v18\n\t"
+            "vxor.vv v20, v20, v20\n\t"
+            "vxor.vv v22, v22, v22\n\t"
+            "vmadotsu v16, v3, v4, i4\n\t"
+            "vmadotsu v18, v3, v5, i4\n\t"
+            "vmadotsu v20, v3, v6, i4\n\t"
+            "vmadotsu v22, v3, v7, i4\n\t"
+            "vsll.vi v16, v16, 4\n\t"
+            "vsll.vi v18, v18, 4\n\t"
+            "vsll.vi v20, v20, 4\n\t"
+            "vsll.vi v22, v22, 4\n\t"
+            "vmadotu v16, v2, v4, i4\n\t"
+            "vmadotu v18, v2, v5, i4\n\t"
+            "vmadotu v20, v2, v6, i4\n\t"
+            "vmadotu v22, v2, v7, i4\n\t"
+            "vpack.vv v0, v16, v18, 2\n\t"
+            "vpack.vv v2, v20, v22, 2\n\t"
+            "vpack.vv v16, v0, v2, 3\n\t"
+            "vle8.v v24, (s7)\n\t"
+            "vzext.vf4 v20, v24\n\t"
+            "vfcvt.f.xu.v v20, v20\n\t"
+            "vfmul.vv v20, v20, v8\n\t"
+            "vle8.v v24, (s8)\n\t"
+            "vzext.vf4 v21, v24\n\t"
+            "vfcvt.f.xu.v v21, v21\n\t"
+            "vfmul.vv v21, v21, v9\n\t"
+            "fcvt.s.w ft0, t1\n\t"
+            "fcvt.s.w ft1, t2\n\t"
+            "vfcvt.f.x.v v16, v16\n\t"
+            "vfcvt.f.x.v v17, v17\n\t"
+            "vfmul.vv v16, v16, v20\n\t"
+            "vfmul.vv v17, v17, v20\n\t"
+            "vfmacc.vf v16, ft0, v21\n\t"
+            "vfmacc.vf v17, ft1, v21\n\t"
+            "vfmacc.vf v28, fa0, v16\n\t"
+            "vfmacc.vf v29, fa1, v17\n\t"
+            "addi s7, s7, 32\n\t"
+            "addi s8, s8, 32\n\t"
+            "addi t3, t3, -1\n\t"
+            "bgtz t3, Q4KN_M2_SUB%=\n\t"
+            "add s5, s5, %[tile_bytes]\n\t"
+            "addi t5, t5, -1\n\t"
+            "bgtz t5, Q4KN_M2_SB%=\n\t"
+            "vsetvli t0, %[NBLKS], e32, m1\n\t"
+            "vse32.v v28, (%[C0])\n\t"
+            "vse32.v v29, (%[C1])\n\t"
+            :
+            : [A0] "r"(quant_a0), [A1] "r"(quant_a1), [B] "r"(b), [C0] "r"(c0), [C1] "r"(c1),
+              [SBLKS] "r"(k_sblks), [NBLKS] "r"(nb_real), [tile_bytes] "r"(tile_bytes),
+              [dmin_off] "i"(offsetof(block_q4k_native_32x256, dmin)),
+              [sc_off] "i"(offsetof(block_q4k_native_32x256, sc)), [m_off] "i"(offsetof(block_q4k_native_32x256, m)),
+              [qs_off] "i"(offsetof(block_q4k_native_32x256, qs)), [a_sum_off] "i"(a_sum_off),
+              [a_data_off] "i"(a_data_off), [a_block_bytes] "i"(a_block_bytes)
+            : "cc", "memory", "t0", "t1", "t2", "t3", "t5", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9",
+              "fa0", "fa1", "ft0", "ft1",
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
+              "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+              "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+        // clang-format on
+    }
+}
+
 static void gemm_kernel_i8i4_m4_q4k_native(const uint8_t * quant_a_ptr,
                                            const uint8_t * quant_b_data,
                                            float *         c_ptr,
@@ -4062,6 +4187,19 @@ size_t q4_k_native_gemm(const uint8_t * qa, const uint8_t * qb, float * c, size_
     }
     gemm_kernel_i8i4_q4k_native_mrow_ref<1>(qa, qb, c, count_n, k_blocks, ldc);
     return 1;
+}
+
+void q4_k_native_gemm_m2(const uint8_t * qa0, const uint8_t * qa1, const uint8_t * qb, float * c0, float * c1,
+                         size_t count_n, size_t k_blocks, bool reference) {
+#if defined(GGML_FLAGOS_SPACEMIT_IME2)
+    if (!reference) {
+        gemm_kernel_i8i4_m2_q4k_native(qa0, qa1, qb, c0, c1, count_n, k_blocks);
+        return;
+    }
+#endif
+    (void) reference;
+    gemm_kernel_i8i4_q4k_native_mrow_ref<1>(qa0, qb, c0, count_n, k_blocks, count_n);
+    gemm_kernel_i8i4_q4k_native_mrow_ref<1>(qa1, qb, c1, count_n, k_blocks, count_n);
 }
 
 #if defined(GGML_FLAGOS_SPACEMIT_IME2)

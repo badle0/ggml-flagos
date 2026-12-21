@@ -26,3 +26,5 @@ bool     spacemit_mul_mat_id_gemm(spacemit_tile * tile, ggml_tensor * node);
 bool     spacemit_mul_mat_id_gemm_reuse(spacemit_tile * tile, ggml_tensor * node);
 // test-only: MUL_MAT_ID tile calls since the last take that dispatched an 8-row m8_pair kernel
 uint64_t spacemit_mmid_m8_take();
+// test-only: MUL_MAT_ID gemm_m2 kernel calls dispatched since the last take
+uint64_t spacemit_mmid_m2_take();

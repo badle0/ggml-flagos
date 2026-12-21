@@ -110,6 +110,7 @@ static spacemit_executors_take_fn  g_executors_take  = nullptr;
 static spacemit_mm_paths_take_fn   g_mm_paths_take   = nullptr;
 static spacemit_mm_tail_take_fn    g_mm_tail_take    = nullptr;
 static spacemit_mmid_m8_take_fn    g_mmid_m8_take    = nullptr;
+static spacemit_mmid_m2_take_fn    g_mmid_m2_take    = nullptr;
 static spacemit_switches_reset_fn  g_switches_reset  = nullptr;
 using spacemit_attn_kv_rows_paths_take_fn = void (*)(uint64_t *, uint64_t *, uint64_t *);
 
@@ -129,6 +130,7 @@ static int bind_plugin_names(ggml_backend_dev_t dev) {
     g_mm_paths_take  = reinterpret_cast<spacemit_mm_paths_take_fn>(table->get_proc_address("spacemit_mm_paths_take"));
     g_mm_tail_take   = reinterpret_cast<spacemit_mm_tail_take_fn>(table->get_proc_address("spacemit_mm_tail_take"));
     g_mmid_m8_take   = reinterpret_cast<spacemit_mmid_m8_take_fn>(table->get_proc_address("spacemit_mmid_m8_take"));
+    g_mmid_m2_take   = reinterpret_cast<spacemit_mmid_m2_take_fn>(table->get_proc_address("spacemit_mmid_m2_take"));
     g_switches_reset = reinterpret_cast<spacemit_switches_reset_fn>(table->get_proc_address("spacemit_switches_reset"));
     g_attn_paths_take =
         reinterpret_cast<spacemit_attn_paths_take_fn>(table->get_proc_address("spacemit_attn_paths_take"));
@@ -144,7 +146,8 @@ static int bind_plugin_names(ggml_backend_dev_t dev) {
     g_repack_x100_take =
         reinterpret_cast<spacemit_repack_x100_take_fn>(table->get_proc_address("spacemit_repack_x100_take"));
     REQUIRE(g_steps_take != nullptr && g_executors_take != nullptr && g_mm_paths_take != nullptr &&
-            g_mm_tail_take != nullptr && g_mmid_m8_take != nullptr && g_switches_reset != nullptr &&
+            g_mm_tail_take != nullptr && g_mmid_m8_take != nullptr && g_mmid_m2_take != nullptr &&
+            g_switches_reset != nullptr &&
             g_attn_paths_take != nullptr && g_attn_ime2_paths_take != nullptr &&
             g_attn_kv_rows_paths_take != nullptr && g_embd_paths_take != nullptr && g_gdn_paths_take != nullptr &&
             g_repack_take != nullptr && g_repack_x100_take != nullptr);
@@ -345,7 +348,8 @@ static int check_loader(ggml_backend_dev_t dev, size_t global_index) {
     // what is not contract comes by name (plan.md "S1 design" A2): every name answers, and the behaviour behind each is
     // checked where it is used
     const char * names[] = { "spacemit_steps_take", "spacemit_executors_take", "spacemit_mm_paths_take",
-                             "spacemit_mm_tail_take", "spacemit_mmid_m8_take", "spacemit_run_stats_attach",
+                             "spacemit_mm_tail_take", "spacemit_mmid_m8_take", "spacemit_mmid_m2_take",
+                             "spacemit_run_stats_attach",
                              "spacemit_switches_reset", "spacemit_switches_generation",
                              "spacemit_attn_paths_take", "spacemit_attn_ime2_paths_take",
                              "spacemit_attn_kv_rows_paths_take", "spacemit_embd_paths_take",
@@ -16452,25 +16456,34 @@ static int check_q4_k(ggml_backend_dev_t dev) {
             }
         }
 
-        // 5. Native Q4_K M8 vs M4 byte-identical check: experts with 0, 8 (M8), 11 (M8+3*M1), 12 (M8+M4), and
-        //    17 (2*M8+M1) rows plus -1 skipped slots must match splitting each expert into 4-row M4 / 1-row M1
-        //    chunks bit-for-bit (memcmp == 0), while asserting M8 actually dispatched (g_mmid_m8_take() > 0 vs 0 on
-        //    the chunked M4/M1 reference). FLAGOS_SPACEMIT_TEST_TCM toggles host-executor TCM staging (physical K3
-        //    obtains TCM from ctx->shared_buffer()), so we also test a K=24576, N=32 shape whose 454,656-byte weight
-        //    slab exceeds K3's 393,216-byte per-tile TCM to cover the non-TCM DRAM path on physical K3 as well.
+        // 5. Native Q4_K M8 + M2 vs M4/M1 split byte-identical check: experts with 0, 2 (M2), 3 (M2+M1), 8 (M8),
+        //    11 (M8+M2+M1), 12 (M8+M4), and 17 (2*M8+M1) rows plus -1 skipped slots must match splitting each expert
+        //    into 4-row M4 / 1-row M1 chunks bit-for-bit (memcmp == 0), while asserting both M8 and M2 actually
+        //    dispatched (g_mmid_m8_take() > 0, g_mmid_m2_take() > 0 vs 0 on the chunked M4/M1 reference). Covers
+        //    both gate/up queue positions (reuse=false and reuse=true) on K=2048, N=64 and down projection
+        //    (ne11 == n_used) on K=512, N=96. FLAGOS_SPACEMIT_TEST_TCM toggles host-executor TCM staging (physical K3
+        //    obtains TCM from ctx->shared_buffer()), so we also test a K=24576, N=32 oversized-slab DRAM shape.
         {
             env_override lo("FLAGOS_SPACEMIT_Q4_K_LAYOUT", "native");
             struct m8_shape {
                 int64_t k, n;
+                bool    is_down;       // ne11 = n_used (MoE down projection)
+                bool    test_gate_up;  // second MUL_MAT_ID sharing (x, ids) to exercise mul_mat_id.gemm_reuse
             };
-            const m8_shape shapes[] = { { 512, 96 }, { 2048, 64 } };
+            const m8_shape shapes[] = {
+                { 512, 96, true, false },    // down projection (ne11 = n_used)
+                { 2048, 64, false, true },   // gate (reuse=false) + up (reuse=true)
+            };
             for (const m8_shape & sh : shapes) {
-                const int64_t              n_as = 6, n_used = 4, n_tok = 14;  // 56 pairs total
+                const int64_t              n_as = 7, n_used = 4, n_tok = 15;  // 60 pairs total
+                const int64_t              ne11 = sh.is_down ? n_used : 1;
                 const std::vector<uint8_t> w_raw = quantize_weights(GGML_TYPE_Q4_K, sh.k, sh.n * n_as, 7600 + (int) sh.k);
-                const std::vector<float>   xv    = random_values((size_t) (sh.k * n_tok), 7610 + (int) sh.k, 1.5f);
-                // Expert row counts: e0=8 (M8), e1=12 (M8+M4), e2=11 (M8+3*M1), e3=0 (empty), e4=17 (2*M8+M1),
-                // e5=3 (3*M1), skipped (-1)=5. Total = 56 pairs.
-                const int32_t ids_data[56] = {
+                const std::vector<uint8_t> w2_raw =
+                    sh.test_gate_up ? quantize_weights(GGML_TYPE_Q4_K, sh.k, sh.n * n_as, 7650 + (int) sh.k) : std::vector<uint8_t>{};
+                const std::vector<float>   xv    = random_values((size_t) (sh.k * ne11 * n_tok), 7610 + (int) sh.k, 1.5f);
+                // Expert row counts: e0=8 (M8), e1=12 (M8+M4), e2=11 (M8+M2+M1), e3=0 (empty), e4=17 (2*M8+M1),
+                // e5=3 (M2+M1), e6=2 (pure M2 across two distinct tokens), skipped (-1)=7. Total = 60 pairs.
+                const int32_t ids_data[60] = {
                     0,  4,  1,  2,   // tok 0
                     4,  4,  0, -1,   // tok 1 (repeat expert 4 within token + skip)
                     1,  2,  4,  5,   // tok 2
@@ -16484,28 +16497,37 @@ static int check_q4_k(ggml_backend_dev_t dev) {
                     4,  0,  1,  2,   // tok 10
                     4,  1,  2, -1,   // tok 11
                     4,  1,  4,  5,   // tok 12
-                    4,  1,  2, -1,   // tok 13
+                    4,  1,  2,  6,   // tok 13 (e6 row 0)
+                    6, -1, -1, -1,   // tok 14 (e6 row 1 + skips)
                 };
 
-                ggml_init_params p     = { ggml_tensor_overhead() * 24 + ggml_graph_overhead() * 4, nullptr, true };
+                ggml_init_params p     = { ggml_tensor_overhead() * 32 + ggml_graph_overhead() * 4, nullptr, true };
                 ggml_context *   ctx_w = ggml_init(p);
                 REQUIRE(ctx_w != nullptr);
-                ggml_tensor * wd  = ggml_new_tensor_3d(ctx_w, GGML_TYPE_Q4_K, sh.k, sh.n, n_as);
-                ggml_tensor * xd  = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, sh.k, 1, n_tok);
-                ggml_tensor * idd = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, n_used, n_tok);
-                ggml_tensor * yd  = ggml_mul_mat_id(ctx_w, wd, xd, idd);
+                ggml_tensor * wd   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_Q4_K, sh.k, sh.n, n_as);
+                ggml_tensor * wd2  = sh.test_gate_up ? ggml_new_tensor_3d(ctx_w, GGML_TYPE_Q4_K, sh.k, sh.n, n_as) : nullptr;
+                ggml_tensor * xd   = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, sh.k, ne11, n_tok);
+                ggml_tensor * idd  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_I32, n_used, n_tok);
+                ggml_tensor * yd   = ggml_mul_mat_id(ctx_w, wd, xd, idd);
+                ggml_tensor * yd2  = sh.test_gate_up ? ggml_mul_mat_id(ctx_w, wd2, xd, idd) : nullptr;
                 ggml_backend_buffer_t bd = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, buft);
                 REQUIRE(bd != nullptr);
                 ggml_backend_tensor_set(wd, w_raw.data(), 0, w_raw.size());
+                if (wd2 != nullptr) {
+                    ggml_backend_tensor_set(wd2, w2_raw.data(), 0, w2_raw.size());
+                }
                 ggml_backend_tensor_set(xd, xv.data(), 0, ggml_nbytes(xd));
                 ggml_backend_tensor_set(idd, ids_data, 0, sizeof(ids_data));
                 ggml_cgraph * gd = ggml_new_graph(ctx_w);
                 ggml_build_forward_expand(gd, yd);
+                if (yd2 != nullptr) {
+                    ggml_build_forward_expand(gd, yd2);
+                }
 
-                // Build exact M4/M1 reference by feeding each expert's pairs in chunks of <= 4 rows (never triggers M8)
-                std::vector<float> ref_out((size_t) (sh.n * n_used * n_tok), 0.0f);
-                {
+                // Build exact M4/M1 reference by feeding each expert's pairs in chunks of 4 or 1 (never triggers M8 or M2)
+                auto build_split_ref = [&](ggml_tensor * w_tensor, std::vector<float> & out_vec) -> int {
                     (void) g_mmid_m8_take();
+                    (void) g_mmid_m2_take();
                     ggml_backend_t be_ref = ggml_backend_dev_init(dev, nullptr);
                     REQUIRE(be_ref != nullptr);
                     for (int64_t e = 0; e < n_as; e++) {
@@ -16523,13 +16545,16 @@ static int check_q4_k(ggml_backend_dev_t dev) {
                             REQUIRE(ctx_r != nullptr);
                             ggml_tensor * xr  = ggml_new_tensor_3d(ctx_r, GGML_TYPE_F32, sh.k, 1, (int64_t) chunk);
                             ggml_tensor * idr = ggml_new_tensor_2d(ctx_r, GGML_TYPE_I32, 1, (int64_t) chunk);
-                            ggml_tensor * yr  = ggml_mul_mat_id(ctx_r, wd, xr, idr);
+                            ggml_tensor * yr  = ggml_mul_mat_id(ctx_r, w_tensor, xr, idr);
                             ggml_backend_buffer_t br = ggml_backend_alloc_ctx_tensors_from_buft(ctx_r, buft);
                             REQUIRE(br != nullptr);
                             std::vector<float>   xc((size_t) (sh.k * (int64_t) chunk));
                             std::vector<int32_t> ic(chunk, (int32_t) e);
                             for (size_t i = 0; i < chunk; i++) {
-                                std::memcpy(xc.data() + i * (size_t) sh.k, xv.data() + (size_t) pairs[off + i].second * (size_t) sh.k,
+                                const int64_t slot_idx = sh.is_down ? pairs[off + i].first : 0;
+                                const int64_t tok_idx  = pairs[off + i].second;
+                                const size_t  src_row  = (size_t) (tok_idx * ne11 + slot_idx);
+                                std::memcpy(xc.data() + i * (size_t) sh.k, xv.data() + src_row * (size_t) sh.k,
                                             (size_t) sh.k * sizeof(float));
                             }
                             ggml_backend_tensor_set(xr, xc.data(), 0, ggml_nbytes(xr));
@@ -16542,7 +16567,7 @@ static int check_q4_k(ggml_backend_dev_t dev) {
                             for (size_t i = 0; i < chunk; i++) {
                                 const int64_t s = pairs[off + i].first;
                                 const int64_t t = pairs[off + i].second;
-                                std::memcpy(ref_out.data() + (size_t) ((t * n_used + s) * sh.n),
+                                std::memcpy(out_vec.data() + (size_t) ((t * n_used + s) * sh.n),
                                             yc.data() + i * (size_t) sh.n, (size_t) sh.n * sizeof(float));
                             }
                             ggml_backend_buffer_free(br);
@@ -16552,20 +16577,42 @@ static int check_q4_k(ggml_backend_dev_t dev) {
                     }
                     ggml_backend_free(be_ref);
                     CHECK(g_mmid_m8_take() == 0);
+                    CHECK(g_mmid_m2_take() == 0);
+                    return 0;
+                };
+
+                std::vector<float> ref_out((size_t) (sh.n * n_used * n_tok), 0.0f);
+                REQUIRE(build_split_ref(wd, ref_out) == 0);
+                std::vector<float> ref_out2;
+                if (wd2 != nullptr) {
+                    ref_out2.assign(ref_out.size(), 0.0f);
+                    REQUIRE(build_split_ref(wd2, ref_out2) == 0);
                 }
 
+                // Expected M2 calls: e2(11->1), e5(3->1), e6(2->1) = 3 pairs * (N/32) slabs (* 2 if gate+up)
+                const uint64_t want_m2 = (uint64_t) (3 * (sh.n / 32) * (sh.test_gate_up ? 2 : 1));
                 for (const char * tcm_val : { "393216", "0" }) {
                     env_override       tcm_ov("FLAGOS_SPACEMIT_TEST_TCM", tcm_val);
                     ggml_backend_t     be_m8 = ggml_backend_dev_init(dev, nullptr);
                     REQUIRE(be_m8 != nullptr);
                     const std::vector<float> poison(ref_out.size(), NAN);
                     ggml_backend_tensor_set(yd, poison.data(), 0, ggml_nbytes(yd));
+                    if (yd2 != nullptr) {
+                        ggml_backend_tensor_set(yd2, poison.data(), 0, ggml_nbytes(yd2));
+                    }
                     (void) g_mmid_m8_take();
+                    (void) g_mmid_m2_take();
                     CHECK(ggml_backend_graph_compute(be_m8, gd) == GGML_STATUS_SUCCESS);
                     CHECK(g_mmid_m8_take() > 0);
+                    CHECK(g_mmid_m2_take() == want_m2);
                     std::vector<float> got(ref_out.size());
                     ggml_backend_tensor_get(yd, got.data(), 0, ggml_nbytes(yd));
                     CHECK(std::memcmp(got.data(), ref_out.data(), ref_out.size() * sizeof(float)) == 0);
+                    if (yd2 != nullptr) {
+                        std::vector<float> got2(ref_out2.size());
+                        ggml_backend_tensor_get(yd2, got2.data(), 0, ggml_nbytes(yd2));
+                        CHECK(std::memcmp(got2.data(), ref_out2.data(), ref_out2.size() * sizeof(float)) == 0);
+                    }
                     ggml_backend_free(be_m8);
                 }
 

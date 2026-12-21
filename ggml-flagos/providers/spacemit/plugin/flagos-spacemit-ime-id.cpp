@@ -276,8 +276,9 @@ float * out_row(const ggml_tensor * node, const mmid_row & r, int64_t n0) {
     return (float *) ((char *) node->data + r.i1 * node->nb[1] + r.i2 * node->nb[2]) + n0;
 }
 
-// test-only (spacemit_mmid_m8_take): tile calls that dispatched an 8-row m8_pair kernel, updated once per tile call
+// test-only counters, updated at most once per tile call (zero per-slab atomic overhead)
 std::atomic<uint64_t> g_mmid_m8_calls{ 0 };
+std::atomic<uint64_t> g_mmid_m2_calls{ 0 };
 
 }  // namespace
 
@@ -526,7 +527,8 @@ static bool mmid_gemm(spacemit_tile * tile_p, ggml_tensor * node, bool reuse) {
         n1         = r - 8 * n8 - row_align * n4;
         held       = false;
     };
-    bool            used_m8  = false;
+    bool            used_m8        = false;
+    uint64_t        local_m2_calls = 0;
     // the unit (e, slab s): the slab staged, then every group of the expert
     const auto unit = [&](int64_t s) {
         const uint8_t * b = weights + (e * d.n + s * nb_cols) * d.b_row_bytes;
@@ -583,6 +585,14 @@ static bool mmid_gemm(spacemit_tile * tile_p, ggml_tensor * node, bool reuse) {
                     std::memcpy(out_row(node, w.rows[w.start[e] + off + t], s * nb_cols), w.result + t * nb_cols,
                                 (size_t) nb_cols * sizeof(float));
                 }
+            } else if (d.f->gemm_m2 != nullptr && g + 1 < count && group_size(g + 1, r) == 1) {
+                const int64_t   off1 = group_start(g + 1, r);
+                const uint8_t * a1   = acts + off1 * d.a_row_bytes;
+                d.f->gemm_m2(a, a1, b, out_row(node, w.rows[w.start[e] + off], s * nb_cols),
+                             out_row(node, w.rows[w.start[e] + off1], s * nb_cols), (size_t) nb_cols,
+                             (size_t) d.k_blocks, reference);
+                local_m2_calls++;
+                g++;
             } else {
                 d.f->gemm(a, b, out_row(node, w.rows[w.start[e] + off], s * nb_cols), 1, (size_t) nb_cols,
                           (size_t) d.k_blocks, (size_t) d.n, reference);
@@ -626,11 +636,18 @@ static bool mmid_gemm(spacemit_tile * tile_p, ggml_tensor * node, bool reuse) {
     if (used_m8) {
         g_mmid_m8_calls.fetch_add(1, std::memory_order_relaxed);
     }
+    if (local_m2_calls != 0) {
+        g_mmid_m2_calls.fetch_add(local_m2_calls, std::memory_order_relaxed);
+    }
     return true;
 }
 
 uint64_t spacemit_mmid_m8_take() {
     return g_mmid_m8_calls.exchange(0, std::memory_order_relaxed);
+}
+
+uint64_t spacemit_mmid_m2_take() {
+    return g_mmid_m2_calls.exchange(0, std::memory_order_relaxed);
 }
 
 bool spacemit_mul_mat_id_gemm(spacemit_tile * tile, ggml_tensor * node) {

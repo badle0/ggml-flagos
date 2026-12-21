@@ -33,6 +33,9 @@ struct mm_format {
                          size_t k_blocks, size_t ldc, bool reference);
     // true when gemm() accepts count_m == 8 over two contiguous 4-row packs (e.g. lossless native Q4_K M8)
     bool supports_m8;
+    // optional paired 1-row tail kernel (2 x 1-row packs against one weight slab -> two separate output rows)
+    void (*gemm_m2)(const uint8_t * qa0, const uint8_t * qa1, const uint8_t * qb, float * c0, float * c1,
+                    size_t count_n, size_t k_blocks, bool reference);
 };
 
 // the format of a weight's layout; aborts for a weight without one (spacemit_find_op admits only weights with one)
