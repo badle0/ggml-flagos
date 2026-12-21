@@ -372,6 +372,7 @@ class spert_executor final : public spacemit_executor {
         if (stream != nullptr && static_cast<uint32_t>(stream->core_count()) > SPACEMIT_MAX_TILES) {
             GGML_LOG_ERROR("FlagOS SpacemiT: %u AI cores, at most %u supported\n",
                            static_cast<uint32_t>(stream->core_count()), SPACEMIT_MAX_TILES);
+            persistent_stream.reset();
             return nullptr;
         }
         return stream;
@@ -381,6 +382,11 @@ class spert_executor final : public spacemit_executor {
         auto stream = std::make_unique<spert::Stream>(n_cores);
         if (!stream->valid() || stream->core_count() == 0) {
             GGML_LOG_ERROR("FlagOS SpacemiT: could not get %u AI cores from spine-runtime\n", n_cores);
+            return nullptr;
+        }
+        if (static_cast<uint32_t>(stream->core_count()) > SPACEMIT_MAX_TILES) {
+            GGML_LOG_ERROR("FlagOS SpacemiT: %u AI cores, at most %u supported\n",
+                           static_cast<uint32_t>(stream->core_count()), SPACEMIT_MAX_TILES);
             return nullptr;
         }
         return stream;

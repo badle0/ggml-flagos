@@ -741,6 +741,36 @@ void test_spert_tcm_and_termination() {
             verify_spert_followup(*exec, 2);
         }
     });
+
+    // 9. Oversized SPERT core grant (> SPACEMIT_MAX_TILES) must be rejected and released immediately,
+    //    never retained inside persistent_stream; a subsequent valid grant on the same executor must succeed.
+    run_bounded("spert_oversized_grant_released", [] {
+        spert::g_config.reset();
+        const unsigned created_before   = spert::g_config.streams_created.load(std::memory_order_relaxed);
+        const unsigned destroyed_before = spert::g_config.streams_destroyed.load(std::memory_order_relaxed);
+        CHECK(spert::g_config.live_streams.load(std::memory_order_relaxed) == 0);
+
+        {
+            auto                       exec    = spacemit_executor_create(2);
+            const spacemit_plugin_step steps[] = { { sentinel_step, nullptr } };
+
+            spert::g_config.override_core_count = SPACEMIT_MAX_TILES + 1u;
+            g_sentinel_hits.store(0, std::memory_order_relaxed);
+            CHECK(!exec->run(steps, 1, nullptr, 0, {}));
+            CHECK(g_sentinel_hits.load(std::memory_order_relaxed) == 0);
+            CHECK(spert::g_config.live_streams.load(std::memory_order_relaxed) == 0);
+            CHECK(spert::g_config.streams_created.load(std::memory_order_relaxed) == created_before + 1u);
+            CHECK(spert::g_config.streams_destroyed.load(std::memory_order_relaxed) == destroyed_before + 1u);
+
+            // Clearing the oversized runtime grant allows the same executor to acquire a valid persistent stream.
+            spert::g_config.override_core_count = 0;
+            verify_spert_followup(*exec, 2);
+            CHECK(spert::g_config.live_streams.load(std::memory_order_relaxed) == 1);
+        }
+        CHECK(spert::g_config.live_streams.load(std::memory_order_relaxed) == 0);
+        CHECK(spert::g_config.streams_created.load(std::memory_order_relaxed) == created_before + 2u);
+        CHECK(spert::g_config.streams_destroyed.load(std::memory_order_relaxed) == destroyed_before + 2u);
+    });
 }
 
 #endif  // !FLAGOS_SPACEMIT_TEST_MOCK_SPERT

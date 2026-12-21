@@ -61,6 +61,12 @@ struct MockConfig {
     // non-OK returns (e.g. Status::NoMem when launch grid barrier allocation failed).
     unsigned              error_on_sync          = 0;
 
+    // Optional stream grant overrides and lifetime counters for testing grant validation/release.
+    unsigned              override_core_count    = 0;
+    std::atomic<int>      live_streams{ 0 };
+    std::atomic<unsigned> streams_created{ 0 };
+    std::atomic<unsigned> streams_destroyed{ 0 };
+
     // Diagnostics reset on each Stream::launch().
     std::atomic<unsigned> sync_after_error{ 0 };
     std::atomic<unsigned> sb_calls_at_sync[16]   = {};
@@ -81,6 +87,7 @@ struct MockConfig {
         hold_tile           = 0;
         hold_release        = nullptr;
         error_on_sync       = 0;
+        override_core_count = 0;
         sync_after_error.store(0, std::memory_order_relaxed);
         for (auto & c : sb_calls_at_sync) {
             c.store(0, std::memory_order_relaxed);
@@ -177,8 +184,24 @@ struct Context {
 struct Stream {
     unsigned n_cores;
 
-    explicit Stream(unsigned n) : n_cores(n) {}
-    bool     valid() const { return n_cores > 0 && n_cores <= k_max_workers; }
+    explicit Stream(unsigned n)
+        : n_cores(g_config.override_core_count != 0 ? g_config.override_core_count : n) {
+        g_config.streams_created.fetch_add(1, std::memory_order_relaxed);
+        g_config.live_streams.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    ~Stream() {
+        g_config.live_streams.fetch_sub(1, std::memory_order_relaxed);
+        g_config.streams_destroyed.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    Stream(const Stream &)             = delete;
+    Stream & operator=(const Stream &) = delete;
+
+    bool valid() const {
+        return g_config.override_core_count != 0 ? (n_cores > 0) : (n_cores > 0 && n_cores <= k_max_workers);
+    }
+
     unsigned core_count() const { return n_cores; }
 
     template <typename Fn, typename Arg>
