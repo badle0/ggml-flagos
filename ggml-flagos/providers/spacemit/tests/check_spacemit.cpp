@@ -17145,6 +17145,36 @@ static int check_abi_v4(ggml_backend_dev_t dev, bool host) {
                   SPACEMIT_STATUS_FAILED);
             table->stream_destroy(s_ser);
         }
+
+        // Stream tile-count validation: reject 0, > SPACEMIT_MAX_TILES (64), and mismatched counts while active;
+        // allow a different valid tile count once all streams on the device are destroyed.
+        {
+            spacemit_plugin_stream * bad_s = nullptr;
+            CHECK(table->stream_create(pdev, 0, &bad_s) == SPACEMIT_STATUS_INVALID_ARGUMENT);
+            CHECK(bad_s == nullptr);
+            CHECK(table->stream_create(pdev, 65, &bad_s) == SPACEMIT_STATUS_INVALID_ARGUMENT);
+            CHECK(bad_s == nullptr);
+
+            spacemit_plugin_stream * s1 = nullptr;
+            spacemit_plugin_stream * s2 = nullptr;
+            REQUIRE(table->stream_create(pdev, nth, &s1) == SPACEMIT_STATUS_SUCCESS);
+            CHECK(table->stream_create(pdev, nth, &s2) == SPACEMIT_STATUS_SUCCESS);
+            if (s2 != nullptr) {
+                table->stream_destroy(s2);
+            }
+            const uint32_t other_nth = nth > 1 ? (nth - 1u) : 2u;
+            CHECK(table->stream_create(pdev, other_nth, &bad_s) == SPACEMIT_STATUS_INVALID_ARGUMENT);
+            CHECK(bad_s == nullptr);
+            CHECK(table->replay(s1, &step, 1, ws_buf.data(), ws_buf.size() * sizeof(uint32_t), 0) ==
+                  SPACEMIT_STATUS_SUCCESS);
+            table->stream_destroy(s1);
+
+            spacemit_plugin_stream * s_alt = nullptr;
+            CHECK(table->stream_create(pdev, other_nth, &s_alt) == SPACEMIT_STATUS_SUCCESS);
+            if (s_alt != nullptr) {
+                table->stream_destroy(s_alt);
+            }
+        }
         ggml_free(ctx);
     }
 

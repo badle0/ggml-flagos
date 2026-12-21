@@ -201,6 +201,14 @@ bool coord_step(spacemit_tile * tile, ggml_tensor *) {
 }
 
 void test_collective_termination_common() {
+    // 0. Invalid tile counts (0 and > SPACEMIT_MAX_TILES) must be rejected before creating an executor.
+    run_bounded("invalid_executor_tile_counts", [] {
+        (void) spacemit_executors_take();
+        CHECK(spacemit_executor_create(0) == nullptr);
+        CHECK(spacemit_executor_create(SPACEMIT_MAX_TILES + 1u) == nullptr);
+        CHECK(spacemit_executors_take() == 0);
+    });
+
     // 1. Failure before first internal sync (2 tiles, + sentinel step, + follow-up reuse)
     run_bounded("fail_before_first_sync", [] {
         auto exec = spacemit_executor_create(2);

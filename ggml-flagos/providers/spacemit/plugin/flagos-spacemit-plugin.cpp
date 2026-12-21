@@ -49,7 +49,8 @@ struct spacemit_plugin_device {
     // them one at a time
     std::mutex                         streams_mutex;
     std::unique_ptr<spacemit_executor> executor;
-    uint32_t                           n_streams = 0;
+    uint32_t                           executor_tiles = 0;
+    uint32_t                           n_streams      = 0;
 };
 
 struct spacemit_plugin_stream {
@@ -342,16 +343,21 @@ int64_t spacemit_test_fail_step() {
 
 enum spacemit_status plugin_stream_create(spacemit_plugin_device * dev, uint32_t n_tiles,
                                           spacemit_plugin_stream ** stream) {
-    if (dev == nullptr || stream == nullptr) {
+    if (dev == nullptr || stream == nullptr || n_tiles == 0 || n_tiles > SPACEMIT_MAX_TILES) {
         return SPACEMIT_STATUS_INVALID_ARGUMENT;
     }
     std::lock_guard<std::mutex> lock(dev->streams_mutex);
-    // n_tiles is the first stream's, the core passing the device's count each time
+    if (dev->executor != nullptr && dev->executor_tiles != n_tiles) {
+        GGML_LOG_ERROR("FlagOS SpacemiT: stream tile count %u conflicts with active device executor (%u tiles)\n",
+                       n_tiles, dev->executor_tiles);
+        return SPACEMIT_STATUS_INVALID_ARGUMENT;
+    }
     if (dev->executor == nullptr) {
         dev->executor = spacemit_executor_create(n_tiles);
         if (dev->executor == nullptr) {
             return SPACEMIT_STATUS_ALLOC_FAILED;
         }
+        dev->executor_tiles = n_tiles;
     }
     dev->n_streams++;
     GGML_LOG_DEBUG("FlagOS SpacemiT: backend uses %s\n", dev->executor->name());
@@ -374,6 +380,7 @@ void plugin_stream_destroy(spacemit_plugin_stream * stream) {
     std::lock_guard<std::mutex> lock(dev->streams_mutex);
     if (--dev->n_streams == 0) {
         dev->executor.reset();
+        dev->executor_tiles = 0;
     }
 }
 

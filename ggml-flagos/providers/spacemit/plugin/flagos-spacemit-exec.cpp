@@ -623,6 +623,10 @@ uint64_t spacemit_executors_take() {
 }
 
 std::unique_ptr<spacemit_executor> spacemit_executor_create(uint32_t n_cores) {
+    if (n_cores == 0 || n_cores > SPACEMIT_MAX_TILES) {
+        GGML_LOG_ERROR("FlagOS SpacemiT: invalid tile count %u (supported: 1..%u)\n", n_cores, SPACEMIT_MAX_TILES);
+        return nullptr;
+    }
     g_executors_created++;
 #if defined(GGML_FLAGOS_SPACEMIT_SPERT)
     return std::make_unique<spert_executor>(n_cores);
