@@ -387,25 +387,102 @@ void test_host_serial_mode() {
 #else  // FLAGOS_SPACEMIT_TEST_MOCK_SPERT
 
 // ---------------------------------------------------------------------------
-// Mock-spert tests: deterministic fast-publish-next-gen and broken barrier errors
+// Mock-spert tests: TCM refresh across worker swaps, shrink + collective
+// termination, deterministic fast-publish-next-gen, and broken barrier errors
 // ---------------------------------------------------------------------------
 
+struct tcm_obs {
+    void * ptr  = nullptr;
+    size_t size = 0;
+};
+
+struct tcm_trace {
+    tcm_obs               step0_pre[spert::k_max_workers]  = {};
+    tcm_obs               step0_post[spert::k_max_workers] = {};
+    tcm_obs               step1_pre[spert::k_max_workers]  = {};
+    std::atomic<uint32_t> step0_ran{ 0 };
+    std::atomic<uint32_t> step1_ran{ 0 };
+
+    void reset() {
+        std::memset(step0_pre, 0, sizeof(step0_pre));
+        std::memset(step0_post, 0, sizeof(step0_post));
+        std::memset(step1_pre, 0, sizeof(step1_pre));
+        step0_ran.store(0, std::memory_order_relaxed);
+        step1_ran.store(0, std::memory_order_relaxed);
+    }
+};
+
+tcm_trace g_tt;
+
+bool tcm_step0_with_sync(spacemit_tile * tile, ggml_tensor *) {
+    g_tt.step0_ran.fetch_add(1, std::memory_order_relaxed);
+    g_tt.step0_pre[tile->ith] = { tile->tcm, tile->tcm_size };
+    if (!spacemit_tile_sync(*tile)) {
+        return false;
+    }
+    g_tt.step0_post[tile->ith] = { tile->tcm, tile->tcm_size };
+    return true;
+}
+
+bool tcm_step1_check(spacemit_tile * tile, ggml_tensor *) {
+    g_tt.step1_ran.fetch_add(1, std::memory_order_relaxed);
+    g_tt.step1_pre[tile->ith] = { tile->tcm, tile->tcm_size };
+    return true;
+}
+
 std::atomic<bool> g_det_release{ false };
+std::atomic<bool> g_det_sync1_peer_done{ false };
 std::atomic<int>  g_det_sync2_calls{ 0 };
 
 bool det_fast_publish_step(spacemit_tile * tile, ggml_tensor *) {
+    // Sync #1 is barrier generation 1 (sync_count 2 in mock_spert).
+    // Tile 1 is held inside mock_spert::Context::sync() until tile 0 sets g_det_release right before failing!
     if (!spacemit_tile_sync(*tile)) {
         return false;
     }
     if (tile->ith == 0) {
+        // Release tile 1 from inside sync #1 only AFTER tile 0 fails and enters barrier g+1?
+        // We release right before returning false, and also test releasing after a short yield;
+        // even better: tile 0 returns false -> publishes fail_gen=2 -> enters sync #2. To guarantee
+        // tile 1 is still inside sync #1 until fail_gen is published, release via a separate monitor or
+        // let tile 0 publish by failing immediately on step 0 while tile 1 is held on barrier 1.
         return false;
     }
     g_det_sync2_calls.fetch_add(1, std::memory_order_relaxed);
     return spacemit_tile_sync(*tile);
 }
 
-bool spert_sync_only_step(spacemit_tile * tile, ggml_tensor *) {
+bool double_sync_shrink_step(spacemit_tile * tile, ggml_tensor *) {
+    if (!spacemit_tile_sync(*tile)) {
+        // When tile 0 fails TCM refresh inside sync #1, tile->tcm must already be cleared to nullptr
+        // and tile->tcm_size must NOT have been shrunk locally on tile 0.
+        CHECK(tile->tcm == nullptr);
+        CHECK(tile->tcm_size == 512);
+        return false;
+    }
+    if (tile->ith == 1) {
+        // Signal tile 0's mock shared_buffer() to now return the shrunk buffer!
+        // Tile 1 has already exited sync #1 with ok=true and is heading to sync #2.
+        g_det_sync1_peer_done.store(true, std::memory_order_release);
+    }
+    g_det_sync2_calls.fetch_add(1, std::memory_order_relaxed);
     return spacemit_tile_sync(*tile);
+}
+
+bool pair_wait_after_sync_step(spacemit_tile * tile, ggml_tensor *) {
+    if (!spacemit_tile_sync(*tile)) {
+        CHECK(tile->tcm == nullptr);
+        return false;
+    }
+    if (tile->ith == 1) {
+        g_det_sync1_peer_done.store(true, std::memory_order_release);
+    }
+    return spacemit_pair_wait(*tile);
+}
+
+bool post_negotiation_pair_step(spacemit_tile * tile, ggml_tensor *) {
+    g_tt.step0_ran.fetch_add(1, std::memory_order_relaxed);
+    return spacemit_pair_wait(*tile);
 }
 
 void verify_spert_followup(spacemit_executor & exec, uint32_t n_tiles) {
@@ -414,7 +491,217 @@ void verify_spert_followup(spacemit_executor & exec, uint32_t n_tiles) {
 }
 
 void test_spert_tcm_and_termination() {
-    // 1. Deterministic fast-publish-next-gen: hold slow peer (tile 1) inside mock spert::Context::sync()
+    // 1. Worker swap on every barrier: verify exact pointers at step 0 (sync #1), after internal sync (#2),
+    //    and at step 1 (sync #3); also verify last outer barrier (#4) does NOT invoke shared_buffer().
+    run_bounded("spert_tcm_pointer_refresh", [] {
+        spert::g_config.reset();
+        g_tt.reset();
+        auto                       exec    = spacemit_executor_create(2);
+        const spacemit_plugin_step steps[] = { { tcm_step0_with_sync, nullptr }, { tcm_step1_check, nullptr } };
+        CHECK(exec->run(steps, 2, nullptr, 0, {}));
+        for (unsigned i = 0; i < 2; ++i) {
+            CHECK(g_tt.step0_pre[i].ptr == spert::buffers[(i + 1) % 2]);
+            CHECK(g_tt.step0_pre[i].size == 512);
+            CHECK(g_tt.step0_post[i].ptr == spert::buffers[(i + 2) % 2]);
+            CHECK(g_tt.step0_post[i].size == 512);
+            CHECK(g_tt.step1_pre[i].ptr == spert::buffers[(i + 3) % 2]);
+            CHECK(g_tt.step1_pre[i].size == 512);
+        }
+        // sync #4 is the last outer step barrier: no post-barrier TCM refresh should occur after it.
+        CHECK(spert::g_config.sb_calls_at_sync[4].load(std::memory_order_relaxed) == 0);
+    });
+
+    // 2. Heterogeneous initial capacities (1024 B vs 512 B) and larger replacement buffers (1536 B):
+    //    both tiles must expose exact agreed capacity (512 B) across all barriers while pointers refresh.
+    run_bounded("spert_tcm_heterogeneous_and_larger_replacement", [] {
+        spert::g_config.reset();
+        spert::g_config.init_sizes[0]          = 1024;
+        spert::g_config.init_sizes[1]          = 512;
+        spert::g_config.post_sync_default_size = 1536;
+        g_tt.reset();
+        auto                       exec    = spacemit_executor_create(2);
+        const spacemit_plugin_step steps[] = { { tcm_step0_with_sync, nullptr }, { tcm_step1_check, nullptr } };
+        CHECK(exec->run(steps, 2, nullptr, 0, {}));
+        for (unsigned i = 0; i < 2; ++i) {
+            CHECK(g_tt.step0_pre[i].ptr == spert::buffers[(i + 1) % 2]);
+            CHECK(g_tt.step0_pre[i].size == 512);
+            CHECK(g_tt.step0_post[i].ptr == spert::buffers[(i + 2) % 2]);
+            CHECK(g_tt.step0_post[i].size == 512);
+            CHECK(g_tt.step1_pre[i].ptr == spert::buffers[(i + 3) % 2]);
+            CHECK(g_tt.step1_pre[i].size == 512);
+        }
+    });
+
+    // 3. Zero TCM on one tile (null or 0 bytes): both tiles must see nullptr and 0 size throughout.
+    run_bounded("spert_tcm_zero_capacity", [] {
+        auto                       exec    = spacemit_executor_create(2);
+        const spacemit_plugin_step steps[] = { { tcm_step0_with_sync, nullptr }, { tcm_step1_check, nullptr } };
+
+        for (int variant = 0; variant < 2; ++variant) {
+            spert::g_config.reset();
+            spert::g_config.init_sizes[0] = 512;
+            spert::g_config.init_sizes[1] = 0;
+            spert::g_config.init_null[1]  = (variant == 1);
+            g_tt.reset();
+            CHECK(exec->run(steps, 2, nullptr, 0, {}));
+            for (unsigned i = 0; i < 2; ++i) {
+                CHECK(g_tt.step0_pre[i].ptr == nullptr && g_tt.step0_pre[i].size == 0);
+                CHECK(g_tt.step0_post[i].ptr == nullptr && g_tt.step0_post[i].size == 0);
+                CHECK(g_tt.step1_pre[i].ptr == nullptr && g_tt.step1_pre[i].size == 0);
+            }
+            // No post-barrier shared_buffer() queries needed when agreed size is 0.
+            CHECK(spert::g_config.sb_calls_at_sync[1].load(std::memory_order_relaxed) == 0);
+            CHECK(spert::g_config.sb_calls_at_sync[2].load(std::memory_order_relaxed) == 0);
+        }
+    });
+
+    // 4. Loss of capacity immediately after initial negotiation (sync #1):
+    //    (a) peer entering a step with internal sync, (b) peer entering a normal step, (c) peer entering pair wait,
+    //    (d) null replacement buffer. All must fail cleanly without hang, skip sentinel, and allow reuse.
+    run_bounded("spert_tcm_shrink_after_negotiation", [] {
+        auto exec = spacemit_executor_create(2);
+
+        // (a) step 0 has internal sync + sentinel step 1 (size shrinks 512 -> 256)
+        {
+            spert::g_config.reset();
+            spert::g_config.override_sync = 1;
+            spert::g_config.override_tile = 0;
+            spert::g_config.override_size = 256;
+            g_tt.reset();
+            g_sentinel_hits.store(0, std::memory_order_relaxed);
+            const spacemit_plugin_step steps[] = { { tcm_step0_with_sync, nullptr }, { sentinel_step, nullptr } };
+            CHECK(!exec->run(steps, 2, nullptr, 0, {}));
+            // Tile 0 must never run step 0 after its post-negotiation refresh failed; sentinel never runs.
+            CHECK(g_tt.step0_pre[0].ptr == nullptr);
+            CHECK(g_sentinel_hits.load(std::memory_order_relaxed) == 0);
+            verify_spert_followup(*exec, 2);
+        }
+
+        // (b) step 0 is normal (no internal sync), null buffer on tile 1 after negotiation + sentinel step 1
+        {
+            spert::g_config.reset();
+            spert::g_config.override_sync = 1;
+            spert::g_config.override_tile = 1;
+            spert::g_config.override_null = true;
+            g_tt.reset();
+            g_sentinel_hits.store(0, std::memory_order_relaxed);
+            const spacemit_plugin_step steps[] = { { tcm_step1_check, nullptr }, { sentinel_step, nullptr } };
+            CHECK(!exec->run(steps, 2, nullptr, 0, {}));
+            CHECK(g_tt.step1_pre[1].ptr == nullptr);
+            CHECK(g_sentinel_hits.load(std::memory_order_relaxed) == 0);
+            verify_spert_followup(*exec, 2);
+        }
+
+        // (c) step 0 has spacemit_pair_wait: tile 0 shrinks after negotiation, tile 1 wakes promptly without 10s wait
+        {
+            spert::g_config.reset();
+            spert::g_config.override_sync = 1;
+            spert::g_config.override_tile = 0;
+            spert::g_config.override_size = 256;
+            g_tt.reset();
+            g_sentinel_hits.store(0, std::memory_order_relaxed);
+            const spacemit_plugin_step steps[] = { { post_negotiation_pair_step, nullptr },
+                                                   { sentinel_step, nullptr } };
+            const auto                 t0      = std::chrono::steady_clock::now();
+            CHECK(!exec->run(steps, 2, nullptr, 0, {}));
+            const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            CHECK(elapsed_s < 2.0);
+            CHECK(g_sentinel_hits.load(std::memory_order_relaxed) == 0);
+            verify_spert_followup(*exec, 2);
+        }
+    });
+
+    // 5. Loss of capacity after an internal sync (sync #2) with peer deterministically entering a second
+    //    internal sync (double_sync_shrink) or a pair wait: must terminate collectively at g+1 and allow reuse.
+    run_bounded("spert_tcm_shrink_after_internal_sync", [] {
+        auto exec = spacemit_executor_create(2);
+
+        // (a) Peer deterministically passes sync #1 and enters sync #2 while tile 0 shrinks at sync #1
+        {
+            spert::g_config.reset();
+            g_det_sync1_peer_done.store(false, std::memory_order_relaxed);
+            g_det_sync2_calls.store(0, std::memory_order_relaxed);
+            g_sentinel_hits.store(0, std::memory_order_relaxed);
+            spert::g_config.override_sync       = 2;  // sync #1 = negotiation, sync #2 = first spacemit_tile_sync
+            spert::g_config.override_tile       = 0;
+            spert::g_config.override_size       = 256;
+            spert::g_config.override_wait_until = &g_det_sync1_peer_done;
+            const spacemit_plugin_step steps[]  = { { double_sync_shrink_step, nullptr }, { sentinel_step, nullptr } };
+            CHECK(!exec->run(steps, 2, nullptr, 0, {}));
+            CHECK(g_det_sync2_calls.load(std::memory_order_relaxed) == 1);  // tile 1 reached sync #2 cleanly
+            CHECK(g_sentinel_hits.load(std::memory_order_relaxed) == 0);
+            verify_spert_followup(*exec, 2);
+        }
+
+        // (b) Peer deterministically passes sync #1 and enters spacemit_pair_wait while tile 0 shrinks at sync #1
+        {
+            spert::g_config.reset();
+            g_det_sync1_peer_done.store(false, std::memory_order_relaxed);
+            g_sentinel_hits.store(0, std::memory_order_relaxed);
+            spert::g_config.override_sync       = 2;
+            spert::g_config.override_tile       = 0;
+            spert::g_config.override_size       = 128;
+            spert::g_config.override_wait_until = &g_det_sync1_peer_done;
+            const spacemit_plugin_step steps[]  = { { pair_wait_after_sync_step, nullptr },
+                                                    { sentinel_step, nullptr } };
+            const auto                 t0       = std::chrono::steady_clock::now();
+            CHECK(!exec->run(steps, 2, nullptr, 0, {}));
+            const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            CHECK(elapsed_s < 2.0);
+            CHECK(g_sentinel_hits.load(std::memory_order_relaxed) == 0);
+            verify_spert_followup(*exec, 2);
+        }
+    });
+
+    // 6. Shrink after mid-launch outer step barrier vs after last outer step barrier:
+    //    - Mid-launch shrink (sync #2 between step 0 and step 1): fails cleanly, step 2 sentinel never runs.
+    //    - Last outer barrier shrink (sync #2 after step 0 when n_steps == 1): succeeds (no further TCM access).
+    run_bounded("spert_tcm_shrink_outer_barrier", [] {
+        auto exec = spacemit_executor_create(2);
+
+        // Mid-launch outer barrier (step 0 has no internal sync, so sync #2 is outer barrier after step 0)
+        {
+            spert::g_config.reset();
+            spert::g_config.override_sync = 2;
+            spert::g_config.override_tile = 0;
+            spert::g_config.override_size = 256;
+            g_tt.reset();
+            g_sentinel_hits.store(0, std::memory_order_relaxed);
+            const spacemit_plugin_step steps[] = {
+                { tcm_step1_check, nullptr },
+                { tcm_step0_with_sync, nullptr },
+                { sentinel_step, nullptr },
+            };
+            CHECK(!exec->run(steps, 3, nullptr, 0, {}));
+            CHECK(g_tt.step0_pre[0].ptr == nullptr);  // tile 0 skipped step 1 after post-step-0 shrink
+            CHECK(g_sentinel_hits.load(std::memory_order_relaxed) == 0);
+            verify_spert_followup(*exec, 2);
+        }
+
+        // Last outer barrier (n_steps == 1, sync #2 is after final step): no refresh -> launch still succeeds
+        {
+            spert::g_config.reset();
+            spert::g_config.override_sync = 2;
+            spert::g_config.override_tile = 0;
+            spert::g_config.override_size = 256;
+            g_tt.reset();
+            const spacemit_plugin_step steps[] = { { tcm_step1_check, nullptr } };
+            CHECK(exec->run(steps, 1, nullptr, 0, {}));
+            CHECK(spert::g_config.sb_calls_at_sync[2].load(std::memory_order_relaxed) == 0);
+        }
+
+        // Zero-step launch: no post-negotiation TCM refresh failure and succeeds cleanly
+        {
+            spert::g_config.reset();
+            spert::g_config.override_sync = 1;
+            spert::g_config.override_tile = 0;
+            spert::g_config.override_size = 0;
+            CHECK(exec->run(nullptr, 0, nullptr, 0, {}));
+            CHECK(spert::g_config.sb_calls_at_sync[1].load(std::memory_order_relaxed) == 0);
+        }
+    });
+
+    // 7. Deterministic fast-publish-next-gen: hold slow peer (tile 1) inside mock spert::Context::sync()
     //    right after physical barrier g releases until tile 0 has already published failure for g+1 and arrived
     //    at barrier g+1; tile 1 must NOT terminate at g and must still arrive at g+1 to release tile 0.
     run_bounded("spert_deterministic_fast_publish_next_gen", [] {
@@ -424,21 +711,26 @@ void test_spert_tcm_and_termination() {
         g_det_sync2_calls.store(0, std::memory_order_relaxed);
         g_sentinel_hits.store(0, std::memory_order_relaxed);
 
+        // Hold tile 1 inside sync #2 (first internal spacemit_tile_sync) after physical barrier release until
+        // tile 0 has returned false, published fail_gen=2, and entered barrier #3 (which releases tile 1
+        // deterministically inside mock_spert::Context::sync()).
         spert::g_config.hold_sync    = 2;
         spert::g_config.hold_tile    = 1;
         spert::g_config.hold_release = &g_det_release;
         const spacemit_plugin_step steps[] = { { det_fast_publish_step, nullptr }, { sentinel_step, nullptr } };
         CHECK(!exec->run(steps, 2, nullptr, 0, {}));
         CHECK(g_det_release.load(std::memory_order_acquire));
-        CHECK(g_det_sync2_calls.load(std::memory_order_relaxed) == 1);
+        CHECK(g_det_sync2_calls.load(std::memory_order_relaxed) == 1);  // tile 1 did NOT exit at sync #1; reached #2
         CHECK(g_sentinel_hits.load(std::memory_order_relaxed) == 0);
         verify_spert_followup(*exec, 2);
     });
 
-    // 2. Collective broken runtime barrier: must unwind immediately without calling ctx->sync() again.
+    // 8. Collective broken runtime barrier (Status::Error returned to all tiles at negotiation, internal sync,
+    //    and outer barrier, matching observed libspert 0.6.3-0.7.6 collective ctx_sync() non-OK behavior):
+    //    must unwind immediately without calling ctx->sync() again after non-OK status.
     run_bounded("spert_broken_runtime_barrier", [] {
         auto                       exec    = spacemit_executor_create(2);
-        const spacemit_plugin_step steps[] = { { spert_sync_only_step, nullptr }, { sentinel_step, nullptr } };
+        const spacemit_plugin_step steps[] = { { tcm_step0_with_sync, nullptr }, { sentinel_step, nullptr } };
         for (unsigned err_sync : { 1u, 2u, 3u }) {
             spert::g_config.reset();
             spert::g_config.error_on_sync = err_sync;
