@@ -40,6 +40,7 @@ struct spacemit_stream_handle {
 
 struct spacemit_plan_payload {
     std::vector<const spacemit_op *>  node_op;
+    spacemit_graph_index              graph_index;
     std::vector<uint8_t>              conv_role;
     std::vector<int32_t>              state_role;
     std::vector<uint8_t>              rms_norm_mul_role;
@@ -213,79 +214,15 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool want
         return !ggml_op_is_empty(node->op) && !ggml_is_empty(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
     };
 
-    uint64_t n_pairs = 0, n_passes = 0, n_starts = 0, n_rms_pairs = 0;
-    pl->conv_role.clear();
-    for (int i = 0; i < n_nodes; i++) {
-        if (ggml_graph_node(cgraph, i)->op == GGML_OP_SSM_CONV) {
-            pl->conv_role.assign(static_cast<size_t>(n_nodes), 0);
-            break;
-        }
-    }
-    for (int i = 0; i < static_cast<int>(pl->conv_role.size()); i++) {
-        int si = -1;
-        if (ggml_graph_node(cgraph, i)->op == GGML_OP_CONCAT && computed(ggml_graph_node(cgraph, i)) &&
-            spacemit_conv_pair(d->ops, bt, cgraph, i, &si) && computed(ggml_graph_node(cgraph, si)) &&
-            pl->conv_role[si] == 0) {
-            pl->conv_role[i]  = 1;
-            pl->conv_role[si] = 2;
-            n_pairs++;
-        }
-    }
-
-    pl->state_role.clear();
-    bool has_fill = false, has_gdn = false;
-    for (int i = 0; i < n_nodes; i++) {
-        has_fill = has_fill || ggml_graph_node(cgraph, i)->op == GGML_OP_FILL;
-        has_gdn  = has_gdn || ggml_graph_node(cgraph, i)->op == GGML_OP_GATED_DELTA_NET;
-    }
-    if (has_fill || has_gdn) {
-        pl->state_role.assign(static_cast<size_t>(n_nodes), SPACEMIT_STATE_NONE);
-    }
-    for (int i = 0; has_fill && i < n_nodes; i++) {
-        int f = -1, r = -1;
-        if (ggml_graph_node(cgraph, i)->op == GGML_OP_CPY && computed(ggml_graph_node(cgraph, i)) &&
-            pl->state_role[i] == SPACEMIT_STATE_NONE && spacemit_state_start(d->ops, bt, cgraph, i, &f, &r) &&
-            computed(ggml_graph_node(cgraph, f)) && computed(ggml_graph_node(cgraph, r)) &&
-            pl->state_role[f] == SPACEMIT_STATE_NONE && pl->state_role[r] == SPACEMIT_STATE_NONE) {
-            pl->state_role[i] = SPACEMIT_STATE_START;
-            pl->state_role[f] = SPACEMIT_STATE_SKIP;
-            pl->state_role[r] = SPACEMIT_STATE_SKIP;
-            n_starts++;
-        }
-    }
-    for (int i = 0; has_gdn && i < n_nodes; i++) {
-        int c = -1;
-        if (ggml_graph_node(cgraph, i)->op == GGML_OP_GATED_DELTA_NET && computed(ggml_graph_node(cgraph, i)) &&
-            pl->state_role[i] == SPACEMIT_STATE_NONE && spacemit_state_pass(d->ops, bt, cgraph, i, &c) &&
-            computed(ggml_graph_node(cgraph, c)) && pl->state_role[c] == SPACEMIT_STATE_NONE) {
-            pl->state_role[i] = c;
-            pl->state_role[c] = SPACEMIT_STATE_SKIP;
-            n_passes++;
-        }
-    }
-
-    pl->rms_norm_mul_role.clear();
-    for (int i = 0; i < n_nodes; i++) {
-        if (ggml_graph_node(cgraph, i)->op == GGML_OP_RMS_NORM) {
-            pl->rms_norm_mul_role.assign(static_cast<size_t>(n_nodes), 0);
-            break;
-        }
-    }
-    for (int i = 0; i < static_cast<int>(pl->rms_norm_mul_role.size()); i++) {
-        int mi = -1;
-        if (ggml_graph_node(cgraph, i)->op == GGML_OP_RMS_NORM && computed(ggml_graph_node(cgraph, i)) &&
-            pl->rms_norm_mul_role[i] == 0 && spacemit_rms_norm_mul_pair(d->ops, bt, cgraph, i, &mi) &&
-            computed(ggml_graph_node(cgraph, mi)) && pl->rms_norm_mul_role[mi] == 0) {
-            pl->rms_norm_mul_role[i]  = 1;
-            pl->rms_norm_mul_role[mi] = 2;
-            n_rms_pairs++;
-        }
-    }
-
-    // Fail-closed contract check before mutating pl->steps / pl->names / pl->workspace_size.
+    // Fail-closed contract check first (single pass also detects which fusion families exist in cgraph).
     pl->node_op.assign(static_cast<size_t>(n_nodes), nullptr);
+    bool has_ssm_conv = false, has_fill = false, has_gdn = false, has_rms_norm = false;
     for (int i = 0; i < n_nodes; i++) {
         ggml_tensor * node = ggml_graph_node(cgraph, i);
+        has_ssm_conv       = has_ssm_conv || node->op == GGML_OP_SSM_CONV;
+        has_fill           = has_fill || node->op == GGML_OP_FILL;
+        has_gdn            = has_gdn || node->op == GGML_OP_GATED_DELTA_NET;
+        has_rms_norm       = has_rms_norm || node->op == GGML_OP_RMS_NORM;
         if (!computed(node)) {
             continue;
         }
@@ -299,6 +236,74 @@ bool rt_plan_build(void * p, void * plan_opaque, ggml_cgraph * cgraph, bool want
             return false;
         }
         pl->node_op[i] = op;
+    }
+
+    const spacemit_graph_index * index = nullptr;
+    if (has_ssm_conv || has_fill || has_gdn || has_rms_norm) {
+        pl->graph_index.build(cgraph);
+        index = &pl->graph_index;
+    }
+    const spacemit_op * const * node_ops = pl->node_op.data();
+
+    uint64_t n_pairs = 0, n_passes = 0, n_starts = 0, n_rms_pairs = 0;
+    pl->conv_role.clear();
+    if (has_ssm_conv) {
+        pl->conv_role.assign(static_cast<size_t>(n_nodes), 0);
+        for (int i = 0; i < n_nodes; i++) {
+            int si = -1;
+            if (ggml_graph_node(cgraph, i)->op == GGML_OP_CONCAT && node_ops[i] != nullptr &&
+                spacemit_conv_pair(d->ops, bt, cgraph, i, &si, index, node_ops) && node_ops[si] != nullptr &&
+                pl->conv_role[si] == 0) {
+                pl->conv_role[i]  = 1;
+                pl->conv_role[si] = 2;
+                n_pairs++;
+            }
+        }
+    }
+
+    pl->state_role.clear();
+    if (has_fill || has_gdn) {
+        pl->state_role.assign(static_cast<size_t>(n_nodes), SPACEMIT_STATE_NONE);
+    }
+    for (int i = 0; has_fill && i < n_nodes; i++) {
+        int f = -1, r = -1;
+        if (ggml_graph_node(cgraph, i)->op == GGML_OP_CPY && node_ops[i] != nullptr &&
+            pl->state_role[i] == SPACEMIT_STATE_NONE &&
+            spacemit_state_start(d->ops, bt, cgraph, i, &f, &r, index, node_ops) && node_ops[f] != nullptr &&
+            node_ops[r] != nullptr && pl->state_role[f] == SPACEMIT_STATE_NONE &&
+            pl->state_role[r] == SPACEMIT_STATE_NONE) {
+            pl->state_role[i] = SPACEMIT_STATE_START;
+            pl->state_role[f] = SPACEMIT_STATE_SKIP;
+            pl->state_role[r] = SPACEMIT_STATE_SKIP;
+            n_starts++;
+        }
+    }
+    for (int i = 0; has_gdn && i < n_nodes; i++) {
+        int c = -1;
+        if (ggml_graph_node(cgraph, i)->op == GGML_OP_GATED_DELTA_NET && node_ops[i] != nullptr &&
+            pl->state_role[i] == SPACEMIT_STATE_NONE &&
+            spacemit_state_pass(d->ops, bt, cgraph, i, &c, index, node_ops) && node_ops[c] != nullptr &&
+            pl->state_role[c] == SPACEMIT_STATE_NONE) {
+            pl->state_role[i] = c;
+            pl->state_role[c] = SPACEMIT_STATE_SKIP;
+            n_passes++;
+        }
+    }
+
+    pl->rms_norm_mul_role.clear();
+    if (has_rms_norm) {
+        pl->rms_norm_mul_role.assign(static_cast<size_t>(n_nodes), 0);
+        for (int i = 0; i < n_nodes; i++) {
+            int mi = -1;
+            if (ggml_graph_node(cgraph, i)->op == GGML_OP_RMS_NORM && node_ops[i] != nullptr &&
+                pl->rms_norm_mul_role[i] == 0 &&
+                spacemit_rms_norm_mul_pair(d->ops, bt, cgraph, i, &mi, index, node_ops) && node_ops[mi] != nullptr &&
+                pl->rms_norm_mul_role[mi] == 0) {
+                pl->rms_norm_mul_role[i]  = 1;
+                pl->rms_norm_mul_role[mi] = 2;
+                n_rms_pairs++;
+            }
+        }
     }
 
     pl->steps.clear();
