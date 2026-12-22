@@ -44,6 +44,7 @@ struct spacemit_ops {
     spacemit_op                  state_direct       = {};
     spacemit_op                  state_start        = {};
     spacemit_op                  rms_norm_mul       = {};
+    spacemit_op                  mmid_reuse         = {};
 };
 
 // binds every contract's step names and optional passes to table->kernels(); false, with detail naming the step, when a
@@ -59,6 +60,22 @@ const spacemit_op * spacemit_find_op(const spacemit_ops & ops, const ggml_tensor
 // the shared workspace the op needs for node on n_tiles tiles: the largest of its steps' workspace_size(node, n_tiles)
 size_t spacemit_op_workspace(const spacemit_op * op, const ggml_tensor * node, uint32_t n_tiles);
 
+// Flat sorted index of (base_tensor -> node_idx) references built once per plan_build() in O(N log N) so fusion
+// matchers inspect only the nodes that actually reference a candidate tensor instead of scanning the entire graph.
+struct spacemit_graph_ref {
+    const ggml_tensor * base;
+    int                 node_idx;
+};
+
+struct spacemit_graph_index {
+    std::vector<spacemit_graph_ref> refs;
+
+    void build(const ggml_cgraph * g);
+};
+
+// Two validated, consecutive int8 MUL_MAT_ID nodes can share packed inputs and tile-local routing.
+bool spacemit_mmid_pair(const spacemit_ops & ops, const spacemit_op * op, const ggml_tensor * a, const ggml_tensor * b);
+
 // A convolution pair, by the graph's structure alone (no data address): node ci of g is a CONCAT along dimension 0 of
 // F32 [3, C, 1] state columns and F32 [n, C, 1] tokens (any strides) into a contiguous F32 [n + 3, C, 1, 1], not an
 // output, n >= 32, whose consumers in g are exactly one SSM_CONV after it (*si: its index; the CONCAT its src[0], a
@@ -71,7 +88,8 @@ size_t spacemit_op_workspace(const spacemit_op * op, const ggml_tensor * node, u
 // views of the last 3 columns only). Limit, as the fork's: a consumer placed in another backend's split is not in g,
 // so not seen; llama.cpp's graphs (delta-net-base.cpp build_conv_state, n_rs_seq 0) have only the two above
 bool spacemit_conv_pair(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g, int ci,
-                        int * si);
+                        int * si, const spacemit_graph_index * index = nullptr,
+                        const spacemit_op * const * node_ops = nullptr);
 
 // test-only: the convolution pairs graph_compute expanded since the last call (a trusted plan-cache hit reuses its
 // stored steps and counts none), over all backends
@@ -94,7 +112,8 @@ void     spacemit_conv_pairs_add(uint64_t n);
 // src/models/delta-net-base.cpp build_recurrent_attn (the !rs_replay branch).
 // Limit, as the convolution pair's: a consumer placed in another backend's split is not in g, so not seen
 bool spacemit_state_pass(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g, int gi,
-                         int * ci);
+                         int * ci, const spacemit_graph_index * index = nullptr,
+                         const spacemit_op * const * node_ops = nullptr);
 
 // A state start, by the graph's structure alone (no data read): build_rs' clear, gather and move of one row of a
 // persistent F32 tensor (the recurrent state and the convolution state alike), anchored at node mi of g, the move: a
@@ -111,7 +130,8 @@ bool spacemit_state_pass(const spacemit_ops & ops, ggml_backend_buffer_type_t ow
 // which is what the three nodes leave in the cell in their own order. Independent of the state pass: both may apply
 // to one tensor in one graph. Limit, as the state pass's: a reader of the gathered row in another split is not seen
 bool spacemit_state_start(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g, int mi,
-                          int * fi, int * ri);
+                          int * fi, int * ri, const spacemit_graph_index * index = nullptr,
+                          const spacemit_op * const * node_ops = nullptr);
 
 // test-only: the state passes and the state starts graph_compute expanded since the last call (a trusted plan-cache
 // hit reuses its stored steps and counts none), over all backends
@@ -128,7 +148,8 @@ void     spacemit_state_starts_add(uint64_t n);
 // row-aligned in-place execution. Then ri emits no step and mi runs rms_norm_mul.f32 on mul.
 // Limit, as the other passes': a consumer of rms placed in another backend's split is not in g, so not seen.
 bool spacemit_rms_norm_mul_pair(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g,
-                                int ri, int * mi);
+                                int ri, int * mi, const spacemit_graph_index * index = nullptr,
+                                const spacemit_op * const * node_ops = nullptr);
 
 // test-only: the RMS_NORM + MUL pairs graph_compute expanded since the last call (a trusted plan-cache hit reuses its
 // stored steps and counts none), over all backends

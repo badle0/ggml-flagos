@@ -42,6 +42,7 @@ jobs:
             ggml-flagos flagos-provider-spacemit flagos-provider-iluvatar \
             flagos-check-provider flagos-check-target \
             flagos-check-registry flagos-check-core \
+            flagos-check-spacemit-exec-host flagos-check-spacemit-exec-spert \
             flagos-check-spacemit flagos-check-iluvatar \
             test-backend-ops llama-bench llama-completion
 
@@ -50,6 +51,11 @@ jobs:
           for t in provider target registry core; do
             ./build-host/bin/flagos-check-$t
           done
+
+      - name: "Provider check: SpacemiT executor"
+        run: |
+          ./build-host/bin/flagos-check-spacemit-exec-host
+          ./build-host/bin/flagos-check-spacemit-exec-spert
 
       # the SpacemiT check's SSM_CONV/DIV cases demand bit-identical bytes against ggml-cpu, which holds on
       # x86 Linux and the K3 but not macOS: ARM NEON's division/FMA differ from the scalar reference by 1 ULP

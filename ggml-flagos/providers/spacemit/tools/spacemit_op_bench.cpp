@@ -899,6 +899,9 @@ static void run_suite_mmid(bench_env & env) {
     if (env.cfg.quick) {
         run_mmid_case(env, GGML_TYPE_Q4_0, 2048, 512, 256, 8, 1, 1, routing_mode::uniform);
         run_mmid_case(env, GGML_TYPE_Q4_0, 2048, 512, 256, 8, 1, 32, routing_mode::skewed);
+        run_mmid_case(env, GGML_TYPE_Q4_K, 2048, 512, 256, 8, 1, 1, routing_mode::uniform);
+        run_mmid_case(env, GGML_TYPE_Q4_K, 2048, 512, 256, 8, 1, 32, routing_mode::skewed);
+        run_mmid_case(env, GGML_TYPE_Q4_K, 2048, 512, 256, 8, 1, 128, routing_mode::uniform);
         run_mmid_case(env, GGML_TYPE_Q4_1, 2048, 512, 256, 8, 1, 1, routing_mode::uniform);
         run_mmid_case(env, GGML_TYPE_Q4_1, 2048, 512, 256, 8, 1, 32, routing_mode::uniform);
         return;
@@ -906,11 +909,21 @@ static void run_suite_mmid(bench_env & env) {
 
     for (int64_t nt : { int64_t(1), int64_t(4), int64_t(32), int64_t(128) }) {
         run_mmid_case(env, GGML_TYPE_Q4_0, 2048, 512, 256, 8, 1, nt, routing_mode::uniform);
+        run_mmid_case(env, GGML_TYPE_Q4_K, 2048, 512, 256, 8, 1, nt, routing_mode::uniform);
         if (nt >= 4) {
             run_mmid_case(env, GGML_TYPE_Q4_0, 2048, 512, 256, 8, 1, nt, routing_mode::clustered);
             run_mmid_case(env, GGML_TYPE_Q4_0, 2048, 512, 256, 8, 1, nt, routing_mode::skewed);
+            run_mmid_case(env, GGML_TYPE_Q4_K, 2048, 512, 256, 8, 1, nt, routing_mode::clustered);
+            run_mmid_case(env, GGML_TYPE_Q4_K, 2048, 512, 256, 8, 1, nt, routing_mode::skewed);
         }
         run_mmid_case(env, GGML_TYPE_Q4_0, 512, 2048, 256, 8, 8, nt, routing_mode::uniform);
+        run_mmid_case(env, GGML_TYPE_Q4_K, 512, 2048, 256, 8, 8, nt, routing_mode::uniform);
+        if (nt >= 4) {
+            run_mmid_case(env, GGML_TYPE_Q4_0, 512, 2048, 256, 8, 8, nt, routing_mode::clustered);
+            run_mmid_case(env, GGML_TYPE_Q4_0, 512, 2048, 256, 8, 8, nt, routing_mode::skewed);
+            run_mmid_case(env, GGML_TYPE_Q4_K, 512, 2048, 256, 8, 8, nt, routing_mode::clustered);
+            run_mmid_case(env, GGML_TYPE_Q4_K, 512, 2048, 256, 8, 8, nt, routing_mode::skewed);
+        }
         run_mmid_case(env, GGML_TYPE_Q4_1, 2048, 512, 256, 8, 1, nt, routing_mode::uniform);
     }
     for (enum ggml_type tp : { GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0 }) {

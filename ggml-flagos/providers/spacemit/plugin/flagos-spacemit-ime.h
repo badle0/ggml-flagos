@@ -8,6 +8,8 @@
 // keep the in-tree path B's waits between the two tiles of a pair (spacemit_pair_wait), and that path A deals the
 // batch's last m % 4 rows to the tiles idle in its last round instead of leaving them all on one.
 
+bool   spacemit_mul_mat_q8_prefill_supported(const ggml_tensor * op);
+bool   spacemit_mul_mat_q8_prefill(spacemit_tile * tile, ggml_tensor * node);
 bool   spacemit_mul_mat_int8_plugin_supported(const ggml_tensor * op);
 size_t spacemit_mul_mat_workspace(const ggml_tensor * node, uint32_t n_tiles);
 bool   spacemit_mul_mat_quantize(spacemit_tile * tile, ggml_tensor * node);

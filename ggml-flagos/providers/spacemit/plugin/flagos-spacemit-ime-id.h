@@ -15,11 +15,16 @@
 // The output rows are ggml-cpu's. A weight in the q4_0s layout (3-D Q4_0 unless FLAGOS_SPACEMIT_EXPERT_Q4_0=plain)
 // packs an expert's rows in groups of 8, then one of 4 and single rows, for SpacemiT's fork's signed kernels.
 
-// the shared workspace: the quantized activations, then one id grouping, one gathered group of 4 rows and one 4 x 32
-// result per tile for SPACEMIT_MAX_TILES tiles, each padded to a cache line, then the cache line of step 2's claim
-// counter (several tokens)
+// the shared workspace: the quantized activations, then one id grouping, one gathered group of g_rows (4, or 8 with
+// sgroups) and one result_rows x 32 result slab (4, or 8 with sgroups or m8_pair) per tile for SPACEMIT_MAX_TILES
+// tiles, each padded to a cache line, then the cache line of step 2's claim counters (several tokens)
 size_t spacemit_mul_mat_id_workspace(const ggml_tensor * node, uint32_t n_tiles);
 // false (the graph fails) when an id is outside [0, n_expert), which ggml-cpu asserts in debug builds only: step 1
 // checks on several tokens, step 2 on one
-bool   spacemit_mul_mat_id_quantize(spacemit_tile * tile, ggml_tensor * node);
-bool   spacemit_mul_mat_id_gemm(spacemit_tile * tile, ggml_tensor * node);
+bool     spacemit_mul_mat_id_quantize(spacemit_tile * tile, ggml_tensor * node);
+bool     spacemit_mul_mat_id_gemm(spacemit_tile * tile, ggml_tensor * node);
+bool     spacemit_mul_mat_id_gemm_reuse(spacemit_tile * tile, ggml_tensor * node);
+// test-only: MUL_MAT_ID tile calls since the last take that dispatched an 8-row m8_pair kernel
+uint64_t spacemit_mmid_m8_take();
+// test-only: MUL_MAT_ID gemm_m2 kernel calls dispatched since the last take
+uint64_t spacemit_mmid_m2_take();

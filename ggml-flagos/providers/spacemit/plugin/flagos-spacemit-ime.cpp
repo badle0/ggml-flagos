@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 
@@ -31,6 +32,8 @@ const mm_format k_q4_0_32x256     = { (int64_t) spacemit_ime::q4_0_k_block,
                                       0,
                                       0,
                                       0,
+                                      nullptr,
+                                      false,
                                       nullptr };
 // Q8_0 weights, Q4_1 and Q6_K weights requantized to Q8_0 at load, and Q5_0 weights stored as Q8_0 exactly: the same
 // layout and kernels (4-row r4_al uses 48 B/row/32w stride; 1-row uses 38 B/row/32w)
@@ -47,6 +50,8 @@ const mm_format k_q8_0_32x32      = { (int64_t) spacemit_ime::q8_0_k_block,
                                       0,
                                       0,
                                       0,
+                                      nullptr,
+                                      false,
                                       nullptr };
 // 3-D Q4_1 experts (the default): the q4_0 activations and kernels on the tile's q4_0 part, plus the minimum's
 // correction (q4_1_min_gemm); only MUL_MAT_ID reaches this layout
@@ -63,6 +68,8 @@ const mm_format k_q4_1_min_32x256 = { (int64_t) spacemit_ime::q4_0_k_block,
                                       0,
                                       0,
                                       0,
+                                      nullptr,
+                                      false,
                                       nullptr };
 // 3-D Q4_0 experts (unless FLAGOS_SPACEMIT_EXPERT_Q4_0=plain): SpacemiT's fork's signed kernels on groups of 8, 4 or
 // 1 rows; one row is the q4_0 1-row pack (the fork's quantize_a_i8_r1_hp writes the same bytes). Only MUL_MAT_ID
@@ -80,7 +87,9 @@ const mm_format k_q4_0s_32x256    = { (int64_t) spacemit_ime::q4_0_k_block,
                                       spacemit_ime::q4_0s_group_blk_bytes(4),
                                       spacemit_ime::q4_0s_group_blk_bytes(1),
                                       spacemit_ime::q8_hp_al_align,
-                                      spacemit_ime::q4_0s_gemm };
+                                      spacemit_ime::q4_0s_gemm,
+                                      false,
+                                      nullptr };
 
 // Q4_K weights in mtmd-backend's 608-byte Q41Block<32, 32, 2> layout: reuses the i8 activation quantizers
 // (1-row 38B/32w, 4-row r4_al 192B/32w) with per-row uint8 zero-point correction
@@ -97,6 +106,8 @@ const mm_format k_q4_k_q41_32x32  = { (int64_t) spacemit_ime::q4_k_q41_k_block,
                                       0,
                                       0,
                                       0,
+                                      nullptr,
+                                      false,
                                       nullptr };
 
 // Q5_K weights in mtmd-backend's 736-byte nrow_block_q5_1<32> layout: reuses the i8 activation quantizers
@@ -114,6 +125,8 @@ const mm_format k_q5_k_q51_32x32  = { (int64_t) spacemit_ime::q5_k_q51_k_block,
                                       0,
                                       0,
                                       0,
+                                      nullptr,
+                                      false,
                                       nullptr };
 
 const mm_format k_q4_k_native_32x256 = { (int64_t) spacemit_ime::q4_k_native_k_block,
@@ -129,7 +142,9 @@ const mm_format k_q4_k_native_32x256 = { (int64_t) spacemit_ime::q4_k_native_k_b
                                          0,
                                          0,
                                          0,
-                                         nullptr };
+                                         nullptr,
+                                         true,
+                                         spacemit_ime::q4_k_native_gemm_m2 };
 
 }  // namespace
 
@@ -371,7 +386,222 @@ void gemm_slabs(const spacemit_tile & tile, const uint8_t * qa, const uint8_t * 
     }
 }
 
+// K3 critical-worker cost model and prefill planner adapted from spacemit-com/llama.cpp@a6d4a241 (v0.2.7,
+// ime.cpp:542-705). Searches n_parts in {1,2,4,8} x weight-panel width in {direct, 32, 64, 128} x tile_m in
+// {8,16,32,64} for dense Q8_0 prefill batches where M is divisible by (nth * 8).
+struct q8_ime2_cost_model {
+    static constexpr int64_t bytes_per_kib               = 1024;
+    static constexpr int64_t half_ns_per_ns              = 2;
+    static constexpr int64_t ps_per_ns                   = 1000;
+    static constexpr int64_t excess_bytes_per_ns         = 32;
+    static constexpr int64_t pp_quant_ns_per_k32         = 36;
+    static constexpr int64_t pp_tcm_ns_per_k32           = 86;
+    static constexpr int64_t pp_direct_half_ns_per_k32   = 197;
+    static constexpr int64_t pp_dot_fixed_ns             = 120;
+    static constexpr int64_t pp_scan_ns_per_k32          = 26;
+    static constexpr int64_t pp_copy_fixed_ns            = 610;
+    static constexpr int64_t pp_copy_ps_per_byte         = 90;
+    static constexpr int64_t pp_extra_stream_ps_per_byte = 12;
+    static constexpr int64_t pp_startup_ns_per_stream    = 12000;
+    static constexpr int64_t pp_burst_bytes              = 256 * bytes_per_kib;
+};
+
+struct q8_ime2_prefill_plan {
+    static constexpr int64_t kernel_rows = 8;
+    static constexpr int64_t panel_cols  = nb_cols;
+    static constexpr int64_t unsplit_n   = 1;
+
+    int64_t n_parts  = unsplit_n;
+    int64_t tile_m   = 0;
+    int64_t tile_n   = panel_cols;
+    bool    direct_b = false;
+
+    bool valid() const { return tile_m != 0; }
+};
+
+q8_ime2_prefill_plan plan_q8_ime2_prefill(int64_t m, int64_t n, int64_t k_blocks, int64_t nth, int64_t a_stride,
+                                          int64_t b_stride, int64_t tcm) {
+    using model = q8_ime2_cost_model;
+    constexpr int64_t panel            = q8_ime2_prefill_plan::panel_cols;
+    constexpr int64_t mr               = q8_ime2_prefill_plan::kernel_rows;
+    constexpr int64_t growth           = 2;
+    constexpr int64_t max_tile_m       = 64;
+    constexpr int64_t direct_a_divisor = 2;
+    constexpr int     direct_width     = 0;
+    constexpr int     single_panel     = 1;
+    constexpr int     double_panel     = 2;
+    constexpr int     quad_panel       = 4;
+
+    q8_ime2_prefill_plan plan;
+    const bool           pow2_nth = nth >= 1 && nth <= 8 && (nth & (nth - 1)) == 0;
+    if (!pow2_nth || tcm <= 0 || n <= 0 || k_blocks <= 0 || m <= 0 || m % (nth * mr) != 0) {
+        return plan;
+    }
+
+    const int64_t panel_bytes = panel * b_stride;
+    const int64_t rows        = m / nth;
+    const int64_t panels      = div_up(n, panel);
+    const int64_t calls       = (rows / mr) * panels;
+    int64_t       best        = INT64_MAX;
+    for (int64_t n_parts = q8_ime2_prefill_plan::unsplit_n; n_parts <= nth; n_parts *= growth) {
+        const int64_t local_m = rows * n_parts;
+        for (int64_t width : { direct_width, single_panel, double_panel, quad_panel }) {
+            const bool    direct = width == direct_width;
+            const int64_t tile_n = direct ? panel : width * panel;
+            if (direct ? n_parts != q8_ime2_prefill_plan::unsplit_n : n % (tile_n * n_parts) != 0) {
+                continue;
+            }
+            const int64_t b_bytes = width * panel_bytes;
+            if (mr * a_stride + b_bytes > tcm) {
+                continue;
+            }
+            const int64_t budget = direct ? tcm / direct_a_divisor : tcm - b_bytes;
+            int64_t       tile_m = mr;
+            while (tile_m < max_tile_m && local_m % (growth * tile_m) == 0 && growth * tile_m * a_stride <= budget) {
+                tile_m *= growth;
+            }
+            const int64_t quant  = local_m * k_blocks * model::pp_quant_ns_per_k32;
+            const int64_t sweeps = (local_m / tile_m) * (panels / n_parts);
+            int64_t       cost;
+            if (direct) {
+                const int64_t dot = model::pp_direct_half_ns_per_k32 * k_blocks / model::half_ns_per_ns;
+                cost              = quant + calls * (dot + model::pp_dot_fixed_ns) +
+                       sweeps * model::pp_scan_ns_per_k32 * k_blocks;
+            } else {
+                const int64_t burst         = std::max(panel_bytes, model::pp_burst_bytes / n_parts);
+                const int64_t excess        = std::max<int64_t>(0, b_bytes - burst);
+                const int64_t extra_streams = n_parts - q8_ime2_prefill_plan::unsplit_n;
+                const int64_t ps_per_byte   = model::pp_copy_ps_per_byte +
+                                            model::pp_extra_stream_ps_per_byte * extra_streams;
+                const int64_t copy = model::pp_copy_fixed_ns + b_bytes * ps_per_byte / model::ps_per_ns +
+                                     excess / model::excess_bytes_per_ns;
+                const int64_t startup = model::pp_startup_ns_per_stream * n_parts;
+                const int64_t dot     = model::pp_tcm_ns_per_k32 * k_blocks + model::pp_dot_fixed_ns;
+                cost                  = quant + calls * dot + startup + sweeps / width * copy;
+            }
+            if (cost < best) {
+                best = cost;
+                plan = { n_parts, tile_m, tile_n, direct };
+            }
+        }
+    }
+    return plan;
+}
+
+void run_q8_ime2_prefill(const spacemit_tile & tile, const mm_dims & d, const q8_ime2_prefill_plan & plan,
+                         const float * feature, const uint8_t * w, float * out, bool reference) {
+    const int64_t ith      = tile.ith;
+    const int64_t nth      = tile.nth;
+    uint8_t *     tcm      = static_cast<uint8_t *>(tile.tcm);
+    if (ith == 0) {
+        g_path_a.fetch_add(1, std::memory_order_relaxed);
+    }
+    const bool    direct_b = plan.direct_b;
+    const int64_t n_parts  = plan.n_parts;
+    const int64_t rows     = d.m / (nth / n_parts);
+    const int64_t tile_m   = plan.tile_m;
+    const int64_t tile_n   = plan.tile_n;
+    const int64_t a_bytes  = tile_m * d.a_row_bytes;
+    const int64_t b_bytes  = direct_b ? 0 : tile_n * d.b_row_bytes;
+    uint8_t *     a        = tcm;
+    uint8_t *     b        = a + a_bytes;
+    const int64_t n0       = (ith % n_parts) * tile_n;
+    const int64_t m0       = (ith / n_parts) * (direct_b ? tile_m : rows);
+    const int64_t step     = direct_b ? nth : 1;
+    for (int64_t offset = 0; offset < rows; offset += tile_m) {
+        const int64_t m = m0 + offset * step;
+        for (int64_t i = 0; i < tile_m; i += row_align) {
+            spacemit_ime::q8_0_quantize_4rows_sym(feature + (m + i) * d.k, (size_t) d.k,
+                                                  a + i * d.a_row_bytes, reference);
+        }
+        for (int64_t n = n0; n < d.n; n += n_parts * tile_n) {
+            const int64_t   count = std::min(tile_n, d.n - n);
+            const uint8_t * panel = w + n * d.b_row_bytes;
+            if (!direct_b) {
+                spacemit_ime::copy(b, panel, (size_t) b_bytes);
+                panel = b;
+            }
+            for (int64_t i = 0; i < tile_m; i += q8_ime2_prefill_plan::kernel_rows) {
+                spacemit_ime::q8_0_gemm_m8(a + i * d.a_row_bytes, panel, out + (m + i) * d.n + n,
+                                           (size_t) count, (size_t) d.k_blocks, (size_t) d.n, reference);
+            }
+        }
+    }
+}
+
 }  // namespace
+
+bool spacemit_mul_mat_q8_prefill_supported(const ggml_tensor * op) {
+    if (op == nullptr || op->op != GGML_OP_MUL_MAT || op->src[2] != nullptr || op->src[3] != nullptr) {
+        return false;
+    }
+    if (mm_setting_from_env() != mm_setting::fit_staged) {
+        return false;
+    }
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * x = op->src[1];
+    if (w == nullptr || x == nullptr || w->view_src != nullptr || w->ne[2] != 1 || w->ne[3] != 1) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(op) ||
+        x->ne[0] != w->ne[0] || op->ne[0] != w->ne[1] || op->ne[1] != x->ne[1] || op->ne[2] != x->ne[2] ||
+        op->ne[3] != x->ne[3]) {
+        return false;
+    }
+    const ggml_prec p1 = ggml_prec_get_src(op, 1);
+    if (p1 != GGML_PREC_UNDEFINED && p1 < GGML_PREC_Q8) {
+        return false;
+    }
+    const spacemit_layout layout = spacemit_weight_layout(w);
+    if (layout != spacemit_layout::q8_0_32x32 && layout != spacemit_layout::q4_1_q8_0_32x32 &&
+        layout != spacemit_layout::q6_k_q8_0_32x32 && layout != spacemit_layout::q5_0_q8_0_32x32 &&
+        layout != spacemit_layout::f32_q8_0_32x32) {
+        return false;
+    }
+#if defined(GGML_FLAGOS_SPACEMIT_SPERT)
+    const int64_t tcm_est = 384 * 1024;
+#else
+    const char *  tv      = std::getenv("FLAGOS_SPACEMIT_TEST_TCM");
+    const int64_t tcm_est = tv != nullptr ? (int64_t) std::max(0LL, std::atoll(tv)) : 0;
+#endif
+    if (tcm_est <= 0) {
+        return false;
+    }
+    const mm_dims d = mm_dims_of(op);
+    return plan_q8_ime2_prefill(d.m, d.n, d.k_blocks, 8, d.a_row_bytes, d.b_row_bytes, tcm_est).valid();
+}
+
+bool spacemit_mul_mat_q8_prefill(spacemit_tile * tile_p, ggml_tensor * node) {
+    const spacemit_tile & tile      = *tile_p;
+    const mm_dims         d         = mm_dims_of(node);
+    const bool            reference = mm_use_reference();
+    if (mm_setting_from_env() == mm_setting::fit_staged && d.f == &k_q8_0_32x32 && tile.tcm != nullptr) {
+        const q8_ime2_prefill_plan plan =
+            plan_q8_ime2_prefill(d.m, d.n, d.k_blocks, tile.nth, d.a_row_bytes, d.b_row_bytes, (int64_t) tile.tcm_size);
+        if (plan.valid()) {
+            run_q8_ime2_prefill(tile, d, plan, static_cast<const float *>(node->src[1]->data),
+                                static_cast<const uint8_t *>(node->src[0]->data),
+                                static_cast<float *>(node->data), reference);
+            return true;
+        }
+    }
+    // Safe fallback if runtime tile count, TCM capacity, or FLAGOS_SPACEMIT_MM differs from plan-time estimate.
+    if (tile_p->sync != nullptr) {
+        if (!spacemit_mul_mat_quantize(tile_p, node) || !spacemit_tile_sync(*tile_p)) {
+            return false;
+        }
+    } else if (tile.ith == 0) {
+        spacemit_tile all = tile;
+        all.ith           = 0;
+        all.nth           = 1;
+        all.tcm           = nullptr;
+        all.tcm_size      = 0;
+        if (!spacemit_mul_mat_quantize(&all, node)) {
+            return false;
+        }
+    }
+    return spacemit_mul_mat_gemm(tile_p, node);
+}
 
 bool spacemit_mul_mat_int8_plugin_supported(const ggml_tensor * op) {
     if (op == nullptr || op->src[0] == nullptr) {
@@ -424,6 +654,14 @@ bool spacemit_mul_mat_quantize(spacemit_tile * tile_p, ggml_tensor * node) {
         return true;
     }
 
+    // Fused TCM quantization (Exp E): when dense Q8_0 prefill takes plan_q8_ime2_prefill in step 2, each tile
+    // quantizes its private M-tile directly from FP32 into TCM, avoiding DRAM workspace writes and reads.
+    if (mm_setting_from_env() == mm_setting::fit_staged && d.f == &k_q8_0_32x32 && tile.tcm != nullptr &&
+        plan_q8_ime2_prefill(d.m, d.n, d.k_blocks, tile.nth, d.a_row_bytes, d.b_row_bytes, (int64_t) tile.tcm_size)
+            .valid()) {
+        return true;
+    }
+
     const int64_t row_blocks = div_up(d.m, row_align);
     const int64_t per_tile   = div_up(row_blocks, tile.nth);
     const int64_t rb_end     = std::min((tile.ith + 1) * per_tile, row_blocks);
@@ -459,6 +697,18 @@ bool spacemit_mul_mat_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
         return gemv(tile, w, out, d, reference);
     }
 
+    const bool fit = mm_setting_from_env() == mm_setting::fit_staged;
+    // Dense Q8_0 prefill cost-model tiling (Exp D): tile M up to 64 rows in TCM and either stage 1x/2x/4x N32
+    // weight panels into remaining TCM or stream N32 panels directly while sharing L2/L3 across cores.
+    if (fit && d.f == &k_q8_0_32x32 && tcm != nullptr) {
+        const q8_ime2_prefill_plan plan =
+            plan_q8_ime2_prefill(d.m, d.n, d.k_blocks, nth, d.a_row_bytes, d.b_row_bytes, (int64_t) tile.tcm_size);
+        if (plan.valid()) {
+            run_q8_ime2_prefill(tile, d, plan, static_cast<const float *>(node->src[1]->data), w, out, reference);
+            return true;
+        }
+    }
+
     // ime.cpp's split: blocks of rows when there are enough for every tile, otherwise columns
     const int64_t m_stride     = d.n / d.m > 64 ? d.m : 16;
     const int64_t m_blocks     = div_up(d.m, m_stride);
@@ -472,7 +722,6 @@ bool spacemit_mul_mat_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
     // past them, the groups of 4 dealt round-robin to the tiles, the last m % 4 rows one per idle tile, a tile's in
     // one call (path_a_tail_tile). By default whenever every tile gets 4 rows, unless path B holds the activations in
     // TCM; with split only where ime.cpp's split gives every tile all columns
-    const bool fit    = mm_setting_from_env() == mm_setting::fit_staged;
     const bool fit_b  = fit && tcm != nullptr && slabs_hold_activations(d, tile.tcm_size);
     const bool rows_a = fit && !fit_b && d.m >= row_align * nth;
     if (!fit_b && (n_stride == d.n || rows_a) && tcm != nullptr &&
@@ -490,8 +739,23 @@ bool spacemit_mul_mat_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
         const int64_t m4 = d.m - d.m % row_align;  // the rows in groups of 4
         const int64_t r  = d.m - m4;               // the rows left over
         const int64_t g  = m4 / row_align % nth;   // the tile after the last group
-        for (int64_t m0 = ith * row_align; m0 < m4; m0 += row_align * nth) {
-            multiply(m0, row_align);
+        // Dense Q8_0 8-row staging (Exp B): stage two contiguous 4-row packs in TCM so each weight slab is
+        // streamed once per 8 rows instead of once per 4 rows, while preserving exact M4 compute and tails.
+        const bool stage_m8 = fit && d.f == &k_q8_0_32x32 && d.m >= 2 * row_align * nth &&
+                              (size_t) (2 * row_align * d.a_row_bytes) <= tile.tcm_size;
+        if (stage_m8) {
+            const int64_t group8 = 2 * row_align;
+            const int64_t m8     = d.m - d.m % group8;
+            for (int64_t m0 = ith * group8; m0 < m8; m0 += group8 * nth) {
+                multiply(m0, group8);
+            }
+            if (m4 > m8 && ith == (m8 / group8) % nth) {
+                multiply(m8, row_align);
+            }
+        } else {
+            for (int64_t m0 = ith * row_align; m0 < m4; m0 += row_align * nth) {
+                multiply(m0, row_align);
+            }
         }
         // the leftover rows in runs of the same tile, each run in one call (with the rule above, one run per tile)
         for (int64_t j = 0; j < r;) {
@@ -617,28 +881,9 @@ bool spacemit_mul_mat_q6_compact(spacemit_tile * tile_p, ggml_tensor * node) {
     }
 
     const spacemit_tile & tile       = *tile_p;
-    uint8_t *             stage      = static_cast<uint8_t *>(tile.tcm);
-    size_t                stage_size = tile.tcm_size;
-    if (stage != nullptr) {
-        const size_t padding = (128u - (reinterpret_cast<uintptr_t>(stage) % 128u)) % 128u;
-        if (padding <= stage_size) {
-            stage += padding;
-            stage_size -= padding;
-        } else {
-            stage_size = 0;
-        }
-    }
-
-    const size_t n_tiles = div_up(n, spacemit_ime::row_tile);
-    const size_t ith     = tile.ith;
-    const size_t nth     = tile.nth;
-    const bool   staged  = stage != nullptr && tile_bytes <= stage_size;
-    if (staged && a_padded <= stage_size - tile_bytes) {
-        spacemit_ime::copy(stage, a, a_bytes);
-        a = stage;
-        stage += a_padded;
-        stage_size -= a_padded;
-    }
+    const size_t          n_tiles    = div_up(n, spacemit_ime::row_tile);
+    const size_t          ith        = tile.ith;
+    const size_t          nth        = tile.nth;
 
     const auto emit_tile = [&](size_t t, const uint8_t * b) {
         const size_t col0 = t * spacemit_ime::row_tile;
@@ -656,14 +901,35 @@ bool spacemit_mul_mat_q6_compact(spacemit_tile * tile_p, ggml_tensor * node) {
         }
     };
 
-    if (!staged) {
+    // Decide pair-wait participation from the launch-wide raw tcm_size (identical across all tiles), not from
+    // per-tile post-alignment usable bytes, so paired tiles never diverge on spacemit_pair_wait() counts.
+    if (tile.tcm == nullptr || tile.tcm_size < tile_bytes) {
         for (size_t t = ith; t < n_tiles; t += nth) {
             emit_tile(t, weights + t * tile_bytes);
         }
         return true;
     }
 
+    uint8_t * stage      = static_cast<uint8_t *>(tile.tcm);
+    size_t    stage_size = tile.tcm_size;
+    const size_t padding = (128u - (reinterpret_cast<uintptr_t>(stage) % 128u)) % 128u;
+    if (padding <= stage_size) {
+        stage += padding;
+        stage_size -= padding;
+    } else {
+        stage_size = 0;
+    }
+
+    const bool stage_weights = tile_bytes <= stage_size;
+    if (stage_weights && a_padded <= stage_size - tile_bytes) {
+        spacemit_ime::copy(stage, a, a_bytes);
+        a = stage;
+        stage += a_padded;
+        stage_size -= a_padded;
+    }
+
     // Paired TCM weight staging: even and odd tiles of each pair alternate memcpy1d and q6_compact_dot_tile.
+    // A tile whose aligned TCM cannot fit a panel still participates in every pair wait and reads weights directly.
     const size_t first   = ith & ~size_t{ 1 };
     const size_t rounds  = first < n_tiles ? div_up(n_tiles - first, nth) : 0;
     const bool   even    = (ith % 2) == 0;
@@ -673,13 +939,13 @@ bool spacemit_mul_mat_q6_compact(spacemit_tile * tile_p, ggml_tensor * node) {
         return true;
     }
     const auto copy_tile = [&](size_t t) {
-        if (t < n_tiles) {
+        if (stage_weights && t < n_tiles) {
             spacemit_ime::copy(stage, weights + t * tile_bytes, tile_bytes);
         }
     };
     const auto dot_tile = [&](size_t t) {
         if (t < n_tiles) {
-            emit_tile(t, stage);
+            emit_tile(t, stage_weights ? stage : (weights + t * tile_bytes));
         }
     };
 

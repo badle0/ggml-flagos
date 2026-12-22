@@ -11,12 +11,15 @@
 // The RVV variants are SpacemiT's ggml-spacemit (branch mtmd-backend @ ddfb41ddc, ggml/src/ggml-spacemit/rvv_kernels.cpp):
 // forward_soft_max_plain_f32 (4467-4545) with rvv_softmax_exp_inplace_f32 (232-245), reduce_sum_f32m2_vlen1024
 // (136-140) and rvv_expf_approx_f32m2 (143-180), the last three in flagos-spacemit-rvv-math.h; forward_sum_rows<float>
-// (3128-3208). DIV runs flagos-spacemit-rvv-kernels.cpp's forward_binary (4e782bc), as ADD and MUL do. Changes, each
+// (3128-3208). DIV runs flagos-spacemit-rvv-kernels.cpp's forward_binary (4e782bc), as ADD and MUL do. ARGSORT ports
+// SpacemiT's 256-expert RVV e32m8 rank-sort (scalar_kernels.cpp forward_argsort_f32) for single-row descending
+// [256, 1] across 8 tiles on VLEN=1024, preserving exact std::sort fallback on ties, signed-zero pairs, duplicate
+// infinities, or any NaN, and propagating collective spacemit_tile_sync() failures cleanly. Changes, each
 // marked "flagos": the row range comes from the tile; SOFT_MAX takes the maximum of the scaled row (the fork scaled the
 // source's maximum, wrong for a negative scale); SUM_ROWS accumulates tail-undisturbed (_tu), since its last pass of
-// fewer than VLMAX elements left the other lanes undefined and the reduction reads every lane. ARGSORT and CLAMP have
-// no RVV body in the fork (scalar_kernels.cpp: std::sort, and a clamp by std::min and std::max, which keeps a NaN where
-// ggml-cpu's macros give the upper bound), so the references run there too.
+// fewer than VLMAX elements left the other lanes undefined and the reduction reads every lane. CLAMP has no RVV body in
+// the fork (scalar_kernels.cpp: std::min and std::max, which keeps a NaN where ggml-cpu's macros give the upper bound),
+// so the reference runs there.
 
 #include "flagos-spacemit-moe.h"
 
@@ -33,10 +36,48 @@
 #include "ggml-impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
 
 namespace {
+
+// FLAGOS_SPACEMIT_ARGSORT_STATS=<path|stderr|1> (diagnostic/test): when set and non-empty, counts argsort.f32
+// calls on tile 0 and flushes a summary line on stream destroy (stderr for "1", "stderr", "-"; otherwise appended
+// to <path>). Zero overhead when unset (one cached atomic check on tile 0).
+struct argsort_stats_path_state {
+    std::mutex  mutex;
+    std::string path;
+};
+
+argsort_stats_path_state & argsort_stats_path_store() {
+    static auto * s = new argsort_stats_path_state;  // never destroyed: a stream may be destroyed during exit
+    return *s;
+}
+
+int parse_argsort_stats() {
+    const char *                v  = std::getenv("FLAGOS_SPACEMIT_ARGSORT_STATS");
+    auto &                      ps = argsort_stats_path_store();
+    std::lock_guard<std::mutex> lock(ps.mutex);
+    ps.path = v != nullptr ? v : "";
+    return ps.path.empty() ? 0 : 1;
+}
+
+struct argsort_stats_counters {
+    std::atomic<uint64_t> total{ 0 };
+    std::atomic<uint64_t> eligible{ 0 };
+    std::atomic<uint64_t> fast_completed{ 0 };
+    std::atomic<uint64_t> tie_nan_fallback{ 0 };
+    std::atomic<uint64_t> sync_ref_fallback{ 0 };
+    std::atomic<uint64_t> sync_error{ 0 };
+    std::atomic<uint64_t> non_eligible{ 0 };
+};
+
+argsort_stats_counters g_argsort_stats;
 
 // row ir of a tensor with ne[1..3] rows, as ggml-cpu numbers them
 void row_index(int64_t ir, const ggml_tensor * t, int64_t & i1, int64_t & i2, int64_t & i3) {
@@ -116,6 +157,93 @@ void argsort_f32_ref(const spacemit_tile & tile, ggml_tensor * dst) {
         }
     }
 }
+
+#if (defined(GGML_FLAGOS_SPACEMIT_RVV) && defined(__riscv_v) && defined(__riscv_v_intrinsic) && \
+     defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64) ||                                  \
+    defined(GGML_FLAGOS_SPACEMIT_HOST_TEST_DEVICE)
+
+enum class argsort_rank_result {
+    completed,
+    fallback,
+    sync_error,
+};
+
+// flagos: 256-expert single-row descending rank-sort across 8 concurrent tiles (ported from SpacemiT's
+// scalar_kernels.cpp forward_argsort_f32). Each tile computes 32 ranks and whether any of its 32 elements has
+// eq_count != 1 (ties, -0.0f/+0.0f pair, duplicate +-inf, or any NaN). Two collective barriers exchange the
+// per-tile tie flags via y[0..7] before either scattering the unique permutation or falling back to tile-0 std::sort.
+template <typename ComputeRanks>
+inline argsort_rank_result argsort_256_desc_8tile(spacemit_tile & tile, const float * x, int32_t * y,
+                                                  ComputeRanks && compute_ranks) {
+    int32_t    ranks[32];
+    const int  first = static_cast<int>(tile.ith) * 32;
+    const bool tied  = compute_ranks(x, first, ranks);
+
+    // Preserve std::sort's tie ordering when the ranks are not unique.
+    y[tile.ith] = tied ? 1 : 0;
+    if (!spacemit_tile_sync(tile)) {
+        return argsort_rank_result::sync_error;
+    }
+    bool fallback = false;
+    for (int j = 0; j < 8; ++j) {
+        fallback |= (y[j] != 0);
+    }
+    if (!spacemit_tile_sync(tile)) {
+        return argsort_rank_result::sync_error;
+    }
+    if (!fallback) {
+        for (int j = 0; j < 32; ++j) {
+            y[ranks[j]] = first + j;
+        }
+        return argsort_rank_result::completed;
+    }
+    return argsort_rank_result::fallback;
+}
+
+#    if defined(GGML_FLAGOS_SPACEMIT_RVV) && defined(__riscv_v) && defined(__riscv_v_intrinsic) && \
+        defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+inline bool compute_ranks_rvv_256(const float * x, int first, int32_t (&ranks)[32]) {
+    const vfloat32m8_t scores = __riscv_vle32_v_f32m8(x, 256);
+    bool               tied   = false;
+    for (int i = 0; i < 32; ++i) {
+        const vbool4_t gt = __riscv_vmfgt_vf_f32m8_b4(scores, x[first + i], 256);
+        const vbool4_t eq = __riscv_vmfeq_vf_f32m8_b4(scores, x[first + i], 256);
+        ranks[i]          = static_cast<int32_t>(__riscv_vcpop_m_b4(gt, 256));
+        tied |= __riscv_vcpop_m_b4(eq, 256) != 1;
+    }
+    return tied;
+}
+#    elif defined(GGML_FLAGOS_SPACEMIT_HOST_TEST_DEVICE)
+// Host-test-only switch honoring GGML_FLAGOS_KERNEL_VARIANTS=0 (spacemit_use_reference() always returns true off RVV).
+bool argsort_host_use_reference() {
+    static std::atomic<int>      value{ 0 };
+    static std::atomic<uint32_t> seen{ 0 };
+    return spacemit_cached_switch(value, seen, []() {
+               const char * v = std::getenv("GGML_FLAGOS_KERNEL_VARIANTS");
+               return (v != nullptr && std::strcmp(v, "0") == 0) ? 1 : 0;
+           }) != 0;
+}
+
+// Host-test-only IEEE-754 equivalent of compute_ranks_rvv_256 so non-RISC-V hosts exercise the exact
+// 8-tile barrier, tie/NaN/signed-zero/inf fallback, and collective sync-failure logic.
+inline bool compute_ranks_scalar_256(const float * x, int first, int32_t (&ranks)[32]) {
+    bool tied = false;
+    for (int i = 0; i < 32; ++i) {
+        const float val = x[first + i];
+        int32_t     gt  = 0;
+        int32_t     eq  = 0;
+        for (int k = 0; k < 256; ++k) {
+            gt += (x[k] > val) ? 1 : 0;
+            eq += (x[k] == val) ? 1 : 0;
+        }
+        ranks[i] = gt;
+        tied |= (eq != 1);
+    }
+    return tied;
+}
+#    endif
+
+#endif
 
 // ops.cpp ggml_compute_forward_sum_rows_f32 with vec.h's ggml_vec_sum_f32: the row summed in double (ggml_float) in order
 void sum_rows_f32_ref(const spacemit_tile & tile, ggml_tensor * dst) {
@@ -327,8 +455,165 @@ bool spacemit_kernel_soft_max_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
 }
 
 bool spacemit_kernel_argsort_f32(spacemit_tile * tile_p, ggml_tensor * dst) {
-    argsort_f32_ref(*tile_p, dst);
+    if (tile_p == nullptr) {
+        return false;
+    }
+    spacemit_tile &       tile     = *tile_p;
+    const ggml_tensor *   src0     = dst->src[0];
+    const int64_t         ne0      = src0->ne[0];
+    const int64_t         nr       = ggml_nrows(src0);
+    const ggml_sort_order order    = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
+    const bool            record   = tile.ith == 0 && spacemit_argsort_stats_on() != 0;
+    const bool            eligible = nr == 1 && ne0 == 256 && order == GGML_SORT_ORDER_DESC &&
+                          src0->nb[0] == sizeof(float) && dst->nb[0] == sizeof(int32_t);
+
+    if (record) {
+        g_argsort_stats.total.fetch_add(1, std::memory_order_relaxed);
+        if (eligible) {
+            g_argsort_stats.eligible.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_argsort_stats.non_eligible.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    if (eligible) {
+#if defined(GGML_FLAGOS_SPACEMIT_RVV) && defined(__riscv_v) && defined(__riscv_v_intrinsic) && \
+    defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+        const bool can_fast =
+            tile.nth == 8 && tile.sync != nullptr && !spacemit_use_reference() && __riscv_vlenb() == 128;
+        if (can_fast) {
+            const auto * x   = static_cast<const float *>(src0->data);
+            auto *       y   = static_cast<int32_t *>(dst->data);
+            const auto   res = argsort_256_desc_8tile(tile, x, y, compute_ranks_rvv_256);
+            if (res == argsort_rank_result::completed) {
+                if (record) {
+                    g_argsort_stats.fast_completed.fetch_add(1, std::memory_order_relaxed);
+                }
+                return true;
+            }
+            if (res == argsort_rank_result::sync_error) {
+                if (record) {
+                    g_argsort_stats.sync_error.fetch_add(1, std::memory_order_relaxed);
+                }
+                return false;
+            }
+            if (record) {
+                g_argsort_stats.tie_nan_fallback.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else if (record) {
+            g_argsort_stats.sync_ref_fallback.fetch_add(1, std::memory_order_relaxed);
+        }
+#elif defined(GGML_FLAGOS_SPACEMIT_HOST_TEST_DEVICE)
+        const bool can_fast = tile.nth == 8 && tile.sync != nullptr && !argsort_host_use_reference();
+        if (can_fast) {
+            const auto * x   = static_cast<const float *>(src0->data);
+            auto *       y   = static_cast<int32_t *>(dst->data);
+            const auto   res = argsort_256_desc_8tile(tile, x, y, compute_ranks_scalar_256);
+            if (res == argsort_rank_result::completed) {
+                if (record) {
+                    g_argsort_stats.fast_completed.fetch_add(1, std::memory_order_relaxed);
+                }
+                return true;
+            }
+            if (res == argsort_rank_result::sync_error) {
+                if (record) {
+                    g_argsort_stats.sync_error.fetch_add(1, std::memory_order_relaxed);
+                }
+                return false;
+            }
+            if (record) {
+                g_argsort_stats.tie_nan_fallback.fetch_add(1, std::memory_order_relaxed);
+            }
+        } else if (record) {
+            g_argsort_stats.sync_ref_fallback.fetch_add(1, std::memory_order_relaxed);
+        }
+#else
+        if (record) {
+            g_argsort_stats.sync_ref_fallback.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
+    }
+
+    argsort_f32_ref(tile, dst);
     return true;
+}
+
+uint32_t spacemit_argsort_stats_on() {
+    static std::atomic<int>      value{ 0 };
+    static std::atomic<uint32_t> seen{ 0 };
+    return (uint32_t) spacemit_cached_switch(value, seen, parse_argsort_stats);
+}
+
+void spacemit_argsort_stats_flush() {
+    const uint64_t total = g_argsort_stats.total.exchange(0, std::memory_order_relaxed);
+    if (total == 0) {
+        return;
+    }
+    const uint64_t eligible          = g_argsort_stats.eligible.exchange(0, std::memory_order_relaxed);
+    const uint64_t fast_completed    = g_argsort_stats.fast_completed.exchange(0, std::memory_order_relaxed);
+    const uint64_t tie_nan_fallback  = g_argsort_stats.tie_nan_fallback.exchange(0, std::memory_order_relaxed);
+    const uint64_t sync_ref_fallback = g_argsort_stats.sync_ref_fallback.exchange(0, std::memory_order_relaxed);
+    const uint64_t sync_error        = g_argsort_stats.sync_error.exchange(0, std::memory_order_relaxed);
+    const uint64_t non_eligible      = g_argsort_stats.non_eligible.exchange(0, std::memory_order_relaxed);
+
+    std::string path;
+    if (spacemit_argsort_stats_on() != 0) {
+        auto &                      ps = argsort_stats_path_store();
+        std::lock_guard<std::mutex> lock(ps.mutex);
+        path = ps.path;
+    }
+    if (path.empty()) {
+        return;
+    }
+    const auto write_line = [&](FILE * f) {
+        std::fprintf(f,
+                     "argsort.f32: total %llu eligible %llu fast_completed %llu tie_nan_fallback %llu "
+                     "sync_ref_fallback %llu sync_error %llu non_eligible %llu\n",
+                     (unsigned long long) total, (unsigned long long) eligible, (unsigned long long) fast_completed,
+                     (unsigned long long) tie_nan_fallback, (unsigned long long) sync_ref_fallback,
+                     (unsigned long long) sync_error, (unsigned long long) non_eligible);
+    };
+    if (path == "stderr" || path == "-" || path == "1") {
+        write_line(stderr);
+    } else if (FILE * f = std::fopen(path.c_str(), "a")) {
+        write_line(f);
+        std::fclose(f);
+    } else {
+        GGML_LOG_WARN("argsort.f32: cannot append the stats to %s\n", path.c_str());
+    }
+}
+
+void spacemit_argsort_stats_take(uint64_t * total, uint64_t * eligible, uint64_t * fast_completed,
+                                 uint64_t * tie_nan_fallback, uint64_t * sync_ref_fallback, uint64_t * sync_error,
+                                 uint64_t * non_eligible) {
+    const uint64_t v_total = g_argsort_stats.total.exchange(0, std::memory_order_relaxed);
+    const uint64_t v_elig  = g_argsort_stats.eligible.exchange(0, std::memory_order_relaxed);
+    const uint64_t v_fast  = g_argsort_stats.fast_completed.exchange(0, std::memory_order_relaxed);
+    const uint64_t v_tie   = g_argsort_stats.tie_nan_fallback.exchange(0, std::memory_order_relaxed);
+    const uint64_t v_ref   = g_argsort_stats.sync_ref_fallback.exchange(0, std::memory_order_relaxed);
+    const uint64_t v_err   = g_argsort_stats.sync_error.exchange(0, std::memory_order_relaxed);
+    const uint64_t v_non   = g_argsort_stats.non_eligible.exchange(0, std::memory_order_relaxed);
+    if (total != nullptr) {
+        *total = v_total;
+    }
+    if (eligible != nullptr) {
+        *eligible = v_elig;
+    }
+    if (fast_completed != nullptr) {
+        *fast_completed = v_fast;
+    }
+    if (tie_nan_fallback != nullptr) {
+        *tie_nan_fallback = v_tie;
+    }
+    if (sync_ref_fallback != nullptr) {
+        *sync_ref_fallback = v_ref;
+    }
+    if (sync_error != nullptr) {
+        *sync_error = v_err;
+    }
+    if (non_eligible != nullptr) {
+        *non_eligible = v_non;
+    }
 }
 
 bool spacemit_kernel_sum_rows_f32(spacemit_tile * tile_p, ggml_tensor * dst) {

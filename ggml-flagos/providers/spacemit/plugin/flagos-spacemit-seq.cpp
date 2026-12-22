@@ -45,8 +45,21 @@ template <float (*op)(float)> void unary_f32_ref(const spacemit_tile & tile, ggm
     const ggml_tensor * src0 = dst->src[0];
     GGML_TENSOR_UNARY_OP_LOCALS
 
+    const int64_t nrows = ne01 * ne02 * ne03;
+    if (nrows == 1 && ne0 >= 256) {
+        int64_t b0 = 0, b1 = 0;
+        tile_range((ne0 + 15) / 16, tile, b0, b1);
+        const int64_t c0 = std::min(ne0, b0 * 16);
+        const int64_t c1 = std::min(ne0, b1 * 16);
+        const float * x = (const float *) src0->data;
+        float *       y = (float *) dst->data;
+        for (int64_t i = c0; i < c1; ++i) {
+            y[i] = op(x[i]);
+        }
+        return;
+    }
     int64_t ir0, ir1;
-    tile_range(ne01 * ne02 * ne03, tile, ir0, ir1);
+    tile_range(nrows, tile, ir0, ir1);
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i03 = ir / (ne02 * ne01);
         const int64_t i02 = (ir - i03 * ne02 * ne01) / ne01;
@@ -365,8 +378,23 @@ template <typename op> void unary_f32_rvv(const spacemit_tile & tile, ggml_tenso
     const ggml_tensor * src0 = dst->src[0];
     GGML_TENSOR_UNARY_OP_LOCALS
 
+    const int64_t nrows = ne01 * ne02 * ne03;
+    if (nrows == 1 && ne0 >= 256) {
+        int64_t b0 = 0, b1 = 0;
+        tile_range((ne0 + 15) / 16, tile, b0, b1);
+        const int64_t c0 = std::min(ne0, b0 * 16);
+        const int64_t c1 = std::min(ne0, b1 * 16);
+        const float * x = (const float *) src0->data;
+        float *       y = (float *) dst->data;
+        for (int64_t i = c0; i < c1;) {
+            const size_t vl = __riscv_vsetvl_e32m2(c1 - i);
+            __riscv_vse32_v_f32m2(y + i, op::apply(__riscv_vle32_v_f32m2(x + i, vl), vl), vl);
+            i += (int64_t) vl;
+        }
+        return;
+    }
     int64_t ir0, ir1;
-    tile_range(ne01 * ne02 * ne03, tile, ir0, ir1);
+    tile_range(nrows, tile, ir0, ir1);
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i03 = ir / (ne02 * ne01);
         const int64_t i02 = (ir - i03 * ne02 * ne01) / ne01;

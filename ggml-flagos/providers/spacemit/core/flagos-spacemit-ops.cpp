@@ -6,6 +6,7 @@
 #include "ggml-impl.h"
 
 #include <atomic>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -641,6 +642,7 @@ bool spacemit_ops_bind(const spacemit_plugin_v1 * table, spacemit_ops * out, std
     out->state_direct       = {};
     out->state_start        = {};
     out->rms_norm_mul       = {};
+    out->mmid_reuse         = {};
 
     const auto bind_required = [&](const char * name) -> const spacemit_plugin_kernel * {
         const spacemit_plugin_kernel * found = spacemit_find_kernel(kernels, n_kernels, name);
@@ -672,6 +674,7 @@ bool spacemit_ops_bind(const spacemit_plugin_v1 * table, spacemit_ops * out, std
     bind_optional("gated_delta_net.f32.direct", out->state_direct);
     bind_optional("cpy.f32.state_start", out->state_start);
     bind_optional("rms_norm_mul.f32", out->rms_norm_mul);
+    bind_optional("mul_mat_id.gemm_reuse", out->mmid_reuse);
 
     for (uint32_t k = 0; k < n_kernels; k++) {
         const spacemit_plugin_kernel & entry = kernels[k];
@@ -786,6 +789,80 @@ size_t spacemit_op_workspace(const spacemit_op * op, const ggml_tensor * node, u
     return bytes;
 }
 
+// the storage a tensor stands for: itself, or the tensor a view views (ggml collapses view chains, so a view of a
+// view carries the base and the absolute offset, ggml.c ggml_new_tensor_impl)
+static const ggml_tensor * spacemit_base_of(const ggml_tensor * t) {
+    return t->view_src != nullptr ? t->view_src : t;
+}
+
+void spacemit_graph_index::build(const ggml_cgraph * g) {
+    refs.clear();
+    if (g == nullptr || g->n_nodes <= 0) {
+        return;
+    }
+    refs.reserve(static_cast<size_t>(g->n_nodes) * 3);
+    for (int t = 0; t < g->n_nodes; t++) {
+        const ggml_tensor * n = g->nodes[t];
+        if (n == nullptr) {
+            continue;
+        }
+        const ggml_tensor * seen[GGML_MAX_SRC + 1];
+        int                 n_seen = 0;
+        const auto          emit   = [&](const ggml_tensor * b) {
+            if (b == nullptr) {
+                return;
+            }
+            for (int k = 0; k < n_seen; k++) {
+                if (seen[k] == b) {
+                    return;
+                }
+            }
+            seen[n_seen++] = b;
+            refs.push_back({ b, t });
+        };
+        if (n->view_src != nullptr) {
+            emit(n->view_src);
+        }
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            if (n->src[i] != nullptr) {
+                emit(spacemit_base_of(n->src[i]));
+            }
+        }
+    }
+    std::sort(refs.begin(), refs.end(), [](const spacemit_graph_ref & a, const spacemit_graph_ref & b) {
+        if (a.base != b.base) {
+            return a.base < b.base;
+        }
+        return a.node_idx < b.node_idx;
+    });
+}
+
+template <typename Fn>
+static bool spacemit_for_each_ref(const spacemit_graph_index & index, const ggml_tensor * base, int min_idx,
+                                  int max_idx, Fn && fn) {
+    auto it = std::lower_bound(index.refs.begin(), index.refs.end(), spacemit_graph_ref{ base, min_idx },
+                               [](const spacemit_graph_ref & a, const spacemit_graph_ref & b) {
+                                   if (a.base != b.base) {
+                                       return a.base < b.base;
+                                   }
+                                   return a.node_idx < b.node_idx;
+                               });
+    for (; it != index.refs.end() && it->base == base && it->node_idx < max_idx; ++it) {
+        if (!fn(it->node_idx)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool spacemit_has_op_at(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g,
+                               const spacemit_op * const * node_ops, int idx) {
+    if (node_ops != nullptr) {
+        return node_ops[idx] != nullptr;
+    }
+    return spacemit_find_op(ops, g->nodes[idx], own_buft) != nullptr;
+}
+
 // the few-token pieces of the stream are short; 32 is an estimate, not measured
 static constexpr int64_t k_conv_pair_min_tokens = 32;
 
@@ -799,7 +876,7 @@ static bool spacemit_conv_pair_window(const ggml_tensor * v, const ggml_tensor *
 }
 
 bool spacemit_conv_pair(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g, int ci,
-                        int * si) {
+                        int * si, const spacemit_graph_index * index, const spacemit_op * const * node_ops) {
     if (ops.conv_pair_concat.n_steps == 0 || ops.conv_pair_ssm_conv.n_steps == 0) {
         return false;
     }
@@ -819,11 +896,11 @@ bool spacemit_conv_pair(const spacemit_ops & ops, ggml_backend_buffer_type_t own
     if (n < k_conv_pair_min_tokens) {
         return false;
     }
-    int conv = -1;
-    for (int t = 0; t < g->n_nodes; t++) {
+    int        conv       = -1;
+    const auto check_node = [&](int t) -> bool {
         const ggml_tensor * node = g->nodes[t];
         if (node == c) {
-            continue;
+            return true;
         }
         const bool view = node->view_src == c;
         if (view && !spacemit_conv_pair_window(node, c, n)) {
@@ -846,6 +923,18 @@ bool spacemit_conv_pair(const spacemit_ops & ops, ggml_backend_buffer_type_t own
                 return false;
             }
         }
+        return true;
+    };
+    if (index != nullptr && c->view_src == nullptr) {
+        if (!spacemit_for_each_ref(*index, c, 0, g->n_nodes, check_node)) {
+            return false;
+        }
+    } else {
+        for (int t = 0; t < g->n_nodes; t++) {
+            if (!check_node(t)) {
+                return false;
+            }
+        }
     }
     if (conv < 0) {
         return false;
@@ -856,7 +945,7 @@ bool spacemit_conv_pair(const spacemit_ops & ops, ggml_backend_buffer_type_t own
         sc->ne[0] != c->ne[1] || sc->ne[1] != n || sc->ne[2] != 1) {
         return false;
     }
-    if (spacemit_find_op(ops, c, own_buft) == nullptr || spacemit_find_op(ops, sc, own_buft) == nullptr) {
+    if (!spacemit_has_op_at(ops, own_buft, g, node_ops, ci) || !spacemit_has_op_at(ops, own_buft, g, node_ops, conv)) {
         return false;
     }
     *si = conv;
@@ -871,12 +960,6 @@ uint64_t spacemit_conv_pairs_take() {
 
 void spacemit_conv_pairs_add(uint64_t n) {
     g_conv_pairs += n;
-}
-
-// the storage a tensor stands for: itself, or the tensor a view views (ggml collapses view chains, so a view of a
-// view carries the base and the absolute offset, ggml.c ggml_new_tensor_impl)
-static const ggml_tensor * spacemit_base_of(const ggml_tensor * t) {
-    return t->view_src != nullptr ? t->view_src : t;
 }
 
 // a node that writes nothing: a view, a reshape and the like, or no elements
@@ -922,7 +1005,7 @@ static int spacemit_state_region(const ggml_tensor * v, const ggml_tensor * gdn,
 }
 
 bool spacemit_state_pass(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g, int gi,
-                         int * ci) {
+                         int * ci, const spacemit_graph_index * index, const spacemit_op * const * node_ops) {
     if (ops.state_direct.n_steps == 0) {
         return false;
     }
@@ -934,7 +1017,7 @@ bool spacemit_state_pass(const spacemit_ops & ops, ggml_backend_buffer_type_t ow
     }
     const ggml_tensor * v  = gdn->src[2];
     const ggml_tensor * st = gdn->src[5];
-    if (v == nullptr || st == nullptr || st->ne[3] != 1 || spacemit_find_op(ops, gdn, own_buft) == nullptr) {
+    if (v == nullptr || st == nullptr || st->ne[3] != 1 || !spacemit_has_op_at(ops, own_buft, g, node_ops, gi)) {
         return false;
     }
     // gdn.f32 passed, so the state is [S_v, S_v, H, 1] contiguous and the output [S_v * H, n_tokens + S_v] contiguous
@@ -951,8 +1034,8 @@ bool spacemit_state_pass(const spacemit_ops & ops, ggml_backend_buffer_type_t ow
     }
 
     // the one node that reads the op's new state
-    int cpy = -1;
-    for (int t = gi + 1; t < g->n_nodes; t++) {
+    int        cpy           = -1;
+    const auto check_gdn_ref = [&](int t) -> bool {
         const ggml_tensor * n = g->nodes[t];
         // a node that is a view of the output: it must write nothing, see one region of it, and be no output
         // (ggml_set_output marks a view's source too, so an output view of the scores refuses the pass as well)
@@ -973,6 +1056,18 @@ bool spacemit_state_pass(const spacemit_ops & ops, ggml_backend_buffer_type_t ow
                 cpy = t;
             }
         }
+        return true;
+    };
+    if (index != nullptr && gdn->view_src == nullptr) {
+        if (!spacemit_for_each_ref(*index, gdn, gi + 1, g->n_nodes, check_gdn_ref)) {
+            return false;
+        }
+    } else {
+        for (int t = gi + 1; t < g->n_nodes; t++) {
+            if (!check_gdn_ref(t)) {
+                return false;
+            }
+        }
     }
     if (cpy < 0) {
         return false;
@@ -986,13 +1081,22 @@ bool spacemit_state_pass(const spacemit_ops & ops, ggml_backend_buffer_type_t ow
     }
     // the step writes the row at the op's position: a node between the two that reads or writes the cache would see
     // the new state early
-    for (int t = gi + 1; t < cpy; t++) {
-        const ggml_tensor * n = g->nodes[t];
-        if (!spacemit_node_empty(n) && spacemit_node_touches(n, persistent)) {
+    if (index != nullptr && persistent->view_src == nullptr) {
+        if (!spacemit_for_each_ref(*index, persistent, gi + 1, cpy, [&](int t) {
+                const ggml_tensor * n = g->nodes[t];
+                return spacemit_node_empty(n) || !spacemit_node_touches(n, persistent);
+            })) {
             return false;
         }
+    } else {
+        for (int t = gi + 1; t < cpy; t++) {
+            const ggml_tensor * n = g->nodes[t];
+            if (!spacemit_node_empty(n) && spacemit_node_touches(n, persistent)) {
+                return false;
+            }
+        }
     }
-    if (spacemit_find_op(ops, cp, own_buft) == nullptr) {
+    if (!spacemit_has_op_at(ops, own_buft, g, node_ops, cpy)) {
         return false;
     }
     *ci = cpy;
@@ -1000,7 +1104,8 @@ bool spacemit_state_pass(const spacemit_ops & ops, ggml_backend_buffer_type_t ow
 }
 
 bool spacemit_state_start(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g, int mi,
-                          int * fi, int * ri) {
+                          int * fi, int * ri, const spacemit_graph_index * index,
+                          const spacemit_op * const * node_ops) {
     if (ops.state_start.n_steps == 0) {
         return false;
     }
@@ -1071,22 +1176,35 @@ bool spacemit_state_start(const spacemit_ops & ops, ggml_backend_buffer_type_t o
     }
     // the gathered row is the move's alone: the step does not write it (build_rs' extra-states view and its CPY are
     // empty for one sequence)
-    for (int t = rows_at + 1; t < g->n_nodes; t++) {
+    const auto check_r_ref = [&](int t) -> bool {
         const ggml_tensor * n = g->nodes[t];
         if (n->view_src == r && (n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
             return false;
         }
         if (n == m || spacemit_node_empty(n)) {
-            continue;
+            return true;
         }
         for (int i = 0; i < GGML_MAX_SRC; i++) {
             if (n->src[i] != nullptr && spacemit_base_of(n->src[i]) == r) {
                 return false;
             }
         }
+        return true;
+    };
+    if (index != nullptr && r->view_src == nullptr) {
+        if (!spacemit_for_each_ref(*index, r, rows_at + 1, g->n_nodes, check_r_ref)) {
+            return false;
+        }
+    } else {
+        for (int t = rows_at + 1; t < g->n_nodes; t++) {
+            if (!check_r_ref(t)) {
+                return false;
+            }
+        }
     }
-    if (spacemit_find_op(ops, f, own_buft) == nullptr || spacemit_find_op(ops, r, own_buft) == nullptr ||
-        spacemit_find_op(ops, m, own_buft) == nullptr) {
+    if (!spacemit_has_op_at(ops, own_buft, g, node_ops, fill) ||
+        !spacemit_has_op_at(ops, own_buft, g, node_ops, rows_at) ||
+        !spacemit_has_op_at(ops, own_buft, g, node_ops, mi)) {
         return false;
     }
     *fi = fill;
@@ -1133,8 +1251,29 @@ static bool spacemit_spans_overlap(const ggml_tensor * a, const ggml_tensor * b)
     return a0 < b1 && b0 < a1;
 }
 
+bool spacemit_mmid_pair(const spacemit_ops & ops, const spacemit_op * op, const ggml_tensor * a, const ggml_tensor * b) {
+    if (ops.table == nullptr || ops.mmid_reuse.n_steps != 1 || ops.mmid_reuse.steps[0] == nullptr ||
+        op == nullptr || op->n_steps != 2 || op->steps[0] == nullptr || op->steps[1] == nullptr ||
+        std::strcmp(op->steps[0]->name, "mul_mat_id.quantize") != 0 ||
+        std::strcmp(op->steps[1]->name, "mul_mat_id.gemm") != 0 ||
+        a == nullptr || b == nullptr || a->op != GGML_OP_MUL_MAT_ID || b->op != GGML_OP_MUL_MAT_ID ||
+        a->src[0] == nullptr || b->src[0] == nullptr || a->src[1] == nullptr || a->src[2] == nullptr) {
+        return false;
+    }
+    if (ops.mmid_reuse.steps[0]->supports != nullptr && !ops.mmid_reuse.steps[0]->supports(b)) {
+        return false;
+    }
+    const ggml_tensor * wa = a->src[0];
+    const ggml_tensor * wb = b->src[0];
+    return a->src[1] == b->src[1] && a->src[2] == b->src[2] && a->src[1]->ne[1] == 1 &&
+           wa->type == wb->type && ggml_are_same_shape(wa, wb) &&
+           ops.table->tensor_layout(wa) == ops.table->tensor_layout(wb) &&
+           !spacemit_spans_overlap(a, a->src[1]) && !spacemit_spans_overlap(a, a->src[2]);
+}
+
 bool spacemit_rms_norm_mul_pair(const spacemit_ops & ops, ggml_backend_buffer_type_t own_buft, const ggml_cgraph * g,
-                                int ri, int * mi) {
+                                int ri, int * mi, const spacemit_graph_index * index,
+                                const spacemit_op * const * node_ops) {
     if (ops.rms_norm_mul.n_steps == 0) {
         return false;
     }
@@ -1165,10 +1304,10 @@ bool spacemit_rms_norm_mul_pair(const spacemit_ops & ops, ggml_backend_buffer_ty
         return false;
     }
     // Verify rms has no views and no consumers in g other than mul->src[0].
-    for (int t = 0; t < g->n_nodes; t++) {
+    const auto check_rms_ref = [&](int t) -> bool {
         const ggml_tensor * n = g->nodes[t];
         if (n == rms) {
-            continue;
+            return true;
         }
         if (n->view_src == rms) {
             return false;
@@ -1182,6 +1321,18 @@ bool spacemit_rms_norm_mul_pair(const spacemit_ops & ops, ggml_backend_buffer_ty
                 return false;
             }
             if (s == rms && !(t == mul_idx && i == 0)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (index != nullptr) {
+        if (!spacemit_for_each_ref(*index, rms, 0, g->n_nodes, check_rms_ref)) {
+            return false;
+        }
+    } else {
+        for (int t = 0; t < g->n_nodes; t++) {
+            if (!check_rms_ref(t)) {
                 return false;
             }
         }
@@ -1209,7 +1360,8 @@ bool spacemit_rms_norm_mul_pair(const spacemit_ops & ops, ggml_backend_buffer_ty
         (ops.rms_norm_mul.steps[0]->supports != nullptr && !ops.rms_norm_mul.steps[0]->supports(mul))) {
         return false;
     }
-    if (spacemit_find_op(ops, rms, own_buft) == nullptr || spacemit_find_op(ops, mul, own_buft) == nullptr) {
+    if (!spacemit_has_op_at(ops, own_buft, g, node_ops, ri) ||
+        !spacemit_has_op_at(ops, own_buft, g, node_ops, mul_idx)) {
         return false;
     }
     *mi = mul_idx;

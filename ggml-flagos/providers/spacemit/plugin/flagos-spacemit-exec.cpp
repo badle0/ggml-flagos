@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 
 #if defined(GGML_FLAGOS_SPACEMIT_SPERT)
@@ -83,6 +85,8 @@ namespace {
 std::atomic<uint64_t> g_steps_launched{ 0 };    // test-only (spacemit_steps_take)
 std::atomic<uint64_t> g_executors_created{ 0 };  // test-only (spacemit_executors_take)
 
+constexpr uint64_t k_no_fail_gen = std::numeric_limits<uint64_t>::max();
+
 struct spacemit_launch {
     const spacemit_plugin_step * steps          = nullptr;
     size_t                       n_steps        = 0;
@@ -90,6 +94,8 @@ struct spacemit_launch {
     size_t                       workspace_size = 0;
     int64_t                      fail_step      = -1;
     std::atomic<bool>            failed{ false };
+    std::atomic<uint64_t>        fail_gen{ k_no_fail_gen };  // earliest grid barrier generation that terminates launch
+    std::atomic<bool>            tcm_error_logged{ false };  // log post-barrier TCM shrink at most once per launch
     size_t               tcm_sizes[SPACEMIT_MAX_TILES] = {};  // each tile's TCM, so all can agree on one size
     spacemit_pairs       pairs;
     spacemit_run_stats * stats      = nullptr;  // test-only (E3c): where the tiles note their times, if anywhere
@@ -97,6 +103,53 @@ struct spacemit_launch {
 
     spacemit_launch() { pairs.failed = &failed; }
 };
+
+enum class spacemit_barrier_result {
+    ok,
+    terminated,     // collective termination completed at this grid barrier (fail_gen <= g)
+    runtime_error,  // underlying runtime barrier failed; do not attempt another grid wait
+};
+
+// Per-tile collective termination state, shared by the spine-runtime and threaded host executors.
+// Every physical grid barrier (initial negotiation, intra-step sync, outer step barrier) consumes one generation.
+struct spacemit_tile_state {
+    spacemit_launch * launch     = nullptr;
+    uint64_t          next_gen   = 0;
+    bool              terminated = false;
+};
+
+// Publish fail_gen before setting failed=true so any peer woken from spacemit_pair_wait() or checking failed
+// before arriving at barrier `gen` is guaranteed to observe fail_gen <= gen after the barrier releases.
+void spacemit_publish_failure(spacemit_launch & launch, uint64_t gen) {
+    uint64_t cur = launch.fail_gen.load(std::memory_order_relaxed);
+    while (gen < cur && !launch.fail_gen.compare_exchange_weak(cur, gen, std::memory_order_release,
+                                                               std::memory_order_relaxed)) {
+    }
+    launch.failed.store(true, std::memory_order_release);
+}
+
+template <typename WaitFn>
+spacemit_barrier_result spacemit_grid_barrier(spacemit_tile_state & state, WaitFn && wait_fn) {
+    GGML_ASSERT(!state.terminated);
+    const uint64_t g = state.next_gen;
+    if (!wait_fn()) {
+        // Observed spine-runtime (libspert 0.6.3 / 0.7.2 / 0.7.6) ctx_sync() returns non-OK only collectively
+        // (Status::NoMem when the launch's shared grid barrier was not allocated, or Status::Unsupported outside
+        // a tile); barrier_coro returns Status::Ok on normal paths and stream cancellation/deadlock are retired
+        // via the launch Future. Do not attempt a speculative recovery barrier after a non-OK wait status; if a
+        // future runtime ever returned an asymmetric per-tile error here, peers still inside ctx->sync() would
+        // rely on runtime deadlock detection or stream teardown.
+        state.launch->failed.store(true, std::memory_order_release);
+        state.terminated = true;
+        return spacemit_barrier_result::runtime_error;
+    }
+    state.next_gen = g + 1;
+    if (state.launch->fail_gen.load(std::memory_order_acquire) <= g) {
+        state.terminated = true;
+        return spacemit_barrier_result::terminated;
+    }
+    return spacemit_barrier_result::ok;
+}
 
 bool spacemit_run_step(const spacemit_launch & launch, size_t i, spacemit_tile & tile) {
     const spacemit_plugin_step & step = launch.steps[i];
@@ -148,102 +201,130 @@ void spacemit_stats_end(const spacemit_launch & launch, spacemit_clock::time_poi
     }
 }
 
+// Shared step loop for both spine-runtime and threaded host executors:
+// every recoverable failure terminates all tiles collectively at the same physical grid barrier (whether entered
+// through spacemit_tile_sync() or the outer step barrier). A tile whose internal sync already completed the
+// terminating barrier (or hit a runtime barrier error) breaks directly without joining another barrier.
+template <typename WaitFn, typename PostBarrierFn>
+void spacemit_run_tile_steps(spacemit_launch & launch, spacemit_tile_state & state, spacemit_tile & tile,
+                             WaitFn && wait_fn, PostBarrierFn && post_barrier_fn) {
+    uint64_t barrier_ns = 0;  // test-only (E3c)
+    for (size_t i = 0; i < launch.n_steps; i++) {
+        const spacemit_clock::time_point t0 = spacemit_stats_now(launch);
+        if (!launch.failed.load(std::memory_order_acquire) && !spacemit_run_step(launch, i, tile)) {
+            if (state.terminated) {
+                break;
+            }
+            spacemit_publish_failure(launch, state.next_gen);
+        }
+        const spacemit_clock::time_point t1 = spacemit_stats_now(launch);
+        const spacemit_barrier_result    br = spacemit_grid_barrier(state, wait_fn);
+        if (launch.stats != nullptr) {
+            barrier_ns += spacemit_stats_step(launch, i, tile.ith, t0, t1, spacemit_clock::now());
+        }
+        if (br != spacemit_barrier_result::ok) {
+            break;
+        }
+        if (i + 1 < launch.n_steps) {
+            post_barrier_fn(i);
+        }
+    }
+    if (launch.stats != nullptr) {
+        launch.stats->barrier_ns[tile.ith] += barrier_ns;
+    }
+}
+
 #if defined(GGML_FLAGOS_SPACEMIT_SPERT)
 
 struct spert_sync_ctx {
-    spert::Context *  ctx             = nullptr;
-    spacemit_launch * launch          = nullptr;
-    size_t            agreed_tcm_size = 0;
+    spert::Context *      ctx             = nullptr;
+    spacemit_tile_state * state           = nullptr;
+    size_t                agreed_tcm_size = 0;
 };
 
-bool spert_tile_sync(spacemit_tile * tile) {
-    auto * const        sc     = static_cast<spert_sync_ctx *>(tile->sync_ctx);
-    const spert::Status status = sc->ctx->sync();
-    if (status != spert::Status::Ok) {
-        sc->launch->failed.store(true);
+// Reacquire and validate the active worker's shared scratch buffer after any grid barrier (initial negotiation,
+// intra-step sync, or non-final outer step barrier). Clears tile.tcm before validation; never alters tile.tcm_size
+// on a single tile. A failed refresh after barrier g publishes failure for generation g+1 (state.next_gen) while
+// leaving state.terminated false so this tile still completes the required g+1 arrival.
+bool spert_refresh_tcm(spert::Context * ctx, spacemit_tile_state & state, spacemit_tile & tile, size_t agreed_tcm_size,
+                       const char * where, int64_t step_idx) {
+    tile.tcm = nullptr;
+    if (agreed_tcm_size == 0) {
+        return true;
+    }
+    const spert::SharedBufferView fresh = ctx->shared_buffer();
+    if (fresh.data == nullptr || fresh.size < agreed_tcm_size) {
+        spacemit_publish_failure(*state.launch, state.next_gen);
+        if (!state.launch->tcm_error_logged.exchange(true, std::memory_order_relaxed)) {
+            if (step_idx >= 0) {
+                GGML_LOG_ERROR("FlagOS SpacemiT: tile %u: the shared buffer after step %lld holds %zu bytes, %zu "
+                               "agreed at the launch's start\n",
+                               tile.ith, (long long) step_idx, fresh.data != nullptr ? fresh.size : (size_t) 0,
+                               agreed_tcm_size);
+            } else {
+                GGML_LOG_ERROR("FlagOS SpacemiT: tile %u: shared buffer after %s holds %zu bytes, %zu agreed at "
+                               "launch start\n",
+                               tile.ith, where, fresh.data != nullptr ? fresh.size : (size_t) 0, agreed_tcm_size);
+            }
+        }
         return false;
     }
-    if (sc->agreed_tcm_size > 0) {
-        const spert::SharedBufferView fresh = sc->ctx->shared_buffer();
-        if (fresh.data == nullptr || fresh.size < sc->agreed_tcm_size) {
-            if (!sc->launch->failed.exchange(true)) {
-                GGML_LOG_ERROR("FlagOS SpacemiT: tile %u: shared buffer after intra-step sync holds %zu bytes, "
-                               "%zu agreed at launch start\n",
-                               tile->ith, fresh.data != nullptr ? fresh.size : (size_t) 0, sc->agreed_tcm_size);
-            }
-            tile->tcm = nullptr;
-            return false;
-        }
-        tile->tcm = fresh.data;
-    }
-    return !sc->launch->failed.load();
+    tile.tcm = fresh.data;
+    return true;
 }
 
-// every tile reaches every barrier, also after a failure, when it only skips the remaining kernels: a tile that left
-// early would leave the others waiting at the next barrier forever. (Leaving when the flag is set after a barrier is
-// not enough: a faster tile may already have failed in the next step, so tiles would disagree.)
+bool spert_tile_sync(spacemit_tile * tile) {
+    auto * const sc = static_cast<spert_sync_ctx *>(tile->sync_ctx);
+    if (sc->state->terminated) {
+        tile->tcm = nullptr;
+        return false;
+    }
+    const auto                    wait_fn = [sc] { return sc->ctx->sync() == spert::Status::Ok; };
+    const spacemit_barrier_result br      = spacemit_grid_barrier(*sc->state, wait_fn);
+    if (br != spacemit_barrier_result::ok) {
+        tile->tcm = nullptr;
+        return false;
+    }
+    return spert_refresh_tcm(sc->ctx, *sc->state, *tile, sc->agreed_tcm_size, "intra-step sync", -1);
+}
+
 void spacemit_tile_main(spert::Context * ctx, spacemit_launch * launch) noexcept {
     const uint32_t ith = ctx->program_id(0);
     const uint32_t nth = ctx->grid_dim(0);
-    // the tile's TCM: the worker's whole shared buffer, which the header grants only while the tile runs on that
-    // worker (spert.hpp:474-478), so it is taken again after every barrier below (structural-experiments.md E7)
-    const spert::SharedBufferView tcm = ctx->shared_buffer();
 
-    // agree on one TCM size, the smallest any tile has, so every tile takes the same kernel path
-    launch->tcm_sizes[ith] = tcm.data != nullptr ? tcm.size : 0;
-    if (ctx->sync() != spert::Status::Ok) {
-        launch->failed.store(true);  // spine-runtime's barrier itself failed: nothing can keep the tiles together
-        return;
+    // Use the initial view only to publish this worker's capacity; the view is valid only while the tile stays on
+    // that worker (spert.hpp), so tile.tcm is reacquired after the negotiation barrier below before step 0.
+    const spert::SharedBufferView init_tcm = ctx->shared_buffer();
+    launch->tcm_sizes[ith]                 = init_tcm.data != nullptr ? init_tcm.size : 0;
+
+    spacemit_tile_state state{ launch, 0, false };
+    const auto          wait_fn = [ctx] { return ctx->sync() == spert::Status::Ok; };
+    if (spacemit_grid_barrier(state, wait_fn) != spacemit_barrier_result::ok) {
+        return;  // spine-runtime's barrier itself failed: nothing can keep the tiles together
     }
     size_t tcm_size = launch->tcm_sizes[0];
     for (uint32_t i = 1; i < nth; i++) {
         tcm_size = std::min(tcm_size, launch->tcm_sizes[i]);
     }
-    spert_sync_ctx sync_state = { ctx, launch, tcm_size };
+    if (launch->n_steps == 0) {
+        return;
+    }
+
+    spert_sync_ctx sync_state = { ctx, &state, tcm_size };
     spacemit_tile  tile       = { ith,
                                   nth,
-                                  tcm_size != 0 ? tcm.data : nullptr,
+                                  nullptr,
                                   tcm_size,
                                   launch->workspace,
                                   launch->workspace_size,
                                   &launch->pairs,
                                   spert_tile_sync,
                                   &sync_state };
+    spert_refresh_tcm(ctx, state, tile, tcm_size, "initial negotiation", -1);
 
-    uint64_t barrier_ns = 0;  // test-only (E3c)
-    for (size_t i = 0; i < launch->n_steps; i++) {
-        const spacemit_clock::time_point t0 = spacemit_stats_now(*launch);
-        if (!launch->failed.load() && !spacemit_run_step(*launch, i, tile)) {
-            launch->failed.store(true);
-        }
-        const spacemit_clock::time_point t1     = spacemit_stats_now(*launch);
-        const spert::Status              status = ctx->sync();
-        if (launch->stats != nullptr) {
-            barrier_ns += spacemit_stats_step(*launch, i, ith, t0, t1, spacemit_clock::now());
-        }
-        if (status != spert::Status::Ok) {
-            launch->failed.store(true);
-            return;
-        }
-        // the barrier suspended the tile: the view is valid only while the tile runs on the worker it took it from,
-        // so it is taken again. A worker whose buffer is smaller than the agreed size cannot run the kernels' paths:
-        // the launch fails and the tile skips its kernels
-        if (tile.tcm != nullptr) {
-            const spert::SharedBufferView fresh = ctx->shared_buffer();
-            if (fresh.data == nullptr || fresh.size < tcm_size) {
-                if (!launch->failed.exchange(true)) {
-                    GGML_LOG_ERROR("FlagOS SpacemiT: tile %u: the shared buffer after step %zu holds %zu bytes, %zu "
-                                   "agreed at the launch's start\n",
-                                   ith, i, fresh.data != nullptr ? fresh.size : (size_t) 0, tcm_size);
-                }
-            } else {
-                tile.tcm = fresh.data;
-            }
-        }
-    }
-    if (launch->stats != nullptr) {
-        launch->stats->barrier_ns[ith] += barrier_ns;
-    }
+    spacemit_run_tile_steps(*launch, state, tile, wait_fn, [&](size_t i) {
+        spert_refresh_tcm(ctx, state, tile, tcm_size, "step", static_cast<int64_t>(i));
+    });
 }
 
 class spert_executor final : public spacemit_executor {
@@ -291,6 +372,7 @@ class spert_executor final : public spacemit_executor {
         if (stream != nullptr && static_cast<uint32_t>(stream->core_count()) > SPACEMIT_MAX_TILES) {
             GGML_LOG_ERROR("FlagOS SpacemiT: %u AI cores, at most %u supported\n",
                            static_cast<uint32_t>(stream->core_count()), SPACEMIT_MAX_TILES);
+            persistent_stream.reset();
             return nullptr;
         }
         return stream;
@@ -300,6 +382,11 @@ class spert_executor final : public spacemit_executor {
         auto stream = std::make_unique<spert::Stream>(n_cores);
         if (!stream->valid() || stream->core_count() == 0) {
             GGML_LOG_ERROR("FlagOS SpacemiT: could not get %u AI cores from spine-runtime\n", n_cores);
+            return nullptr;
+        }
+        if (static_cast<uint32_t>(stream->core_count()) > SPACEMIT_MAX_TILES) {
+            GGML_LOG_ERROR("FlagOS SpacemiT: %u AI cores, at most %u supported\n",
+                           static_cast<uint32_t>(stream->core_count()), SPACEMIT_MAX_TILES);
             return nullptr;
         }
         return stream;
@@ -350,14 +437,20 @@ class host_barrier {
 };
 
 struct host_sync_ctx {
-    host_barrier *    barrier = nullptr;
-    spacemit_launch * launch  = nullptr;
+    host_barrier *        barrier = nullptr;
+    spacemit_tile_state * state   = nullptr;
 };
 
 bool host_tile_sync(spacemit_tile * tile) {
     auto * const hc = static_cast<host_sync_ctx *>(tile->sync_ctx);
-    hc->barrier->wait();
-    return !hc->launch->failed.load();
+    if (hc->state->terminated) {
+        return false;
+    }
+    const auto wait_fn = [hc] {
+        hc->barrier->wait();
+        return true;
+    };
+    return spacemit_grid_barrier(*hc->state, wait_fn) == spacemit_barrier_result::ok;
 }
 
 // Host executor for CI and non-K3 machines without spine-runtime.
@@ -469,31 +562,22 @@ class host_executor final : public spacemit_executor {
                 seen   = generation;
                 launch = active_launch;
             }
-            host_sync_ctx sync_state = { &barrier, launch };
-            spacemit_tile tile       = { ith,
-                                         n_tiles,
-                                         tcm_of(ith),
-                                         tcm_size,
-                                         launch->workspace,
-                                         launch->workspace_size,
-                                         &launch->pairs,
-                                         host_tile_sync,
-                                         &sync_state };
-            uint64_t      barrier_ns = 0;
-            for (size_t i = 0; i < launch->n_steps; i++) {
-                const spacemit_clock::time_point t0 = spacemit_stats_now(*launch);
-                if (!launch->failed.load() && !spacemit_run_step(*launch, i, tile)) {
-                    launch->failed.store(true);
-                }
-                const spacemit_clock::time_point t1 = spacemit_stats_now(*launch);
+            spacemit_tile_state state{ launch, 0, false };
+            host_sync_ctx       sync_state = { &barrier, &state };
+            spacemit_tile       tile       = { ith,
+                                               n_tiles,
+                                               tcm_of(ith),
+                                               tcm_size,
+                                               launch->workspace,
+                                               launch->workspace_size,
+                                               &launch->pairs,
+                                               host_tile_sync,
+                                               &sync_state };
+            const auto          wait_fn    = [this] {
                 barrier.wait();
-                if (launch->stats != nullptr) {
-                    barrier_ns += spacemit_stats_step(*launch, i, ith, t0, t1, spacemit_clock::now());
-                }
-            }
-            if (launch->stats != nullptr) {
-                launch->stats->barrier_ns[ith] += barrier_ns;
-            }
+                return true;
+            };
+            spacemit_run_tile_steps(*launch, state, tile, wait_fn, [](size_t) {});
             bool all_done = false;
             {
                 std::lock_guard<std::mutex> lock(pool_mutex);
@@ -539,6 +623,10 @@ uint64_t spacemit_executors_take() {
 }
 
 std::unique_ptr<spacemit_executor> spacemit_executor_create(uint32_t n_cores) {
+    if (n_cores == 0 || n_cores > SPACEMIT_MAX_TILES) {
+        GGML_LOG_ERROR("FlagOS SpacemiT: invalid tile count %u (supported: 1..%u)\n", n_cores, SPACEMIT_MAX_TILES);
+        return nullptr;
+    }
     g_executors_created++;
 #if defined(GGML_FLAGOS_SPACEMIT_SPERT)
     return std::make_unique<spert_executor>(n_cores);

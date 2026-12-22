@@ -55,7 +55,9 @@ struct mmid_dims {
     int64_t           a_row_bytes;   // quantized activation row
     int64_t           b_row_bytes;   // repacked weight row
     bool              sgroups;       // the q4_0s layout: groups of 8, 4 or 1 rows (mm_format::gemm_group)
-    int64_t           g_rows;        // rows of the largest group: 8 with sgroups, else 4
+    bool              m8_pair;       // format supports 8-row gemm over two contiguous 4-row packs
+    int64_t           g_rows;        // rows of the largest gathered group: 8 with sgroups, else 4
+    int64_t           result_rows;   // rows of one tile's result slab: 8 with sgroups or m8_pair, else 4
     int64_t           g8_bytes;      // sgroups: one packed group of 8, 4 and 1 rows, each padded to group_align
     int64_t           g4_bytes;
     int64_t           g1_bytes;
@@ -64,7 +66,7 @@ struct mmid_dims {
     size_t            offs_bytes;    // sgroups: the experts' byte offsets in the packed groups, n_as + 1, padded
     size_t            group_bytes;   // one tile's grouping: the starts, the offsets, then n_ids * ne12 pairs, padded
     size_t            gather_bytes;  // one tile's gathered g_rows float rows, padded
-    size_t            tile_bytes;    // one tile's part: its grouping, its gathered rows and its g_rows x 32 result
+    size_t            tile_bytes;    // one tile's part: its grouping, its gathered rows and its result_rows x 32 result
 };
 
 int64_t pad_to(int64_t a, int64_t b) {
@@ -87,7 +89,9 @@ mmid_dims mmid_dims_of(const ggml_tensor * node) {
     d.a_row_bytes = (int64_t) d.f->act_row_bytes((size_t) d.k);
     d.b_row_bytes = (int64_t) d.f->weight_row_bytes((size_t) d.k);
     d.sgroups     = d.f->gemm_group != nullptr;
+    d.m8_pair     = !d.sgroups && d.f->supports_m8;
     d.g_rows      = d.sgroups ? 8 : row_align;
+    d.result_rows = (d.sgroups || d.m8_pair) ? 8 : row_align;
     // a row per activation row (one token) or a row per pair, whichever is larger
     size_t act = (size_t) (std::max(d.ne11, d.n_ids) * d.ne12 * d.a_row_bytes);
     d.g8_bytes = d.g4_bytes = d.g1_bytes = 0;
@@ -107,21 +111,26 @@ mmid_dims mmid_dims_of(const ggml_tensor * node) {
     d.offs_bytes   = d.sgroups ? d.start_bytes : 0;
     d.group_bytes  = d.start_bytes + d.offs_bytes + GGML_PAD((size_t) (d.n_ids * d.ne12) * sizeof(mmid_row), 64);
     d.gather_bytes = GGML_PAD((size_t) (d.g_rows * d.k) * sizeof(float), 64);
-    d.tile_bytes   = d.group_bytes + d.gather_bytes + GGML_PAD((size_t) (d.g_rows * nb_cols) * sizeof(float), 64);
+    d.tile_bytes   = d.group_bytes + d.gather_bytes + GGML_PAD((size_t) (d.result_rows * nb_cols) * sizeof(float), 64);
     return d;
 }
 
-// the queue's counter: after the tiles' parts, at the workspace's end, on a cache line of its own when the workspace is
-// 8-byte aligned (the core's is 64), else 8-byte aligned. Tile 0 of the first step constructs it at 0
+// The two GEMMs of a pair claim independent queues in the same final 64 bytes.
+// Tile 0 initializes both before the quantize barrier, including on every replay.
 using mmid_counter = std::atomic<int64_t>;
 static_assert(mmid_counter::is_always_lock_free, "the claim counter must be lock-free");
+struct mmid_queues {
+    mmid_counter first{0};
+    mmid_counter second{0};
+};
+static_assert(sizeof(mmid_queues) + alignof(mmid_queues) - 1 <= 64);
 
 void * mmid_counter_at(void * workspace, const mmid_dims & d, uint32_t n_tiles) {
     const uint32_t  tiles = std::max<uint32_t>(1, n_tiles);
     const uintptr_t p     = reinterpret_cast<uintptr_t>(workspace) + d.act_bytes + tiles * d.tile_bytes;
     uintptr_t       q     = GGML_PAD(p, 64);
-    if (q - p > 64 - sizeof(mmid_counter)) {
-        q = GGML_PAD(p, alignof(mmid_counter));
+    if (q - p > 64 - sizeof(mmid_queues)) {
+        q = GGML_PAD(p, alignof(mmid_queues));
     }
     return reinterpret_cast<void *>(q);
 }
@@ -216,7 +225,7 @@ struct mmid_work {
     int64_t *  offs;    // sgroups: the experts' byte offsets in the packed groups (offs[e], n_as + 1 of them)
     mmid_row * rows;    // the grouping's pairs
     float *    gather;  // a group's g_rows source rows, for quantize_4rows or quantize_8rows (row stride k)
-    float *    result;  // a group's g_rows x 32 output slab (ldc 32)
+    float *    result;  // a group's result_rows x 32 output slab (ldc 32)
 };
 
 mmid_work mmid_work_of(const spacemit_tile & tile, const mmid_dims & d) {
@@ -267,6 +276,10 @@ float * out_row(const ggml_tensor * node, const mmid_row & r, int64_t n0) {
     return (float *) ((char *) node->data + r.i1 * node->nb[1] + r.i2 * node->nb[2]) + n0;
 }
 
+// test-only counters, updated at most once per tile call (zero per-slab atomic overhead)
+std::atomic<uint64_t> g_mmid_m8_calls{ 0 };
+std::atomic<uint64_t> g_mmid_m2_calls{ 0 };
+
 }  // namespace
 
 // the activations (one row per activation row, or one per pair, whichever is larger), then one grouping, one gathered
@@ -305,7 +318,7 @@ bool spacemit_mul_mat_id_quantize(spacemit_tile * tile_p, ggml_tensor * node) {
         }
         // the queue's reset, made visible to the second step's claims by the barrier between the steps
         if (tile.ith == 0) {
-            new (mmid_counter_at(tile.workspace, d, tile.nth)) mmid_counter(0);
+            new (mmid_counter_at(tile.workspace, d, tile.nth)) mmid_queues();
         }
         mmid_work w = mmid_work_of(tile, d);
         if (!group_rows(node->src[2], d, w.start, w.rows)) {
@@ -318,65 +331,86 @@ bool spacemit_mul_mat_id_quantize(spacemit_tile * tile_p, ggml_tensor * node) {
         const auto pair_row = [&](const mmid_row & r) {
             return (const float *) ((const char *) x->data + (r.i1 % d.ne11) * x->nb[1] + r.i2 * x->nb[2]);
         };
+        const size_t gather_need = (size_t) (d.g_rows * d.k) * sizeof(float);
+        const bool   use_tcm_g   = tile.tcm != nullptr && tile.tcm_size >= gather_need;
+        float *      gather_buf  = use_tcm_g ? static_cast<float *>(tile.tcm) : w.gather;
+        const auto   copy_row    = [&](float * dst_row, const float * src_row) {
+            if (use_tcm_g) {
+                spacemit_ime::copy(dst_row, src_row, (size_t) d.k * sizeof(float));
+            } else {
+                std::memcpy(dst_row, src_row, (size_t) d.k * sizeof(float));
+            }
+        };
+        const int64_t n_skip     = w.start[0];
+        const int64_t total_rows = w.start[d.n_as] - n_skip;
+        const int64_t r0         = total_rows * tile.ith / tile.nth;
+        const int64_t r1         = total_rows * (tile.ith + 1) / tile.nth;
         if (d.sgroups) {
-            const int64_t   n_groups = sgroup_offsets(d, w);
-            uint8_t * const base     = sgroup_base(tile.workspace, d);
-            const int64_t g0 = n_groups * tile.ith / tile.nth;
-            const int64_t g1 = n_groups * (tile.ith + 1) / tile.nth;
-            int64_t       g  = 0;
-            for (int64_t e = 0; e < d.n_as && g < g1; e++) {
+            (void) sgroup_offsets(d, w);
+            uint8_t * const base = sgroup_base(tile.workspace, d);
+            for (int64_t e = 0; e < d.n_as; e++) {
                 const int64_t r = w.start[e + 1] - w.start[e];
                 if (r == 0) {
                     continue;
                 }
+                const int64_t e_pos = w.start[e] - n_skip;
+                if (e_pos + r <= r0) {
+                    continue;
+                }
+                if (e_pos >= r1) {
+                    break;
+                }
                 const int64_t count = sgroup_count(r);
-                for (int64_t i = std::max<int64_t>(0, g0 - g); i < count && g + i < g1; i++) {
-                    const sgroup    s   = sgroup_at(i, r, d);
-                    const int64_t   j   = w.start[e] + s.start;
-                    uint8_t * const dst = base + w.offs[e] + s.off;
-                    if (s.size == 1) {
+                for (int64_t i = 0; i < count; i++) {
+                    const sgroup  sg  = sgroup_at(i, r, d);
+                    const int64_t pos = e_pos + sg.start;
+                    if (pos < r0 || pos >= r1) {
+                        continue;
+                    }
+                    const int64_t   j   = w.start[e] + sg.start;
+                    uint8_t * const dst = base + w.offs[e] + sg.off;
+                    if (sg.size == 1) {
                         d.f->quantize_row(pair_row(w.rows[j]), (size_t) d.k, dst, reference);
                         continue;
                     }
-                    for (int64_t t = 0; t < s.size; t++) {
-                        std::memcpy(w.gather + t * d.k, pair_row(w.rows[j + t]), (size_t) d.k * sizeof(float));
+                    for (int64_t t = 0; t < sg.size; t++) {
+                        copy_row(gather_buf + t * d.k, pair_row(w.rows[j + t]));
                     }
-                    (s.size == 8 ? d.f->quantize_8rows : d.f->quantize_4rows_al)(w.gather, (size_t) d.k, dst,
-                                                                                 reference);
+                    (sg.size == 8 ? d.f->quantize_8rows : d.f->quantize_4rows_al)(gather_buf, (size_t) d.k, dst,
+                                                                                  reference);
                 }
-                g += count;
             }
             return true;
         }
-        int64_t n_groups = 0;
         for (int64_t e = 0; e < d.n_as; e++) {
-            n_groups += group_count(w.start[e + 1] - w.start[e]);
-        }
-        const int64_t g0 = n_groups * tile.ith / tile.nth;
-        const int64_t g1 = n_groups * (tile.ith + 1) / tile.nth;
-        int64_t       g  = 0;
-        for (int64_t e = 0; e < d.n_as && g < g1; e++) {
-            const int64_t r     = w.start[e + 1] - w.start[e];
-            const int64_t count = group_count(r);
-            if (g + count <= g0) {
-                g += count;
+            const int64_t r = w.start[e + 1] - w.start[e];
+            if (r == 0) {
                 continue;
             }
-            for (int64_t i = 0; i < count && g + i < g1; i++) {
-                if (g + i < g0) {
+            const int64_t e_pos = w.start[e] - n_skip;
+            if (e_pos + r <= r0) {
+                continue;
+            }
+            if (e_pos >= r1) {
+                break;
+            }
+            const int64_t count = group_count(r);
+            for (int64_t i = 0; i < count; i++) {
+                const int64_t g_off = group_start(i, r);
+                const int64_t pos   = e_pos + g_off;
+                if (pos < r0 || pos >= r1) {
                     continue;
                 }
-                const int64_t j = w.start[e] + group_start(i, r);
+                const int64_t j = w.start[e] + g_off;
                 if (group_size(i, r) == row_align) {
                     for (int64_t t = 0; t < row_align; t++) {
-                        std::memcpy(w.gather + t * d.k, pair_row(w.rows[j + t]), (size_t) d.k * sizeof(float));
+                        copy_row(gather_buf + t * d.k, pair_row(w.rows[j + t]));
                     }
-                    d.f->quantize_4rows(w.gather, (size_t) d.k, qa + j * d.a_row_bytes, reference);
+                    d.f->quantize_4rows(gather_buf, (size_t) d.k, qa + j * d.a_row_bytes, reference);
                 } else {
                     d.f->quantize_row(pair_row(w.rows[j]), (size_t) d.k, qa + j * d.a_row_bytes, reference);
                 }
             }
-            g += count;
         }
         return true;
     }
@@ -429,7 +463,7 @@ bool spacemit_mul_mat_id_quantize(spacemit_tile * tile_p, ggml_tensor * node) {
 // are then scattered.
 // Either way every output element comes from one kernel call on one (group or pair, slab), so neither the tile count
 // nor the staging can change it; without TCM (or too little of it) the slabs are read from DRAM
-bool spacemit_mul_mat_id_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
+static bool mmid_gemm(spacemit_tile * tile_p, ggml_tensor * node, bool reuse) {
     const spacemit_tile & tile      = *tile_p;
     const mmid_dims       d         = mmid_dims_of(node);
     const bool            reference = mm_use_reference();
@@ -439,19 +473,59 @@ bool spacemit_mul_mat_id_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
                        tile.nth, tile.workspace_size);
         return false;
     }
-    const uint8_t * const qa = static_cast<const uint8_t *>(tile.workspace);
-    mmid_work             w  = mmid_work_of(tile, d);
-    if (d.ne12 == 1 && !group_rows(node->src[2], d, w.start, w.rows)) {
+    const uint8_t * const qa      = static_cast<const uint8_t *>(tile.workspace);
+    const uint8_t * const weights = static_cast<const uint8_t *>(node->src[0]->data);
+    const int64_t         nth     = tile.nth;
+    const int64_t         per     = d.n / nb_cols;  // 32-column slabs of an expert
+
+    if (d.ne12 == 1 && d.n_ids <= 32) {
+        struct mmid_pair1 { int32_t expert; int32_t slot; };
+        mmid_pair1 active[32];
+        int32_t    skipped[32];
+        int64_t    n_active = 0, n_skip_l = 0;
+        const ggml_tensor * ids = node->src[2];
+        for (int64_t s = 0; s < d.n_ids; s++) {
+            const int32_t e = *(const int32_t *) ((const char *) ids->data + s * ids->nb[0]);
+            if (e < -1 || e >= d.n_as) {
+                if (tile.ith == 0) {
+                    GGML_LOG_ERROR("FlagOS SpacemiT: MUL_MAT_ID (%s) has an id outside [-1, %lld)\n", node->name,
+                                   (long long) d.n_as);
+                }
+                return false;
+            }
+            if (e == -1) {
+                skipped[n_skip_l++] = (int32_t) s;
+            } else {
+                active[n_active++] = { e, (int32_t) s };
+            }
+        }
+        for (int64_t j = n_skip_l * tile.ith / nth; j < n_skip_l * (tile.ith + 1) / nth; j++) {
+            std::memset((char *) node->data + (size_t) skipped[j] * node->nb[1], 0, (size_t) d.n * sizeof(float));
+        }
+        const int64_t units = n_active * per;
+        const int64_t u_end = units * (tile.ith + 1) / nth;
+        for (int64_t u = units * tile.ith / nth; u < u_end;) {
+            const int64_t      j  = u / per;
+            const int64_t      c0 = u % per;
+            const int64_t      c1 = std::min(per, c0 + (u_end - u));
+            const mmid_pair1 & p  = active[j];
+            const uint8_t *    a  = qa + (p.slot % d.ne11) * d.a_row_bytes;
+            const uint8_t *    b  = weights + ((int64_t) p.expert * d.n + c0 * nb_cols) * d.b_row_bytes;
+            float *            o  = (float *) ((char *) node->data + (size_t) p.slot * node->nb[1]) + c0 * nb_cols;
+            gemm_one_row(d, a, b, o, (size_t) ((c1 - c0) * nb_cols), reference);
+            u += c1 - c0;
+        }
+        return true;
+    }
+
+    mmid_work w = mmid_work_of(tile, d);
+    if (!reuse && d.ne12 == 1 && !group_rows(node->src[2], d, w.start, w.rows)) {
         if (tile.ith == 0) {
             GGML_LOG_ERROR("FlagOS SpacemiT: MUL_MAT_ID (%s) has an id outside [-1, %lld)\n", node->name,
                            (long long) d.n_as);
         }
         return false;
     }
-
-    const uint8_t * const weights = static_cast<const uint8_t *>(node->src[0]->data);
-    const int64_t         nth     = tile.nth;
-    const int64_t         per     = d.n / nb_cols;  // 32-column slabs of an expert
 
     // the skipped pairs, rows[0] to rows[n_skip - 1]: their output rows zeroed, each by one tile, in contiguous shares
     const int64_t n_skip = w.start[0];
@@ -514,6 +588,8 @@ bool spacemit_mul_mat_id_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
         n1         = r - 8 * n8 - row_align * n4;
         held       = false;
     };
+    bool            used_m8        = false;
+    uint64_t        local_m2_calls = 0;
     // the unit (e, slab s): the slab staged, then every group of the expert
     const auto unit = [&](int64_t s) {
         const uint8_t * b = weights + (e * d.n + s * nb_cols) * d.b_row_bytes;
@@ -526,7 +602,7 @@ bool spacemit_mul_mat_id_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
             spacemit_ime::copy(slab_buf, b, (size_t) slab_bytes);
             b = slab_buf;
         }
-        // sgroups: the groups in order with a running pair and byte offset, a group of 8 or 4 into the g_rows x 32
+        // sgroups: the groups in order with a running pair and byte offset, a group of 8 or 4 into the result_rows x 32
         // temporary and its rows scattered, a single straight out
         if (d.sgroups) {
             const int64_t    col  = s * nb_cols;
@@ -556,12 +632,28 @@ bool spacemit_mul_mat_id_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
             const int64_t   off = group_start(g, r);
             const uint8_t * a   = acts + off * d.a_row_bytes;
             if (group_size(g, r) == row_align) {
-                d.f->gemm(a, b, w.result, row_align, (size_t) nb_cols, (size_t) d.k_blocks, (size_t) nb_cols,
-                          reference);
-                for (int64_t t = 0; t < row_align; t++) {
+                const bool    pair_m8 = d.m8_pair && g + 1 < count && group_size(g + 1, r) == row_align;
+                const int64_t rows    = pair_m8 ? 8 : row_align;
+                if (pair_m8) {
+                    g++;
+                }
+                const size_t done = d.f->gemm(a, b, w.result, (size_t) rows, (size_t) nb_cols, (size_t) d.k_blocks,
+                                              (size_t) nb_cols, reference);
+                if (done >= 8) {
+                    used_m8 = true;
+                }
+                for (int64_t t = 0; t < rows; t++) {
                     std::memcpy(out_row(node, w.rows[w.start[e] + off + t], s * nb_cols), w.result + t * nb_cols,
                                 (size_t) nb_cols * sizeof(float));
                 }
+            } else if (d.f->gemm_m2 != nullptr && g + 1 < count && group_size(g + 1, r) == 1) {
+                const int64_t   off1 = group_start(g + 1, r);
+                const uint8_t * a1   = acts + off1 * d.a_row_bytes;
+                d.f->gemm_m2(a, a1, b, out_row(node, w.rows[w.start[e] + off], s * nb_cols),
+                             out_row(node, w.rows[w.start[e] + off1], s * nb_cols), (size_t) nb_cols,
+                             (size_t) d.k_blocks, reference);
+                local_m2_calls++;
+                g++;
             } else {
                 d.f->gemm(a, b, out_row(node, w.rows[w.start[e] + off], s * nb_cols), 1, (size_t) nb_cols,
                           (size_t) d.k_blocks, (size_t) d.n, reference);
@@ -577,7 +669,8 @@ bool spacemit_mul_mat_id_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
         const int64_t rx = w.start[x + 1] - w.start[x];
         n_chunks += rx > 0 ? div_up(per, chunk_slabs(rx)) : 0;
     }
-    mmid_counter & next = *std::launder(static_cast<mmid_counter *>(mmid_counter_at(tile.workspace, d, tile.nth)));
+    auto * queues = std::launder(static_cast<mmid_queues *>(mmid_counter_at(tile.workspace, d, tile.nth)));
+    mmid_counter & next = reuse ? queues->second : queues->first;
     int64_t        x = -1, first = 0, n_x = 0, c = 1;  // the last claim's expert, its first chunk, its chunks, its c
     for (;;) {
         const int64_t i = next.fetch_add(1, std::memory_order_relaxed);
@@ -601,5 +694,27 @@ bool spacemit_mul_mat_id_gemm(spacemit_tile * tile_p, ggml_tensor * node) {
             unit(s);
         }
     }
+    if (used_m8) {
+        g_mmid_m8_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (local_m2_calls != 0) {
+        g_mmid_m2_calls.fetch_add(local_m2_calls, std::memory_order_relaxed);
+    }
     return true;
+}
+
+uint64_t spacemit_mmid_m8_take() {
+    return g_mmid_m8_calls.exchange(0, std::memory_order_relaxed);
+}
+
+uint64_t spacemit_mmid_m2_take() {
+    return g_mmid_m2_calls.exchange(0, std::memory_order_relaxed);
+}
+
+bool spacemit_mul_mat_id_gemm(spacemit_tile * tile, ggml_tensor * node) {
+    return mmid_gemm(tile, node, false);
+}
+
+bool spacemit_mul_mat_id_gemm_reuse(spacemit_tile * tile, ggml_tensor * node) {
+    return mmid_gemm(tile, node, true);
 }

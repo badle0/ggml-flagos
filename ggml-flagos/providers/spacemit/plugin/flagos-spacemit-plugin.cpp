@@ -49,7 +49,8 @@ struct spacemit_plugin_device {
     // them one at a time
     std::mutex                         streams_mutex;
     std::unique_ptr<spacemit_executor> executor;
-    uint32_t                           n_streams = 0;
+    uint32_t                           executor_tiles = 0;
+    uint32_t                           n_streams      = 0;
 };
 
 struct spacemit_plugin_stream {
@@ -183,6 +184,7 @@ enum spacemit_status plugin_device_open(uint32_t index, spacemit_plugin_device *
     (void) spacemit_rms_norm_mul_supported(nullptr);
     (void) spacemit_f16_route_pairs();
     (void) spacemit_f16_stats_on();
+    (void) spacemit_argsort_stats_on();
     return SPACEMIT_STATUS_SUCCESS;
 }
 
@@ -342,16 +344,21 @@ int64_t spacemit_test_fail_step() {
 
 enum spacemit_status plugin_stream_create(spacemit_plugin_device * dev, uint32_t n_tiles,
                                           spacemit_plugin_stream ** stream) {
-    if (dev == nullptr || stream == nullptr) {
+    if (dev == nullptr || stream == nullptr || n_tiles == 0 || n_tiles > SPACEMIT_MAX_TILES) {
         return SPACEMIT_STATUS_INVALID_ARGUMENT;
     }
     std::lock_guard<std::mutex> lock(dev->streams_mutex);
-    // n_tiles is the first stream's, the core passing the device's count each time
+    if (dev->executor != nullptr && dev->executor_tiles != n_tiles) {
+        GGML_LOG_ERROR("FlagOS SpacemiT: stream tile count %u conflicts with active device executor (%u tiles)\n",
+                       n_tiles, dev->executor_tiles);
+        return SPACEMIT_STATUS_INVALID_ARGUMENT;
+    }
     if (dev->executor == nullptr) {
         dev->executor = spacemit_executor_create(n_tiles);
         if (dev->executor == nullptr) {
             return SPACEMIT_STATUS_ALLOC_FAILED;
         }
+        dev->executor_tiles = n_tiles;
     }
     dev->n_streams++;
     GGML_LOG_DEBUG("FlagOS SpacemiT: backend uses %s\n", dev->executor->name());
@@ -370,10 +377,12 @@ void plugin_stream_destroy(spacemit_plugin_stream * stream) {
     spacemit_plugin_device * dev = stream->dev;
     delete stream;
     spacemit_mul_mat_f16_stats_flush();  // test-only (FLAGOS_SPACEMIT_F16_STATS)
+    spacemit_argsort_stats_flush();      // diagnostic/test (FLAGOS_SPACEMIT_ARGSORT_STATS)
     // the reset stays under the mutex, so a stream_create at the same time waits until the grant is released
     std::lock_guard<std::mutex> lock(dev->streams_mutex);
     if (--dev->n_streams == 0) {
         dev->executor.reset();
+        dev->executor_tiles = 0;
     }
 }
 
@@ -397,6 +406,9 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
           spacemit_mul_mat_int8_plugin_supported, spacemit_mul_mat_workspace },
         { "mul_mat.gemm", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_mul_mat_gemm, spacemit_mul_mat_int8_plugin_supported,
           spacemit_mul_mat_workspace },
+        { "mul_mat.q8_prefill", (int32_t) GGML_OP_MUL_MAT,
+          SPACEMIT_KERNEL_FLAG_PRIMARY_OP | SPACEMIT_KERNEL_FLAG_PRIORITY | SPACEMIT_KERNEL_FLAG_USES_SYNC,
+          spacemit_mul_mat_q8_prefill, spacemit_mul_mat_q8_prefill_supported, spacemit_mul_mat_workspace },
         { "mul_mat.q6_compact", (int32_t) GGML_OP_MUL_MAT,
           SPACEMIT_KERNEL_FLAG_PRIMARY_OP | SPACEMIT_KERNEL_FLAG_PRIORITY | SPACEMIT_KERNEL_FLAG_USES_SYNC,
           spacemit_mul_mat_q6_compact, spacemit_mul_mat_q6_compact_supported, spacemit_mul_mat_q6_compact_workspace },
@@ -413,6 +425,8 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
         { "mul_mat_id.quantize", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_mul_mat_id_quantize, nullptr,
           spacemit_mul_mat_id_workspace },
         { "mul_mat_id.gemm", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_mul_mat_id_gemm, nullptr,
+          spacemit_mul_mat_id_workspace },
+        { "mul_mat_id.gemm_reuse", -1, SPACEMIT_KERNEL_FLAG_FUSION_PASS, spacemit_mul_mat_id_gemm_reuse, nullptr,
           spacemit_mul_mat_id_workspace },
         { "flash_attn", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_flash_attn,
           spacemit_flash_attn_one_step_supported, nullptr },
@@ -453,7 +467,7 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
           spacemit_ssm_conv_stashed_workspace },
         { "mul_mat.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_mul_mat_f32, nullptr, nullptr },
         { "soft_max.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_soft_max_f32, nullptr, nullptr },
-        { "argsort.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_argsort_f32, nullptr, nullptr },
+        { "argsort.f32", -1, SPACEMIT_KERNEL_FLAG_USES_SYNC, spacemit_kernel_argsort_f32, nullptr, nullptr },
         { "sum_rows.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_sum_rows_f32, nullptr, nullptr },
         { "clamp.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_clamp_f32, nullptr, nullptr },
         { "div.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_div_f32, nullptr, nullptr },
@@ -552,6 +566,12 @@ void * plugin_get_proc_address(const char * name) {
     if (std::strcmp(name, "spacemit_mm_tail_take") == 0) {
         return reinterpret_cast<void *>(static_cast<spacemit_mm_tail_take_fn>(spacemit_mm_tail_take));
     }
+    if (std::strcmp(name, "spacemit_mmid_m8_take") == 0) {
+        return reinterpret_cast<void *>(static_cast<spacemit_mmid_m8_take_fn>(spacemit_mmid_m8_take));
+    }
+    if (std::strcmp(name, "spacemit_mmid_m2_take") == 0) {
+        return reinterpret_cast<void *>(static_cast<spacemit_mmid_m2_take_fn>(spacemit_mmid_m2_take));
+    }
     if (std::strcmp(name, "spacemit_attn_paths_take") == 0) {
         return reinterpret_cast<void *>(static_cast<spacemit_attn_paths_take_fn>(spacemit_attn_paths_take));
     }
@@ -597,6 +617,9 @@ void * plugin_get_proc_address(const char * name) {
     }
     if (std::strcmp(name, "spacemit_mul_mat_f16_sum_reference") == 0) {
         return reinterpret_cast<void *>(static_cast<spacemit_step_fn>(spacemit_mul_mat_f16_sum_reference));
+    }
+    if (std::strcmp(name, "spacemit_argsort_stats_take") == 0) {
+        return reinterpret_cast<void *>(static_cast<spacemit_argsort_stats_take_fn>(spacemit_argsort_stats_take));
     }
     return nullptr;
 }
