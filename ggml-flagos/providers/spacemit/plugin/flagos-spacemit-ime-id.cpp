@@ -331,65 +331,86 @@ bool spacemit_mul_mat_id_quantize(spacemit_tile * tile_p, ggml_tensor * node) {
         const auto pair_row = [&](const mmid_row & r) {
             return (const float *) ((const char *) x->data + (r.i1 % d.ne11) * x->nb[1] + r.i2 * x->nb[2]);
         };
+        const size_t gather_need = (size_t) (d.g_rows * d.k) * sizeof(float);
+        const bool   use_tcm_g   = tile.tcm != nullptr && tile.tcm_size >= gather_need;
+        float *      gather_buf  = use_tcm_g ? static_cast<float *>(tile.tcm) : w.gather;
+        const auto   copy_row    = [&](float * dst_row, const float * src_row) {
+            if (use_tcm_g) {
+                spacemit_ime::copy(dst_row, src_row, (size_t) d.k * sizeof(float));
+            } else {
+                std::memcpy(dst_row, src_row, (size_t) d.k * sizeof(float));
+            }
+        };
+        const int64_t n_skip     = w.start[0];
+        const int64_t total_rows = w.start[d.n_as] - n_skip;
+        const int64_t r0         = total_rows * tile.ith / tile.nth;
+        const int64_t r1         = total_rows * (tile.ith + 1) / tile.nth;
         if (d.sgroups) {
-            const int64_t   n_groups = sgroup_offsets(d, w);
-            uint8_t * const base     = sgroup_base(tile.workspace, d);
-            const int64_t g0 = n_groups * tile.ith / tile.nth;
-            const int64_t g1 = n_groups * (tile.ith + 1) / tile.nth;
-            int64_t       g  = 0;
-            for (int64_t e = 0; e < d.n_as && g < g1; e++) {
+            (void) sgroup_offsets(d, w);
+            uint8_t * const base = sgroup_base(tile.workspace, d);
+            for (int64_t e = 0; e < d.n_as; e++) {
                 const int64_t r = w.start[e + 1] - w.start[e];
                 if (r == 0) {
                     continue;
                 }
+                const int64_t e_pos = w.start[e] - n_skip;
+                if (e_pos + r <= r0) {
+                    continue;
+                }
+                if (e_pos >= r1) {
+                    break;
+                }
                 const int64_t count = sgroup_count(r);
-                for (int64_t i = std::max<int64_t>(0, g0 - g); i < count && g + i < g1; i++) {
-                    const sgroup    s   = sgroup_at(i, r, d);
-                    const int64_t   j   = w.start[e] + s.start;
-                    uint8_t * const dst = base + w.offs[e] + s.off;
-                    if (s.size == 1) {
+                for (int64_t i = 0; i < count; i++) {
+                    const sgroup  sg  = sgroup_at(i, r, d);
+                    const int64_t pos = e_pos + sg.start;
+                    if (pos < r0 || pos >= r1) {
+                        continue;
+                    }
+                    const int64_t   j   = w.start[e] + sg.start;
+                    uint8_t * const dst = base + w.offs[e] + sg.off;
+                    if (sg.size == 1) {
                         d.f->quantize_row(pair_row(w.rows[j]), (size_t) d.k, dst, reference);
                         continue;
                     }
-                    for (int64_t t = 0; t < s.size; t++) {
-                        std::memcpy(w.gather + t * d.k, pair_row(w.rows[j + t]), (size_t) d.k * sizeof(float));
+                    for (int64_t t = 0; t < sg.size; t++) {
+                        copy_row(gather_buf + t * d.k, pair_row(w.rows[j + t]));
                     }
-                    (s.size == 8 ? d.f->quantize_8rows : d.f->quantize_4rows_al)(w.gather, (size_t) d.k, dst,
-                                                                                 reference);
+                    (sg.size == 8 ? d.f->quantize_8rows : d.f->quantize_4rows_al)(gather_buf, (size_t) d.k, dst,
+                                                                                  reference);
                 }
-                g += count;
             }
             return true;
         }
-        int64_t n_groups = 0;
         for (int64_t e = 0; e < d.n_as; e++) {
-            n_groups += group_count(w.start[e + 1] - w.start[e]);
-        }
-        const int64_t g0 = n_groups * tile.ith / tile.nth;
-        const int64_t g1 = n_groups * (tile.ith + 1) / tile.nth;
-        int64_t       g  = 0;
-        for (int64_t e = 0; e < d.n_as && g < g1; e++) {
-            const int64_t r     = w.start[e + 1] - w.start[e];
-            const int64_t count = group_count(r);
-            if (g + count <= g0) {
-                g += count;
+            const int64_t r = w.start[e + 1] - w.start[e];
+            if (r == 0) {
                 continue;
             }
-            for (int64_t i = 0; i < count && g + i < g1; i++) {
-                if (g + i < g0) {
+            const int64_t e_pos = w.start[e] - n_skip;
+            if (e_pos + r <= r0) {
+                continue;
+            }
+            if (e_pos >= r1) {
+                break;
+            }
+            const int64_t count = group_count(r);
+            for (int64_t i = 0; i < count; i++) {
+                const int64_t g_off = group_start(i, r);
+                const int64_t pos   = e_pos + g_off;
+                if (pos < r0 || pos >= r1) {
                     continue;
                 }
-                const int64_t j = w.start[e] + group_start(i, r);
+                const int64_t j = w.start[e] + g_off;
                 if (group_size(i, r) == row_align) {
                     for (int64_t t = 0; t < row_align; t++) {
-                        std::memcpy(w.gather + t * d.k, pair_row(w.rows[j + t]), (size_t) d.k * sizeof(float));
+                        copy_row(gather_buf + t * d.k, pair_row(w.rows[j + t]));
                     }
-                    d.f->quantize_4rows(w.gather, (size_t) d.k, qa + j * d.a_row_bytes, reference);
+                    d.f->quantize_4rows(gather_buf, (size_t) d.k, qa + j * d.a_row_bytes, reference);
                 } else {
                     d.f->quantize_row(pair_row(w.rows[j]), (size_t) d.k, qa + j * d.a_row_bytes, reference);
                 }
             }
-            g += count;
         }
         return true;
     }
