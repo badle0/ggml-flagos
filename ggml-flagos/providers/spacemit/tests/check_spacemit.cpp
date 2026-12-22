@@ -120,8 +120,9 @@ static spacemit_attn_ime2_paths_take_fn    g_attn_ime2_paths_take    = nullptr;
 static spacemit_attn_kv_rows_paths_take_fn g_attn_kv_rows_paths_take = nullptr;
 static spacemit_embd_paths_take_fn g_embd_paths_take = nullptr;
 static spacemit_gdn_paths_take_fn  g_gdn_paths_take  = nullptr;
-static spacemit_repack_take_fn     g_repack_take     = nullptr;
-static spacemit_repack_x100_take_fn g_repack_x100_take = nullptr;
+static spacemit_repack_take_fn        g_repack_take        = nullptr;
+static spacemit_repack_x100_take_fn   g_repack_x100_take   = nullptr;
+static spacemit_argsort_stats_take_fn g_argsort_stats_take = nullptr;
 
 static int bind_plugin_names(ggml_backend_dev_t dev) {
     const spacemit_plugin_v1 * table = spacemit_plugin_table(spacemit_device_plugin(dev));
@@ -146,12 +147,14 @@ static int bind_plugin_names(ggml_backend_dev_t dev) {
     g_repack_take = reinterpret_cast<spacemit_repack_take_fn>(table->get_proc_address("spacemit_repack_take"));
     g_repack_x100_take =
         reinterpret_cast<spacemit_repack_x100_take_fn>(table->get_proc_address("spacemit_repack_x100_take"));
+    g_argsort_stats_take =
+        reinterpret_cast<spacemit_argsort_stats_take_fn>(table->get_proc_address("spacemit_argsort_stats_take"));
     REQUIRE(g_steps_take != nullptr && g_executors_take != nullptr && g_mm_paths_take != nullptr &&
             g_mm_tail_take != nullptr && g_mmid_m8_take != nullptr && g_mmid_m2_take != nullptr &&
             g_switches_reset != nullptr &&
             g_attn_paths_take != nullptr && g_attn_ime2_paths_take != nullptr &&
             g_attn_kv_rows_paths_take != nullptr && g_embd_paths_take != nullptr && g_gdn_paths_take != nullptr &&
-            g_repack_take != nullptr && g_repack_x100_take != nullptr);
+            g_repack_take != nullptr && g_repack_x100_take != nullptr && g_argsort_stats_take != nullptr);
     return 0;
 }
 
@@ -6741,6 +6744,638 @@ static int check_moe_ops(ggml_backend_dev_t dev) {
                 "sinks, F16, rows not evenly spaced, transposed sources, TOP_K F16): %d/%d\n",
                 reference_label(), n_ok, n_cases, n_exact, n_exact_cases, n_mine, worst_soft_max, k_moe_soft_max_nmse,
                 worst_bound, k_moe_sum_max_nmse, n_claims_ok, n_claims);
+    return 0;
+}
+
+// 256-expert single-row DESC rank-sort fast path (P7): distinct scores, ties, signed zero, +-inf, NaN,
+// unsupported shapes, reference switch, env-gated stats telemetry & flush, and direct tile/sync-failure checks.
+static int check_argsort_256(ggml_backend_dev_t dev, bool host) {
+    const spacemit_plugin_v1 *     table   = spacemit_plugin_table(spacemit_device_plugin(dev));
+    uint32_t                       n_k     = 0;
+    const spacemit_plugin_kernel * kernels = table->kernels(&n_k);
+    const spacemit_plugin_kernel * k_arg   = nullptr;
+    for (uint32_t i = 0; i < n_k; i++) {
+        if (std::strcmp(kernels[i].name, "argsort.f32") == 0) {
+            k_arg = &kernels[i];
+            break;
+        }
+    }
+    REQUIRE(k_arg != nullptr);
+
+    const char * threads_env = std::getenv("FLAGOS_SPACEMIT_TEST_THREADS");
+    const bool   test_serial = host && threads_env != nullptr && std::strcmp(threads_env, "0") == 0;
+    const bool   is_ref      = std::strlen(reference_label()) > 0;
+    const bool   expect_fast = !is_ref && !test_serial;
+
+    struct argsort_stats_snap {
+        uint64_t total             = 0;
+        uint64_t eligible          = 0;
+        uint64_t fast_completed    = 0;
+        uint64_t tie_nan_fallback  = 0;
+        uint64_t sync_ref_fallback = 0;
+        uint64_t sync_error        = 0;
+        uint64_t non_eligible      = 0;
+    };
+    const auto take_stats = [&]() {
+        argsort_stats_snap s;
+        g_argsort_stats_take(&s.total, &s.eligible, &s.fast_completed, &s.tie_nan_fallback, &s.sync_ref_fallback,
+                             &s.sync_error, &s.non_eligible);
+        return s;
+    };
+
+    const auto is_valid_perm = [](const std::vector<int32_t> & perm, int64_t ne0, int64_t nr) -> bool {
+        if ((int64_t) perm.size() != ne0 * nr) {
+            return false;
+        }
+        std::vector<uint8_t> seen((size_t) ne0, 0);
+        for (int64_t r = 0; r < nr; r++) {
+            std::fill(seen.begin(), seen.end(), 0);
+            for (int64_t j = 0; j < ne0; j++) {
+                const int32_t idx = perm[(size_t) (r * ne0 + j)];
+                if (idx < 0 || idx >= ne0 || seen[(size_t) idx] != 0) {
+                    return false;
+                }
+                seen[(size_t) idx] = 1;
+            }
+        }
+        return true;
+    };
+
+    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+    ggml_backend_t cpu     = cpu_init();
+    REQUIRE(backend != nullptr && cpu != nullptr);
+    cpu_set_n_threads(cpu, 1);
+
+    enum class expected_path {
+        fast,
+        tie_fallback,
+        sync_ref_fallback,
+        non_eligible,
+    };
+
+    int n_graph_total = 0;
+    int n_graph_ok    = 0;
+
+    const auto run_graph_case = [&](const char * what, int64_t ne0, int64_t nr, ggml_sort_order order,
+                                    const std::vector<float> & data, expected_path want_path,
+                                    bool check_stats) {
+        n_graph_total++;
+        if ((int64_t) data.size() != ne0 * nr) {
+            std::fprintf(stderr, "FAIL: argsort256 %s: input size mismatch\n", what);
+            g_failures++;
+            return;
+        }
+
+        ggml_init_params params = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+        ggml_context *   ctx_d  = ggml_init(params);
+        ggml_context *   ctx_c  = ggml_init(params);
+        ggml_tensor *    x_d    = ggml_new_tensor_2d(ctx_d, GGML_TYPE_F32, ne0, nr);
+        ggml_tensor *    y_d    = ggml_argsort(ctx_d, x_d, order);
+        ggml_tensor *    x_c    = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F32, ne0, nr);
+        ggml_tensor *    y_c    = ggml_argsort(ctx_c, x_c, order);
+        ggml_backend_buffer_t buf_d = ggml_backend_alloc_ctx_tensors_from_buft(ctx_d, ggml_backend_dev_buffer_type(dev));
+        ggml_backend_buffer_t buf_c = ggml_backend_alloc_ctx_tensors_from_buft(ctx_c, ggml_backend_cpu_buffer_type());
+        if (buf_d == nullptr || buf_c == nullptr) {
+            std::fprintf(stderr, "FAIL: argsort256 %s: buffer allocation failed\n", what);
+            g_failures++;
+            ggml_backend_buffer_free(buf_d);
+            ggml_backend_buffer_free(buf_c);
+            ggml_free(ctx_d);
+            ggml_free(ctx_c);
+            return;
+        }
+
+        ggml_backend_tensor_set(x_d, data.data(), 0, ggml_nbytes(x_d));
+        ggml_backend_tensor_set(x_c, data.data(), 0, ggml_nbytes(x_c));
+
+        std::vector<int32_t> sentinel((size_t) (ne0 * nr), (int32_t) 0x5A5A5A5A);
+        ggml_backend_tensor_set(y_d, sentinel.data(), 0, ggml_nbytes(y_d));
+
+        ggml_cgraph * g_d = ggml_new_graph(ctx_d);
+        ggml_cgraph * g_c = ggml_new_graph(ctx_c);
+        ggml_build_forward_expand(g_d, y_d);
+        ggml_build_forward_expand(g_c, y_c);
+
+        (void) take_stats();
+        const ggml_status st_c = ggml_backend_graph_compute(cpu, g_c);
+        const ggml_status st_d = ggml_backend_graph_compute(backend, g_d);
+        const auto        st   = take_stats();
+
+        std::vector<int32_t> got((size_t) (ne0 * nr));
+        std::vector<int32_t> ref((size_t) (ne0 * nr));
+        ggml_backend_tensor_get(y_d, got.data(), 0, ggml_nbytes(y_d));
+        ggml_backend_tensor_get(y_c, ref.data(), 0, ggml_nbytes(y_c));
+
+        bool ok = st_c == GGML_STATUS_SUCCESS && st_d == GGML_STATUS_SUCCESS && is_valid_perm(got, ne0, nr) &&
+                  got == ref;
+        if (check_stats) {
+            const bool path_ok =
+                st.total == 1 && st.sync_error == 0 &&
+                ((want_path == expected_path::non_eligible && st.eligible == 0 && st.non_eligible == 1 &&
+                  st.fast_completed == 0 && st.tie_nan_fallback == 0 && st.sync_ref_fallback == 0) ||
+                 (want_path == expected_path::sync_ref_fallback && st.eligible == 1 && st.non_eligible == 0 &&
+                  st.fast_completed == 0 && st.tie_nan_fallback == 0 && st.sync_ref_fallback == 1) ||
+                 (want_path == expected_path::fast && st.eligible == 1 && st.non_eligible == 0 &&
+                  ((expect_fast && st.fast_completed == 1 && st.tie_nan_fallback == 0 && st.sync_ref_fallback == 0) ||
+                   (!expect_fast && st.fast_completed == 0 && st.tie_nan_fallback == 0 && st.sync_ref_fallback == 1))) ||
+                 (want_path == expected_path::tie_fallback && st.eligible == 1 && st.non_eligible == 0 &&
+                  ((expect_fast && st.fast_completed == 0 && st.tie_nan_fallback == 1 && st.sync_ref_fallback == 0) ||
+                   (!expect_fast && st.fast_completed == 0 && st.tie_nan_fallback == 0 && st.sync_ref_fallback == 1))));
+            ok = ok && path_ok;
+            if (!path_ok) {
+                std::fprintf(stderr,
+                             "FAIL: argsort256 stats %s: total=%llu elig=%llu fast=%llu tie=%llu ref=%llu err=%llu "
+                             "non_elig=%llu\n",
+                             what, (unsigned long long) st.total, (unsigned long long) st.eligible,
+                             (unsigned long long) st.fast_completed, (unsigned long long) st.tie_nan_fallback,
+                             (unsigned long long) st.sync_ref_fallback, (unsigned long long) st.sync_error,
+                             (unsigned long long) st.non_eligible);
+            }
+        } else if (st.total != 0) {
+            std::fprintf(stderr, "FAIL: argsort256 %s recorded stats when disabled (total=%llu)\n", what,
+                         (unsigned long long) st.total);
+            ok = false;
+        }
+        if (!ok) {
+            std::fprintf(stderr, "FAIL: argsort256 %s: st_d=%d perm=%d match_cpu=%d\n", what, (int) st_d,
+                         (int) is_valid_perm(got, ne0, nr), (int) (got == ref));
+            g_failures++;
+        } else {
+            n_graph_ok++;
+        }
+
+        ggml_backend_buffer_free(buf_d);
+        ggml_backend_buffer_free(buf_c);
+        ggml_free(ctx_d);
+        ggml_free(ctx_c);
+    };
+
+    // Helper: deterministic permutation of 256 strictly distinct positive values (non-trivial shuffle).
+    const auto make_distinct_256 = [](float scale, float offset) {
+        std::vector<float> v(256);
+        for (int i = 0; i < 256; i++) {
+            const int p = (i * 73 + 19) & 255;
+            v[(size_t) i] = offset + scale * (float) (p + 1);
+        }
+        return v;
+    };
+
+    // 0. Disabled telemetry check: unset FLAGOS_SPACEMIT_ARGSORT_STATS records zero counts.
+    {
+        env_override stats_off("FLAGOS_SPACEMIT_ARGSORT_STATS", nullptr);
+        run_graph_case("stats disabled [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, make_distinct_256(0.01f, 0.5f),
+                       expected_path::fast, false);
+    }
+
+    // Enable telemetry for all remaining graph checks (drained via take_stats before stream destroy).
+    {
+        env_override stats_on("FLAGOS_SPACEMIT_ARGSORT_STATS", "stderr");
+
+        // 1. Distinct scores (positive, negative, subnormal, mixed magnitudes) for DESC and ASC.
+        const std::vector<float> v_pos = make_distinct_256(0.013f, 1.0f);
+        const std::vector<float> v_neg = make_distinct_256(-0.017f, -1.0f);
+        std::vector<float>       v_sub(256);
+        for (int i = 0; i < 256; i++) {
+            const int p = (i * 101 + 37) & 255;
+            const int s = (p < 128) ? -(p + 1) : (p - 127);
+            v_sub[(size_t) i] = std::ldexp((float) s, -149);  // IEEE-754 binary32 subnormals
+        }
+        std::vector<float> v_mix(256);
+        for (int i = 0; i < 256; i++) {
+            const int   p    = (i * 197 + 53) & 255;
+            const int   exp2 = (p % 128) * 2 - 126;  // spans -126..128 (subnormal to ~1e38)
+            const float mag  = std::ldexp(1.0f + (float) (p & 15) * 0.0625f, std::min(exp2, 120));
+            v_mix[(size_t) i] = (p < 128) ? -mag : mag;
+        }
+        for (ggml_sort_order order : { GGML_SORT_ORDER_DESC, GGML_SORT_ORDER_ASC }) {
+            const expected_path ep = order == GGML_SORT_ORDER_DESC ? expected_path::fast : expected_path::non_eligible;
+            run_graph_case(order == GGML_SORT_ORDER_DESC ? "distinct positive [256,1] DESC"
+                                                         : "distinct positive [256,1] ASC",
+                           256, 1, order, v_pos, ep, true);
+            run_graph_case(order == GGML_SORT_ORDER_DESC ? "distinct negative [256,1] DESC"
+                                                         : "distinct negative [256,1] ASC",
+                           256, 1, order, v_neg, ep, true);
+            run_graph_case(order == GGML_SORT_ORDER_DESC ? "distinct subnormal [256,1] DESC"
+                                                         : "distinct subnormal [256,1] ASC",
+                           256, 1, order, v_sub, ep, true);
+            run_graph_case(order == GGML_SORT_ORDER_DESC ? "distinct mixed magnitudes [256,1] DESC"
+                                                         : "distinct mixed magnitudes [256,1] ASC",
+                           256, 1, order, v_mix, ep, true);
+        }
+
+        // 2. Tied scores: 2-way tie, multi-way tie, all-equal, boundary tie (index 0 and 255).
+        {
+            std::vector<float> v_tie2 = v_pos;
+            v_tie2[117]               = v_tie2[42];
+            run_graph_case("tie 2-way [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_tie2,
+                           expected_path::tie_fallback, true);
+        }
+        {
+            std::vector<float> v_multi = v_pos;
+            for (int i = 0; i < 16; i++) {
+                v_multi[(size_t) (i * 15 + 3)] = 2.5f;
+            }
+            v_multi[200] = v_multi[100];
+            v_multi[201] = v_multi[100];
+            run_graph_case("tie multi-way [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_multi,
+                           expected_path::tie_fallback, true);
+        }
+        {
+            const std::vector<float> v_all_eq(256, 0.25f);
+            run_graph_case("tie all-equal [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_all_eq,
+                           expected_path::tie_fallback, true);
+        }
+        {
+            std::vector<float> v_ends = v_pos;
+            v_ends[255]               = v_ends[0];
+            run_graph_case("tie boundary 0/255 [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_ends,
+                           expected_path::tie_fallback, true);
+        }
+
+        // 3. Signed zero: -0.0f alone (fast), +0.0f alone (fast), BOTH -0.0f and +0.0f (tie fallback).
+        {
+            std::vector<float> v_nz = make_distinct_256(0.01f, 0.5f);
+            v_nz[77]                = -0.0f;
+            run_graph_case("signed zero -0.0f alone [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_nz,
+                           expected_path::fast, true);
+        }
+        {
+            std::vector<float> v_pz = make_distinct_256(0.01f, 0.5f);
+            v_pz[188]               = +0.0f;
+            run_graph_case("signed zero +0.0f alone [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_pz,
+                           expected_path::fast, true);
+        }
+        {
+            std::vector<float> v_bothz = make_distinct_256(0.01f, 0.5f);
+            v_bothz[19]                = -0.0f;
+            v_bothz[240]               = +0.0f;
+            run_graph_case("signed zero -0.0f and +0.0f pair [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_bothz,
+                           expected_path::tie_fallback, true);
+        }
+
+        // 4. Infinity: unique +inf and -inf (fast), duplicate +inf (tie fallback), duplicate -inf (tie fallback).
+        {
+            std::vector<float> v_inf_uniq = v_pos;
+            v_inf_uniq[13]                = INFINITY;
+            v_inf_uniq[221]               = -INFINITY;
+            run_graph_case("unique +-inf [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_inf_uniq,
+                           expected_path::fast, true);
+        }
+        {
+            std::vector<float> v_pinf_dup = v_pos;
+            v_pinf_dup[5]                 = INFINITY;
+            v_pinf_dup[199]               = INFINITY;
+            run_graph_case("duplicate +inf [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_pinf_dup,
+                           expected_path::tie_fallback, true);
+        }
+        {
+            std::vector<float> v_ninf_dup = v_pos;
+            v_ninf_dup[64]                = -INFINITY;
+            v_ninf_dup[192]               = -INFINITY;
+            run_graph_case("duplicate -inf [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_ninf_dup,
+                           expected_path::tie_fallback, true);
+        }
+
+        // 5. NaN: single quiet NaN, multiple quiet NaNs, NaN mixed with +-inf/+-0/finite.
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        {
+            std::vector<float> v_nan1 = v_pos;
+            v_nan1[99]                = qnan;
+            run_graph_case("single quiet NaN [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_nan1,
+                           expected_path::tie_fallback, true);
+        }
+        {
+            std::vector<float> v_nanm = v_pos;
+            for (int idx : { 0, 31, 32, 128, 255 }) {
+                v_nanm[(size_t) idx] = qnan;
+            }
+            run_graph_case("multiple quiet NaNs [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_nanm,
+                           expected_path::tie_fallback, true);
+        }
+        {
+            std::vector<float> v_nan_mix = v_mix;
+            v_nan_mix[1]                 = qnan;
+            v_nan_mix[63]                = INFINITY;
+            v_nan_mix[127]               = -INFINITY;
+            v_nan_mix[191]               = -0.0f;
+            v_nan_mix[223]               = +0.0f;
+            v_nan_mix[254]               = qnan;
+            run_graph_case("NaN mixed with +-inf/+-0/finite [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_nan_mix,
+                           expected_path::tie_fallback, true);
+        }
+
+        // 6. Unsupported shapes: ne0 = 64, 255, 257, 512 (nr=1 DESC) and nr = 2, 4, 128 (ne0=256 DESC).
+        for (int64_t ne0 : { (int64_t) 64, (int64_t) 255, (int64_t) 257, (int64_t) 512 }) {
+            std::vector<float> v = random_values(ne0, 4100 + (uint32_t) ne0, 1.0f);
+            char               lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "unsupported ne0=%lld nr=1 DESC", (long long) ne0);
+            run_graph_case(lbl, ne0, 1, GGML_SORT_ORDER_DESC, v, expected_path::non_eligible, true);
+        }
+        for (int64_t nr : { (int64_t) 2, (int64_t) 4, (int64_t) 128 }) {
+            std::vector<float> v = random_values(256 * nr, 4200 + (uint32_t) nr, 1.0f);
+            char               lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "unsupported ne0=256 nr=%lld DESC", (long long) nr);
+            run_graph_case(lbl, 256, nr, GGML_SORT_ORDER_DESC, v, expected_path::non_eligible, true);
+        }
+
+        // 7. GGML_FLAGOS_KERNEL_VARIANTS=0 forces reference path (sync_ref_fallback == 1).
+        // Note: on RISC-V, spacemit_use_reference() is cached once per process; host tests can flip it dynamically.
+        if (host || is_ref) {
+            env_override ref_on("GGML_FLAGOS_KERNEL_VARIANTS", "0");
+            run_graph_case("reference switch GGML_FLAGOS_KERNEL_VARIANTS=0 [256,1] DESC", 256, 1,
+                           GGML_SORT_ORDER_DESC, v_pos, expected_path::sync_ref_fallback, true);
+        }
+    }
+
+    ggml_backend_free(backend);
+
+    // 7b. Explicit serial host executor mode (FLAGOS_SPACEMIT_TEST_THREADS=0 -> tile->sync == nullptr):
+    // verifies end-to-end graph execution falls back cleanly to scalar std::sort without touching tile->sync.
+    int n_serial_total = 0;
+    int n_serial_ok    = 0;
+    if (host) {
+        env_override   serial_env("FLAGOS_SPACEMIT_TEST_THREADS", "0");
+        env_override   stats_on("FLAGOS_SPACEMIT_ARGSORT_STATS", "stderr");
+        ggml_backend_t ser_be = ggml_backend_dev_init(dev, nullptr);
+        REQUIRE(ser_be != nullptr);
+
+        auto run_serial_case = [&](const char * what, int64_t ne0, int64_t nr, ggml_sort_order order,
+                                   const std::vector<float> & data, bool eligible_shape) {
+            n_serial_total++;
+            ggml_init_params      params = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
+            ggml_context *        ctx_d  = ggml_init(params);
+            ggml_context *        ctx_c  = ggml_init(params);
+            ggml_tensor *         x_d    = ggml_new_tensor_2d(ctx_d, GGML_TYPE_F32, ne0, nr);
+            ggml_tensor *         y_d    = ggml_argsort(ctx_d, x_d, order);
+            ggml_tensor *         x_c    = ggml_new_tensor_2d(ctx_c, GGML_TYPE_F32, ne0, nr);
+            ggml_tensor *         y_c    = ggml_argsort(ctx_c, x_c, order);
+            ggml_backend_buffer_t buf_d  = ggml_backend_alloc_ctx_tensors_from_buft(ctx_d, ggml_backend_dev_buffer_type(dev));
+            ggml_backend_buffer_t buf_c  = ggml_backend_alloc_ctx_tensors_from_buft(ctx_c, ggml_backend_cpu_buffer_type());
+            if (buf_d == nullptr || buf_c == nullptr) {
+                std::fprintf(stderr, "FAIL: argsort256 serial %s: alloc failed\n", what);
+                g_failures++;
+                ggml_backend_buffer_free(buf_d);
+                ggml_backend_buffer_free(buf_c);
+                ggml_free(ctx_d);
+                ggml_free(ctx_c);
+                return;
+            }
+            ggml_backend_tensor_set(x_d, data.data(), 0, ggml_nbytes(x_d));
+            ggml_backend_tensor_set(x_c, data.data(), 0, ggml_nbytes(x_c));
+            ggml_cgraph * g_d = ggml_new_graph(ctx_d);
+            ggml_cgraph * g_c = ggml_new_graph(ctx_c);
+            ggml_build_forward_expand(g_d, y_d);
+            ggml_build_forward_expand(g_c, y_c);
+
+            (void) take_stats();
+            const ggml_status st_c = ggml_backend_graph_compute(cpu, g_c);
+            const ggml_status st_d = ggml_backend_graph_compute(ser_be, g_d);
+            const auto        st   = take_stats();
+
+            std::vector<int32_t> got((size_t) (ne0 * nr));
+            std::vector<int32_t> ref((size_t) (ne0 * nr));
+            ggml_backend_tensor_get(y_d, got.data(), 0, ggml_nbytes(y_d));
+            ggml_backend_tensor_get(y_c, ref.data(), 0, ggml_nbytes(y_c));
+
+            const bool st_ok = st.total == 1 && st.fast_completed == 0 && st.tie_nan_fallback == 0 && st.sync_error == 0 &&
+                               (eligible_shape ? (st.eligible == 1 && st.sync_ref_fallback == 1 && st.non_eligible == 0)
+                                               : (st.eligible == 0 && st.sync_ref_fallback == 0 && st.non_eligible == 1));
+            if (st_c != GGML_STATUS_SUCCESS || st_d != GGML_STATUS_SUCCESS || got != ref || !st_ok) {
+                std::fprintf(stderr, "FAIL: argsort256 serial %s: st_d=%d match=%d st_ok=%d\n", what, (int) st_d,
+                             (int) (got == ref), (int) st_ok);
+                g_failures++;
+            } else {
+                n_serial_ok++;
+            }
+            ggml_backend_buffer_free(buf_d);
+            ggml_backend_buffer_free(buf_c);
+            ggml_free(ctx_d);
+            ggml_free(ctx_c);
+        };
+
+        const std::vector<float> v_ser_dist = make_distinct_256(0.013f, 1.0f);
+        std::vector<float>       v_ser_tie  = v_ser_dist;
+        v_ser_tie[128]                      = v_ser_tie[0];
+        std::vector<float>       v_ser_nan  = v_ser_dist;
+        v_ser_nan[42]                       = std::numeric_limits<float>::quiet_NaN();
+        v_ser_nan[100]                      = -0.0f;
+        v_ser_nan[200]                      = +0.0f;
+        run_serial_case("distinct [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_ser_dist, true);
+        run_serial_case("tied [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_ser_tie, true);
+        run_serial_case("NaN+signed-zero [256,1] DESC", 256, 1, GGML_SORT_ORDER_DESC, v_ser_nan, true);
+        run_serial_case("ASC [256,1]", 256, 1, GGML_SORT_ORDER_ASC, v_ser_dist, false);
+        ggml_backend_free(ser_be);
+    }
+
+    // 8. Stats file flush test on stream destroy.
+    int n_flush_ok = 0;
+    {
+        const std::string stats_path = std::string(FLAGOS_SPACEMIT_TEST_PLUGIN_DIR) + "/argsort-stats.txt";
+        std::remove(stats_path.c_str());
+        (void) take_stats();
+        {
+            env_override   stats_file("FLAGOS_SPACEMIT_ARGSORT_STATS", stats_path.c_str());
+            ggml_backend_t tmp_be = ggml_backend_dev_init(dev, nullptr);
+            REQUIRE(tmp_be != nullptr);
+
+            const auto run_one = [&](const std::vector<float> & v, ggml_sort_order order) -> bool {
+                ggml_init_params      params = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
+                ggml_context *        ctx    = ggml_init(params);
+                ggml_tensor *         x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1);
+                ggml_tensor *         y      = ggml_argsort(ctx, x, order);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev));
+                if (buf == nullptr) {
+                    ggml_free(ctx);
+                    return false;
+                }
+                ggml_backend_tensor_set(x, v.data(), 0, ggml_nbytes(x));
+                ggml_cgraph * g = ggml_new_graph(ctx);
+                ggml_build_forward_expand(g, y);
+                const bool ok = ggml_backend_graph_compute(tmp_be, g) == GGML_STATUS_SUCCESS;
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return ok;
+            };
+            const std::vector<float> v_d = make_distinct_256(0.01f, 1.0f);
+            std::vector<float>       v_t = v_d;
+            v_t[10]                      = v_t[20];
+            REQUIRE(run_one(v_d, GGML_SORT_ORDER_DESC));
+            REQUIRE(run_one(v_t, GGML_SORT_ORDER_DESC));
+            REQUIRE(run_one(v_d, GGML_SORT_ORDER_ASC));
+            ggml_backend_free(tmp_be);  // triggers spacemit_argsort_stats_flush()
+        }
+        std::ifstream ifs(stats_path);
+        std::string   line;
+        std::getline(ifs, line);
+        std::remove(stats_path.c_str());
+        const bool ok_line = line.find("argsort.f32: total 3 eligible 2 ") == 0 &&
+                             line.find(" non_eligible 1") != std::string::npos;
+        if (!ok_line) {
+            std::fprintf(stderr, "FAIL: argsort256 stats flush unexpected line: '%s'\n", line.c_str());
+            g_failures++;
+        } else {
+            n_flush_ok = 1;
+        }
+    }
+
+    // 9. Direct kernel tests (host only, safe from non-A100 threads): nth=1/4/8, tile->sync==nullptr,
+    //    and collective sync failure on Barrier 1 and Barrier 2 (distinct + tied).
+    int n_direct_total = 0;
+    int n_direct_ok    = 0;
+    if (host) {
+        struct test_barrier {
+            std::mutex              mu;
+            std::condition_variable cv;
+            uint32_t                nth         = 0;
+            uint32_t                arrived     = 0;
+            uint32_t                gen         = 0;
+            std::atomic<uint32_t>   calls{ 0 };
+            uint32_t                fail_on_gen = 0;  // 1 = fail 1st barrier, 2 = fail 2nd barrier, 0 = never fail
+        };
+        const auto barrier_sync = [](spacemit_tile * t) -> bool {
+            auto * b = static_cast<test_barrier *>(t->sync_ctx);
+            b->calls.fetch_add(1, std::memory_order_relaxed);
+            std::unique_lock<std::mutex> lk(b->mu);
+            const uint32_t               g = b->gen;
+            if (++b->arrived == b->nth) {
+                b->arrived = 0;
+                b->gen++;
+                b->cv.notify_all();
+            } else {
+                b->cv.wait(lk, [&] { return b->gen != g; });
+            }
+            return b->fail_on_gen == 0 || (g + 1) != b->fail_on_gen;
+        };
+
+        const auto make_ref_sort = [](const std::vector<float> & x, ggml_sort_order order) {
+            std::vector<int32_t> y(x.size());
+            for (size_t i = 0; i < y.size(); i++) {
+                y[i] = (int32_t) i;
+            }
+            std::sort(y.begin(), y.end(), [&](int32_t a, int32_t b) {
+                return order == GGML_SORT_ORDER_DESC ? x[(size_t) a] > x[(size_t) b] : x[(size_t) a] < x[(size_t) b];
+            });
+            return y;
+        };
+
+        const std::vector<float> v_dist = make_distinct_256(0.02f, -2.5f);
+        std::vector<float>       v_tied = v_dist;
+        v_tied[250]                     = v_tied[3];
+        const std::vector<int32_t> ref_dist = make_ref_sort(v_dist, GGML_SORT_ORDER_DESC);
+
+        env_override stats_on("FLAGOS_SPACEMIT_ARGSORT_STATS", "stderr");
+
+        auto run_direct = [&](const char * what, const std::vector<float> & x_in, uint32_t nth, bool with_sync,
+                              uint32_t fail_on_gen, bool expect_ok, uint32_t expect_sync_calls,
+                              bool expect_untouched_tail) {
+            n_direct_total++;
+            ggml_init_params      params = { ggml_tensor_overhead() * 8, nullptr, true };
+            ggml_context *        ctx    = ggml_init(params);
+            ggml_tensor *         x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1);
+            ggml_tensor *         y      = ggml_argsort(ctx, x, GGML_SORT_ORDER_DESC);
+            ggml_backend_buffer_t buf    = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
+            if (buf == nullptr) {
+                std::fprintf(stderr, "FAIL: argsort256 direct %s: buffer allocation failed\n", what);
+                g_failures++;
+                ggml_free(ctx);
+                return;
+            }
+            ggml_backend_tensor_set(x, x_in.data(), 0, ggml_nbytes(x));
+            constexpr int32_t    k_sentinel = (int32_t) 0x5A5A5A5A;
+            std::vector<int32_t> init_y(256, k_sentinel);
+            ggml_backend_tensor_set(y, init_y.data(), 0, ggml_nbytes(y));
+
+            test_barrier bar;
+            bar.nth         = nth;
+            bar.fail_on_gen = fail_on_gen;
+
+            (void) take_stats();
+            std::atomic<uint32_t> n_true{ 0 };
+            std::atomic<uint32_t> n_false{ 0 };
+            if (with_sync) {
+                std::vector<std::thread> threads;
+                threads.reserve(nth);
+                for (uint32_t ith = 0; ith < nth; ith++) {
+                    threads.emplace_back([&, ith]() {
+                        spacemit_tile tile = { ith, nth, nullptr, 0, nullptr, 0, nullptr, barrier_sync, &bar };
+                        if (k_arg->fn(&tile, y)) {
+                            n_true.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            n_false.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    });
+                }
+                for (std::thread & th : threads) {
+                    th.join();
+                }
+            } else {
+                for (uint32_t ith = 0; ith < nth; ith++) {
+                    spacemit_tile tile = { ith, nth, nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr };
+                    if (k_arg->fn(&tile, y)) {
+                        n_true.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        n_false.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+            const auto           st = take_stats();
+            std::vector<int32_t> got(256);
+            ggml_backend_tensor_get(y, got.data(), 0, ggml_nbytes(y));
+
+            bool ok = true;
+            if (expect_ok) {
+                ok = n_true.load() == nth && n_false.load() == 0 && got == ref_dist &&
+                     bar.calls.load() == expect_sync_calls && st.total == 1 && st.eligible == 1 && st.sync_error == 0;
+                if (with_sync && nth == 8 && !is_ref) {
+                    ok = ok && st.fast_completed == 1 && st.sync_ref_fallback == 0;
+                } else {
+                    ok = ok && st.fast_completed == 0 && st.sync_ref_fallback == 1;
+                }
+            } else {
+                ok = n_false.load() == nth && n_true.load() == 0 && bar.calls.load() == expect_sync_calls &&
+                     st.total == 1 && st.eligible == 1 && st.sync_error == 1 && st.fast_completed == 0 &&
+                     st.tie_nan_fallback == 0;
+                if (expect_untouched_tail) {
+                    for (size_t i = 8; i < 256; i++) {
+                        if (got[i] != k_sentinel) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!ok) {
+                std::fprintf(stderr,
+                             "FAIL: argsort256 direct %s: true=%u false=%u sync_calls=%u (want %u) "
+                             "stats=(tot=%llu elig=%llu fast=%llu tie=%llu ref=%llu err=%llu)\n",
+                             what, n_true.load(), n_false.load(), bar.calls.load(), expect_sync_calls,
+                             (unsigned long long) st.total, (unsigned long long) st.eligible,
+                             (unsigned long long) st.fast_completed, (unsigned long long) st.tie_nan_fallback,
+                             (unsigned long long) st.sync_ref_fallback, (unsigned long long) st.sync_error);
+                g_failures++;
+            } else {
+                n_direct_ok++;
+            }
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        };
+
+        run_direct("nth=1 with sync", v_dist, 1, true, 0, true, 0, false);
+        run_direct("nth=4 with sync", v_dist, 4, true, 0, true, 0, false);
+        run_direct("nth=8 with sync", v_dist, 8, true, 0, true, is_ref ? 0u : 16u, false);
+        run_direct("nth=8 tile->sync==nullptr", v_dist, 8, false, 0, true, 0, false);
+        if (!is_ref) {
+            run_direct("nth=8 sync fail barrier 1", v_dist, 8, true, 1, false, 8, true);
+            run_direct("nth=8 sync fail barrier 2 (distinct)", v_dist, 8, true, 2, false, 16, true);
+            run_direct("nth=8 sync fail barrier 2 (tied)", v_tied, 8, true, 2, false, 16, true);
+        }
+    }
+
+    ggml_backend_free(cpu);
+    std::printf("argsort  256-expert rank-sort & fallbacks (distinct, ties, +-0, +-inf, NaN, shapes, stats, sync-fail)%s: "
+                "graph %d/%d ok, serial %d/%d ok, flush %d/1 ok, direct %d/%d ok\n",
+                reference_label(), n_graph_ok, n_graph_total, n_serial_ok, n_serial_total, n_flush_ok, n_direct_ok,
+                n_direct_total);
     return 0;
 }
 
@@ -20562,7 +21197,7 @@ int main(int argc, char ** argv) {
         check_state_ops(dev) != 0 || check_mul_mat_id(dev, host, full) != 0 || check_gdn(dev) != 0 ||
         check_state_pass(dev) != 0 || check_seq_ops(dev) != 0 || check_mul_mat_f32_split(dev) != 0 ||
         check_router_q8(dev) != 0 || check_mul_mat_f16(dev, host) != 0 || check_conv_pair(dev) != 0 ||
-        check_rms_norm_mul_pair(dev) != 0 || check_moe_ops(dev) != 0 ||
+        check_rms_norm_mul_pair(dev) != 0 || check_moe_ops(dev) != 0 || check_argsort_256(dev, host) != 0 ||
         check_flash_attn(dev, host) != 0 ||
         check_layer(dev) != 0 || check_qwen4(dev, host) != 0 || check_qwen4_2a(dev, host) != 0 ||
         check_plan(dev) != 0 || check_diagnostics(dev) != 0 ||

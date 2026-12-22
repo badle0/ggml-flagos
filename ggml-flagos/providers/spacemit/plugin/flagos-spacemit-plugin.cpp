@@ -184,6 +184,7 @@ enum spacemit_status plugin_device_open(uint32_t index, spacemit_plugin_device *
     (void) spacemit_rms_norm_mul_supported(nullptr);
     (void) spacemit_f16_route_pairs();
     (void) spacemit_f16_stats_on();
+    (void) spacemit_argsort_stats_on();
     return SPACEMIT_STATUS_SUCCESS;
 }
 
@@ -376,6 +377,7 @@ void plugin_stream_destroy(spacemit_plugin_stream * stream) {
     spacemit_plugin_device * dev = stream->dev;
     delete stream;
     spacemit_mul_mat_f16_stats_flush();  // test-only (FLAGOS_SPACEMIT_F16_STATS)
+    spacemit_argsort_stats_flush();      // diagnostic/test (FLAGOS_SPACEMIT_ARGSORT_STATS)
     // the reset stays under the mutex, so a stream_create at the same time waits until the grant is released
     std::lock_guard<std::mutex> lock(dev->streams_mutex);
     if (--dev->n_streams == 0) {
@@ -465,7 +467,7 @@ const spacemit_plugin_kernel * plugin_kernels(uint32_t * count) {
           spacemit_ssm_conv_stashed_workspace },
         { "mul_mat.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_mul_mat_f32, nullptr, nullptr },
         { "soft_max.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_soft_max_f32, nullptr, nullptr },
-        { "argsort.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_argsort_f32, nullptr, nullptr },
+        { "argsort.f32", -1, SPACEMIT_KERNEL_FLAG_USES_SYNC, spacemit_kernel_argsort_f32, nullptr, nullptr },
         { "sum_rows.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_sum_rows_f32, nullptr, nullptr },
         { "clamp.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_clamp_f32, nullptr, nullptr },
         { "div.f32", -1, SPACEMIT_KERNEL_FLAG_NONE, spacemit_kernel_div_f32, nullptr, nullptr },
@@ -615,6 +617,9 @@ void * plugin_get_proc_address(const char * name) {
     }
     if (std::strcmp(name, "spacemit_mul_mat_f16_sum_reference") == 0) {
         return reinterpret_cast<void *>(static_cast<spacemit_step_fn>(spacemit_mul_mat_f16_sum_reference));
+    }
+    if (std::strcmp(name, "spacemit_argsort_stats_take") == 0) {
+        return reinterpret_cast<void *>(static_cast<spacemit_argsort_stats_take_fn>(spacemit_argsort_stats_take));
     }
     return nullptr;
 }

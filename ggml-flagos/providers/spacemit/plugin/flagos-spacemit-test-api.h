@@ -36,3 +36,7 @@ typedef void (*spacemit_repack_x100_take_fn)(uint64_t * through_stream, uint64_t
 // test-only: the plugin parses its switches (FLAGOS_SPACEMIT_MM, ATTN, ATTN_KVH, EXPERT_Q4_0) once; a test that
 // changes them inside one process calls this so the next read parses again
 typedef void (*spacemit_switches_reset_fn)(void);
+// test-only: argsort.f32 tile-0 counters since the last take or flush (recorded when FLAGOS_SPACEMIT_ARGSORT_STATS is set)
+typedef void (*spacemit_argsort_stats_take_fn)(uint64_t * total, uint64_t * eligible, uint64_t * fast_completed,
+                                               uint64_t * tie_nan_fallback, uint64_t * sync_ref_fallback,
+                                               uint64_t * sync_error, uint64_t * non_eligible);
