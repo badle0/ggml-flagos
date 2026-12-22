@@ -674,15 +674,18 @@ static int check_contracts(ggml_backend_dev_t dev) {
                     const int64_t       n_tokens = token_counts[j];
                     const spacemit_op * got      = spacemit_find_op(ops, nodes[i][j], buft);
                     REQUIRE(got != nullptr);
-                    const bool   kvh   = sh.kvh && w.lo <= n_tokens && n_tokens <= w.hi;
-                    const bool   split = n_tokens == 1 && sh.max_bias == 0.0f && sh.n_kv >= 512;
-                    const char * first = kvh   ? "flash_attn.kvh.partial" :
-                                         split ? "flash_attn.split.partial_paired" :
-                                                 "flash_attn";
-                    const bool   ok    = got->steps[0] == entry_named(first) &&
-                                    (kvh   ? got->n_steps == 2 && got->steps[1] == entry_named("flash_attn.kvh.merge") :
-                                     split ? got->n_steps == 2 :
-                                             got->n_steps == 1);
+                    const bool   kvh     = sh.kvh && w.lo <= n_tokens && n_tokens <= w.hi;
+                    const bool   split   = n_tokens == 1 && sh.max_bias == 0.0f && sh.n_kv >= 512;
+                    const bool   prepack = !kvh && !split && sh.n_head == 32 && sh.n_head_kv == 8 && n_tokens >= 64;
+                    const char * first   = kvh     ? "flash_attn.kvh.partial" :
+                                           split   ? "flash_attn.split.partial_paired" :
+                                           prepack ? "flash_attn.ime2.prepack" :
+                                                     "flash_attn";
+                    const bool   ok      = got->steps[0] == entry_named(first) &&
+                                      (kvh     ? got->n_steps == 2 && got->steps[1] == entry_named("flash_attn.kvh.merge") :
+                                       split   ? got->n_steps == 2 :
+                                       prepack ? got->n_steps == 2 && got->steps[1] == entry_named("flash_attn.ime2.tiled") :
+                                                 got->n_steps == 1);
                     if (!ok) {
                         std::fprintf(stderr,
                                      "FAIL: contracts, FLAGOS_SPACEMIT_ATTN_KVH=%s, %s, %lld tokens: %s, not %s\n",
@@ -701,8 +704,8 @@ static int check_contracts(ggml_backend_dev_t dev) {
     }
 
     // IME2 tiled flash attention shared-KV prepack contract:
-    // taken for D=256 single-stream batches from 32 tokens; D=256 multi-stream and D=128 stay on one-step flash_attn
-    // (D=128 runs its IME2 path in TCM without prepack workspace).
+    // taken for D=256 single-stream batches from 32 tokens, and for D=128 Hq=32 Hkv=8 single-stream batches from 64
+    // tokens; multi-stream and non-matching D=128 shapes stay on one-step flash_attn.
     {
         ggml_init_params params = { ggml_tensor_overhead() * 256, nullptr, true };
         ggml_context *   ctx    = ggml_init(params);
@@ -721,28 +724,43 @@ static int check_contracts(ggml_backend_dev_t dev) {
                                                         v256, m, 2, n_kv, 0.0f);
             ggml_tensor *       n128 = build_flash_attn(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 32, nt), k128,
                                                         v128, m, 8, n_kv, 0.0f);
+            ggml_tensor *       n06b = build_flash_attn(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 16, nt), k128,
+                                                        v128, m, 8, n_kv, 0.0f);
             const spacemit_op * g256 = spacemit_find_op(ops, n256, buft);
             const spacemit_op * g128 = spacemit_find_op(ops, n128, buft);
-            REQUIRE(g256 != nullptr && g128 != nullptr);
-            const bool expect_prepack = nt >= 32;
+            const spacemit_op * g06b = spacemit_find_op(ops, n06b, buft);
+            REQUIRE(g256 != nullptr && g128 != nullptr && g06b != nullptr);
+            const bool expect_prepack_256 = nt >= 32;
+            const bool expect_prepack_128 = nt >= 64;
             if (nt >= 9) {
-                const char * want256 = expect_prepack ? "flash_attn.ime2.prepack" : "flash_attn";
+                const char * want256 = expect_prepack_256 ? "flash_attn.ime2.prepack" : "flash_attn";
                 CHECK(g256->steps[0] == entry_named(want256));
-                if (expect_prepack) {
+                if (expect_prepack_256) {
                     CHECK(g256->n_steps == 2 && g256->steps[1] == entry_named("flash_attn.ime2.tiled"));
                     CHECK(spacemit_op_workspace(g256, n256, 8) == (size_t) (512 * 2 * (256 + 256) * 2));
                 } else {
                     CHECK(g256->n_steps == 1);
                 }
-                CHECK(g128->n_steps == 1 && g128->steps[0] == entry_named("flash_attn"));
+                const char * want128 = expect_prepack_128 ? "flash_attn.ime2.prepack" : "flash_attn";
+                CHECK(g128->steps[0] == entry_named(want128));
+                if (expect_prepack_128) {
+                    CHECK(g128->n_steps == 2 && g128->steps[1] == entry_named("flash_attn.ime2.tiled"));
+                    CHECK(spacemit_op_workspace(g128, n128, 8) == (size_t) (512 * 8 * (128 + 128) * 2));
+                } else {
+                    CHECK(g128->n_steps == 1);
+                }
+                // Non-matching D=128 (Hq=16, Hkv=8) stays on one-step flash_attn at all token counts.
+                CHECK(g06b->n_steps == 1 && g06b->steps[0] == entry_named("flash_attn"));
             } else if (nt == 1) {
                 CHECK(g256->steps[0] == entry_named("flash_attn.split.partial_paired"));
+                CHECK(g128->steps[0] == entry_named("flash_attn.split.partial_paired"));
             } else {
                 CHECK(g256->steps[0] == entry_named("flash_attn.kvh.partial"));
+                CHECK(g128->steps[0] == entry_named("flash_attn.kvh.partial"));
             }
             n_checked++;
         }
-        // multi-stream (ne[3] == 2) stays on one-step flash_attn even at D=256 and >= 32 tokens
+        // multi-stream (ne[3] == 2) stays on one-step flash_attn at both D=256 and D=128 Hq=32 Hkv=8
         ggml_tensor *       q2s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 256, 64, 16, 2);
         ggml_tensor *       k2s = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, n_kv, 2, 2);
         ggml_tensor *       v2s = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, n_kv, 2, 2);
@@ -752,8 +770,16 @@ static int check_contracts(ggml_backend_dev_t dev) {
         REQUIRE(g2s != nullptr);
         CHECK(g2s->n_steps == 1 && g2s->steps[0] == entry_named("flash_attn"));
         n_checked++;
-        std::printf("contracts FLASH_ATTN_EXT IME2 prepack (threshold 32; D=256 single/multi-stream and D=128 TCM; "
-                    "1-128 tokens): %d selections checked\n",
+        ggml_tensor *       q2s_128 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 64, 32, 2);
+        ggml_tensor *       k2s_128 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, n_kv, 8, 2);
+        ggml_tensor *       v2s_128 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, n_kv, 8, 2);
+        ggml_tensor *       n2s_128 = ggml_flash_attn_ext(ctx, q2s_128, k2s_128, v2s_128, m2s, 1.0f / 11.3137f, 0.0f, 0.0f);
+        const spacemit_op * g2s_128 = spacemit_find_op(ops, n2s_128, buft);
+        REQUIRE(g2s_128 != nullptr);
+        CHECK(g2s_128->n_steps == 1 && g2s_128->steps[0] == entry_named("flash_attn"));
+        n_checked++;
+        std::printf("contracts FLASH_ATTN_EXT IME2 prepack (D=256 >=32, D=128 Hq=32 Hkv=8 >=64, multi-stream/Hq=16 "
+                    "excluded; 1-128 tokens): %d selections checked\n",
                     n_checked);
         ggml_free(ctx);
     }
@@ -3391,8 +3417,15 @@ static int check_flash_attn(ggml_backend_dev_t dev, bool host) {
           causal, 0.0f, 2.0f, true },
         { "D=256 ALiBi", { 16, 2, 256, 256, 64, 0 }, true, false, attn_mask::alibi, 8.0f },
         { "D=128 below threshold (31 tokens)", { 16, 4, 128, 512, 31, 100 }, false, false },
-        { "D=128 at threshold (32 tokens)", { 16, 4, 128, 512, 32, 100 }, false, true },
-        { "Qwen3-4B D=128 128 tokens (TCM path)", { 32, 8, 128, 512, 128, 0 }, false, true },
+        { "D=128 at threshold (32 tokens, Hq=16 Hkv=4 TCM path)", { 16, 4, 128, 512, 32, 100 }, false, true },
+        { "Qwen3-4B D=128 below prepack threshold (63 tokens, TCM path)", { 32, 8, 128, 512, 63, 0 }, false, true },
+        { "Qwen3-4B D=128 at prepack threshold (64 tokens)", { 32, 8, 128, 512, 64, 0 }, true, false },
+        { "Qwen3-4B D=128 Q128/KV256 (prepack path)", { 32, 8, 128, 256, 128, 0 }, true, false },
+        { "Qwen3-4B D=128 Q128/KV512 (prepack path)", { 32, 8, 128, 512, 128, 0 }, true, false },
+        { "Qwen3-4B D=128 Q512/KV512 (prepack path, 2 MiB ws)", { 32, 8, 128, 512, 512, 0 }, true, false },
+        { "Qwen3-4B D=128 partial KV tail (n_kv 300), softcap 2, sinks", { 32, 8, 128, 300, 77, 50 }, true, false,
+          causal, 0.0f, 2.0f, true },
+        { "Qwen3-4B D=128 ALiBi", { 32, 8, 128, 256, 64, 0 }, true, false, attn_mask::alibi, 8.0f },
         { "Qwen3-0.6B D=128 99 after 37 (TCM path)", { 16, 8, 128, 256, 99, 37 }, false, true },
         { "D=64 short-depth packer (64 tokens)", { 16, 4, 64, 256, 64, 0 }, false, true },
     };

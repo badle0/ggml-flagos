@@ -763,17 +763,21 @@ void spacemit_attn_kv_rows_paths_take(uint64_t * ime2, uint64_t * split, uint64_
     *reference = g_attn_kv_rows_reference.exchange(0);
 }
 
+constexpr int64_t ime2_prepack_d128_rows = 64;
+
 bool spacemit_flash_attn_ime2_prepack_supported(const ggml_tensor * op) {
     if (op->src[5] != nullptr || !spacemit_flash_attn_supported(op) || spacemit_flash_attn_split(op) != 0 ||
         kvh_shape(op)) {
         return false;
     }
-    const ggml_tensor * q = op->src[0];
-    const ggml_tensor * k = op->src[1];
-    const ggml_tensor * v = op->src[2];
-    return q->ne[0] == 256 && k->ne[0] == 256 && v->ne[0] == 256 && q->ne[1] >= ime2_tiled_rows && k->ne[1] > 0 &&
-           k->ne[1] == v->ne[1] && k->ne[2] > 0 && k->ne[2] == v->ne[2] && q->ne[2] % k->ne[2] == 0 &&
-           q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1;
+    const ggml_tensor * q    = op->src[0];
+    const ggml_tensor * k    = op->src[1];
+    const ggml_tensor * v    = op->src[2];
+    const bool          d256 = q->ne[0] == 256 && k->ne[0] == 256 && v->ne[0] == 256 && q->ne[1] >= ime2_tiled_rows;
+    const bool          d128 = q->ne[0] == 128 && k->ne[0] == 128 && v->ne[0] == 128 && q->ne[2] == 32 &&
+                      k->ne[2] == 8 && q->ne[1] >= ime2_prepack_d128_rows;
+    return (d256 || d128) && k->ne[1] > 0 && k->ne[1] == v->ne[1] && k->ne[2] > 0 && k->ne[2] == v->ne[2] &&
+           q->ne[2] % k->ne[2] == 0 && q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1;
 }
 
 size_t spacemit_flash_attn_ime2_prepack_workspace(const ggml_tensor * node, uint32_t n_tiles) {
