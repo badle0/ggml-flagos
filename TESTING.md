@@ -15,7 +15,7 @@ Copy the [results worksheet](docs/spacemit-k3-test-results.csv) and choose tests
 
 ## 2. Environment setup
 
-Open a dedicated Bash session on a Linux riscv64 K3. Install Git, CMake 3.18 or later, Ninja, Python 3, a GCC 15 or later toolchain with SpacemiT IME2 support, and SPERT 0.7.2. The commands assume SPERT is under `/usr/local`. The health check in section 8 uses curl.
+Open a dedicated Bash session on a Linux riscv64 K3. Install Git, CMake 3.18 or later, Ninja, Python 3.8 or later, a GCC 15 or later toolchain with SpacemiT IME2 support, and SPERT 0.7.2. The commands assume SPERT is under `/usr/local`. The health check in section 8 uses curl.
 
 In a fresh directory, verify the **ggml-flagos tag and full commit SHA** supplied for testing. For a tagged checkout, continue only if the command prints `Version OK`. If you received only a commit SHA, use a separate checkout at that revision, run `git submodule update --init --recursive` and verify both repository and submodule SHAs. Skip the tag check in that case.
 
@@ -101,7 +101,7 @@ Compare K3 with the stock CPU backend using the same GGUF and corpus. Run one co
 "${check[@]}" --model "$moe" --ppl-text "$corpus" --fast-ppl --lazy-mmap --skip-cache --skip-server
 ```
 
-Require all `ACCEPTANCE` checks to pass and exit code 0. Verify that all model layers and the KV cache are on K3, with one graph split per token. The 4B run also checks the Q8_0 KV cache, context shifts and four-slot request consistency. Record the skipped cache and server checks for 35B.
+Require all `ACCEPTANCE` checks to pass and exit code 0. For default placement, check `model-enabled.err` for all layers and the KV cache on K3 with one graph split per token. Disabling an operator deliberately splits the graph. The 4B run also checks context shifts, four-slot consistency and the Q8_0 KV cache, where attention can run on CPU. Record the skipped cache and server checks for 35B.
 
 | Check | Acceptance criteria |
 | --- | --- |
@@ -109,7 +109,9 @@ Require all `ACCEPTANCE` checks to pass and exit code 0. Verify that all model l
 | Self-consistency and fallback | The absolute relative PPL difference between automatic and forced attention must be ≤ 2%. After disabling `FLASH_ATTN_EXT`, verify that the graph split count increases and that the absolute relative PPL difference over the first two chunks is ≤ 2% |
 | Mean KL divergence (KLD) | Values ≤ 0.05 pass. Record any value above the reference target of 0.01 |
 
-`--fast-ppl` uses four 512-token chunks and skips single-token KLD. Omit it for the full check. The greedy comparison includes the input echoed by `llama-completion`. Character counts describe the common prefix of the two complete stdout strings. Record this observation separately from the accuracy checks.
+`--fast-ppl` requests four 512-token chunks and skips single-token KLD. Full mode requests eight. Check the actual chunk count in `ppl-disabled.err`, `ppl-enabled.err` and `ppl-enabled-fa-auto.err`, plus `kld-ub1.err` in full mode. A short corpus can silently reduce the count. Mark that coverage `BLOCKED` until you have enough input. The separate disabled-operator comparison intentionally uses two chunks.
+
+The greedy comparison includes the input echoed by `llama-completion`. Character counts describe the common prefix of the two complete stdout strings. Record this observation separately from the accuracy checks.
 
 ## 7. Performance
 
@@ -144,8 +146,8 @@ LLAMA_ARG_LOAD_MODE=mmap LLAMA_ARG_LAZY_MODE=on LLAMA_ARG_FIT=off \
   run_k3_service --model "$moe" --cases decode --decode-depths 0 --decode-tokens 32 --decode-repeats 2
 ```
 
-- **Single-slot requests.** Require all `TTFT` checks to pass. Verify full offload, KV placement on K3 and one graph split. Check `ttft.jsonl` for HTTP 200, the expected cached and fresh prompt lengths and the expected decode token count. Record time to first data and inter-token latency. For 35B, also record the load mode from the placement log and peak process memory. The quick grid covers short prompts only. `--decode-depths` changes only the cached depths for decoding. Quick decode runs 2 requests per depth with 32 generated tokens each.
-- **Disconnect recovery.** Inspect `cancelled` and `followup` records. Both rounds must disconnect before first data and the next request must succeed each time. If `finished_before_close=true`, repeat the case because the response finished before disconnection. Check slot release order in `server-cancel.log`. Successful recovery alone cannot establish immediate cancellation of computation.
+- **Single-slot requests.** Require all `TTFT` checks to pass. Verify full offload, KV placement on K3 and one graph split. Check `ttft.jsonl` for HTTP 200, the expected cached and fresh prompt lengths and the expected decode token count. Record time to first data and inter-token latency. For 35B, record the placement process’s load mode separately. Sample `VmHWM` in `/proc/<server-pid>/status` while each server runs. The tool stops each process without saving its peak memory. The quick grid covers short prompts only. `--decode-depths` changes only the cached depths for decoding. Quick decode runs 2 requests per depth with 32 generated tokens each.
+- **Disconnect recovery.** Check both rounds in `ttft.jsonl`. For each `cancelled` row, require `error=null`, `finished_before_close=false` and a close near the requested 500 ms. Confirm the server accepted the long request from its HTTP 200 status line or the matching task in `server-cancel.log`. If data arrived first, repeat that round. A connection failure or missing evidence cannot count as a pass. Each `followup` must return HTTP 200 with `as_asked=true`. Check slot release order in the server log. Recovery alone cannot establish immediate cancellation of computation.
 
 ### Context overflow recovery and bilingual streaming chat
 

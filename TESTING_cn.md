@@ -15,7 +15,7 @@ FlagOS 2.3 的真机测试面向云端 SpacemiT K3，使用 SPERT 0.7.2 和原�
 
 ## 2. 环境准备
 
-在 Linux riscv64 K3 上打开专用 Bash 会话。准备 Git、CMake 3.18 以上、Ninja、Python 3、支持 SpacemiT IME2 的 GCC 15 以上工具链和 SPERT 0.7.2。下文假设 SPERT 安装在 `/usr/local`。第 8 节的健康检查使用 curl。
+在 Linux riscv64 K3 上打开专用 Bash 会话。准备 Git、CMake 3.18 以上、Ninja、Python 3.8 以上、支持 SpacemiT IME2 的 GCC 15 以上工具链和 SPERT 0.7.2。下文假设 SPERT 安装在 `/usr/local`。第 8 节的健康检查使用 curl。
 
 在新目录中核对发布方提供的 **ggml-flagos 标签和完整提交 SHA**。按标签检出时须看到 `Version OK`。若只提供提交 SHA，可直接在对应的独立检出目录执行 `git submodule update --init --recursive`，核对两份 SHA，跳过标签检查。
 
@@ -101,7 +101,7 @@ gen=(-dev "$device" -ngl 99 -t 8 -c 2048 -no-cnv --temp 0 -n 32 -lv 4)
 "${check[@]}" --model "$moe" --ppl-text "$corpus" --fast-ppl --lazy-mmap --skip-cache --skip-server
 ```
 
-要求 `ACCEPTANCE` 全部通过且退出码为 0。核对模型和 KV 全部在 K3，每个 token 只有一个图分片。4B 另测 Q8_0 KV、上下文移动和四槽位请求一致性。35B 跳过缓存和服务，须登记跳过项。
+要求 `ACCEPTANCE` 全部通过且退出码为 0。在 `model-enabled.err` 中核对默认放置，模型各层和 KV 均应在 K3，每个 token 只有一个图分片。禁用算子时会主动拆分计算图。4B 另测上下文移动、四槽位请求一致性和 Q8_0 KV 缓存，最后一项允许注意力在 CPU 上执行。35B 跳过缓存和服务，须登记跳过项。
 
 | 检查 | 判据 |
 | --- | --- |
@@ -109,7 +109,9 @@ gen=(-dev "$device" -ngl 99 -t 8 -c 2048 -no-cnv --temp 0 -n 32 -lv 4)
 | 自洽性与回退 | 自动与强制开启的 PPL 相对偏差绝对值 ≤ 2%。禁用 `FLASH_ATTN_EXT` 后确认图分片增加，前两个分块的 PPL 相对偏差绝对值 ≤ 2% |
 | 平均 KL 散度（KLD） | ≤ 0.05 通过，0.01 为参考目标。记录超出目标的结果 |
 
-`--fast-ppl` 使用四个 512 token 分块，跳过单 token KLD。去掉它可测完整模式。贪心比较包含 `llama-completion` 回显的输入，字符数是两份标准输出的共同前缀长度，只作记录。
+`--fast-ppl` 请求四个 512 token 分块，跳过单 token KLD。完整模式请求八个分块。核对 `ppl-disabled.err`、`ppl-enabled.err` 和 `ppl-enabled-fa-auto.err` 中的实际分块数，完整模式还要核对 `kld-ub1.err`。语料过短时工具可能自动减少分块数，此时将该项标为 `BLOCKED`，补足语料后再测。单独禁用算子的对照按设计只测两个分块。
+
+贪心比较包含 `llama-completion` 回显的输入，字符数是两份标准输出的共同前缀长度，只作记录。
 
 ## 7. 性能
 
@@ -144,8 +146,8 @@ LLAMA_ARG_LOAD_MODE=mmap LLAMA_ARG_LAZY_MODE=on LLAMA_ARG_FIT=off \
   run_k3_service --model "$moe" --cases decode --decode-depths 0 --decode-tokens 32 --decode-repeats 2
 ```
 
-- **单路请求**。`TTFT` 检查须全部通过。确认全层卸载、KV 在 K3 且只有一个图分片。核对 `ttft.jsonl` 中的 HTTP 200、实际缓存与新增长度及解码 token 数。记录首条数据延迟和后续 token 间隔，35B 另记放置日志中的加载模式和进程峰值内存。快速网格只测短提示。`--decode-depths` 只改变解码深度，快速解码每个深度测 2 次，每次生成 32 个 token。
-- **断开后恢复**。核对 `cancelled` 与 `followup`。两轮都要在首条数据前断开，每轮的后续请求均须成功。若 `finished_before_close=true`，该次未覆盖中断，需重测。检查 `server-cancel.log` 中的槽位释放顺序，恢复成功不表示立即停止计算。
+- **单路请求**。`TTFT` 检查须全部通过。确认全层卸载、KV 在 K3 且只有一个图分片。核对 `ttft.jsonl` 中的 HTTP 200、实际缓存与新增长度及解码 token 数。记录首条数据延迟和后续 token 间隔。35B 单独记录放置进程的加载模式。各服务进程运行时从 `/proc/<server-pid>/status` 采样 `VmHWM`，工具停止进程时不会保存峰值内存。快速网格只测短提示。`--decode-depths` 只改变解码深度，快速解码每个深度测 2 次，每次生成 32 个 token。
+- **断开后恢复**。核对 `ttft.jsonl` 中的两轮记录。每条 `cancelled` 均须满足 `error=null`、`finished_before_close=false`，断开时间应接近设定的 500 ms。通过 HTTP 200 状态行或 `server-cancel.log` 中对应的任务确认服务端已接收长请求。若首条数据已先到，重测该轮。连接失败或缺少接收证据时不得判为通过。每条 `followup` 均须返回 HTTP 200 且 `as_asked=true`。在服务端日志中核对槽位释放顺序，恢复成功不表示立即停止计算。
 
 ### 超限恢复与中英文流式对话
 
