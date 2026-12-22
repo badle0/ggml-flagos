@@ -1,7 +1,8 @@
 # The SpacemiT K3 plugin, built as a standalone shared library that nothing links directly: the core dlopens it
 # from beside itself (core/flagos-spacemit-loader.h). On riscv64 it needs spine-runtime (libspert) to run ops on the
 # A100 AI cores and a compiler with the SpacemiT IME2 instructions (GCC >= 15); elsewhere it builds without them, finds
-# no device (unless FLAGOS_SPACEMIT_HOST_TEST_DEVICE is ON), and its executor falls back to a serial stand-in and the
+# no device (unless FLAGOS_SPACEMIT_HOST_TEST_DEVICE is ON), and its executor falls back to a host test executor
+# (threaded by default; FLAGOS_SPACEMIT_TEST_THREADS=0 selects serial execution for compatible tests) and the
 # kernels to the references, used by tests.
 # Included from ggml-flagos/CMakeLists.txt right after the ggml-flagos target.
 
@@ -131,13 +132,14 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64")
         COMPILE_OPTIONS "${FLAGOS_SPACEMIT_IME_MARCH};-mabi=lp64d")
     message(STATUS "FlagOS: enabling SpacemiT K3 provider with spine-runtime at ${FLAGOS_SPACEMIT_SPERT_DIR} and IME2 kernels")
 else()
-    # test only: a simulated device on this host (8 tiles run one after another by the serial executor, reference
-    # kernels), so test-backend-ops and flagos-check-spacemit can run the provider's code before it reaches the K3
+    # test only: a simulated device on this host (8 tiles run concurrently by the threaded host executor by default, or
+    # serially with FLAGOS_SPACEMIT_TEST_THREADS=0 for compatible tests; reference kernels), so test-backend-ops and
+    # flagos-check-spacemit can run the provider's code before it reaches the K3
     option(FLAGOS_SPACEMIT_HOST_TEST_DEVICE "FlagOS SpacemiT: expose a simulated device on non-riscv64 hosts (tests only)" OFF)
     if (FLAGOS_SPACEMIT_HOST_TEST_DEVICE)
         target_compile_definitions(flagos-provider-spacemit PRIVATE GGML_FLAGOS_SPACEMIT_HOST_TEST_DEVICE)
-        message(STATUS "FlagOS: enabling SpacemiT K3 provider with a simulated test device (not riscv64: serial executor, reference kernels)")
+        message(STATUS "FlagOS: enabling SpacemiT K3 provider with a simulated test device (not riscv64: threaded host executor by default, reference kernels)")
     else()
-        message(STATUS "FlagOS: enabling SpacemiT K3 provider without spine-runtime (not riscv64: no device, serial test executor, reference kernels)")
+        message(STATUS "FlagOS: enabling SpacemiT K3 provider without spine-runtime (not riscv64: no device, threaded host test executor by default, reference kernels)")
     endif()
 endif()

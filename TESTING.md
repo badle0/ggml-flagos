@@ -17,7 +17,7 @@
 
 在 GitHub 托管的 `ubuntu-latest` 与 `macos-latest` 上运行，两个 provider 都配置为
 host 测试设备（`FLAGOS_SPACEMIT_HOST_TEST_DEVICE`、`FLAGOS_ILUVATAR_HOST_TEST_DEVICE`）
-——即 SpacemiT 串行 K3 模拟器与 Iluvatar mock CoreX 驱动，无需任何硬件。
+——即 SpacemiT host K3 模拟器（默认多线程并发模拟 8 个 tile，支持 barrier 同步；设 `FLAGOS_SPACEMIT_TEST_THREADS=0` 可在兼容测试中切换为串行执行）与 Iluvatar mock CoreX 驱动，无需任何硬件。
 
 | 检查 | 内容 |
 | --- | --- |

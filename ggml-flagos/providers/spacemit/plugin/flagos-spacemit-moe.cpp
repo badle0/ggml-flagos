@@ -6,15 +6,17 @@
 // the result does not depend on the number of tiles. ARGSORT, CLAMP and DIV are ggml-cpu's bits; SUM_ROWS is where
 // ggml-cpu sums in double (not with Accelerate, vDSP_sve); SOFT_MAX is ggml-cpu's scalar loop, whose exp and sum
 // ggml-cpu vectorizes on most hosts (ggml_vec_soft_max_f32), so it is close but not its bits.
-// One row is one tile's work: a single token's softmax or sort (one row of 256 experts) runs on one tile.
+// In the reference implementation, one row is one tile's work: a single token's softmax or sort (one row of 256
+// experts) runs on one tile.
 //
-// The RVV variants are SpacemiT's ggml-spacemit (branch mtmd-backend @ ddfb41ddc, ggml/src/ggml-spacemit/rvv_kernels.cpp):
-// forward_soft_max_plain_f32 (4467-4545) with rvv_softmax_exp_inplace_f32 (232-245), reduce_sum_f32m2_vlen1024
-// (136-140) and rvv_expf_approx_f32m2 (143-180), the last three in flagos-spacemit-rvv-math.h; forward_sum_rows<float>
-// (3128-3208). DIV runs flagos-spacemit-rvv-kernels.cpp's forward_binary (4e782bc), as ADD and MUL do. ARGSORT ports
-// SpacemiT's 256-expert RVV e32m8 rank-sort (scalar_kernels.cpp forward_argsort_f32) for single-row descending
-// [256, 1] across 8 tiles on VLEN=1024, preserving exact std::sort fallback on ties, signed-zero pairs, duplicate
-// infinities, or any NaN, and propagating collective spacemit_tile_sync() failures cleanly. Changes, each
+// The earlier RVV variants are SpacemiT's ggml-spacemit (branch mtmd-backend @ ddfb41ddc,
+// ggml/src/ggml-spacemit/rvv_kernels.cpp): forward_soft_max_plain_f32 (4467-4545) with rvv_softmax_exp_inplace_f32
+// (232-245), reduce_sum_f32m2_vlen1024 (136-140) and rvv_expf_approx_f32m2 (143-180), the last three in
+// flagos-spacemit-rvv-math.h; forward_sum_rows<float> (3128-3208). DIV runs flagos-spacemit-rvv-kernels.cpp's
+// forward_binary (4e782bc), as ADD and MUL do. ARGSORT ports SpacemiT's 256-expert RVV e32m8 rank-sort
+// (branch mtmd-backend @ a6d4a241, ggml/src/ggml-spacemit/scalar_kernels.cpp forward_argsort_f32) for single-row
+// descending [256, 1] across 8 tiles on VLEN=1024, preserving exact std::sort fallback on ties, signed-zero pairs,
+// duplicate infinities, or any NaN, and propagating collective spacemit_tile_sync() failures cleanly. Changes, each
 // marked "flagos": the row range comes from the tile; SOFT_MAX takes the maximum of the scaled row (the fork scaled the
 // source's maximum, wrong for a negative scale); SUM_ROWS accumulates tail-undisturbed (_tu), since its last pass of
 // fewer than VLMAX elements left the other lanes undefined and the reduction reads every lane. CLAMP has no RVV body in
@@ -46,9 +48,10 @@
 
 namespace {
 
-// FLAGOS_SPACEMIT_ARGSORT_STATS=<path|stderr|1> (diagnostic/test): when set and non-empty, counts argsort.f32
-// calls on tile 0 and flushes a summary line on stream destroy (stderr for "1", "stderr", "-"; otherwise appended
-// to <path>). Zero overhead when unset (one cached atomic check on tile 0).
+// FLAGOS_SPACEMIT_ARGSORT_STATS=<path|stderr|1> (diagnostic/test, opt-in): when set and non-empty, counts argsort.f32
+// calls on tile 0 in process-global counters shared across streams and flushes a summary line on stream destroy
+// (stderr for "1", "stderr", "-"; otherwise appended to <path>). When unset, the disabled path still performs a cached
+// switch check on tile 0 per invocation and an atomic exchange on stream teardown; keep unset during throughput runs.
 struct argsort_stats_path_state {
     std::mutex  mutex;
     std::string path;

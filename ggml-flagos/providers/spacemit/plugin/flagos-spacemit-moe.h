@@ -14,7 +14,9 @@ bool spacemit_kernel_sum_rows_f32(spacemit_tile * tile, ggml_tensor * dst);
 bool spacemit_kernel_clamp_f32(spacemit_tile * tile, ggml_tensor * dst);
 bool spacemit_kernel_div_f32(spacemit_tile * tile, ggml_tensor * dst);
 
-// FLAGOS_SPACEMIT_ARGSORT_STATS=<path|stderr|1> (diagnostic/test): zero overhead when unset; flushes on stream destroy
+// FLAGOS_SPACEMIT_ARGSORT_STATS=<path|stderr|1> (diagnostic/test, opt-in): disabled path still checks the cached
+// switch on tile 0 and exchanges counters on stream teardown; enabled counters are shared across streams and flush on
+// stream destroy (keep unset during throughput runs)
 uint32_t spacemit_argsort_stats_on();
 void     spacemit_argsort_stats_flush();
 // test-only (spacemit_argsort_stats_take_fn): tile-0 counters since the last take or flush

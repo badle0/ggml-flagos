@@ -26,7 +26,8 @@ class spacemit_executor {
     virtual const char * name() const = 0;
 };
 
-// spine-runtime executor on the AI cores; without spine-runtime (non-riscv64 builds) a serial stand-in for tests
+// spine-runtime executor on the AI cores; without spine-runtime (non-riscv64 builds) a host test executor
+// (threaded by default; FLAGOS_SPACEMIT_TEST_THREADS=0 selects serial execution for compatible tests)
 std::unique_ptr<spacemit_executor> spacemit_executor_create(uint32_t n_cores);
 
 // test-only: the steps the executors have launched since the last call

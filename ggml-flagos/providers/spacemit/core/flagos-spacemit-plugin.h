@@ -118,8 +118,10 @@ enum {
 struct spacemit_run_stats;  // diagnostic per-step clock reads, filled by the plugin's tiles
 
 // Test/diagnostic extensions (not part of the stable contract): test counters and per-tile clock reads, resolved by
-// name through get_proc_address, one typedef per name. NULL for every name in a release plugin. Here the two the
-// core resolves; the names only the check program resolves are in plugin/flagos-spacemit-test-api.h
+// name through get_proc_address, one typedef per name. The current plugin resolves its known diagnostic and test
+// entry points in release builds too (plugin_get_proc_address) and returns NULL for unknown names; callers must still
+// tolerate NULL from any plugin that omits them. Here the two the core resolves; the names only the check program
+// resolves are in plugin/flagos-spacemit-test-api.h
 typedef void (*spacemit_run_stats_attach_fn)(spacemit_plugin_stream * stream, struct spacemit_run_stats * stats);
 // test-only: the kernel switches' generation, which every reset moves; the core's plan cache keys on it
 // (configuration word), so a switch that changes the step list cannot reuse a cached plan
