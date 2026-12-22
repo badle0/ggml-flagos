@@ -60,6 +60,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -2241,9 +2242,234 @@ static int check_q8_dense_m8(ggml_backend_dev_t dev, bool host) {
         }
         ggml_backend_free(backend);
     }
+    // Explicit dispatch and runtime fallback coverage for single-step mul_mat.q8_prefill (C6).
+    int n_fb_ok = 0, n_fb_total = 0;
+    {
+        const spacemit_plugin_v1 * table = spacemit_plugin_table(spacemit_device_plugin(dev));
+        REQUIRE(table != nullptr);
+        spacemit_ops ops;
+        std::string  detail;
+        REQUIRE(spacemit_ops_bind(table, &ops, &detail));
+        const ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+        uint32_t                         n_k  = 0;
+        const spacemit_plugin_kernel *   kt   = table->kernels(&n_k);
+        REQUIRE(kt != nullptr);
+        const spacemit_plugin_kernel * k_q8_prefill = nullptr;
+        for (uint32_t i = 0; i < n_k; i++) {
+            if (kt[i].name != nullptr && std::strcmp(kt[i].name, "mul_mat.q8_prefill") == 0) {
+                k_q8_prefill = &kt[i];
+                break;
+            }
+        }
+        REQUIRE(k_q8_prefill != nullptr && k_q8_prefill->fn != nullptr && k_q8_prefill->workspace_size != nullptr);
+
+        mm_weight w;
+        REQUIRE(w.init(dev, 2048, 256, 2048 * 3 + 256, GGML_TYPE_Q8_0, false));
+        mm_run run128, run48, run64;
+        REQUIRE(run128.init(dev, w, 128, 128 * 7 + 256));
+        REQUIRE(run48.init(dev, w, 48, 48 * 7 + 256));
+        REQUIRE(run64.init(dev, w, 64, 64 * 7 + 256));
+
+        // 1. Plan-time dispatch contract: eligible M=64/128 claim 1-step mul_mat.q8_prefill;
+        //    ineligible M=48 and FLAGOS_SPACEMIT_MM=split fall back to 2-step mul_mat.quantize + mul_mat.gemm.
+        {
+            env_override tcm_ov("FLAGOS_SPACEMIT_TEST_TCM", "393216");
+            env_override mm_def("FLAGOS_SPACEMIT_MM", nullptr);
+            const spacemit_op * op128 = spacemit_find_op(ops, run128.y, buft);
+            const spacemit_op * op64  = spacemit_find_op(ops, run64.y, buft);
+            const spacemit_op * op48  = spacemit_find_op(ops, run48.y, buft);
+            const bool          d128  = op128 != nullptr && op128->n_steps == 1 && op128->steps[0] == k_q8_prefill;
+            const bool          d64   = op64 != nullptr && op64->n_steps == 1 && op64->steps[0] == k_q8_prefill;
+            const bool          d48   = op48 != nullptr && op48->n_steps == 2 &&
+                                        std::strcmp(op48->steps[0]->name, "mul_mat.quantize") == 0;
+            env_override        mm_sp("FLAGOS_SPACEMIT_MM", "split");
+            const spacemit_op * op_sp = spacemit_find_op(ops, run128.y, buft);
+            const bool          dsp   = op_sp != nullptr && op_sp->n_steps == 2 &&
+                                        std::strcmp(op_sp->steps[0]->name, "mul_mat.quantize") == 0;
+            for (const std::pair<const char *, bool> & chk :
+                 { std::make_pair("dispatch m128", d128), std::make_pair("dispatch m64", d64),
+                   std::make_pair("reject m48", d48), std::make_pair("reject split", dsp) }) {
+                n_fb_total++;
+                if (!chk.second) {
+                    std::fprintf(stderr, "FAIL: q8_prefill %s\n", chk.first);
+                    g_failures++;
+                } else {
+                    n_fb_ok++;
+                }
+            }
+        }
+
+        // Compute CPU reference for run64 once for direct fallback verification.
+        REQUIRE(ggml_backend_graph_compute(cpu, run64.g_cpu) == GGML_STATUS_SUCCESS);
+        std::vector<float> ref64(ggml_nelements(run64.y_ref));
+        ggml_backend_tensor_get(run64.y_ref, ref64.data(), 0, ggml_nbytes(run64.y_ref));
+
+        // 2. Host executor end-to-end runtime fallback: executor has no TCM or 4 KiB TCM while
+        //    plan-time support check sees 384 KiB TCM, forcing mul_mat.q8_prefill's runtime fallback
+        //    in both serial (sync == nullptr) and threaded (sync != nullptr) host modes.
+        if (host) {
+            for (const char * exec_tcm : { (const char *) nullptr, "4096" }) {
+                for (const char * threads : { (const char *) nullptr, "1" }) {
+                    ggml_backend_t backend = nullptr;
+                    {
+                        env_override tcm_exec("FLAGOS_SPACEMIT_TEST_TCM", exec_tcm);
+                        env_override thr("FLAGOS_SPACEMIT_TEST_THREADS", threads);
+                        backend = ggml_backend_dev_init(dev, nullptr);
+                    }
+                    REQUIRE(backend != nullptr);
+                    {
+                        env_override tcm_plan("FLAGOS_SPACEMIT_TEST_TCM", "393216");
+                        const std::vector<float> nan(ggml_nelements(run64.y), NAN);
+                        ggml_backend_tensor_set(run64.y, nan.data(), 0, ggml_nbytes(run64.y));
+                        const double e = run64.compare(dev, backend, cpu);
+                        n_fb_total++;
+                        if (e < 0.0 || e > k_mul_mat_max_nmse) {
+                            std::fprintf(stderr, "FAIL: q8_prefill host fallback tcm=%s threads=%s: %.3e\n",
+                                         exec_tcm != nullptr ? exec_tcm : "none",
+                                         threads != nullptr ? threads : "serial", e);
+                            g_failures++;
+                        } else {
+                            n_fb_ok++;
+                            max_nmse = std::max(max_nmse, e);
+                        }
+                    }
+                    ggml_backend_free(backend);
+                }
+            }
+        }
+
+        // 3. Direct kernel runtime fallback tests (non-pow2 nth=3, small TCM=4096, split env,
+        //    serial tcm=nullptr, and barrier failure propagation). Run only on host or scalar
+        //    reference mode (GGML_FLAGOS_KERNEL_VARIANTS=0), since X100 test threads on physical
+        //    K3 cannot execute A100-only IME2 instructions directly.
+        if (host || *reference_label() != '\0') {
+            struct test_barrier {
+                std::mutex              mu;
+                std::condition_variable cv;
+                uint32_t                nth    = 0;
+                uint32_t                arrived = 0;
+                uint32_t                gen    = 0;
+                std::atomic<uint32_t>   calls{ 0 };
+                bool                    fail   = false;
+            };
+            const auto barrier_sync = [](spacemit_tile * t) -> bool {
+                auto * b = static_cast<test_barrier *>(t->sync_ctx);
+                b->calls.fetch_add(1, std::memory_order_relaxed);
+                std::unique_lock<std::mutex> lk(b->mu);
+                const uint32_t               g = b->gen;
+                if (++b->arrived == b->nth) {
+                    b->arrived = 0;
+                    b->gen++;
+                    b->cv.notify_all();
+                } else {
+                    b->cv.wait(lk, [&] { return b->gen != g; });
+                }
+                return !b->fail;
+            };
+
+            const size_t       ws = k_q8_prefill->workspace_size(run64.y, 8);
+            std::vector<uint8_t> workspace(ws, 0);
+            struct fb_case {
+                const char * name;
+                uint32_t     nth;
+                size_t       tcm_size;
+                bool         threaded;
+                const char * mm_env;
+                bool         fail_sync;
+            };
+            const fb_case fb_cases[] = {
+                { "nth=3 threaded",       3, 393216, true,  nullptr, false },
+                { "tcm=4096 threaded",    8, 4096,   true,  nullptr, false },
+                { "split env threaded",   8, 393216, true,  "split", false },
+                { "tcm=none serial",      8, 0,      false, nullptr, false },
+                { "sync fail collective", 4, 0,      true,  nullptr, true  },
+            };
+            for (const fb_case & fc : fb_cases) {
+                env_override                   mm_case("FLAGOS_SPACEMIT_MM", fc.mm_env);
+                std::vector<std::vector<uint8_t>> tcms(fc.nth, std::vector<uint8_t>(fc.tcm_size, 0));
+                std::vector<float>             nan(ggml_nelements(run64.y), NAN);
+                ggml_backend_tensor_set(run64.y, nan.data(), 0, ggml_nbytes(run64.y));
+                std::fill(workspace.begin(), workspace.end(), 0);
+                test_barrier bar;
+                bar.nth  = fc.nth;
+                bar.fail = fc.fail_sync;
+
+                std::atomic<bool> all_ok{ true };
+                if (fc.threaded) {
+                    std::vector<std::thread> threads;
+                    threads.reserve(fc.nth);
+                    for (uint32_t ith = 0; ith < fc.nth; ith++) {
+                        threads.emplace_back([&, ith]() {
+                            spacemit_tile tile = {
+                                ith,
+                                fc.nth,
+                                fc.tcm_size > 0 ? tcms[ith].data() : nullptr,
+                                fc.tcm_size,
+                                workspace.data(),
+                                ws,
+                                nullptr,
+                                barrier_sync,
+                                &bar,
+                            };
+                            if (!k_q8_prefill->fn(&tile, run64.y)) {
+                                all_ok.store(false, std::memory_order_relaxed);
+                            }
+                        });
+                    }
+                    for (std::thread & th : threads) {
+                        th.join();
+                    }
+                } else {
+                    for (uint32_t ith = 0; ith < fc.nth; ith++) {
+                        spacemit_tile tile = {
+                            ith,
+                            fc.nth,
+                            fc.tcm_size > 0 ? tcms[ith].data() : nullptr,
+                            fc.tcm_size,
+                            workspace.data(),
+                            ws,
+                            nullptr,
+                            nullptr,
+                            nullptr,
+                        };
+                        if (!k_q8_prefill->fn(&tile, run64.y)) {
+                            all_ok.store(false, std::memory_order_relaxed);
+                        }
+                    }
+                }
+
+                n_fb_total++;
+                if (fc.fail_sync) {
+                    const bool ok = !all_ok.load() && bar.calls.load() == fc.nth;
+                    if (!ok) {
+                        std::fprintf(stderr, "FAIL: q8_prefill fallback %s: ok=%d sync_calls=%u\n", fc.name,
+                                     (int) all_ok.load(), bar.calls.load());
+                        g_failures++;
+                    } else {
+                        n_fb_ok++;
+                    }
+                } else {
+                    std::vector<float> got(ggml_nelements(run64.y));
+                    ggml_backend_tensor_get(run64.y, got.data(), 0, ggml_nbytes(run64.y));
+                    const double e        = nmse(got.data(), ref64.data(), got.size());
+                    const bool   sync_ok  = !fc.threaded || bar.calls.load() == fc.nth;
+                    if (!all_ok.load() || !sync_ok || !std::isfinite(e) || e > k_mul_mat_max_nmse) {
+                        std::fprintf(stderr, "FAIL: q8_prefill fallback %s: ok=%d sync_calls=%u nmse=%.3e\n", fc.name,
+                                     (int) all_ok.load(), bar.calls.load(), e);
+                        g_failures++;
+                    } else {
+                        n_fb_ok++;
+                        max_nmse = std::max(max_nmse, e);
+                    }
+                }
+            }
+        }
+    }
+
     ggml_backend_free(cpu);
-    std::printf("q8m8     dense Q8_0 prefill M1..128 + N=260 partial-N32 + tails with 384 KiB TCM: %d/%d ok (max NMSE %.2e)%s\n",
-                n_ok, n_total, max_nmse, reference_label());
+    std::printf("q8m8     dense Q8_0 prefill M1..128 + N=260 partial-N32 + tails with 384 KiB TCM: %d/%d ok, "
+                "q8_prefill dispatch/fallback %d/%d ok (max NMSE %.2e)%s\n",
+                n_ok, n_total, n_fb_ok, n_fb_total, max_nmse, reference_label());
     return 0;
 }
 
