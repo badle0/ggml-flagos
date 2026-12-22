@@ -74,27 +74,12 @@ inline std::vector<flagos_core_diag_step> spacemit_diag_steps_from(const std::ve
 
 std::string spacemit_step_label(const std::vector<flagos_core_diag_step> & steps, size_t index);
 
-using spacemit_launch_kind = flagos_core_launch_kind;
-
 inline void spacemit_diagnostics_reset() {
     flagos_core_diagnostics_reset();
 }
 
-inline spacemit_launch_kind spacemit_launch_mode() {
-    return flagos_core_launch_mode();
-}
-
 inline bool spacemit_op_disabled(enum ggml_op op) {
     return flagos_core_op_disabled(op, "FlagOS SpacemiT");
-}
-
-inline bool spacemit_trace_launch() {
-    return flagos_core_trace_launch();
-}
-
-inline void spacemit_trace_steps(const std::vector<spacemit_plugin_step> & steps,
-                                 const std::vector<const char *> & names) {
-    flagos_core_trace_steps(spacemit_diag_steps_from(steps, names), "FlagOS SpacemiT");
 }
 
 class spacemit_stats_file {

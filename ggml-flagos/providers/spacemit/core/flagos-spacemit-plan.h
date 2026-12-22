@@ -17,16 +17,8 @@ inline spacemit_plan_mode spacemit_plan_mode_get() {
     return flagos_core_plan_mode_get();
 }
 
-inline void spacemit_plan_mode_reset() {
-    flagos_core_plan_mode_reset();
-}
-
 inline spacemit_plan_counters spacemit_plan_counters_take() {
     return flagos_core_plan_counters_take();
-}
-
-inline void spacemit_plan_counters_add(spacemit_plan_result result) {
-    flagos_core_plan_counters_add(result);
 }
 
 class spacemit_plan_cache {
