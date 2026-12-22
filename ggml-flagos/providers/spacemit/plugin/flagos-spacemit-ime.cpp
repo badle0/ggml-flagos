@@ -488,7 +488,112 @@ q8_ime2_prefill_plan plan_q8_ime2_prefill(int64_t m, int64_t n, int64_t k_blocks
     return plan;
 }
 
+void run_q8_ime2_prefill(const spacemit_tile & tile, const mm_dims & d, const q8_ime2_prefill_plan & plan,
+                         const float * feature, const uint8_t * w, float * out, bool reference) {
+    const int64_t ith      = tile.ith;
+    const int64_t nth      = tile.nth;
+    uint8_t *     tcm      = static_cast<uint8_t *>(tile.tcm);
+    if (ith == 0) {
+        g_path_a.fetch_add(1, std::memory_order_relaxed);
+    }
+    const bool    direct_b = plan.direct_b;
+    const int64_t n_parts  = plan.n_parts;
+    const int64_t rows     = d.m / (nth / n_parts);
+    const int64_t tile_m   = plan.tile_m;
+    const int64_t tile_n   = plan.tile_n;
+    const int64_t a_bytes  = tile_m * d.a_row_bytes;
+    const int64_t b_bytes  = direct_b ? 0 : tile_n * d.b_row_bytes;
+    uint8_t *     a        = tcm;
+    uint8_t *     b        = a + a_bytes;
+    const int64_t n0       = (ith % n_parts) * tile_n;
+    const int64_t m0       = (ith / n_parts) * (direct_b ? tile_m : rows);
+    const int64_t step     = direct_b ? nth : 1;
+    for (int64_t offset = 0; offset < rows; offset += tile_m) {
+        const int64_t m = m0 + offset * step;
+        for (int64_t i = 0; i < tile_m; i += row_align) {
+            spacemit_ime::q8_0_quantize_4rows_sym(feature + (m + i) * d.k, (size_t) d.k,
+                                                  a + i * d.a_row_bytes, reference);
+        }
+        for (int64_t n = n0; n < d.n; n += n_parts * tile_n) {
+            const int64_t   count = std::min(tile_n, d.n - n);
+            const uint8_t * panel = w + n * d.b_row_bytes;
+            if (!direct_b) {
+                spacemit_ime::copy(b, panel, (size_t) b_bytes);
+                panel = b;
+            }
+            for (int64_t i = 0; i < tile_m; i += q8_ime2_prefill_plan::kernel_rows) {
+                spacemit_ime::q8_0_gemm_m8(a + i * d.a_row_bytes, panel, out + (m + i) * d.n + n,
+                                           (size_t) count, (size_t) d.k_blocks, (size_t) d.n, reference);
+            }
+        }
+    }
+}
+
 }  // namespace
+
+bool spacemit_mul_mat_q8_prefill_supported(const ggml_tensor * op) {
+    if (op == nullptr || op->op != GGML_OP_MUL_MAT || op->src[2] != nullptr || op->src[3] != nullptr) {
+        return false;
+    }
+    if (mm_setting_from_env() != mm_setting::fit_staged) {
+        return false;
+    }
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * x = op->src[1];
+    if (w == nullptr || x == nullptr || w->view_src != nullptr || w->ne[2] != 1 || w->ne[3] != 1) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(op) ||
+        x->ne[0] != w->ne[0] || op->ne[0] != w->ne[1] || op->ne[1] != x->ne[1] || op->ne[2] != x->ne[2] ||
+        op->ne[3] != x->ne[3]) {
+        return false;
+    }
+    const ggml_prec p1 = ggml_prec_get_src(op, 1);
+    if (p1 != GGML_PREC_UNDEFINED && p1 < GGML_PREC_Q8) {
+        return false;
+    }
+    const spacemit_layout layout = spacemit_weight_layout(w);
+    if (layout != spacemit_layout::q8_0_32x32 && layout != spacemit_layout::q4_1_q8_0_32x32 &&
+        layout != spacemit_layout::q6_k_q8_0_32x32 && layout != spacemit_layout::q5_0_q8_0_32x32 &&
+        layout != spacemit_layout::f32_q8_0_32x32) {
+        return false;
+    }
+#if defined(GGML_FLAGOS_SPACEMIT_SPERT)
+    const int64_t tcm_est = 384 * 1024;
+#else
+    const char *  tv      = std::getenv("FLAGOS_SPACEMIT_TEST_TCM");
+    const int64_t tcm_est = tv != nullptr ? (int64_t) std::max(0LL, std::atoll(tv)) : 0;
+#endif
+    if (tcm_est <= 0) {
+        return false;
+    }
+    const mm_dims d = mm_dims_of(op);
+    return plan_q8_ime2_prefill(d.m, d.n, d.k_blocks, 8, d.a_row_bytes, d.b_row_bytes, tcm_est).valid();
+}
+
+bool spacemit_mul_mat_q8_prefill(spacemit_tile * tile_p, ggml_tensor * node) {
+    const spacemit_tile & tile      = *tile_p;
+    const mm_dims         d         = mm_dims_of(node);
+    const bool            reference = mm_use_reference();
+    if (mm_setting_from_env() == mm_setting::fit_staged && d.f == &k_q8_0_32x32 && tile.tcm != nullptr) {
+        const q8_ime2_prefill_plan plan =
+            plan_q8_ime2_prefill(d.m, d.n, d.k_blocks, tile.nth, d.a_row_bytes, d.b_row_bytes, (int64_t) tile.tcm_size);
+        if (plan.valid()) {
+            run_q8_ime2_prefill(tile, d, plan, static_cast<const float *>(node->src[1]->data),
+                                static_cast<const uint8_t *>(node->src[0]->data),
+                                static_cast<float *>(node->data), reference);
+            return true;
+        }
+    }
+    // Safe fallback if runtime tile count or TCM capacity differs from plan-time estimate.
+    if (!spacemit_mul_mat_quantize(tile_p, node)) {
+        return false;
+    }
+    if (tile_p->sync != nullptr && !spacemit_tile_sync(*tile_p)) {
+        return false;
+    }
+    return spacemit_mul_mat_gemm(tile_p, node);
+}
 
 bool spacemit_mul_mat_int8_plugin_supported(const ggml_tensor * op) {
     if (op == nullptr || op->src[0] == nullptr) {

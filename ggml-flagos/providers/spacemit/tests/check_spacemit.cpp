@@ -7627,8 +7627,9 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
         }
         return nullptr;
     };
-    const spacemit_plugin_kernel * k_quantize = entry("mul_mat.quantize");
-    const spacemit_plugin_kernel * k_gemm     = entry("mul_mat.gemm");
+    const spacemit_plugin_kernel * k_quantize   = entry("mul_mat.quantize");
+    const spacemit_plugin_kernel * k_gemm       = entry("mul_mat.gemm");
+    const spacemit_plugin_kernel * k_q8_prefill = entry("mul_mat.q8_prefill");
     const spacemit_plugin_kernel * k_direct   = entry("mul_mat.f16.direct");
     const spacemit_plugin_kernel * k_products = entry("mul_mat.f16.products");
     const spacemit_plugin_kernel * k_sum      = entry("mul_mat.f16.sum");
@@ -7678,7 +7679,9 @@ static int check_mul_mat_f16(ggml_backend_dev_t dev, bool host) {
     };
     const auto is_f16 = [&](const spacemit_op * op) { return is_f16_direct(op) || is_f16_splitk(op); };
     const auto is_int8 = [&](const spacemit_op * op) {
-        return op != nullptr && op->n_steps == 2 && op->steps[0] == k_quantize && op->steps[1] == k_gemm;
+        return op != nullptr &&
+               ((op->n_steps == 2 && op->steps[0] == k_quantize && op->steps[1] == k_gemm) ||
+                (k_q8_prefill != nullptr && op->n_steps == 1 && op->steps[0] == k_q8_prefill));
     };
     const auto by = [](const spacemit_op * op) { return std::string(op == nullptr ? "nothing" : op->steps[0]->name); };
 
