@@ -190,7 +190,7 @@ Qwen3.6-35B-A3B 每种量化只测 2 次。深度 0，新增 4 个 token，生�
 
 ### 复现本次测量
 
-按[测试指南的环境设置](../TESTING_cn.md#2-环境准备)准备 Linux K3，核对提交、子模块、构建选项、插件和 SPERT 加载路径。在仓库根目录的专用 Bash 会话中，将 `build` 设为 B 的独立 Release 构建目录，`models` 设为模型目录，`corpus` 设为语料文件。下列计时示例沿用同一套清理命令，先清除继承的运行时设置，再指定各自的后端和加载参数。复测前归档同名日志。
+按[测试指南的环境设置](../TESTING_cn.md#2-环境准备)准备 Linux K3，核对提交、子模块、构建选项、插件和 SPERT 加载路径。下列复现命令沿用构建时的 `sp`。本次实测使用 `sp=/usr/local`，自行解压 SDK 时请改用实际解压目录。在仓库根目录的专用 Bash 会话中，将 `build` 设为 B 的独立 Release 构建目录，`models` 设为模型目录，`corpus` 设为语料文件。下列计时示例沿用同一套清理命令，先清除继承的运行时设置，再指定各自的后端和加载参数。复测前归档同名日志。
 
 <details>
 <summary>实测输入文件的 SHA-256</summary>
@@ -208,7 +208,7 @@ ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61  Qwen3.6-35B-A3
 ```bash
 (
   set -eu
-  export LD_LIBRARY_PATH="/usr/local/lib:$build/bin"
+  export LD_LIBRARY_PATH="$sp/lib:$build/bin"
   unset -v GGML_BACKEND_PATH "${!GGML_FLAGOS_@}" "${!FLAGOS_SPACEMIT_@}" "${!LLAMA_ARG_@}"
   check=ggml-flagos/providers/spacemit/tools/spacemit_check.py
   (cd "$build" && ctest -L flagos --no-tests=error --output-on-failure)
@@ -234,7 +234,7 @@ ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61  Qwen3.6-35B-A3
   run_bench() {
     local dir=$1 label=$2 model=$3
     shift 3
-    LD_LIBRARY_PATH="/usr/local/lib:$dir/bin" GGML_BACKEND_PATH="$dir/bin/libggml-flagos.so" \
+    LD_LIBRARY_PATH="$sp/lib:$dir/bin" GGML_BACKEND_PATH="$dir/bin/libggml-flagos.so" \
       "$dir/bin/llama-bench" -m "$models/$model.gguf" -dev FlagOS:SpacemiT:0 \
       -ngl 99 -t 8 -fa 1 -lm mmap -lzm on -b 512 -o json "$@" \
       >"$results/$label.json" 2>"$results/$label.err"
@@ -265,13 +265,13 @@ ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61  Qwen3.6-35B-A3
   results=$(mktemp -d)
   echo "$results"
   opts=(-m "$models/Qwen3-4B-Q4_K_M.gguf" -f "$corpus" -c 512 --chunks 8 -t 8 -fa on -lv 4)
-  LD_LIBRARY_PATH="/usr/local/lib:$build/bin" "$build/bin/llama-perplexity" "${opts[@]}" \
+  LD_LIBRARY_PATH="$sp/lib:$build/bin" "$build/bin/llama-perplexity" "${opts[@]}" \
     -ngl 0 --kl-divergence-base "$results/cpu.bin" >"$results/cpu.log" 2>&1
   for arm in A B; do
     dir=$base
     if [ "$arm" = B ]; then dir=$build; fi
     for ub in 512 1; do
-      LD_LIBRARY_PATH="/usr/local/lib:$dir/bin" GGML_BACKEND_PATH="$dir/bin/libggml-flagos.so" \
+      LD_LIBRARY_PATH="$sp/lib:$dir/bin" GGML_BACKEND_PATH="$dir/bin/libggml-flagos.so" \
         "$dir/bin/llama-perplexity" "${opts[@]}" -dev FlagOS:SpacemiT:0 -ngl 99 \
         -b 512 -ub "$ub" --kl-divergence-base "$results/cpu.bin" --kl-divergence \
         >"$results/$arm-ub$ub.log" 2>&1
@@ -287,7 +287,7 @@ ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61  Qwen3.6-35B-A3
 ```bash
 (
   set -eu
-  export LD_LIBRARY_PATH="$build/bin:/usr/local/lib"
+  export LD_LIBRARY_PATH="$sp/lib:$build/bin"
   unset -v GGML_BACKEND_PATH "${!GGML_FLAGOS_@}" "${!FLAGOS_SPACEMIT_@}" "${!LLAMA_ARG_@}"
   for model in Qwen3-4B-Q4_0 Qwen3-4B-Q4_K_M; do
     out=$(mktemp -d "$build/depth-XXXXXXXX")
@@ -308,7 +308,7 @@ ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61  Qwen3.6-35B-A3
 (
   set -eu
   echo 'c0b58d3d5b3c7cca46944c7e9c5f9324bf80ed22b0be13dfe4f5bc915cba8b83  llama.cpp/README.md' | sha256sum -c -
-  export LD_LIBRARY_PATH="$build/bin:/usr/local/lib" NO_PROXY=127.0.0.1,localhost
+  export LD_LIBRARY_PATH="$sp/lib:$build/bin" NO_PROXY=127.0.0.1,localhost
   unset -v GGML_BACKEND_PATH "${!GGML_FLAGOS_@}" "${!FLAGOS_SPACEMIT_@}" "${!LLAMA_ARG_@}"
   ttft=ggml-flagos/providers/spacemit/tools/spacemit_ttft.py
   for model in Qwen3-4B-Q4_0 Qwen3-4B-Q4_K_M; do
@@ -342,7 +342,7 @@ ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61  Qwen3.6-35B-A3
   out=$(mktemp -d "$build/checks-XXXXXXXX")
   echo "$out"
   unset GGML_FLAGOS_PROVIDER_PATH GGML_FLAGOS_SPACEMIT_PROVIDER_PATH
-  export LD_LIBRARY_PATH="$bin:/usr/local/lib" GGML_BACKEND_PATH="$bin/libggml-flagos.so"
+  export LD_LIBRARY_PATH="$sp/lib:$bin" GGML_BACKEND_PATH="$bin/libggml-flagos.so"
   GGML_FLAGOS_PROVIDER_PATH="$bin/libflagos-provider-spacemit.so" \
     "$bin/llama-bench" --list-devices >"$out/before.out" 2>"$out/before.err"
   GGML_FLAGOS_PROVIDER_PATH="$bin/libflagos-provider-spacemit.so" \
@@ -364,7 +364,7 @@ ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61  Qwen3.6-35B-A3
   echo 'c0b58d3d5b3c7cca46944c7e9c5f9324bf80ed22b0be13dfe4f5bc915cba8b83  llama.cpp/README.md' | sha256sum -c -
   out=$(mktemp -d "$build/cancel-XXXXXXXX")
   echo "$out"
-  export LD_LIBRARY_PATH="$build/bin:/usr/local/lib" NO_PROXY=127.0.0.1,localhost
+  export LD_LIBRARY_PATH="$sp/lib:$build/bin" NO_PROXY=127.0.0.1,localhost
   python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
     --build-dir "$build" --model "$models/Qwen3-4B-Q4_0.gguf" \
     --out-dir "$out" --ime-build "$out/no-ime" --cases cancel --quick
@@ -442,6 +442,8 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
   `ops` 默认只计时。第二个示例增加 `--verify-ops`，脚本仅在 `ops` 首轮（`round=0`）向两端传入 `--verify`，后续轮次只计时。
   `--baseline-cpu` 选择 CPU 作为对比后端，不会开启逐算子校验。`accuracy` 独立检查模型的 PPL 和 KLD。
 
+两个示例均使用构建 FlagOS 时的 SPERT 目录。请先按[环境准备](../TESTING_cn.md#2-环境准备)设置 `sp`。
+
 **首次在 K3 上运行（含从零编译 `mtmd-backend`，示例指定 `Qwen3-4B-Q4_0`）**
 
 ```bash
@@ -450,7 +452,7 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_head2head.py \
   --flagos-build build-spacemit \
   --setup-mtmd ~/spacemit-llama-mtmd \
   --mtmd-ref v0.2.6 \
-  --spert-dir ~/spine-runtime \
+  --spert-dir "$sp" \
   --tcm-dir /path/to/tcm-tools \
   --models ~/models/Qwen3-4B-Q4_0.gguf \
   --ppl-text ~/ppl.txt \
@@ -465,6 +467,7 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_head2head.py \
   --flagos-build build-spacemit \
   --mtmd-build ~/spacemit-llama-mtmd/build \
   --mtmd-src ~/spacemit-llama-mtmd \
+  --spert-dir "$sp" \
   --models ~/models/Qwen3-4B-Q4_0.gguf \
   --ppl-text ~/ppl.txt \
   --suites ops,e2e,ttft,accuracy --verify-ops \

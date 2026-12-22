@@ -6,22 +6,29 @@ FlagOS 2.3 的真机测试面向云端 SpacemiT K3，使用 SPERT 0.7.2 和原�
 
 先复制一份[结果记录表](docs/spacemit-k3-test-results.csv)，按资源选测。所有 K3 用例先完成第 2 节。逐条检查退出码，非零即失败。保存实测版本、命令和日志。未选项保留 `NOT RUN`。
 
-| 手头资源 | 从哪里开始 | 可以验证什么 |
+下表列出 FlagOS 2.3 在云端 K3 上实测的四种 GGUF 配置。可按现有模型选测。精度测试另需文本语料。
+
+| 可用资源或测试目标 | 从哪里开始 | 可以验证什么 |
 | --- | --- | --- |
 | K3，无模型 | [环境准备](#2-环境准备) → [基本功能](#3-基本功能) → [算子正确性](#4-算子正确性) | 设备、插件、执行器和算子 |
-| 4B 或 35B GGUF | [模型推理](#5-模型推理) → [精度](#6-数值精度) → [性能](#7-性能) | 生成、放置、CPU 对照和吞吐。精度另需语料 |
+| Qwen3-4B GGUF（稠密模型），`Q4_0` 或 `Q4_K_M` | [模型推理](#5-模型推理) → [精度](#6-数值精度) → [性能](#7-性能) | 生成、放置、CPU 对照和不同上下文深度下的吞吐 |
+| Qwen3.6-35B-A3B GGUF（MoE），`Q4_0` 或 `UD-Q4_K_M` | [模型推理](#5-模型推理) → [精度](#6-数值精度) | 延迟内存映射下的生成、放置、CPU 对照和第 6 节的 PP128/TG32 吞吐 |
 | 需要验证请求处理 | [服务与恢复](#8-服务与恢复) | 单路服务、断开连接、超限及流式对话 |
 | Linux 或 macOS，无 K3 | [CI 覆盖](#9-ci-覆盖) | 模拟设备和主机集成 |
 
 ## 2. 环境准备
 
-在 Linux riscv64 K3 上打开专用 Bash 会话。准备 Git、CMake 3.18 以上、Ninja、Python 3.8 以上、支持 SpacemiT IME2 的 GCC 15 以上工具链和 SPERT 0.7.2。下文假设 SPERT 安装在 `/usr/local`。第 8 节的健康检查使用 curl。
+在 Linux riscv64 K3 上打开专用 Bash 会话。准备 Git、CMake 3.18 及以上、Ninja、Python 3.8 及以上和支持 SpacemiT IME2 的 GCC 15 及以上工具链。第 8 节的健康检查使用 curl。
 
-在新目录中核对发布方提供的 **ggml-flagos 标签和完整提交 SHA**。按标签检出时须看到 `Version OK`。若只提供提交 SHA，可直接在对应的独立检出目录执行 `git submodule update --init --recursive`，核对两份 SHA，跳过标签检查。
+**SPERT 0.7.2。** 如果 SDK 已安装在 `/usr/local`，保留下方的 `sp=/usr/local`。否则请[下载 Linux riscv64 SDK](https://github.com/spacemit-com/spine-runtime/releases/download/0.7.2/spine-runtime.riscv64.0.7.2.tar.gz)，用 `sha256sum` 校验压缩包后，在下载目录执行 `tar -xzf spine-runtime.riscv64.0.7.2.tar.gz -C "$HOME"`。再将构建命令中的路径改为 `sp="$HOME/spine-runtime.riscv64.0.7.2"`。确认 `$sp/include/spert.hpp` 和 `$sp/lib/libspert.so` 均存在。
+
+压缩包 SHA-256 为 `00fc10b33a8cd984e2fe4efed8fb7c3b64292e70fabd3ffb4687eaece332af16`。
+
+在新目录中核对发布方提供的 **ggml-flagos 标签和完整提交 SHA**。按标签检出时，先替换下方两个占位符，运行后看到 `Version OK` 再继续。若只提供提交 SHA，可直接在对应的独立检出目录执行 `git submodule update --init --recursive`，核对两份 SHA，跳过标签检查。
 
 ```bash
-read -r -p 'ggml-flagos tag > ' tag
-read -r -p 'ggml-flagos commit (40 hex) > ' expected
+tag='REPLACE_WITH_TAG'
+expected='REPLACE_WITH_FULL_COMMIT_SHA'
 git clone --branch "$tag" --recurse-submodules https://github.com/flagos-ai/ggml-flagos.git ggml-flagos-qa &&
 cd ggml-flagos-qa && git rev-parse HEAD && git submodule status --recursive &&
 test "$(git rev-parse HEAD)" = "$expected" && test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$expected" &&
@@ -37,7 +44,8 @@ bin="$build/bin"
 models="$HOME/models" corpus="$HOME/ppl.txt"
 dense="$models/Qwen3-4B-Q4_0.gguf"
 moe="$models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
-device=FlagOS:SpacemiT:0 sp=/usr/local
+device=FlagOS:SpacemiT:0
+sp=/usr/local
 unset -v GGML_BACKEND_PATH "${!GGML_FLAGOS_@}" "${!FLAGOS_SPACEMIT_@}" "${!LLAMA_ARG_@}"
 export LD_LIBRARY_PATH="$sp/lib:$bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export GGML_BACKEND_PATH="$bin/libggml-flagos.so"
@@ -115,10 +123,18 @@ gen=(-dev "$device" -ngl 99 -t 8 -c 2048 -no-cnv --temp 0 -n 32 -lv 4)
 
 ## 7. 性能
 
-第 6 节的综合验收已测空上下文 PP128 和 TG32。无语料时也可直接运行以下 4B 用例，将精度标为未测。第一条同时测主吞吐与深度。第二条用 Q4_0 单测空上下文 PP512。
+第 6 节的综合验收已测空上下文 PP128 和 TG32。无语料时也可直接运行以下 4B 用例，将精度标为未测。两项测试请分开运行。深度测试复用构建产物，每次将日志写入新建的 `$depth/logs-<模型名>/` 目录，保留第 6 节的验收记录。
 
 ```bash
-"${check[@]}" --model "$dense" --skip-cache --skip-server --depth
+depth=$(mktemp -d "$build/depth-XXXXXXXX") &&
+ln -s "$bin" "$depth/bin" &&
+python3 "$tools/spacemit_check.py" --build-dir "$depth" --model-only --model "$dense" \
+  --cpu-threads 8 --bench-gen 32 --skip-cache --skip-server --depth
+```
+
+有 4B Q4_0 模型时，可单独测空上下文 PP512。
+
+```bash
 "$bin/llama-bench" -m "$models/Qwen3-4B-Q4_0.gguf" -dev "$device" -ngl 99 -t 8 -fa 1 \
   -lm mmap -lzm on -p 512 -n 0 -b 512 -ub 512 -r 3 -o csv
 ```
@@ -154,7 +170,7 @@ LLAMA_ARG_LOAD_MODE=mmap LLAMA_ARG_LAZY_MODE=on LLAMA_ARG_FIT=off \
 确认端口 18080 空闲后启动 4B Q4_0。日志应显示全层卸载。在另一终端检查 `curl -i http://127.0.0.1:18080/health` 返回 200 后运行下方客户端，结束后按 Ctrl+C 停服。
 
 ```bash
-LD_LIBRARY_PATH="$build/bin:/usr/local/lib" GGML_BACKEND_PATH="$build/bin/libggml-flagos.so" \
+LD_LIBRARY_PATH="$sp/lib:$bin" GGML_BACKEND_PATH="$build/bin/libggml-flagos.so" \
   "$build/bin/llama-server" -m "$models/Qwen3-4B-Q4_0.gguf" -dev FlagOS:SpacemiT:0 \
   -ngl 99 -t 8 -np 1 -c 2048 --no-context-shift --cache-ram 0 -lv 4 \
   --host 127.0.0.1 --port 18080
@@ -249,4 +265,6 @@ PY
 
 ## 11. 延伸阅读
 
-[云端 K3 实测、历史对比及复现命令](docs/spacemit-k3-benchmarks.md) · [实体 K3 的 Qwen4 研究](docs/spacemit-qwen4-results.md) · [BI-V150 历史服务结果](docs/iluvatar-mentor-w4a16-exp-20261215.md)
+- [云端 K3 实测、历史对比及复现命令](docs/spacemit-k3-benchmarks.md)
+- [实体 K3 的 Qwen4 研究](docs/spacemit-qwen4-results.md)
+- [BI-V150 历史服务及模型验收结果](docs/iluvatar-mentor-w4a16-exp-20261215.md)

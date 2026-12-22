@@ -4,24 +4,31 @@
 
 FlagOS 2.3 hardware qualification covers cloud SpacemiT K3 with SPERT 0.7.2 and stock `llama.cpp b13186`. The Iluvatar CoreX provider remains included as a work in progress (WIP). This round used a mock CoreX driver on the host. Qwen4 and BI-V150 hardware tests are outside its scope.
 
-Copy the [results worksheet](docs/spacemit-k3-test-results.csv) and choose tests for the resources you have. Complete section 2 before any K3 test. Check each exit code. A nonzero exit means failure. Save the tested revisions, commands and logs. Leave unselected cases at `NOT RUN`.
+Copy the [results worksheet (Chinese)](docs/spacemit-k3-test-results.csv) and choose tests for the resources you have. Complete section 2 before any K3 test. Check each exit code. A nonzero exit means failure. Save the tested revisions, commands and logs. Leave unselected cases at `NOT RUN`.
+
+The table lists all four GGUF variants tested on cloud K3 for FlagOS 2.3. Choose the variant you have. Accuracy checks also require a text corpus.
 
 | Available resources or goal | Where to start | What to check |
 | --- | --- | --- |
 | K3 without a model | [Setup](#2-environment-setup) → [Basic checks](#3-basic-checks) → [Operator correctness](#4-operator-correctness) | Device discovery, plugin loading, executors and operators |
-| 4B or 35B GGUF | [Inference](#5-model-inference) → [Accuracy](#6-numerical-accuracy) → [Performance](#7-performance) | Generation, placement, CPU comparisons and throughput. Accuracy also requires a text corpus |
+| Qwen3-4B GGUF (dense), `Q4_0` or `Q4_K_M` | [Inference](#5-model-inference) → [Accuracy](#6-numerical-accuracy) → [Performance](#7-performance) | Generation, placement, CPU comparisons and throughput at different context depths |
+| Qwen3.6-35B-A3B GGUF (MoE), `Q4_0` or `UD-Q4_K_M` | [Inference](#5-model-inference) → [Accuracy](#6-numerical-accuracy) | Generation with lazy memory mapping, placement, CPU comparisons and PP128/TG32 throughput in section 6 |
 | Request handling | [Serving and recovery](#8-serving-and-recovery) | Single-slot serving, disconnects, context overflow and streaming chat |
 | Linux or macOS without K3 | [CI coverage](#9-ci-coverage) | Simulated devices and host integration |
 
 ## 2. Environment setup
 
-Open a dedicated Bash session on a Linux riscv64 K3. Install Git, CMake 3.18 or later, Ninja, Python 3.8 or later, a GCC 15 or later toolchain with SpacemiT IME2 support, and SPERT 0.7.2. The commands assume SPERT is under `/usr/local`. The health check in section 8 uses curl.
+Open a dedicated Bash session on a Linux riscv64 K3. Install Git, CMake 3.18 or later, Ninja, Python 3.8 or later and a GCC 15 or later toolchain with SpacemiT IME2 support. The health check in section 8 uses curl.
 
-In a fresh directory, verify the **ggml-flagos tag and full commit SHA** supplied for testing. For a tagged checkout, continue only if the command prints `Version OK`. If you received only a commit SHA, use a separate checkout at that revision, run `git submodule update --init --recursive` and verify both repository and submodule SHAs. Skip the tag check in that case.
+**SPERT 0.7.2.** If the SDK is already installed under `/usr/local`, keep `sp=/usr/local` below. Otherwise, [download the Linux riscv64 SDK](https://github.com/spacemit-com/spine-runtime/releases/download/0.7.2/spine-runtime.riscv64.0.7.2.tar.gz), verify the archive with `sha256sum`, then run `tar -xzf spine-runtime.riscv64.0.7.2.tar.gz -C "$HOME"` from the download directory. Set `sp="$HOME/spine-runtime.riscv64.0.7.2"` in the build block. Check that `$sp/include/spert.hpp` and `$sp/lib/libspert.so` exist.
+
+Archive SHA-256 `00fc10b33a8cd984e2fe4efed8fb7c3b64292e70fabd3ffb4687eaece332af16`
+
+In a fresh directory, verify the **ggml-flagos tag and full commit SHA** supplied for testing. For a tagged checkout, replace both placeholders before running the block. Continue only if it prints `Version OK`. If you received only a commit SHA, use a separate checkout at that revision, run `git submodule update --init --recursive` and verify both repository and submodule SHAs. Skip the tag check in that case.
 
 ```bash
-read -r -p 'ggml-flagos tag > ' tag
-read -r -p 'ggml-flagos commit (40 hex) > ' expected
+tag='REPLACE_WITH_TAG'
+expected='REPLACE_WITH_FULL_COMMIT_SHA'
 git clone --branch "$tag" --recurse-submodules https://github.com/flagos-ai/ggml-flagos.git ggml-flagos-qa &&
 cd ggml-flagos-qa && git rev-parse HEAD && git submodule status --recursive &&
 test "$(git rev-parse HEAD)" = "$expected" && test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$expected" &&
@@ -37,7 +44,8 @@ bin="$build/bin"
 models="$HOME/models" corpus="$HOME/ppl.txt"
 dense="$models/Qwen3-4B-Q4_0.gguf"
 moe="$models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf"
-device=FlagOS:SpacemiT:0 sp=/usr/local
+device=FlagOS:SpacemiT:0
+sp=/usr/local
 unset -v GGML_BACKEND_PATH "${!GGML_FLAGOS_@}" "${!FLAGOS_SPACEMIT_@}" "${!LLAMA_ARG_@}"
 export LD_LIBRARY_PATH="$sp/lib:$bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export GGML_BACKEND_PATH="$bin/libggml-flagos.so"
@@ -115,10 +123,18 @@ The greedy comparison includes the input echoed by `llama-completion`. Character
 
 ## 7. Performance
 
-Section 6 already measures PP128 and TG32 from an empty context. Without a corpus, run the following 4B tests directly and mark accuracy as untested. The first command measures the main rates and the depth series. The second measures PP512 from an empty context on Q4_0.
+Section 6 already measures PP128 and TG32 from an empty context. Without a corpus, run the following 4B tests directly and mark accuracy as untested. Run the two tests separately. The depth test reuses the build binaries and writes to a fresh `$depth/logs-<model name>/` directory to preserve the section 6 logs.
 
 ```bash
-"${check[@]}" --model "$dense" --skip-cache --skip-server --depth
+depth=$(mktemp -d "$build/depth-XXXXXXXX") &&
+ln -s "$bin" "$depth/bin" &&
+python3 "$tools/spacemit_check.py" --build-dir "$depth" --model-only --model "$dense" \
+  --cpu-threads 8 --bench-gen 32 --skip-cache --skip-server --depth
+```
+
+With the 4B Q4_0 model, measure PP512 from an empty context separately.
+
+```bash
 "$bin/llama-bench" -m "$models/Qwen3-4B-Q4_0.gguf" -dev "$device" -ngl 99 -t 8 -fa 1 \
   -lm mmap -lzm on -p 512 -n 0 -b 512 -ub 512 -r 3 -o csv
 ```
@@ -154,7 +170,7 @@ LLAMA_ARG_LOAD_MODE=mmap LLAMA_ARG_LAZY_MODE=on LLAMA_ARG_FIT=off \
 Check that port 18080 is free, then start the 4B Q4_0 server. Confirm full offload in the logs. In a second terminal, check that `curl -i http://127.0.0.1:18080/health` returns 200 before running the client below. Stop the server with Ctrl+C when finished.
 
 ```bash
-LD_LIBRARY_PATH="$build/bin:/usr/local/lib" GGML_BACKEND_PATH="$build/bin/libggml-flagos.so" \
+LD_LIBRARY_PATH="$sp/lib:$bin" GGML_BACKEND_PATH="$build/bin/libggml-flagos.so" \
   "$build/bin/llama-server" -m "$models/Qwen3-4B-Q4_0.gguf" -dev FlagOS:SpacemiT:0 \
   -ngl 99 -t 8 -np 1 -c 2048 --no-context-shift --cache-ram 0 -lv 4 \
   --host 127.0.0.1 --port 18080
@@ -241,7 +257,7 @@ Both host platforms run `flagos-check-spacemit-exec-host` for synchronization er
 
 ## 10. Recording and reporting results
 
-Use one row per model and case in your [CSV copy](docs/spacemit-k3-test-results.csv). Enter `PASS` when the criteria are met, `FAIL` when a completed test misses them, or `BLOCKED` with a reason when the environment or inputs are unavailable. Add rows for reruns and optional cases such as CPU fallback, disconnects and overflow. State the expected result before running a custom case.
+Use one row per model and case in your [CSV copy (Chinese)](docs/spacemit-k3-test-results.csv). Enter `PASS` when the criteria are met, `FAIL` when a completed test misses them, or `BLOCKED` with a reason when the environment or inputs are unavailable. Add rows for reruns and optional cases such as CPU fallback, disconnects and overflow. State the expected result before running a custom case.
 
 - Record the tag, both commit SHAs, `uname -a`, build options, actual library paths, `sha256sum` hashes of the plugin and inputs, commands, exit codes, measurements and skipped checks.
 - Find quick-suite logs in `$build/logs-unit/` and acceptance logs in `$build/logs-<model filename without extension>/`. The service function prints each log directory. Keep `summary.txt`, raw output and error logs. Reruns overwrite logs with the same name.
@@ -249,4 +265,6 @@ Use one row per model and case in your [CSV copy](docs/spacemit-k3-test-results.
 
 ## 11. Further reading
 
-[Cloud K3 measurements, historical comparisons and reproduction commands (Chinese)](docs/spacemit-k3-benchmarks.md) · [Qwen4 on physical K3](docs/spacemit-qwen4-results.md) · [Historical BI-V150 serving and acceptance](docs/iluvatar-mentor-w4a16-exp-20261215.md)
+- [Cloud K3 measurements, historical comparisons and reproduction commands (Chinese)](docs/spacemit-k3-benchmarks.md)
+- [Qwen4 on physical K3](docs/spacemit-qwen4-results.md)
+- [Historical BI-V150 serving and model acceptance results](docs/iluvatar-mentor-w4a16-exp-20261215.md)

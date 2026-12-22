@@ -102,7 +102,8 @@ GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
 
 **Requirements:**
 - GCC >= 15 with SpacemiT IME2 instructions (`-march=rv64gcv_zfh_zvfh_zba_zicbop_xsmtvdotii`)
-- `spine-runtime` (`libspert`, tested against `0.6.3` / `0.7.2`)
+- [SpacemiT spine-runtime 0.7.2](https://github.com/spacemit-com/spine-runtime/releases/tag/0.7.2) (`libspert`) for FlagOS 2.3. Earlier tests also used `0.6.3`.
+  The example assumes you extracted the Linux riscv64 SDK under `$HOME`. For a system installation, set `FLAGOS_SPACEMIT_SPERT_DIR` to the installation prefix, such as `/usr/local`. See [SDK download and checksum](TESTING.md#2-environment-setup).
 - Do not combine `GGML_FLAGOS_SPACEMIT=ON` with `GGML_CPU_RISCV64_SPACEMIT=ON` in the same
   build (both claim K3 TCM resources)
 
@@ -111,7 +112,7 @@ GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
 ```bash
 cmake -S . -B build-spacemit -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DGGML_FLAGOS_SPACEMIT=ON -DGGML_FLAGOS_ILUVATAR=OFF \
-  -DFLAGOS_SPACEMIT_SPERT_DIR="$HOME/spine-runtime"
+  -DFLAGOS_SPACEMIT_SPERT_DIR="$HOME/spine-runtime.riscv64.0.7.2"
 cmake --build build-spacemit --target \
   ggml-flagos flagos-provider-spacemit \
   flagos-checks \
