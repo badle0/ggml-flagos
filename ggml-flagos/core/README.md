@@ -33,6 +33,32 @@ per-vendor provider adapters under `ggml-flagos/providers/<vendor>/`.
    - Plugin (`plugin/`): standalone shared library (`libflagos-provider-<vendor>.{so,dylib}`)
      loaded via `dlopen`; the only binary allowed to link vendor SDKs.
 
+### SpacemiT planning and execution
+
+The [SpacemiT adapter](../providers/spacemit/core/flagos-spacemit.cpp) validates
+computed nodes and records their selected operations before it emits steps.
+For graphs with fusion candidates it indexes tensor references by base tensor
+and node position. This index supports dependency checks during plan construction.
+The shared plan cache still holds one entry.
+
+Two consecutive computed `MUL_MAT_ID` projections can use one activation pack
+and two GEMMs. The [pair check](../providers/spacemit/core/flagos-spacemit-ops.cpp)
+requires the same activation and expert-ID tensors, a singleton activation
+dimension `ne[1]`, matching weight types, shapes and layouts, and a compatible
+reuse kernel. The first output must be disjoint from both shared inputs.
+
+The [plugin executor](../providers/spacemit/plugin/flagos-spacemit-exec.cpp)
+rejects invalid tile counts and releases oversized SPERT grants. Streams sharing
+an executor must request the same tile count. Tiles agree on a common scratch
+capacity and refresh their TCM views after negotiation, intra-step synchronization
+and non-final step barriers. Compact `Q6_K` uses that common capacity to decide
+whether paired tiles wait for each other.
+
+In a parallel launch, a kernel failure or loss of the agreed scratch capacity
+makes the tiles stop at the same grid barrier. If the runtime barrier itself
+fails, the executor reports failure without issuing another wait. Kernel
+selection and tile synchronization remain provider-local.
+
 ## Core Invariants
 
 ### 1. Zero Host Dereferences on Device Memory

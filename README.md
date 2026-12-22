@@ -22,10 +22,13 @@ SDKs. Hardware runtimes, drivers, and AOT kernel bundles live strictly behind C1
 plugin ABIs so new FlagOS hardware targets can be added without modifying `llama.cpp` or
 coupling the shared core to vendor toolchains.
 
+> **FlagOS 2.3 hardware testing covered cloud SpacemiT K3 only.** The release includes the Iluvatar CoreX provider for BI-V150 as a work in progress (WIP).
+> We checked CoreX integration with a mock driver on the host. BI-V150 hardware was outside this round. All BI-V150 measurements below come from earlier hardware tests.
+
 - [Why ggml-flagos](#why-ggml-flagos)
 - [See it work](#see-it-work) · [SpacemiT K3](#spacemit-k3-riscv64) · [Iluvatar BI-V150](#iluvatar-bi-v150-ivcore11)
 - [Supported today](#supported-today) · [Runtime configuration](#runtime-configuration)
-- [Validation harnesses](#validation-harnesses) · [Install](#install)
+- [Testing guide](TESTING.md) · [Validation harnesses](#validation-harnesses) · [Install](#install)
 - [Repository layout](#repository-layout) · [Community & License](#community)
 
 ---
@@ -36,9 +39,9 @@ coupling the shared core to vendor toolchains.
 | --- | --- |
 | **Drop-in for stock `llama.cpp`** | Builds out-of-tree against unmodified `llama.cpp` (`b13186`) and loads into stock binaries via `GGML_BACKEND_PATH`. No forked runtime or custom model loader. |
 | **Zero vendor SDKs in the core** | `libggml-flagos.so` contains the FlagOS registry, shared L0 backend/plan/diagnostics/loader layer, and thin vendor adapters. Vendor libraries (`libspert`, CoreX `libcuda`) link only into sibling `dlopen` plugins. |
-| **Native & FlagGems AOT execution** | **SpacemiT K3** executes RVV 1.0 + IME2 kernels (plugin ABI v4, whole-graph single-launch) on A100 AI cores via `spine-runtime`. **Iluvatar BI-V150** dispatches [FlagGems](https://github.com/flagos-ai/FlagGems) (`_iluvatar`) and `FlagGems-vllm` kernels compiled offline via [FlagTree](https://github.com/flagos-ai/FlagTree) `triton.compile(ASTSource)` with autotuning and CoreX graph capture. |
+| **Native & FlagGems AOT execution** | **SpacemiT K3** executes RVV 1.0 + IME2 kernels (plugin ABI v4, one launch per graph split by default) on A100 AI cores via `spine-runtime`. **Iluvatar BI-V150** dispatches [FlagGems](https://github.com/flagos-ai/FlagGems) (`_iluvatar`) plus optional `FlagGems-vllm` and local Triton kernels compiled offline via [FlagTree](https://github.com/flagos-ai/FlagTree) `triton.compile(ASTSource)` with autotuning and CoreX graph capture. |
 | **Host-testable without hardware** | Both providers ship host test devices — a multi-tile K3 simulator and a below-plugin `PROT_NONE` mock CoreX driver that catches any accidental host dereference of device memory — so core, loader, and op-dispatch tests run on any Linux or macOS machine. |
-| **Reproducible acceptance harnesses** | Provider scripts (`spacemit_check.py`, `spacemit_ttft.py`, `iluvatar_check.py`) verify link/symbol hygiene, `test-backend-ops`, CPU perplexity/KLD parity, multi-slot `llama-server` runs, and throughput. |
+| **Reproducible acceptance harnesses** | Provider scripts (`spacemit_check.py`, `spacemit_ttft.py`, `iluvatar_check.py`) run operator checks, compare perplexity and KLD against CPU results, check multi-slot `llama-server` responses and measure throughput. |
 
 <p align="center">
   <picture>
@@ -74,10 +77,10 @@ cmake --build build-host -j --target \
 > isolation. To reuse an existing local `llama.cpp` checkout at `b13186` instead of the
 > submodule, pass `-DFLAGOS_LLAMA_CPP_DIR=/path/to/llama.cpp`.
 
-Run the core and provider checks via CTest:
+Run the core, provider and SpacemiT executor checks (host and mock SPERT) via CTest.
 
 ```bash
-ctest --test-dir build-host -L flagos --output-on-failure
+(cd build-host && ctest -L flagos --no-tests=error --output-on-failure)
 ```
 
 Load `libggml-flagos.so` into stock `llama.cpp` via `GGML_BACKEND_PATH` (the backend locates
@@ -111,8 +114,7 @@ cmake -S . -B build-spacemit -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DFLAGOS_SPACEMIT_SPERT_DIR="$HOME/spine-runtime"
 cmake --build build-spacemit --target \
   ggml-flagos flagos-provider-spacemit \
-  flagos-check-provider flagos-check-target \
-  flagos-check-registry flagos-check-core flagos-check-spacemit \
+  flagos-checks \
   test-backend-ops llama-bench llama-completion llama-perplexity llama-server
 ```
 
@@ -129,9 +131,56 @@ GGML_BACKEND_PATH="$PWD/build-spacemit/bin/libggml-flagos.so" \
   ./build-spacemit/bin/llama-completion -m /path/to/model.gguf -ngl 999 -p "Hello" -n 64
 ```
 
-**K3 Performance vs. Stock `llama.cpp` CPU Mode (`-t 8`):**
+**How K3 runs a graph**
 
-All metrics below are measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, 100% layer offload, `graph splits = 1`, `eef0d2c` `--depth` `llama-bench` run) and reported as percentage throughput gains over stock `llama.cpp` (`b13186`) CPU execution (`-t 8`) on the same board:
+The SpacemiT adapter checks each operation and builds a tensor reference index when planning fusions. The ABI v4 plugin normally runs each graph split in one launch. It validates tile counts, refreshes each worker’s scratch memory (TCM) after synchronization and stops tiles together on a kernel failure.
+
+- **Dense prefill.** For eligible `Q8_0` layouts, the plugin selects tile and panel sizes to fit TCM. One step packs activations and runs the eight-row IME2 kernel. Other shapes retain the standard paths.
+- **Mixture of experts.** Compatible consecutive gate and up projections share packed activations. By default, K3 losslessly repacks 3-D `Q4_K` expert weights into `q4_k_native_32x256` at load time without requantization. The native kernel can process eight activation rows at once and pair rows in the tail.
+- **Routing and attention.** A single descending `ARGSORT` row of 256 scores can use all eight tiles. Ties and NaNs use the scalar sort. Flash Attention can share prepacked K/V for single-stream `D=128` prefill with 32 query heads, 8 KV heads and at least 64 query rows. Single-token decode and `D=256` keep their existing paths.
+
+**FlagOS 2.3 on cloud K3 · 2026-12-22**
+
+At `5e89a45` with SPERT 0.7.2 and `llama.cpp b13186`, the quick suite passed 59/59 checks. The separate model checks passed 60/60 across four models. Both 4B runs checked cache behavior and four-slot functionality, leaving concurrent performance unmeasured. The original model acceptance runs skipped cache and server checks for both 35B variants. The single-slot measurements below were separate.
+
+**Throughput gain over stock `llama.cpp` on the same board’s CPU.** `llama-bench` used eight threads, Flash Attention and an empty context with three repetitions and microbatch 128. PP128 processes 128 prompt tokens. TG32 generates 32 tokens in a separate test. Both sides used `-lm none` for 4B and lazy mmap for 35B.
+
+| GGUF model | PP128 vs CPU | TG32 vs CPU |
+| --- | ---: | ---: |
+| `Qwen3-4B-Q4_0` | +1,133.83% | +119.62% |
+| `Qwen3-4B-Q4_K_M` | +1,174.34% | +114.65% |
+| `Qwen3.6-35B-A3B-UD-Q4_K_M` | +674.46% | +119.13% |
+| `Qwen_Qwen3.6-35B-A3B-Q4_0` | +599.50% | +143.02% |
+
+**[4B throughput gains over CPU by starting depth](docs/spacemit-k3-benchmarks.md#4b-深度对比).** Each variant passed 6/6 checks in a separate depth run. Each side used microbatch 512 with one sample per cell. Depth d counts tokens already in context. Generation slowed on both sides at greater depth, more sharply on CPU.
+
+| 4B quantization | TG32 d0 | TG32 d1024 | TG32 d4096 | PP512 d4096 |
+| --- | ---: | ---: | ---: | ---: |
+| Q4_0 | +113.78% | +123.48% | +438.45% | +693.87% |
+| Q4_K_M | +115.89% | +116.63% | +411.46% | +749.61% |
+
+**4B `Q4_K_M` quality.** In the four-chunk acceptance run, forced and automatic Flash Attention each triggered a PPL warning (+2.82% vs CPU). Mean batch KLD was 0.040083. Both metrics met the +5% and 0.05 limits. Fast mode skipped single-token KLD.
+
+A separate eight-chunk check covered microbatches of 512 and 1. At 512, PPL on `5e89a45` was +1.62% relative to the CPU’s final PPL (10.4350) and +3.53% relative to the KL tool’s reconstructed reference (10.242750). The acceptance script uses the CPU’s final PPL as its denominator.
+
+**Throughput vs FlagOS `afcde02`.** Nine depth-zero `llama-bench` comparisons covered four variants with lazy mmap. On 4B, `Q4_0` PP512 rose 8.41% and `Q4_K_M` PP128 rose 17.29%. TG32 was effectively flat (+0.27% and −0.08%, respectively). On 35B, PP128 rose 26.07% for `UD-Q4_K_M` and 11.23% for `Q4_0`.
+
+**Process time.** In a separate 35B `Q4_0` probe, time outside the timed PP128 sample averaged 49.7 s on `afcde02` and 57.9 s on `5e89a45`. The cause remains open. See [measurements and reproduction commands](docs/spacemit-k3-benchmarks.md#flagos-23-云端-k3-实测).
+
+**[Single-slot HTTP serving](docs/spacemit-k3-benchmarks.md#单槽位服务实测) · absolute results on `5e89a45`.** Both 4B variants completed the full prompt grid. The first two metrics use 512 fresh tokens, with server prompt time for throughput and client time to first data for TTFT. Decode adds four fresh tokens to each cached depth and generates 128 tokens. Each cell reports the median of three runs.
+
+| 4B quantization | Server PP512 (tokens/s) | Client TTFT (ms) | Client decode d0 / d1024 / d4096 (tokens/s) |
+| --- | ---: | ---: | ---: |
+| Q4_0 | 281.64 | 1819.43 | 11.68 / 10.01 / 7.91 |
+| Q4_K_M | 242.78 | 2110.51 | 10.03 / 8.77 / 7.12 |
+
+With 4096 cached tokens and 110 new tokens, both variants exceeded the tool’s 1 s target for first data (medians of 1304.34 and 1422.77 ms).
+
+Each 35B variant handled just [two short requests](docs/spacemit-k3-benchmarks.md#35b-短请求) at d0 with four fresh tokens and 32 generated tokens. We did not sweep 35B prompt lengths or measure concurrent throughput. [Five supplemental functional checks](docs/spacemit-k3-benchmarks.md#补充功能检查) are separate from model acceptance.
+
+**Historical K3 throughput vs. stock `llama.cpp` CPU (`-t 8`)**
+
+These `b13186` results come from `spacemit_check.py --depth` at `eef0d2c` on K3 (`FlagOS:SpacemiT:0`, ABI v4, full offload, one graph split). Gains compare `llama-bench` throughput with the same board’s CPU. `d` is the initial context depth in tokens. The last column gives the change in perplexity.
 
 <p align="center">
   <picture>
@@ -141,15 +190,15 @@ All metrics below are measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v
   </picture>
 </p>
 
-| Model | `pp128` | `pp512 @ d4096` | `tg128` | `tg32 @ d1024` | `tg32 @ d4096` | PPL Δ vs. CPU |
+| Model | `pp128 @ d0` | `pp512 @ d4096` | `tg128 @ d0` | `tg32 @ d1024` | `tg32 @ d4096` | PPL Δ vs. CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `Qwen3-0.6B-Q4_0` | **+715%** | **+294%** | **+113%** | **+89%** | **+378%** | `-0.06%` |
 | `Qwen3-4B-Q4_0` | **+1,111%** | **+477%** | **+123%** | **+126%** | **+454%** | `-0.39%` |
 | `Qwen3-4B-Q4_K_M` | **+996%** | **+494%** | **+105%** | **+120%** | **+405%** | `+2.94%` |
 
-**K3 End-to-End `llama-server` Serving (`c = 1`, `FlagOS:SpacemiT:0`):**
+**Historical K3 `llama-server` serving (`c = 1`, `FlagOS:SpacemiT:0`)**
 
-Measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, `-t 8 -np 1 -c 8704 --cache-ram 0`, 100% layer offload, `graph splits = 1`, `repeats = 3`) via `spacemit_ttft.py` (`grid` `239/239` PASS, `decode` `9/9` PASS). All three models are measured on `llama.cpp` `b13186` (`d3178706c`; `Qwen3.6-35B-A3B-UD-Q4_K_M` uses `Q5_K` `i8i5`, and its `llama-server` rows were measured `2026-12-16`–`17`, prior to the `2026-12-18` lossless 3-D `q4_k_native_32x256` and chunk-32 IME2 `GATED_DELTA_NET` updates). `pp` rates are computed from `grid` (`d = 0`) server `prompt_ms p50`; `tg128` and decode latencies are from `decode` (`tail = 4`, `n_predict = 128`, `cache_prompt = True`, `ignore_eos = True`). Full per-depth latency tables are in [`TESTING.md`](TESTING.md#32-spacemit-k3-端到端-llama-server-服务评测):
+The `b13186` runs used `spacemit_ttft.py` with `-t 8 -np 1 -c 8704 --cache-ram 0`, full offload, one split and three repeats (`grid` 239/239, `decode` 9/9). Both `Q4_0` rows were measured on 2026-12-18 at `0ba8905`. The `UD-Q4_K_M` row dates to 2026-12-16–17, before native 3-D `Q4_K` and chunk-32 Gated DeltaNet. Prompt rates use median server `prompt_ms` at depth zero. Decode uses a four-token tail, 128 generated tokens, prompt caching and `ignore_eos`. See [per-depth results](docs/spacemit-k3-benchmarks.md#k3-历史单路服务).
 
 | Model | `llama.cpp` | `pp128` | `pp512` | `pp2048` | `pp4095` | `tg128 (d0)` | `tg128 @ d1024` | `tg128 @ d4096` | KV Buffer | Peak SoC |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -163,10 +212,12 @@ Measured on SpacemiT K3 (`FlagOS:SpacemiT:0`, plugin ABI v4, `-t 8 -np 1 -c 8704
 | `Qwen3.6-35B-A3B-Q4_0` | `94.39 / 95.97 / 99.15 ms` | `97.8 / 102.6 / 105.2 ms` | `12.18 / 12.43 / 12.85 s` | `950.1 / 1,816.0 ms` |
 | `Qwen3.6-35B-A3B-UD-Q4_K_M` | `118.29 / 119.53 / 122.66 ms` | `121.5 / 126.3 / 130.1 ms` | `15.26 / 15.46 / 15.89 s` | `1,130.7 / 2,433.0 ms` |
 
-- **Plugin ABI v4:** Whole-graph single-launch execution with intra-step `tile->sync()`, `n_tiles`-aware workspace sizing, and plugin-registered `PRIMARY_OP` dispatch so new kernels and weight layouts (`BF16` IME2, lossless 3-D `q4_k_native_32x256`, `Q4_K`, `Q5_K`, compact `Q6_K` LM-head, direct FP16, chunk-32 IME2 `GATED_DELTA_NET`, `D=256` pipelined FlashAttention, and Qwen4 sparse attention / `LIGHTNING_INDEXER` / `TOP_K` / `DSV4_HC_*`) live strictly inside `providers/spacemit/plugin/` with zero `core/` changes.
-- **Broad model offload (`llama.cpp` `b13186`):** The three dense models in the CPU-comparison table above (`Qwen3-0.6B-Q4_0`, `Qwen3-4B-Q4_0`, `Qwen3-4B-Q4_K_M`) pass full acceptance (`graph splits = 1`), as do Hybrid GDN (`Qwen3.5`), 35B MoE (`Qwen3.6-35B-A3B-Q4_0` `11/11` PASS, `pp128 +512%` / `tg32 +110%` vs. CPU `-t 8`, KLD `0.0065`; `Qwen3.6-35B-A3B-UD-Q4_K_M` `11/11` PASS, `pp128 +517%` / `tg32 +131%` vs. CPU `-t 8`, KLD `0.0117`), and **Qwen4-35B-A3B** (`qwen4exp`, `--load-mode mmap --lazy-mode on -fit off` on 32 GB K3: `Q4_0` `11/11` PASS, `pp128 +688%` / `tg32 +117%` vs. CPU `-t 8`, PPL `-0.57%`, KLD `0.0399`; `Q4_K_M` `11/11` PASS, `pp128 +747%` / `tg32 +105%` vs. CPU `-t 8`, PPL `-1.04%`, KLD `0.0239`). Full Qwen4 and cross-model regression logs are in [`docs/spacemit-qwen4-results.md`](docs/spacemit-qwen4-results.md).
+**Historical model acceptance (`b13186`)**
 
-> For our empirical evaluation comparing FlagGems AOT (`spine-triton`) against native RVV 1.0 + IME2 kernels on K3 (and why native RVV/IME2 remains the default for this release), see [`docs/spacemit-flaggems-aot-investigation.md`](docs/spacemit-flaggems-aot-investigation.md).
+[Model results](docs/spacemit-qwen4-results.md) distinguish two K3 environments. The percentages below compare PP128 and TG32 with stock CPU (`-t 8`), respectively.
+
+- **Cloud K3** (`34eec88` / `c18c26f`, SPERT 0.6.3). Qwen3.6-35B-A3B passed 11/11 checks for each model. `Q4_0` recorded +512% / +110% and mean KLD 0.0065. `UD-Q4_K_M` recorded +517% / +131% and mean KLD 0.0117.
+- **Physical 32 GB K3** (`83e735e`, `--lazy-mmap`). Qwen4-35B-A3B (`qwen4exp`) passed 11/11 checks for each model. `Q4_0` recorded +688% / +117%, PPL −0.57% and mean KLD 0.0399. `Q4_K_M` recorded +747% / +105%, PPL −1.04% and mean KLD 0.0239.
 
 ### Iluvatar BI-V150 (`ivcore11`)
 
@@ -218,9 +269,11 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 ./build-iluvatar/bin/llama-completion -m /path/to/model.gguf -ngl 999 -p "Hello" -n 64
 ```
 
-**BI-V150 End-to-End `llama-server` Serving (`FlagOS:Iluvatar:0`, `2,812` AOT kernels):**
+Three earlier [model acceptance runs](docs/iluvatar-mentor-w4a16-exp-20261215.md#6-historical-bi-v150-model-acceptance) on BI-V150 hardware passed 96/96 checks across seven configurations. The cold-start serving runs below were counted separately.
 
-Measured on Iluvatar BI-V150 (`ivcore11`, CoreX 4.5.0, `llama.cpp` `b13186`, `flag_gems==5.3.5`, zero `libcublas`, `-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`, `g = 1024`, `24/24` cold-start runs PASS, `37/37` layers offloaded, `graph splits = [2]`). Full 24-row tables are in [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md):
+**Historical BI-V150 `llama-server` serving (2026-12, `0ba8905`, `FlagOS:Iluvatar:0`, 2,812 AOT kernels)**
+
+The host mock checks integration only. These measurements used BI-V150 hardware (`ivcore11`, CoreX 4.5.0, `llama.cpp` `b13186`, `flag_gems==5.3.5`, zero `libcublas`, `-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`, `g = 1024`, `24/24` cold-start runs PASS, `37/37` layers offloaded, `graph splits = [2]`). See the full results in [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md).
 
 <p align="center">
   <picture>
@@ -243,10 +296,10 @@ Measured on Iluvatar BI-V150 (`ivcore11`, CoreX 4.5.0, `llama.cpp` `b13186`, `fl
 
 ### Hardware providers
 
-| Provider | Device name | Execution stack | `MUL_MAT` weight types | Validated model classes |
+| Provider | Device name | Execution stack | `MUL_MAT` weight types | Model classes tested across revisions |
 | --- | --- | --- | --- | --- |
 | **SpacemiT K3** (A100 AI cores) | `FlagOS:SpacemiT:0` | `spine-runtime` (`libspert`) + RVV 1.0 / IME2 (INT8/INT4/INT5 + FP16 dense `Q4_0`/`Q4_1`/`Q4_K` + lossless `BF16` & 3-D `q4_k_native_32x256` + compact `Q6_K` LM-head, ABI v4) | `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_K`, `Q8_0`, `Q6_K`, `BF16`, `F32` (plus 3-D expert `MUL_MAT_ID` for MoE) | Dense `Q4_0` / `Q4_K_M` (Llama / Qwen3), Hybrid GDN (Qwen3.5), MoE (`Qwen3.6-35B-A3B`), QSA + Hybrid GDN + MoE (`Qwen4-35B-A3B` `Q4_0` / `Q4_K_M`; MTP replay functional at `splits = 1`) |
-| **Iluvatar BI-V150** (`ivcore11`) | `FlagOS:Iluvatar:0` | CoreX Driver API (`libcuda.so` only) + FlagGems (`_iluvatar`), `FlagGems-vllm` & `tools/kernels/` AOT `.cubin` (`triton.compile` + CoreX SME + autotune) + CoreX graph capture | `F32`, `F16`, `BF16` (`linear_kernel` with CoreX SME, `mv_ws` small-M GEMV, `mv_kernel`, `bmm_kernel`), plus `Q4_0` (W4A16 decode & 2-step dequant+linear prefill) & `Q8_0` (W8A16) via load-time lossless repacking (and 3-D expert `MUL_MAT_ID` for MoE) | Dense FP16 (`Qwen3-0.6B/4B-F16`), Dense `Q4_0`/`Q8_0` (`Qwen3-0.6B/4B-Q4_0`, `Qwen3-0.6B-Q8_0`), MoE `Q4_0` (`OLMoE-1B-7B-Q4_0`), Hybrid GDN (`Qwen3.5-0.8B-Q8_0`) |
+| **Iluvatar BI-V150** (`ivcore11`, WIP) | `FlagOS:Iluvatar:0` | CoreX Driver API (`libcuda.so` only) + FlagGems (`_iluvatar`), `FlagGems-vllm` & `tools/kernels/` AOT `.cubin` (`triton.compile` + CoreX SME + autotune) + CoreX graph capture | `F32`, `F16`, `BF16` (`linear_kernel` with CoreX SME, `mv_ws` small-M GEMV, `mv_kernel`, `bmm_kernel`), plus `Q4_0` (W4A16 decode & 2-step dequant+linear prefill) & `Q8_0` (W8A16) via load-time lossless repacking (and 3-D expert `MUL_MAT_ID` for MoE) | Dense FP16 (`Qwen3-0.6B/4B-F16`), Dense `Q4_0`/`Q8_0` (`Qwen3-0.6B/4B-Q4_0`, `Qwen3-0.6B-Q8_0`), MoE `Q4_0` (`OLMoE-1B-7B-Q4_0`), Hybrid GDN (`Qwen3.5-0.8B-Q8_0`) |
 
 > **SpacemiT K3 load-time weight conversion behavior:** `Q4_0`, `Q5_0`, `Q8_0`, and `BF16` (`bf16_32x8` with static-scale panel trailer) repack losslessly. `Q4_1` is lossless in `q4_1_min_32x256` for 3-D experts with `K % 256 == 0` (falling back to `plain` otherwise) and for 2-D weights with `K % 256 == 0` (unless `FLAGOS_SPACEMIT_DENSE_Q4_1=q8`); 2-D `Q4_1` weights with `N % 32 == 0, K % 32 == 0` otherwise use lossy `Q8_0` requantization (`q4_1_q8_0_32x32`). `Q4_K` defaults to lossless `q4_k_native_32x256` (`4736 B` per `32x256` tile) for 3-D `MUL_MAT_ID` experts (`FLAGOS_SPACEMIT_Q4_K_LAYOUT=native`, opt-out `=q41`), and uses lossy `Q41Block<32, 32, 2>` for 2-D dense `Q4_K`; `Q5_K` uses lossy integer zero-point conversion (`nrow_block_q5_1<32>`). `Q6_K` uses lossless `q6_k_compact_32x256` for `output.weight` / `token_embd.weight` or `N >= 32768` weights under default `FLAGOS_SPACEMIT_Q6_COMPACT=auto` (or all 2-D `Q6_K` under `=all`), and lossy `Q8_0` requantization otherwise. 2-D `F32` MoE router weights (`*ffn_gate_inp*.weight`, excluding `shexp`, with `N % 32 == 0, K % 32 == 0`) are quantized to `Q8_0` by default (lossy; set `FLAGOS_SPACEMIT_ROUTER=f32` to keep plain `F32`).
 
@@ -256,7 +309,7 @@ Measured on Iluvatar BI-V150 (`ivcore11`, CoreX 4.5.0, `llama.cpp` `b13186`, `fl
 | --- | --- | --- |
 | **Elementwise & activations** | `ADD`, `MUL`, `SCALE`, `FILL` (`F32`/`F16`), `CLAMP`, `DIV`, `ABS`, `SQRT`, `SGN`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS` | `ADD`, `MUL`, `SCALE`, `FILL`, `CLAMP`, `DIV`, `SWIGLU`, `SILU`, `SIGMOID`, `SOFTPLUS`, `GELU`, `GELU_ERF`, `RELU` |
 | **Normalization & softmax** | `RMS_NORM` (+ fused `RMS_NORM+MUL`), `L2_NORM`, `SOFT_MAX`, `SUM_ROWS`, `DSV4_HC_PRE`, `DSV4_HC_POST` | `RMS_NORM`, `NORM` (LayerNorm), `L2_NORM`, `SOFT_MAX`, `SUM_ROWS` |
-| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256, IME2 `vfwmadot` tiled prefill, `D=256` KV prepack & pipelined decode, QSA `kv_rows`), `LIGHTNING_INDEXER` (head-folded IME2), `TOP_K`, `TOP_K_MASK`, `ggml_internal_top_k_rows` | `ROPE` (`NORMAL`, `NEOX`, `MROPE`, `IMROPE`), `FLASH_ATTN_EXT` (`F16` K/V `d=64, 128, 256`; `BF16` K/V `d=64, 128`; `F32` K/V `d=64, 128` (`g=1, 2, 4`); mask-scheduled CoreX-SME prefill v2 for `F16`/`BF16` `d=64, 128` + GQA-grouped masked Split-KV decode for `F16`/`BF16`) |
+| **Positional & attention** | `ROPE`, `FLASH_ATTN_EXT` (`F16` K/V, head dim up to 256, IME2 `vfwmadot` tiled prefill, shared KV prepacking for eligible `D=128` and `D=256` prefill, `D=256` pipelined decode, QSA `kv_rows`), `LIGHTNING_INDEXER` (head-folded IME2), `TOP_K`, `TOP_K_MASK`, `ggml_internal_top_k_rows` | `ROPE` (`NORMAL`, `NEOX`, `MROPE`, `IMROPE`), `FLASH_ATTN_EXT` (`F16` K/V `d=64, 128, 256`; `BF16` K/V `d=64, 128`; `F32` K/V `d=64, 128` (`g=1, 2, 4`); mask-scheduled CoreX-SME prefill v2 for `F16`/`BF16` `d=64, 128` + GQA-grouped masked Split-KV decode for `F16`/`BF16`) |
 | **Recurrent / state-space** | `SSM_CONV`, `CONV_2D_DW`, `GATED_DELTA_NET` (chunk-32 IME2 `c_qk` prefill, delayed-update RVV, 10-input replay for MTP/rollback) | `SSM_CONV`, `GATED_DELTA_NET` (via FlagGems `_iluvatar` + `FlagGems-vllm`) |
 | **Projections & MoE** | `MUL_MAT`, `MUL_MAT_ID`, `MUL_MAT_HADAMARD`, `ARGSORT` | `MUL_MAT` (`F32`/`F16`/`BF16` + W4A16 `Q4_0` / W8A16 `Q8_0`), `MUL_MAT_ID` (dense + W4A16/W8A16 MoE), `ARGSORT` |
 | **Tensor & indexing** | `GET_ROWS` (`F32`/`F16`/`BF16`/quantized incl. `IQ4_NL`), `SET_ROWS`, `CPY`, `CONT` (`F32`/`F16`/`BF16`/`I32`/`I16`), `DUP`, `CONCAT` (dim `0`/`1`), `REPEAT`, `PAD` | `GET_ROWS`, `SET_ROWS`, `CPY`, `CONT`, `DUP`, `CONCAT` (native or `_copy_kernel` fallback) |
@@ -287,6 +340,8 @@ Operator names above follow `test-backend-ops` case naming. Unsupported ops auto
 | `FLAGOS_SPACEMIT_DISABLE` | SpacemiT | Set to `1` to disable the SpacemiT provider at probe time. |
 | `GGML_FLAGOS_SPACEMIT_PROVIDER_PATH` | SpacemiT | Override the SpacemiT plugin `.so`/`.dylib` path directly (takes precedence over `GGML_FLAGOS_PROVIDER_PATH`). |
 | `GGML_FLAGOS_KERNEL_VARIANTS` | SpacemiT | Set to `0` to force portable scalar reference kernels on SpacemiT K3 (to isolate kernel vs. tiling issues). |
+| `FLAGOS_SPACEMIT_MM` | SpacemiT | Dense matmul scheduling. `fit,staged` (default) enables TCM planning for eligible `Q8_0` prefill. Leave this variable unset for normal use. `split` is a **test-only** option for comparing schedules. |
+| `FLAGOS_SPACEMIT_ARGSORT_STATS` | SpacemiT | Optional routing diagnostics. Use `stderr`, `-` or `1` for standard error, or a file path to append. Streams share counters, which flush on stream destruction. Leave unset for timing. |
 | `FLAGOS_SPACEMIT_DENSE_Q4_0` | SpacemiT | Dense `Q4_0` route: `f16` (default, FP16 prefill from 16 rows), `f16:<rows>` (`1..4096`), or `int8`. |
 | `FLAGOS_SPACEMIT_DENSE_Q4_1` | SpacemiT | Dense `Q4_1` (`K % 256 == 0`) layout/route: `f16` (default, lossless `q4_1_min_32x256` with FP16 from 16 rows), `f16:<rows>`, `int8`, or `q8` (legacy `q4_1_q8_0_32x32`). |
 | `FLAGOS_SPACEMIT_DENSE_Q4_K` | SpacemiT | 2-D `Q4_K` execution route (`Q41Block<32, 32, 2>`): `f16` (default, FP16 prefill from 16 rows), `f16:<rows>`, `int8`, or `off` (setting `off` also moves 3-D `Q4_K` experts to CPU). |
@@ -306,7 +361,7 @@ Operator names above follow `test-backend-ops` case naming. Unsupported ops auto
 | `GGML_FLAGOS_ILUVATAR_PROVIDER_PATH` | Iluvatar | Override the Iluvatar plugin `.so`/`.dylib` path directly (takes precedence over `GGML_FLAGOS_PROVIDER_PATH`). |
 | `GGML_FLAGOS_KERNEL_DIR` | Iluvatar | Directory containing `manifest.json` (`schema_version: 2`, directly or under `iluvatar/<arch>/`). |
 | `GGML_FLAGOS_AUTOTUNE` | Iluvatar | Runtime `cuEvent` multi-config autotuner: `auto` (default), `on`, or `off`. |
-| `GGML_FLAGOS_AUTOTUNE_CACHE` | Iluvatar | Optional file path to load/save versioned (`v2|<arch>|<bundle>|<group>|<shape>|<stride>`) runtime autotuner winners across runs. |
+| `GGML_FLAGOS_AUTOTUNE_CACHE` | Iluvatar | Optional file path to load/save versioned (`v2\|<arch>\|<bundle>\|<group>\|<shape>\|<stride>`) runtime autotuner winners across runs. |
 | `GGML_FLAGOS_GRAPH_CAPTURE` | Iluvatar | CoreX graph capture mode: `auto` (default, hit-gated), `on`, or `off`. |
 | `FLAGOS_ILUVATAR_REPACK` | Iluvatar | Set to `0`/`off`/`false` to disable load-time `Q4_0`/`Q8_0` split weight repacking (falls back to CPU for quantized weights). |
 | `GGML_FLAGOS_ROPE_MAX_POS` | Iluvatar | Override precomputed RoPE cos/sin table length: integer `64..131072` (default `65536` on BI-V150; `16384` on mock or `< 4 GiB` devices). |
@@ -315,14 +370,18 @@ Operator names above follow `test-backend-ops` case naming. Unsupported ops auto
 
 ## Validation harnesses
 
-Both providers ship zero-dependency (Python stdlib) acceptance scripts for on-hardware
-verification, checking link/symbol hygiene, unit tests, `test-backend-ops`, CPU
-perplexity/KLD parity, `llama-server` multi-slot parity, and `llama-bench` throughput.
-[TESTING.md](TESTING.md) inventories what each test layer — host CI, K3 quick CI, and
-the per-provider acceptance suites — actually runs:
+For independent cloud K3 testing, use [TESTING.md](TESTING.md) for commands and pass criteria.
+Record your observations in a copy of the [CSV worksheet](docs/spacemit-k3-test-results.csv) (Chinese headers and case descriptions).
+The [K3 benchmark report](docs/spacemit-k3-benchmarks.md) gives results and reproduction commands in Chinese.
+
+Both providers use Python’s standard library to run unit tests, `test-backend-ops`,
+CPU perplexity and KLD comparisons, multi-slot `llama-server` response checks and
+`llama-bench`. The K3 script checks the loaded plugin path. The Iluvatar script
+also checks library dependencies. Verify exported symbols separately.
+See [CI coverage](TESTING.md#9-ci-coverage) for the automated checks.
 
 ```bash
-# SpacemiT K3 acceptance, TTFT grid & single-stream decode latency suites
+# General K3 examples. The script defaults to TG128. The test guide uses --bench-gen 32 for TG32.
 python3 ggml-flagos/providers/spacemit/tools/spacemit_check.py \
   --build-dir build-spacemit --model /path/to/model.gguf --ppl-text /path/to/ppl.txt
 

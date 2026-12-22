@@ -1,4 +1,8 @@
-# Iluvatar BI-V150 Long-Context Serving Optimization Summary (2026-12)
+# Iluvatar BI-V150 long-context serving and model acceptance (2026-12)
+
+> **FlagOS 2.3 includes the Iluvatar CoreX provider as a work in progress (WIP).** This round used a mock CoreX driver on the host to check loading, memory access and operator dispatch. Hardware qualification covered cloud SpacemiT K3 only. BI-V150 hardware was outside this round.
+>
+> The serving measurements and [96/96 model acceptance checks](#6-historical-bi-v150-model-acceptance) below come from earlier BI-V150 hardware runs. The host checks provide no new BI-V150 performance data.
 
 ## 1. Environment & Provenance
 
@@ -72,7 +76,38 @@ Speedup columns compare against historical pre-optimization `main` (`342`-kernel
 | `Qwen3-4B-Q4_0-pure` | 2 | 16384 | 1 | `4556.8 / 9532.7` | `14.02x` | `37.74` | `18.68x` | `37.90 / 38.34 / 44.70` | `47918.2` | `23.59` | `42.53` | `192.1 GB/s` (`32.6%`) |
 | `Qwen3-4B-Q4_0-pure` | 2 | 32768 | 1 | `13316.8 / 27210.9` | `13.27x` | `55.29` | `23.10x` | `55.50 / 56.38 / 63.33` | `83216.5` | `14.64` | `24.44` | `218.5 GB/s` (`37.1%`) |
 
-## 5. Verification Gates
+## 5. Historical Verification Gates
 
 - **Host (macOS):** Pure C11 header check (`-std=c11 -Wall -Wextra -Wpedantic -Werror`), Release `ctest -L flagos`, ASan+UBSan `ctest -L flagos` (0 sanitizer / `PROT_NONE` diagnostics), and mock-driver `test-backend-ops` (`CPY`, `MUL`, `SWIGLU`, `ADD`).
 - **BI-V150 (`2,812` kernels, `b13186`):** `flagos-check-iluvatar --expect-device`, `iluvatar_check.py` `test-backend-ops` (`4,073/4,073` PASS across 31 ops + 5 `PREC_SRC1` suites + 4 chained graphs), and `24/24` `long-ctx-4b` `llama-server` cold-start runs.
+
+## 6. Historical BI-V150 model acceptance
+
+Three earlier `iluvatar_check.py` runs on BI-V150 hardware passed **96/96 checks across seven model configurations**. Each configuration below identifies its shared run. Count each run once.
+
+| Run | Configurations | Checks passed |
+| --- | --- | ---: |
+| A | Three Qwen3 0.6B variants | 40/40 |
+| B | Two Qwen3 4B variants | 28/28 |
+| C | OLMoE and Qwen3.5 0.8B | 28/28 |
+
+These runs used CoreX 4.5.0, stock `llama.cpp b13186` and a multi-configuration bundle of **2,812** Triton AOT kernels (`multi-config top-k=3`) from `flag_gems==5.3.5`, `FlagGems-vllm` and local Triton kernels. The older single-configuration bundle had 342 kernels.
+
+- **Operators.** FlagGems covered 31 operators and five `PREC_SRC1` cases. The operators were `ADD`, `MUL`, `DIV`, `CLAMP`, `RMS_NORM`, `NORM`, `L2_NORM`, `SWIGLU`, `SCALE`, `FILL`, `CPY`, `CONT`, `DUP`, `GET_ROWS`, `SET_ROWS`, `ROPE` (including `MROPE` and `IMROPE`), `SOFT_MAX`, `SUM_ROWS`, `ARGSORT`, `MUL_MAT` (F32, F16, BF16, W4A16 Q4_0 and W8A16 Q8_0), `MUL_MAT_ID` (dense and W4A16/W8A16 MoE), `FLASH_ATTN_EXT`, `GATED_DELTA_NET`, `SSM_CONV`, `SILU`, `SIGMOID`, `SOFTPLUS`, `GELU`, `GELU_ERF`, `RELU` and `CONCAT` (native or `_copy_kernel` fallback). Precision cases covered `MUL_MAT_PREC_SRC1_{BF16,BF16_SRC0,F32}` and `MUL_MAT_ID_PREC_SRC1_{BF16,F32}`.
+- **Graphs.** Four chained cases covered `RMS_NORM_MUL_ADD`, `ADD_RMS_NORM`, `RMS_NORM_MUL_ROPE` and `ROPE_SET_ROWS`. Hardware `test-backend-ops` passed **4,073/4,073** cases on `b13186` and **3,751/3,751** on `b12828`. Host CI uses `ADD` for the `test-backend-ops` smoke check.
+- **Linkage.** The `readelf -d` and `ldd` checks require a core free of vendor SDKs and a plugin linked directly only to `libcuda` among vendor libraries. Neither `libcublas` nor `libcudart` may appear even transitively.
+- **Placement.** The runs reported `splits=['2']` with `-fa on/auto/off` and verified fallback when disabling `FLASH_ATTN_EXT` or `GATED_DELTA_NET`.
+- **Quality and throughput.** PPL and KLD used a CPU reference. The `llama-bench` rates below used matching settings with `GGML_FLAGOS_AUTOTUNE_CACHE` enabled.
+- **Serving.** The four-slot smoke check (`llama-server -np 4 --cache-reuse 256`) compared two rounds of serial requests for consistency. Section 4 separately reports long-context serving at `c = 1` and `c = 2`.
+
+| Model | Type | Run | PPL change vs CPU (`-fa on` / `-fa auto`) | Mean KLD (512 tokens / `-ub 1`) | `llama-bench` (`pp128` / `tg128`) | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Qwen3-0.6B-F16.gguf` | Dense FP16 | A | `+0.00%` (21.7322 vs 21.7321) / `-0.00%` | `0.000001` / `0.000000` | `10,911.20 t/s` / `199.07 t/s` | Graph capture `1.21x` (`199.78` vs `165.21 t/s`), four-slot serial smoke check |
+| `Qwen3-4B-f16.gguf` | Dense FP16 | B | `+0.00%` (14.6582 vs 14.6579) / `+0.00%` | `0.000002` / `0.000001` | `1,952.18 t/s` / `51.44 t/s` | `splits=['2']`, four-slot serial smoke check |
+| `Qwen3-0.6B-Q4_0-pure.gguf` | Dense `Q4_0` | A | `-0.13%` (24.5012 vs 24.5341) / `-0.13%` | `0.001519` / `0.001522` | `10,070.39 t/s` / `245.98 t/s` | Graph capture `1.31x` (`245.61` vs `187.82 t/s`), four-slot serial smoke check |
+| `Qwen3-4B-Q4_0-pure.gguf` | Dense `Q4_0` | B | `+0.04%` (15.3267 vs 15.3202) / `+0.03%` | `0.000984` / `0.000986` | `1,552.78 t/s` / `86.09 t/s` | `splits=['2']`, four-slot serial smoke check |
+| `Qwen3-0.6B-Q8_0.gguf` | Dense `Q8_0` | A | `+0.08%` (21.6725 vs 21.6550) / `+0.08%` | `0.001469` / `0.001474` | `1,699.86 t/s` / `32.01 t/s` | Graph capture `1.05x` (`32.17` vs `30.55 t/s`), 8-chunk PPL/KLD |
+| `OLMoE-1B-7B-Q4_0-pure.gguf` | MoE `Q4_0` (`E=64, top_k=8`) | C | `+0.08%` (8.9711 vs 8.9638) / `+0.08%` | `0.006650` / `0.006717` | `797.09 t/s` / `169.80 t/s` | `splits=['2']`, `--chunks 4` |
+| `Qwen3.5-0.8B-Q8_0.gguf` | Hybrid GDN `Q8_0` | C | `+0.18%` (16.2124 vs 16.1838) / `+0.18%` | `0.000844` / `0.000843` | `1,301.10 t/s` / `27.11 t/s` | `DISABLE_OPS=GATED_DELTA_NET` fallback and four-slot serial smoke check |
+
+**Q4_0 model files.** A GGUF quantized with an importance matrix can promote early `ffn_down` tensors to `Q4_1` and `output.weight` to `Q6_K`. On this configuration those tensors fell back to the CPU and increased graph splits. Pure `Q4_0` weights produced with `llama-quantize --allow-requantize --pure <in.gguf> <out-pure.gguf> Q4_0` allowed full GPU offload (`splits=[2]`).
