@@ -473,8 +473,52 @@ static bool mmid_gemm(spacemit_tile * tile_p, ggml_tensor * node, bool reuse) {
                        tile.nth, tile.workspace_size);
         return false;
     }
-    const uint8_t * const qa = static_cast<const uint8_t *>(tile.workspace);
-    mmid_work             w  = mmid_work_of(tile, d);
+    const uint8_t * const qa      = static_cast<const uint8_t *>(tile.workspace);
+    const uint8_t * const weights = static_cast<const uint8_t *>(node->src[0]->data);
+    const int64_t         nth     = tile.nth;
+    const int64_t         per     = d.n / nb_cols;  // 32-column slabs of an expert
+
+    if (d.ne12 == 1 && d.n_ids <= 32) {
+        struct mmid_pair1 { int32_t expert; int32_t slot; };
+        mmid_pair1 active[32];
+        int32_t    skipped[32];
+        int64_t    n_active = 0, n_skip_l = 0;
+        const ggml_tensor * ids = node->src[2];
+        for (int64_t s = 0; s < d.n_ids; s++) {
+            const int32_t e = *(const int32_t *) ((const char *) ids->data + s * ids->nb[0]);
+            if (e < -1 || e >= d.n_as) {
+                if (tile.ith == 0) {
+                    GGML_LOG_ERROR("FlagOS SpacemiT: MUL_MAT_ID (%s) has an id outside [-1, %lld)\n", node->name,
+                                   (long long) d.n_as);
+                }
+                return false;
+            }
+            if (e == -1) {
+                skipped[n_skip_l++] = (int32_t) s;
+            } else {
+                active[n_active++] = { e, (int32_t) s };
+            }
+        }
+        for (int64_t j = n_skip_l * tile.ith / nth; j < n_skip_l * (tile.ith + 1) / nth; j++) {
+            std::memset((char *) node->data + (size_t) skipped[j] * node->nb[1], 0, (size_t) d.n * sizeof(float));
+        }
+        const int64_t units = n_active * per;
+        const int64_t u_end = units * (tile.ith + 1) / nth;
+        for (int64_t u = units * tile.ith / nth; u < u_end;) {
+            const int64_t      j  = u / per;
+            const int64_t      c0 = u % per;
+            const int64_t      c1 = std::min(per, c0 + (u_end - u));
+            const mmid_pair1 & p  = active[j];
+            const uint8_t *    a  = qa + (p.slot % d.ne11) * d.a_row_bytes;
+            const uint8_t *    b  = weights + ((int64_t) p.expert * d.n + c0 * nb_cols) * d.b_row_bytes;
+            float *            o  = (float *) ((char *) node->data + (size_t) p.slot * node->nb[1]) + c0 * nb_cols;
+            gemm_one_row(d, a, b, o, (size_t) ((c1 - c0) * nb_cols), reference);
+            u += c1 - c0;
+        }
+        return true;
+    }
+
+    mmid_work w = mmid_work_of(tile, d);
     if (!reuse && d.ne12 == 1 && !group_rows(node->src[2], d, w.start, w.rows)) {
         if (tile.ith == 0) {
             GGML_LOG_ERROR("FlagOS SpacemiT: MUL_MAT_ID (%s) has an id outside [-1, %lld)\n", node->name,
@@ -482,10 +526,6 @@ static bool mmid_gemm(spacemit_tile * tile_p, ggml_tensor * node, bool reuse) {
         }
         return false;
     }
-
-    const uint8_t * const weights = static_cast<const uint8_t *>(node->src[0]->data);
-    const int64_t         nth     = tile.nth;
-    const int64_t         per     = d.n / nb_cols;  // 32-column slabs of an expert
 
     // the skipped pairs, rows[0] to rows[n_skip - 1]: their output rows zeroed, each by one tile, in contiguous shares
     const int64_t n_skip = w.start[0];
