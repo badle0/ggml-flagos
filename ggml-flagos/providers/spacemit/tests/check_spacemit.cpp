@@ -2244,8 +2244,8 @@ static int check_q8_dense_m8(ggml_backend_dev_t dev, bool host) {
     int    n_ok     = 0;
     int    n_total  = 0;
     double max_nmse = 0.0;
-    for (const char * threads : { (const char *) nullptr, "1" }) {
-        if (threads != nullptr && !host) {
+    for (const char * threads : { "0", "1" }) {
+        if (*threads == '1' && !host) {
             break;
         }
         ggml_backend_t backend = tcm_backend(dev, threads);
@@ -2261,7 +2261,7 @@ static int check_q8_dense_m8(ggml_backend_dev_t dev, bool host) {
                 if (e < 0.0 || e > k_mul_mat_max_nmse) {
                     std::fprintf(stderr, "FAIL: q8_dense_m8 k=%lld n=%lld m=%lld: %s %.3e%s\n", (long long) c.k,
                                  (long long) c.n, (long long) m, e < 0.0 ? "failed" : "NMSE", e,
-                                 threads != nullptr ? " (tiles on threads)" : "");
+                                 *threads == '1' ? " (tiles on threads)" : " (serial)");
                     g_failures++;
                 } else {
                     n_ok++;
@@ -2338,7 +2338,7 @@ static int check_q8_dense_m8(ggml_backend_dev_t dev, bool host) {
         //    in both serial (sync == nullptr) and threaded (sync != nullptr) host modes.
         if (host) {
             for (const char * exec_tcm : { (const char *) nullptr, "4096" }) {
-                for (const char * threads : { (const char *) nullptr, "1" }) {
+                for (const char * threads : { "0", "1" }) {
                     ggml_backend_t backend = nullptr;
                     {
                         env_override tcm_exec("FLAGOS_SPACEMIT_TEST_TCM", exec_tcm);
@@ -2355,7 +2355,7 @@ static int check_q8_dense_m8(ggml_backend_dev_t dev, bool host) {
                         if (e < 0.0 || e > k_mul_mat_max_nmse) {
                             std::fprintf(stderr, "FAIL: q8_prefill host fallback tcm=%s threads=%s: %.3e\n",
                                          exec_tcm != nullptr ? exec_tcm : "none",
-                                         threads != nullptr ? threads : "serial", e);
+                                         *threads == '1' ? "threaded" : "serial", e);
                             g_failures++;
                         } else {
                             n_fb_ok++;
@@ -2423,7 +2423,7 @@ static int check_q8_dense_m8(ggml_backend_dev_t dev, bool host) {
                 bar.nth  = fc.nth;
                 bar.fail = fc.fail_sync;
 
-                std::atomic<bool> all_ok{ true };
+                std::atomic<uint32_t> failures{ 0 };
                 if (fc.threaded) {
                     std::vector<std::thread> threads;
                     threads.reserve(fc.nth);
@@ -2441,7 +2441,7 @@ static int check_q8_dense_m8(ggml_backend_dev_t dev, bool host) {
                                 &bar,
                             };
                             if (!k_q8_prefill->fn(&tile, run64.y)) {
-                                all_ok.store(false, std::memory_order_relaxed);
+                                failures.fetch_add(1, std::memory_order_relaxed);
                             }
                         });
                     }
@@ -2462,17 +2462,17 @@ static int check_q8_dense_m8(ggml_backend_dev_t dev, bool host) {
                             nullptr,
                         };
                         if (!k_q8_prefill->fn(&tile, run64.y)) {
-                            all_ok.store(false, std::memory_order_relaxed);
+                            failures.fetch_add(1, std::memory_order_relaxed);
                         }
                     }
                 }
 
                 n_fb_total++;
                 if (fc.fail_sync) {
-                    const bool ok = !all_ok.load() && bar.calls.load() == fc.nth;
+                    const bool ok = failures.load() == fc.nth && bar.calls.load() == fc.nth;
                     if (!ok) {
-                        std::fprintf(stderr, "FAIL: q8_prefill fallback %s: ok=%d sync_calls=%u\n", fc.name,
-                                     (int) all_ok.load(), bar.calls.load());
+                        std::fprintf(stderr, "FAIL: q8_prefill fallback %s: failures=%u sync_calls=%u\n", fc.name,
+                                     failures.load(), bar.calls.load());
                         g_failures++;
                     } else {
                         n_fb_ok++;
@@ -2482,9 +2482,9 @@ static int check_q8_dense_m8(ggml_backend_dev_t dev, bool host) {
                     ggml_backend_tensor_get(run64.y, got.data(), 0, ggml_nbytes(run64.y));
                     const double e        = nmse(got.data(), ref64.data(), got.size());
                     const bool   sync_ok  = !fc.threaded || bar.calls.load() == fc.nth;
-                    if (!all_ok.load() || !sync_ok || !std::isfinite(e) || e > k_mul_mat_max_nmse) {
-                        std::fprintf(stderr, "FAIL: q8_prefill fallback %s: ok=%d sync_calls=%u nmse=%.3e\n", fc.name,
-                                     (int) all_ok.load(), bar.calls.load(), e);
+                    if (failures.load() != 0 || !sync_ok || !std::isfinite(e) || e > k_mul_mat_max_nmse) {
+                        std::fprintf(stderr, "FAIL: q8_prefill fallback %s: failures=%u sync_calls=%u nmse=%.3e\n", fc.name,
+                                     failures.load(), bar.calls.load(), e);
                         g_failures++;
                     } else {
                         n_fb_ok++;
