@@ -168,6 +168,18 @@ template <float (*op)(float)> SPACEMIT_SCALAR_REF void unary_f32_ref(const space
     GGML_TENSOR_UNARY_OP_LOCALS
 
     const int64_t nr = ggml_nelements(dst) == 0 ? 0 : ne01 * ne02 * ne03;
+    if (nr == 1 && ne0 >= 256) {
+        int64_t b0 = 0, b1 = 0;
+        tile_range((ne0 + 15) / 16, tile, b0, b1);
+        const int64_t c0 = std::min(ne0, b0 * 16);
+        const int64_t c1 = std::min(ne0, b1 * 16);
+        const float * x = reinterpret_cast<const float *>(src0->data);
+        float *       y = reinterpret_cast<float *>(dst->data);
+        for (int64_t i = c0; i < c1; ++i) {
+            y[i] = op(x[i]);
+        }
+        return;
+    }
     int64_t       ir0 = 0, ir1 = 0;
     tile_range(nr, tile, ir0, ir1);
     for (int64_t ir = ir0; ir < ir1; ++ir) {
@@ -209,6 +221,20 @@ template <typename Op> void unary_f32_rvv(const spacemit_tile & tile, ggml_tenso
     GGML_TENSOR_UNARY_OP_LOCALS
 
     const int64_t nr = ggml_nelements(dst) == 0 ? 0 : ne01 * ne02 * ne03;
+    if (nr == 1 && ne0 >= 256) {
+        int64_t b0 = 0, b1 = 0;
+        tile_range((ne0 + 15) / 16, tile, b0, b1);
+        const int64_t c0 = std::min(ne0, b0 * 16);
+        const int64_t c1 = std::min(ne0, b1 * 16);
+        const float * x = reinterpret_cast<const float *>(src0->data);
+        float *       y = reinterpret_cast<float *>(dst->data);
+        for (int64_t i = c0; i < c1;) {
+            const size_t vl = __riscv_vsetvl_e32m4((size_t) (c1 - i));
+            __riscv_vse32_v_f32m4(y + i, Op::apply(__riscv_vle32_v_f32m4(x + i, vl), vl), vl);
+            i += (int64_t) vl;
+        }
+        return;
+    }
     int64_t       ir0 = 0, ir1 = 0;
     tile_range(nr, tile, ir0, ir1);
     for (int64_t ir = ir0; ir < ir1; ++ir) {
