@@ -561,7 +561,7 @@ bool plan_rope(
     const int32_t       mode        = node->op_params[2];
     const int32_t       interleaved = (mode & GGML_ROPE_TYPE_NEOX) != 0 ? 0 : 1;
 
-    // Phase 2: M-RoPE / Interleaved M-RoPE via FlagGems fused/mrope.py::_mrope_key_tail_kernel
+    // M-RoPE / Interleaved M-RoPE via FlagGems fused/mrope.py::_mrope_key_tail_kernel
     if (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) {
         uint64_t cos_sin_addr = 0;
         if (res == nullptr || res->zero_addr == 0 ||

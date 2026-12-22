@@ -302,7 +302,7 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
             "${_args_bmm}")
     endforeach()
 
-    # 10b. MUL_MAT Phase 2.2: Q4_0 dense FP16-VALU decode (wna16_dense_fp16), Q4_0->F16 prefill dequant,
+    # 10b. MUL_MAT with Q4_0 dense FP16-VALU decode (wna16_dense_fp16), Q4_0->F16 prefill dequant,
     #      and F16/BF16 weight-sharing small-M decode (mv_ws)
     set(_args_w4a16_dense_fp16_full
         "{ \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_b_scale_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"mm_m\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"mm_n\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"mm_k\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"moe_b_scale_sn\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"dst_s1\", \"kind\": \"i64\", \"bytes\": 8 }, ${_scratch_args}")
@@ -661,7 +661,7 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         endforeach()
     endforeach()
 
-    # 15. Phase 1: DIV, CLAMP, SUM_ROWS, ARGSORT
+    # 15. DIV, CLAMP, SUM_ROWS, ARGSORT
     flagos_iluvatar_add_mock_kernel("div_f32_rank4" "DIV" "true_div_func_kernel_rank_4_f32"
         "flag_gems.runtime.backend._iluvatar.ops.div::true_div_func" "tiles_1d" 512 1 1 1
         "\"dtype_dst\": \"f32\", \"dtype_src\": [\"f32\", \"f32\"], \"contiguous\": false, \"same_shape\": false, \"max_ne\": 2147483647, \"variant\": \"rank4\""
@@ -704,7 +704,7 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         endforeach()
     endforeach()
 
-    # 16. Phase 1: MUL_MAT_ID (MoE align + WNA16 Q4_0/Q8_0 + Dense F16/BF16/F32)
+    # 16. MUL_MAT_ID (MoE align + WNA16 Q4_0/Q8_0 + Dense F16/BF16/F32)
     set(_args_align_sing
         "{ \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_sorted_ids_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_expert_ids_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_num_padded_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"moe_num_valid_tokens\", \"kind\": \"i32\", \"bytes\": 4 }, ${_scratch_args}")
     set(_args_align_s1
@@ -817,7 +817,7 @@ if (NOT FLAGOS_ILUVATAR_USE_COREX AND FLAGOS_ILUVATAR_HOST_TEST_DEVICE)
         endforeach()
     endforeach()
 
-    # 17. Phase 2: GATED_DELTA_NET, SSM_CONV, M-RoPE / IMRoPE, L2_NORM
+    # 17. GATED_DELTA_NET, SSM_CONV, M-RoPE / IMRoPE, L2_NORM
     set(_args_gdn
         "{ \"role\": \"src0\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src1\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src2\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"src3\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"gdn_beta_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"gdn_state_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"dst\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"gdn_final_state_ptr\", \"kind\": \"ptr\", \"bytes\": 8 }, { \"role\": \"gdn_scale\", \"kind\": \"f32\", \"bytes\": 4 }, { \"role\": \"gdn_t\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"gdn_h\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"gdn_hv\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"gdn_k\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"gdn_v\", \"kind\": \"i32\", \"bytes\": 4 }, { \"role\": \"src0_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src0_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src1_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src2_s0\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"src3_s1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_bs3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_bs2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_bs1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_ss3\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_ss2\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_ss1\", \"kind\": \"i64\", \"bytes\": 8 }, { \"role\": \"gdn_ss0\", \"kind\": \"i64\", \"bytes\": 8 }, ${_scratch_args}")
     foreach (_bk 64 128 256)

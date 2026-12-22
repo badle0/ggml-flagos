@@ -209,7 +209,7 @@ void test_manifest_validation_and_resolution() {
 }
 
 void test_manifest_phase1_phase2_and_weight_repack() {
-    // 1. Verify manifest v2 parsing for Phase 1 & Phase 2 metadata/dtypes/ops/contracts.
+    // 1. Check manifest v2 metadata, data types and kernel contracts for MoE, dense projections, GDN and attention.
     const std::string root   = "/tmp/flagos-iluvatar-manifest-p12-" + std::to_string(::getpid());
     const std::string nested = root + "/iluvatar/ivcore11";
     mkdir_p(nested);
@@ -1575,7 +1575,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         }
     }
 
-    // Case 10b: Phase 2.2 Q4_0 Dense Decode FP16-VALU (wna16_dense_fp16) & 2-Step Prefill (dequant_q4_0_f16 + linear)
+    // Case 10b. Q4_0 FP16-VALU decode (wna16_dense_fp16) and two-step prefill (dequant_q4_0_f16 + linear)
     // - Decode: M = 1, 2, 3, 4 on K=1024 (even_k=1) and K=640 (gen).
     // - Prefill: M = 5, 37 on K=256 (even_k=1) and K=160 (genk).
     {
@@ -1665,7 +1665,7 @@ void test_live_device(ggml_backend_dev_t dev_iluv, size_t dev_index) {
         run_q4_dense_parity(160, 13, { 5, 37 }, 0.25f, 0.30f, 5e-2f);
     }
 
-    // Case 10c: Phase 2.2 F16 & BF16 Dense Small-Batch MUL_MAT (mv_ws)
+    // Case 10c. Small-batch dense MUL_MAT with F16 and BF16 weights (mv_ws)
     // - M = 1, 2 on K=512 (even_k=1, K % 256 == 0) and K=150 (non-multiple genk).
     {
         struct float_mm_shape {

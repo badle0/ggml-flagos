@@ -31,14 +31,14 @@ enum class iluvatar_grid_mode {
     cat_copy_1d,         // (outer * ceil(L / block_elems), 1, 1)
     cat_general_1d,      // (ceil(outer / tile_m) * ceil(L / tile_n), 1, 1)
     rope_1d,             // (seq_len, 1, 1)
-    // Phase 1: MoE & quantized WNA16
+    // MoE & quantized WNA16
     moe_gemm_1d,         // (ceil(EM / tile_m) * ceil(N / tile_n), 1, 1)
     moe_words_2d,        // (ceil(N / tile_n), num_valid_tokens, 1)
     dequant_q4_2d,       // (ceil(N / tile_n), ceil(K / tile_k), 1)
     moe_align_experts_1d,// (num_experts, 1, 1)
     moe_align_routes_1d, // (num_valid_tokens, 1, 1)
     single_cta_1d,       // (1, 1, 1)
-    // Phase 2: Qwen3.5 hybrid (GDN, SSM_CONV, M-RoPE/IMRoPE, L2_NORM)
+    // Qwen3.5 hybrid (GDN, SSM_CONV, M-RoPE/IMRoPE, L2_NORM)
     gdn_recurrent_1d,    // (n_seqs * HV * ceil(V / tile_n), 1, 1)
     ssm_conv_2d,         // (ceil(n_s * n_t / tile_m), ceil(d_inner / tile_n), 1)
     mrope_2d,            // (n_tokens, n_heads, 1)
@@ -173,7 +173,7 @@ enum class iluvatar_arg_role {
     cat_k6,
     cat_k7,
 
-    // Phase 1: MoE & W4A16/W8A16 (fused_moe_kernel_gptq_awq, fused_moe_kernel, moe_align_block_size)
+    // MoE & W4A16/W8A16 (fused_moe_kernel_gptq_awq, fused_moe_kernel, moe_align_block_size)
     moe_b_scale_ptr,
     moe_sorted_ids_ptr,
     moe_expert_ids_ptr,
@@ -189,7 +189,7 @@ enum class iluvatar_arg_role {
     moe_b_scale_sk,
     moe_b_scale_sn,
 
-    // Phase 2: Gated Delta Net (FLA _recurrent_gdn_kernel)
+    // Gated Delta Net (FLA _recurrent_gdn_kernel)
     gdn_beta_ptr,
     gdn_state_ptr,
     gdn_final_state_ptr,
@@ -209,13 +209,13 @@ enum class iluvatar_arg_role {
     gdn_ss2,
     gdn_ss3,
 
-    // Phase 2: SSM_CONV (_iluvatar conv_depthwise2d_forward_kernel)
+    // SSM_CONV (_iluvatar conv_depthwise2d_forward_kernel)
     conv_n,
     conv_in_w,
     conv_c,
     conv_out_w,
 
-    // Phase 2: M-RoPE / IMRoPE (fused/mrope.py::_mrope_key_tail_kernel)
+    // M-RoPE / IMRoPE (fused/mrope.py::_mrope_key_tail_kernel)
     mrope_n_heads,
     mrope_head_size,
     mrope_st,

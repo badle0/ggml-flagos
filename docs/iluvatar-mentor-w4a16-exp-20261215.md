@@ -9,6 +9,10 @@
 
 ## 2. Key Optimization Stages
 
+The seven `FLAGOS_ILUVATAR_*` environment variables below were experimental switches
+used during optimization. Commit `485ffcb` removed them. Their names remain here
+to document the experiments and have no effect on current dispatch.
+
 1. **Quantized `Q4_0` & Small-`M` FP16 Projections (`tools/kernels/mentor_w4a16_words.py`, `q4_0_dequant_f16.py`, `f16_mv_small_m.py`):**
    - K-contiguous `Q4_0` load-time repacking + FP16-VALU dense `Q4_0` decode GEMV (`M <= 4`, `FLAGOS_ILUVATAR_W4_WORDS_V2`).
    - 2-step `dequant_q4_0_f16` + `linear_f16` prefill (`FLAGOS_ILUVATAR_Q4_DEQUANT_PREFILL`), replacing `fused_moe_kernel_gptq_awq` for dense prefill.

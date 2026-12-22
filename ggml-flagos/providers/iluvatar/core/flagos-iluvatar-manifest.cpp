@@ -650,7 +650,7 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "cat_k6",               iluvatar_arg_role::cat_k6               },
         { "cat_k7",               iluvatar_arg_role::cat_k7               },
 
-        // Phase 1: MoE & W4A16/W8A16
+        // MoE & W4A16/W8A16
         { "moe_b_scale_ptr",      iluvatar_arg_role::moe_b_scale_ptr      },
         { "moe_sorted_ids_ptr",   iluvatar_arg_role::moe_sorted_ids_ptr   },
         { "moe_expert_ids_ptr",   iluvatar_arg_role::moe_expert_ids_ptr   },
@@ -666,7 +666,7 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "moe_b_scale_sk",       iluvatar_arg_role::moe_b_scale_sk       },
         { "moe_b_scale_sn",       iluvatar_arg_role::moe_b_scale_sn       },
 
-        // Phase 2: Gated Delta Net
+        // Gated Delta Net
         { "gdn_beta_ptr",         iluvatar_arg_role::gdn_beta_ptr         },
         { "gdn_state_ptr",        iluvatar_arg_role::gdn_state_ptr        },
         { "gdn_final_state_ptr",  iluvatar_arg_role::gdn_final_state_ptr  },
@@ -686,13 +686,13 @@ bool parse_arg_role(const std::string & s, iluvatar_arg_role * out) {
         { "gdn_ss2",              iluvatar_arg_role::gdn_ss2              },
         { "gdn_ss3",              iluvatar_arg_role::gdn_ss3              },
 
-        // Phase 2: SSM_CONV
+        // SSM_CONV
         { "conv_n",               iluvatar_arg_role::conv_n               },
         { "conv_in_w",            iluvatar_arg_role::conv_in_w            },
         { "conv_c",               iluvatar_arg_role::conv_c               },
         { "conv_out_w",           iluvatar_arg_role::conv_out_w           },
 
-        // Phase 2: M-RoPE / IMRoPE
+        // M-RoPE / IMRoPE
         { "mrope_n_heads",        iluvatar_arg_role::mrope_n_heads        },
         { "mrope_head_size",      iluvatar_arg_role::mrope_head_size      },
         { "mrope_st",             iluvatar_arg_role::mrope_st             },

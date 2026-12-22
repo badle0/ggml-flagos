@@ -297,7 +297,7 @@ struct iluvatar_step_ctx {
     int64_t cat_s[8]           = { 1, 1, 1, 1, 1, 1, 1, 1 };
     int64_t cat_k[8]           = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
-    // Phase 1: MoE & W4A16/W8A16
+    // MoE & W4A16/W8A16
     uint64_t moe_b_scale_ptr     = 0; bool moe_b_scale_is_ws     = false;
     uint64_t moe_sorted_ids_ptr  = 0; bool moe_sorted_ids_is_ws  = false;
     uint64_t moe_expert_ids_ptr  = 0; bool moe_expert_ids_is_ws  = false;
@@ -313,7 +313,7 @@ struct iluvatar_step_ctx {
     int64_t  moe_b_scale_sk       = 0;
     int64_t  moe_b_scale_sn       = 1;
 
-    // Phase 2: Gated Delta Net
+    // Gated Delta Net
     uint64_t gdn_beta_ptr        = 0; bool gdn_beta_is_ws        = false;
     uint64_t gdn_state_ptr       = 0; bool gdn_state_is_ws       = false;
     uint64_t gdn_final_state_ptr = 0; bool gdn_final_state_is_ws = false;
@@ -327,13 +327,13 @@ struct iluvatar_step_ctx {
     int64_t  gdn_bs[4]           = { 0, 0, 0, 0 };
     int64_t  gdn_ss[4]           = { 0, 0, 0, 1 };
 
-    // Phase 2: SSM_CONV
+    // SSM_CONV
     int64_t conv_n     = 1;
     int64_t conv_in_w  = 1;
     int64_t conv_c     = 1;
     int64_t conv_out_w = 1;
 
-    // Phase 2: M-RoPE / IMRoPE
+    // M-RoPE / IMRoPE
     int64_t mrope_n_heads   = 1;
     int64_t mrope_head_size = 0;
     int64_t mrope_st        = 0;

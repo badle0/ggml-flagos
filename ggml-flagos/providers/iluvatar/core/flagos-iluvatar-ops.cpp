@@ -534,7 +534,7 @@ bool build_candidate_plan(const iluvatar_bound_kernel * bk, const iluvatar_step_
             case iluvatar_arg_role::cat_k6:             ok = set_scalar_arg(&arg, ma.kind, ctx.cat_k[6], 0.0f); break;
             case iluvatar_arg_role::cat_k7:             ok = set_scalar_arg(&arg, ma.kind, ctx.cat_k[7], 0.0f); break;
 
-            // Phase 1: MoE & W4A16/W8A16
+            // MoE & W4A16/W8A16
             case iluvatar_arg_role::moe_b_scale_ptr:      ok = bind_ptr(idx, ctx.moe_b_scale_ptr, ctx.moe_b_scale_is_ws, &arg); break;
             case iluvatar_arg_role::moe_sorted_ids_ptr:   ok = bind_ptr(idx, ctx.moe_sorted_ids_ptr, ctx.moe_sorted_ids_is_ws, &arg); break;
             case iluvatar_arg_role::moe_expert_ids_ptr:   ok = bind_ptr(idx, ctx.moe_expert_ids_ptr, ctx.moe_expert_ids_is_ws, &arg); break;
@@ -550,7 +550,7 @@ bool build_candidate_plan(const iluvatar_bound_kernel * bk, const iluvatar_step_
             case iluvatar_arg_role::moe_b_scale_sk:       ok = set_scalar_arg(&arg, ma.kind, ctx.moe_b_scale_sk, 0.0f); break;
             case iluvatar_arg_role::moe_b_scale_sn:       ok = set_scalar_arg(&arg, ma.kind, ctx.moe_b_scale_sn, 0.0f); break;
 
-            // Phase 2: Gated Delta Net
+            // Gated Delta Net
             case iluvatar_arg_role::gdn_beta_ptr:         ok = bind_ptr(idx, ctx.gdn_beta_ptr, ctx.gdn_beta_is_ws, &arg); break;
             case iluvatar_arg_role::gdn_state_ptr:        ok = bind_ptr(idx, ctx.gdn_state_ptr, ctx.gdn_state_is_ws, &arg); break;
             case iluvatar_arg_role::gdn_final_state_ptr:  ok = bind_ptr(idx, ctx.gdn_final_state_ptr, ctx.gdn_final_state_is_ws, &arg); break;
@@ -570,13 +570,13 @@ bool build_candidate_plan(const iluvatar_bound_kernel * bk, const iluvatar_step_
             case iluvatar_arg_role::gdn_ss2:              ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_ss[2], 0.0f); break;
             case iluvatar_arg_role::gdn_ss3:              ok = set_scalar_arg(&arg, ma.kind, ctx.gdn_ss[3], 0.0f); break;
 
-            // Phase 2: SSM_CONV
+            // SSM_CONV
             case iluvatar_arg_role::conv_n:               ok = set_scalar_arg(&arg, ma.kind, ctx.conv_n, 0.0f); break;
             case iluvatar_arg_role::conv_in_w:            ok = set_scalar_arg(&arg, ma.kind, ctx.conv_in_w, 0.0f); break;
             case iluvatar_arg_role::conv_c:               ok = set_scalar_arg(&arg, ma.kind, ctx.conv_c, 0.0f); break;
             case iluvatar_arg_role::conv_out_w:           ok = set_scalar_arg(&arg, ma.kind, ctx.conv_out_w, 0.0f); break;
 
-            // Phase 2: M-RoPE / IMRoPE
+            // M-RoPE / IMRoPE
             case iluvatar_arg_role::mrope_n_heads:        ok = set_scalar_arg(&arg, ma.kind, ctx.mrope_n_heads, 0.0f); break;
             case iluvatar_arg_role::mrope_head_size:      ok = set_scalar_arg(&arg, ma.kind, ctx.mrope_head_size, 0.0f); break;
             case iluvatar_arg_role::mrope_st:             ok = set_scalar_arg(&arg, ma.kind, ctx.mrope_st, 0.0f); break;
@@ -834,8 +834,9 @@ bool has_copy_kernel(const std::vector<iluvatar_bound_kernel> & kernels, const i
     return find_any_kernel(kernels, res, q) != nullptr;
 }
 
-// Stages `x` to `target_dt` in workspace (reusing cached contiguous F32->F16/BF16 slices across
-// shared MUL_MAT inputs when `plan_state` and FLAGOS_ILUVATAR_PLAN_CACHE_REUSE are enabled).
+// Stage x in the target type when a cast or contiguous copy is needed. With plan state and
+// contiguous input, shared MUL_MAT inputs can reuse a cached cast if the source address,
+// source and destination types, and element count all match.
 bool stage_activation_to_dtype(const std::vector<iluvatar_bound_kernel> & kernels, iluvatar_runtime_resources * res,
                                const ggml_tensor * node, const ggml_tensor * x, enum ggml_type target_dt,
                                bool require_contig, iluvatar_plan_build_state * plan_state,

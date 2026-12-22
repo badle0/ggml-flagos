@@ -362,7 +362,7 @@ size_t mock_symbol_nparams(const std::string & sym) {
         }
         return 22;
     }
-    // Phase 1: W4A16/W8A16 + MoE + router ops
+    // W4A16/W8A16 + MoE + router ops
     if (sym == "true_div_func_kernel_rank_4_f32")                  return 23;
     if (sym == "clamp_func_kernel_rank_4_f32")                     return 20;
     if (sym == "sum_dim_kernel_inner")                             return 6;
@@ -389,7 +389,7 @@ size_t mock_symbol_nparams(const std::string & sym) {
         return ends_with(sym, "_nok") ? 9 : 10;
     }
     if (starts_with(sym, "fused_moe_kernel_"))                     return 19;
-    // Phase 2: Qwen3.5 hybrid ops
+    // Qwen3.5 hybrid ops
     if (starts_with(sym, "_recurrent_gdn_kernel_"))                return 38;
     if (starts_with(sym, "conv_depthwise2d_forward_kernel_"))      return 17;
     if (starts_with(sym, "_mrope_key_tail_kernel_"))               return 11;

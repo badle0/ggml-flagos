@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Offline FlagGems (_iluvatar) AOT kernel compiler & autotuner for FlagOS Iluvatar BI-V150.
+"""Offline AOT kernel compiler and autotuner for FlagOS Iluvatar BI-V150.
 
-Compiles 100% unmodified upstream FlagGems kernels (activating
-``flag_gems.runtime.backend._iluvatar`` and its ``tune_configs.yaml``) via
-``triton.compile(ASTSource(...), target=..., options=...)`` — with zero custom
-kernels and zero ``fn.warmup`` calls — verifies each kernel's exact CoreX LLVM IR
-ABI signature, computes SHA-256 digests, and writes a zero-Python runtime bundle:
+The catalog combines FlagGems kernels, optional FlagGems-vllm kernels and local
+Triton kernels from ``tools/kernels/``. The compiler loads the FlagGems ``_iluvatar``
+backend and its ``tune_configs.yaml``, then uses ``triton.compile(ASTSource(...))``
+without calling ``fn.warmup``. It checks CoreX LLVM IR ABI signatures and computes
+SHA-256 digests before writing a bundle that runs without Python.
 
     <out-dir>/iluvatar/<arch>/manifest.json   (schema_version: 2)
     <out-dir>/iluvatar/<arch>/<kernel_id>.cubin
@@ -1380,7 +1380,7 @@ def build_pointwise_sig_and_roles(
 
 
 # ---------------------------------------------------------------------------
-# Full FlagGems (_iluvatar) Kernel Catalog
+# Iluvatar AOT kernel catalog
 # ---------------------------------------------------------------------------
 
 
@@ -4442,7 +4442,7 @@ def build_all_kernel_specs(
                         bench_fn=_make_wna_bench() if tk in (1, 8) else None,
                     ))
 
-    # 25b. MUL_MAT_ID (Experimental mentor W4A16 _words kernel for Q4_0 small-batch decode)
+    # 25b. MUL_MAT_ID with the local W4A16 words kernel for small-batch Q4_0 MoE decode
     if os.path.isfile(_mentor_w4a16_words_path()):
         words_buckets = [
             ("k512", True, 64, 512, [(8, 4), (4, 4), (16, 4), (8, 2), (8, 8), (16, 8)]),

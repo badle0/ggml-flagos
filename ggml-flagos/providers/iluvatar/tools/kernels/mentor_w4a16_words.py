@@ -4,7 +4,7 @@
 # `src/flag_gems/fused/qwen4_w4a16_expert_word.py::_words` for ggml-flagos Iluvatar BI-V150
 # Q4_0 (symmetric group-32 W4A16) dense & MoE small-batch decode (M = 1..4).
 #
-# Four minimal adaptations from upstream mentor `_words`:
+# The local W4A16 kernel adapts the upstream `_words` implementation in four ways.
 #   1. Grid axes swapped: pid_0 = ceil(N / BN), pid_1 = route (avoids gridY > 65535 on vocab N=151936).
 #   2. Direct FP32 activations/output + FP16 group-32 scales (eliminates per-op F32<->F16 casts).
 #   3. Runtime N, K, and strides + boundary masks (n < N, and word < K//8 when K_DIVISIBLE=False)

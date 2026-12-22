@@ -691,7 +691,7 @@ bool supports_mul_mat(const std::vector<iluvatar_bound_kernel> & kernels,
         }
     }
 
-    // 100% FlagGems _iluvatar Triton path (mv_kernel / linear_kernel / bmm_kernel)
+    // Check the remaining shapes against FlagGems mv_kernel, linear_kernel or bmm_kernel.
     if (b2 == 1 && b3 == 1 && N_x == 1 && x->type == GGML_TYPE_F32) {
         kernel_query q;
         q.op        = GGML_OP_MUL_MAT;
