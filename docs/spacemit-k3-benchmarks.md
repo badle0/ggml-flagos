@@ -375,7 +375,7 @@ ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61  Qwen3.6-35B-A3
 
 ## K3 历史单路服务
 
-[`ggml-flagos/providers/spacemit/tools/spacemit_ttft.py`](../ggml-flagos/providers/spacemit/tools/spacemit_ttft.py)
+[`ggml-fl/providers/spacemit/tools/spacemit_ttft.py`](../ggml-fl/providers/spacemit/tools/spacemit_ttft.py)
 面向单流本地服务（`-t 8 -np 1 -c 8704 --cache-ram 0`）验证 `llama-server` 全层 offload、
 冷/缓存前缀 TTFT（`grid`）与单流 decode 延迟/吞吐（`decode`，`tail = 4`、`n_predict = 128`、
 `cache_prompt = True`、`ignore_eos = True`，输出 `TTFT`、`TPOT`、汇总 `ITL p50/p95/p99`、
@@ -383,7 +383,7 @@ ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61  Qwen3.6-35B-A3
 `restart`）与长程生成（`tg512`）。支持 `--out-dir DIR` 指定独立日志目录以免覆盖既有记录：
 
 ```bash
-python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
+python3 ggml-fl/providers/spacemit/tools/spacemit_ttft.py \
   --build-dir build-spacemit \
   --out-dir "$(mktemp -d build-spacemit/logs-serve-XXXXXXXX)" \
   --model /path/to/model.gguf \
@@ -428,7 +428,7 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 
 ## 开发者参考：K3 后端对比方法
 
-[本地 H2H 工具](../ggml-flagos/providers/spacemit/tools/spacemit_head2head.py)供开发者在同一块 K3 上按需对比 `FlagOS:SpacemiT:0` 与 `spacemit-com/llama.cpp@mtmd-backend` 的 `SPACEMIT0`。这项对比独立于 CI 和发布验收。上文的 CPU 增幅以同板原版 `llama.cpp` 为基准。运行时请记录双方的版本、编译选项、线程数和输入文件，保持工作负载一致。
+[本地 H2H 工具](../ggml-fl/providers/spacemit/tools/spacemit_head2head.py)供开发者在同一块 K3 上按需对比 `FlagOS:SpacemiT:0` 与 `spacemit-com/llama.cpp@mtmd-backend` 的 `SPACEMIT0`。这项对比独立于 CI 和发布验收。上文的 CPU 增幅以同板原版 `llama.cpp` 为基准。运行时请记录双方的版本、编译选项、线程数和输入文件，保持工作负载一致。
 
 - **`flagos-spacemit-op-bench`**（`spacemit_op_bench.cpp`，仅依赖公开 `ggml.h` /
   `ggml-backend.h` API）：冷 DRAM 权重环（默认 `--cold-mb 32`）逐算子微基准，覆盖
@@ -448,7 +448,7 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_ttft.py \
 
 ```bash
 cmake --build build-spacemit -j --target flagos-spacemit-op-bench
-python3 ggml-flagos/providers/spacemit/tools/spacemit_head2head.py \
+python3 ggml-fl/providers/spacemit/tools/spacemit_head2head.py \
   --flagos-build build-spacemit \
   --setup-mtmd ~/spacemit-llama-mtmd \
   --mtmd-ref v0.2.6 \
@@ -463,7 +463,7 @@ python3 ggml-flagos/providers/spacemit/tools/spacemit_head2head.py \
 **复用已有构建并校验第一轮算子输出。** 可加 `--quick` 做快速检查。默认 `--op-suites` 为 `mm,fa,elem,repack`，完整矩阵用 `--op-suites mm,mmid,fa,gdn,elem,repack`。如需测量 `test-backend-ops`，可在 `--suites` 中加入 `tbo-perf`。
 
 ```bash
-python3 ggml-flagos/providers/spacemit/tools/spacemit_head2head.py \
+python3 ggml-fl/providers/spacemit/tools/spacemit_head2head.py \
   --flagos-build build-spacemit \
   --mtmd-build ~/spacemit-llama-mtmd/build \
   --mtmd-src ~/spacemit-llama-mtmd \

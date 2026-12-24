@@ -1,4 +1,4 @@
-# ggml-flagos 测试指南
+# ggml-fl 测试指南
 
 ## 1. 测试范围
 
@@ -24,13 +24,13 @@ FlagOS 2.3 的真机测试面向云端 SpacemiT K3，使用 SPERT 0.7.2 和原�
 
 压缩包 SHA-256 为 `00fc10b33a8cd984e2fe4efed8fb7c3b64292e70fabd3ffb4687eaece332af16`。
 
-在新目录中核对发布方提供的 **ggml-flagos 标签和完整提交 SHA**。按标签检出时，先替换下方两个占位符，运行后看到 `Version OK` 再继续。若只提供提交 SHA，可直接在对应的独立检出目录执行 `git submodule update --init --recursive`，核对两份 SHA，跳过标签检查。
+在新目录中核对发布方提供的 **ggml-fl 标签和完整提交 SHA**。按标签检出时，先替换下方两个占位符，运行后看到 `Version OK` 再继续。若只提供提交 SHA，可直接在对应的独立检出目录执行 `git submodule update --init --recursive`，核对两份 SHA，跳过标签检查。
 
 ```bash
 tag='REPLACE_WITH_TAG'
 expected='REPLACE_WITH_FULL_COMMIT_SHA'
-git clone --branch "$tag" --recurse-submodules https://github.com/flagos-ai/ggml-flagos.git ggml-flagos-qa &&
-cd ggml-flagos-qa && git rev-parse HEAD && git submodule status --recursive &&
+git clone --branch "$tag" --recurse-submodules https://github.com/flagos-ai/ggml-fl.git ggml-fl-qa &&
+cd ggml-fl-qa && git rev-parse HEAD && git submodule status --recursive &&
 test "$(git rev-parse HEAD)" = "$expected" && test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$expected" &&
 test "$(git -C llama.cpp rev-parse HEAD)" = d3178706c44cca43ac5f4c37b60715f9aa254938 && echo 'Version OK'
 ```
@@ -39,7 +39,7 @@ test "$(git -C llama.cpp rev-parse HEAD)" = d3178706c44cca43ac5f4c37b60715f9aa25
 
 ```bash
 set -o pipefail
-build="$PWD/build-k3-qa" tools="$PWD/ggml-flagos/providers/spacemit/tools"
+build="$PWD/build-k3-qa" tools="$PWD/ggml-fl/providers/spacemit/tools"
 bin="$build/bin"
 models="$HOME/models" corpus="$HOME/ppl.txt"
 dense="$models/Qwen3-4B-Q4_0.gguf"
@@ -48,19 +48,19 @@ device=FlagOS:SpacemiT:0
 sp=/usr/local
 unset -v GGML_BACKEND_PATH "${!GGML_FLAGOS_@}" "${!FLAGOS_SPACEMIT_@}" "${!LLAMA_ARG_@}"
 export LD_LIBRARY_PATH="$sp/lib:$bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export GGML_BACKEND_PATH="$bin/libggml-flagos.so"
+export GGML_BACKEND_PATH="$bin/libggml-fl.so"
 check=(python3 "$tools/spacemit_check.py" --build-dir "$build" --model-only --cpu-threads 8 --bench-gen 32)
 cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DGGML_FLAGOS_SPACEMIT=ON -DGGML_FLAGOS_ILUVATAR=OFF \
   -DGGML_FATAL_WARNINGS=ON -DLLAMA_BUILD_UI=OFF -DFLAGOS_SPACEMIT_SPERT_DIR="$sp" &&
-cmake --build "$build" --parallel 8 --target ggml-flagos flagos-provider-spacemit \
+cmake --build "$build" --parallel 8 --target ggml-fl flagos-provider-spacemit \
   flagos-checks test-backend-ops llama-bench llama-completion llama-perplexity llama-server
 ```
 
 ## 3. 基本功能
 
 ```bash
-ldd "$bin/libggml-flagos.so"
+ldd "$bin/libggml-fl.so"
 ldd "$bin/libflagos-provider-spacemit.so"
 LD_DEBUG=files "$bin/llama-bench" --list-devices 2> "$build/loader.log"
 FLAGOS_SPACEMIT_DISABLE=1 "$bin/flagos-check-spacemit" --expect-none
@@ -170,7 +170,7 @@ LLAMA_ARG_LOAD_MODE=mmap LLAMA_ARG_LAZY_MODE=on LLAMA_ARG_FIT=off \
 确认端口 18080 空闲后启动 4B Q4_0。日志应显示全层卸载。在另一终端检查 `curl -i http://127.0.0.1:18080/health` 返回 200 后运行下方客户端，结束后按 Ctrl+C 停服。
 
 ```bash
-LD_LIBRARY_PATH="$sp/lib:$bin" GGML_BACKEND_PATH="$build/bin/libggml-flagos.so" \
+LD_LIBRARY_PATH="$sp/lib:$bin" GGML_BACKEND_PATH="$build/bin/libggml-fl.so" \
   "$build/bin/llama-server" -m "$models/Qwen3-4B-Q4_0.gguf" -dev FlagOS:SpacemiT:0 \
   -ngl 99 -t 8 -np 1 -c 2048 --no-context-shift --cache-ram 0 -lv 4 \
   --host 127.0.0.1 --port 18080

@@ -1,4 +1,4 @@
-# ggml-flagos testing guide
+# ggml-fl testing guide
 
 ## 1. Test scope
 
@@ -24,13 +24,13 @@ Open a dedicated Bash session on a Linux riscv64 K3. Install Git, CMake 3.18 or 
 
 Archive SHA-256 `00fc10b33a8cd984e2fe4efed8fb7c3b64292e70fabd3ffb4687eaece332af16`
 
-In a fresh directory, verify the **ggml-flagos tag and full commit SHA** supplied for testing. For a tagged checkout, replace both placeholders before running the block. Continue only if it prints `Version OK`. If you received only a commit SHA, use a separate checkout at that revision, run `git submodule update --init --recursive` and verify both repository and submodule SHAs. Skip the tag check in that case.
+In a fresh directory, verify the **ggml-fl tag and full commit SHA** supplied for testing. For a tagged checkout, replace both placeholders before running the block. Continue only if it prints `Version OK`. If you received only a commit SHA, use a separate checkout at that revision, run `git submodule update --init --recursive` and verify both repository and submodule SHAs. Skip the tag check in that case.
 
 ```bash
 tag='REPLACE_WITH_TAG'
 expected='REPLACE_WITH_FULL_COMMIT_SHA'
-git clone --branch "$tag" --recurse-submodules https://github.com/flagos-ai/ggml-flagos.git ggml-flagos-qa &&
-cd ggml-flagos-qa && git rev-parse HEAD && git submodule status --recursive &&
+git clone --branch "$tag" --recurse-submodules https://github.com/flagos-ai/ggml-fl.git ggml-fl-qa &&
+cd ggml-fl-qa && git rev-parse HEAD && git submodule status --recursive &&
 test "$(git rev-parse HEAD)" = "$expected" && test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$expected" &&
 test "$(git -C llama.cpp rev-parse HEAD)" = d3178706c44cca43ac5f4c37b60715f9aa254938 && echo 'Version OK'
 ```
@@ -39,7 +39,7 @@ Run the remaining commands from the repository root in the same shell. Adjust `m
 
 ```bash
 set -o pipefail
-build="$PWD/build-k3-qa" tools="$PWD/ggml-flagos/providers/spacemit/tools"
+build="$PWD/build-k3-qa" tools="$PWD/ggml-fl/providers/spacemit/tools"
 bin="$build/bin"
 models="$HOME/models" corpus="$HOME/ppl.txt"
 dense="$models/Qwen3-4B-Q4_0.gguf"
@@ -48,19 +48,19 @@ device=FlagOS:SpacemiT:0
 sp=/usr/local
 unset -v GGML_BACKEND_PATH "${!GGML_FLAGOS_@}" "${!FLAGOS_SPACEMIT_@}" "${!LLAMA_ARG_@}"
 export LD_LIBRARY_PATH="$sp/lib:$bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export GGML_BACKEND_PATH="$bin/libggml-flagos.so"
+export GGML_BACKEND_PATH="$bin/libggml-fl.so"
 check=(python3 "$tools/spacemit_check.py" --build-dir "$build" --model-only --cpu-threads 8 --bench-gen 32)
 cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DGGML_FLAGOS_SPACEMIT=ON -DGGML_FLAGOS_ILUVATAR=OFF \
   -DGGML_FATAL_WARNINGS=ON -DLLAMA_BUILD_UI=OFF -DFLAGOS_SPACEMIT_SPERT_DIR="$sp" &&
-cmake --build "$build" --parallel 8 --target ggml-flagos flagos-provider-spacemit \
+cmake --build "$build" --parallel 8 --target ggml-fl flagos-provider-spacemit \
   flagos-checks test-backend-ops llama-bench llama-completion llama-perplexity llama-server
 ```
 
 ## 3. Basic checks
 
 ```bash
-ldd "$bin/libggml-flagos.so"
+ldd "$bin/libggml-fl.so"
 ldd "$bin/libflagos-provider-spacemit.so"
 LD_DEBUG=files "$bin/llama-bench" --list-devices 2> "$build/loader.log"
 FLAGOS_SPACEMIT_DISABLE=1 "$bin/flagos-check-spacemit" --expect-none
@@ -170,7 +170,7 @@ LLAMA_ARG_LOAD_MODE=mmap LLAMA_ARG_LAZY_MODE=on LLAMA_ARG_FIT=off \
 Check that port 18080 is free, then start the 4B Q4_0 server. Confirm full offload in the logs. In a second terminal, check that `curl -i http://127.0.0.1:18080/health` returns 200 before running the client below. Stop the server with Ctrl+C when finished.
 
 ```bash
-LD_LIBRARY_PATH="$sp/lib:$bin" GGML_BACKEND_PATH="$build/bin/libggml-flagos.so" \
+LD_LIBRARY_PATH="$sp/lib:$bin" GGML_BACKEND_PATH="$build/bin/libggml-fl.so" \
   "$build/bin/llama-server" -m "$models/Qwen3-4B-Q4_0.gguf" -dev FlagOS:SpacemiT:0 \
   -ngl 99 -t 8 -np 1 -c 2048 --no-context-shift --cache-ram 0 -lv 4 \
   --host 127.0.0.1 --port 18080

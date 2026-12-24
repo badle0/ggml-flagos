@@ -1,18 +1,18 @@
-# FlagOS Shared Core (`ggml-flagos/core/`)
+# FlagOS Shared Core (`ggml-fl/core/`)
 
 This directory holds the provider-neutral L0 runtime layer compiled into
-`libggml-flagos.so`. It links zero vendor SDKs and is shared by thin
-per-vendor provider adapters under `ggml-flagos/providers/<vendor>/`.
+`libggml-fl.so`. It links zero vendor SDKs and is shared by thin
+per-vendor provider adapters under `ggml-fl/providers/<vendor>/`.
 
 ## Architecture Layers
 
-1. **Common (`ggml-flagos/flagos-*.{h,cpp}`, `ggml-flagos.h`)**
+1. **Common (`ggml-fl/flagos-*.{h,cpp}`, `ggml-fl.h`)**
    - Public FlagOS registry, provider descriptors (`flagos_provider_v1`),
      device identity/profile validation, and target selection
      (`flagos_select_provider_v1`).
    - Each vendor registers an explicit thin adapter so distinct per-vendor
      `provider_id`, provider name, and local `ordinal` are preserved.
-2. **Shared Core (`ggml-flagos/core/`)**
+2. **Shared Core (`ggml-fl/core/`)**
    - `flagos-core-backend.{h,cpp}`: ggml device, buffer type, buffer, and
      backend vtables wired through the internal C++ `flagos_core_runtime_ops`
      callback table using opaque handles (`dev`, `buf`, `stream`, `plan`).
@@ -27,7 +27,7 @@ per-vendor provider adapters under `ggml-flagos/providers/<vendor>/`.
      `-Wpedantic`-clean required-member validation.
    - `flagos-core-status.h`, `flagos-core-stats.h`: C11-clean status enum and
      run-statistics descriptor.
-3. **Provider Adapters & Plugins (`ggml-flagos/providers/<vendor>/`)**
+3. **Provider Adapters & Plugins (`ggml-fl/providers/<vendor>/`)**
    - Adapter (`core/`): binds vendor identity, capabilities, contracts, and
      plugin calls onto `flagos_core_device_context`.
    - Plugin (`plugin/`): standalone shared library (`libflagos-provider-<vendor>.{so,dylib}`)

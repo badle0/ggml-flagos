@@ -1,6 +1,6 @@
 # SpacemiT K3 FlagGems AOT Investigation
 
-This report summarizes an end-to-end engineering investigation evaluating whether AOT-compiled [FlagGems](https://github.com/FlagOpen/FlagGems) Triton kernels (compiled via `spine-triton`) can complement or replace the native RVV/IME2 kernels in the `ggml-flagos` SpacemiT K3 provider.
+This report summarizes an end-to-end engineering investigation evaluating whether AOT-compiled [FlagGems](https://github.com/FlagOpen/FlagGems) Triton kernels (compiled via `spine-triton`) can complement or replace the native RVV/IME2 kernels in the `ggml-fl` SpacemiT K3 provider.
 
 **Status & Decision:** An opt-in AOT prototype (`FLAGOS_SPACEMIT_AOT=off` by default) was implemented and verified on K3 hardware on an experimental branch (`exp/aot`). **AOT is intentionally not adopted into `main` for this release.** Technical feasibility is proven end-to-end, but current `spine-triton` and FlagGems limitations make native RVV/IME2 decisively faster on the compute-heavy operators that dominate LLM inference.
 
@@ -18,7 +18,7 @@ This report summarizes an end-to-end engineering investigation evaluating whethe
 ## 2. Technical Feasibility (Proven on K3)
 
 1. **Zero-Python Offline AOT Compilation:** 27 / 29 audited unmodified FlagGems kernels compiled cleanly offline for `AICPUTarget(arch='spacemit-a100', arch_id='0xA064')`. Each compiled Tier-1 `.so` is ~9 KB and links only `libc.so.6` and `ld-linux-riscv64-lp64d.so.1` (zero `libpython`, zero `libSpineTritonRuntime`; `spine_grid` resolves via already-loaded `libspert.so.1`).
-2. **In-Launch `spert::Context*` Reuse:** `spine-triton` kernels accept the live `spert::Context*` pointer as argument 0 and `StridedMemRefType<char, 0>` descriptors (`{allocated, aligned, offset}`). Invoking persistent `Grid{8}` AOT kernels directly inside `ggml-flagos`'s existing per-split `Grid{8}` wave avoids a second `spert::Stream::launch`, saving **`7.18–7.77 us/step`** (`ADD 2560x1`: `9.55 us` split -> `2.37 us` in-launch; raw `Grid{8}` launch is `7.79 us`, `Grid{64}` is `27.44 us`, `Grid{512}` is `184.75 us`).
+2. **In-Launch `spert::Context*` Reuse:** `spine-triton` kernels accept the live `spert::Context*` pointer as argument 0 and `StridedMemRefType<char, 0>` descriptors (`{allocated, aligned, offset}`). Invoking persistent `Grid{8}` AOT kernels directly inside `ggml-fl`'s existing per-split `Grid{8}` wave avoids a second `spert::Stream::launch`, saving **`7.18–7.77 us/step`** (`ADD 2560x1`: `9.55 us` split -> `2.37 us` in-launch; raw `Grid{8}` launch is `7.79 us`, `Grid{64}` is `27.44 us`, `Grid{512}` is `184.75 us`).
 3. **TCM Coexistence & Fail-Closed Loading:** A 1,000-iteration chained stress test alternating native IME2 TCM kernels and AOT kernels passed with `0` errors, `0` TCM shrinks, and `0` `/dev/tcm` leaks. The prototype loader verifies manifest JSON schema, SHA-256 digests, ELF64 `ET_DYN` + `EM_RISCV` headers, exact C ABI argument schemas, and `dlsym` symbols fail-closed (12/12 negative cases rejected on both host and K3).
 
 ---
@@ -71,7 +71,7 @@ The 6 Tier-1 pointwise kernels (`ADD`, `MUL`, `SCALE`, `CLAMP`, 1-row `SILU`, 1-
 
 ## 5. Actionable Feedback for Upstream `spine-triton` & FlagGems
 
-Re-evaluating AOT adoption in `ggml-flagos` becomes attractive once these five gaps are addressed upstream:
+Re-evaluating AOT adoption in `ggml-fl` becomes attractive once these five gaps are addressed upstream:
 
 1. **`spine-triton` `b0 -> b1` TCM allocation regression:** In `triton==3.6.0+spacemit.b1`, `--enable-always-tls` is a deprecated no-op and `mm_smt_kernel` / `_attn_fwd` lower scratch buffers to glibc DRAM `@malloc` (`172 KB`, `16 KB`) instead of on-chip `spine_thread_tcm_malloc`, capping F16 `mm_smt` at `~28–30 GFLOPS`.
 2. **Quantized matmul & layout-native FlashAttention:** LLM inference on K3 spends `>80%` of time in quantized `Q4_0`/`Q4_1`/`Q8_0`/`Q6_K` GEMM/GEMV and IME2 FlashAttention. FlagGems currently covers only FP16/FP32 matmuls and expects `[B, H, KV, D]` KV tensors rather than `llama.cpp`'s `[KV, Hkv, D]` cache layout.
