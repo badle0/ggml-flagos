@@ -267,4 +267,4 @@ Use one row per model and case in your [CSV copy (Chinese)](docs/spacemit-k3-tes
 
 - [Cloud K3 measurements, historical comparisons and reproduction commands (Chinese)](docs/spacemit-k3-benchmarks.md)
 - [Qwen4 on physical K3](docs/spacemit-qwen4-results.md)
-- [Historical BI-V150 serving and model acceptance results](docs/iluvatar-mentor-w4a16-exp-20261215.md)
+- [Historical BI-V150 serving and model acceptance results](docs/iluvatar-biv150-benchmarks.md)

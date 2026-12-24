@@ -270,11 +270,11 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 ./build-iluvatar/bin/llama-completion -m /path/to/model.gguf -ngl 999 -p "Hello" -n 64
 ```
 
-Three earlier [model acceptance runs](docs/iluvatar-mentor-w4a16-exp-20261215.md#6-historical-bi-v150-model-acceptance) on BI-V150 hardware passed 96/96 checks across seven configurations. The cold-start serving runs below were counted separately.
+Three earlier [model acceptance runs](docs/iluvatar-biv150-benchmarks.md#6-historical-bi-v150-model-acceptance) on BI-V150 hardware passed 96/96 checks across seven configurations. The cold-start serving runs below were counted separately.
 
 **Historical BI-V150 `llama-server` serving (2026-12, `0ba8905`, `FlagOS:Iluvatar:0`, 2,812 AOT kernels)**
 
-The host mock checks integration only. These measurements used BI-V150 hardware (`ivcore11`, CoreX 4.5.0, `llama.cpp` `b13186`, `flag_gems==5.3.5`, zero `libcublas`, `-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`, `g = 1024`, `24/24` cold-start runs PASS, `37/37` layers offloaded, `graph splits = [2]`). See the full results in [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md).
+The host mock checks integration only. These measurements used BI-V150 hardware (`ivcore11`, CoreX 4.5.0, `llama.cpp` `b13186`, `flag_gems==5.3.5`, zero `libcublas`, `-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`, `g = 1024`, `24/24` cold-start runs PASS, `37/37` layers offloaded, `graph splits = [2]`). See the full results in [`docs/iluvatar-biv150-benchmarks.md`](docs/iluvatar-biv150-benchmarks.md).
 
 <p align="center">
   <picture>

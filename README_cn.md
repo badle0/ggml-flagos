@@ -252,11 +252,11 @@ export GGML_FLAGOS_KERNEL_DIR="$HOME/flagos-iluvatar-kernels"
 ./build-iluvatar/bin/llama-completion -m /path/to/model.gguf -ngl 999 -p "Hello" -n 64
 ```
 
-此前在 BI-V150 真机上对七种模型配置做了三轮[模型验收](docs/iluvatar-mentor-w4a16-exp-20261215.md#6-historical-bi-v150-model-acceptance)，共通过 96/96 项检查。下文的冷启动服务测试单独统计。
+此前在 BI-V150 真机上对七种模型配置做了三轮[模型验收](docs/iluvatar-biv150-benchmarks.md#6-historical-bi-v150-model-acceptance)，共通过 96/96 项检查。下文的冷启动服务测试单独统计。
 
 **BI-V150 `llama-server` 历史服务实测（2026-12，`0ba8905`，`FlagOS:Iluvatar:0`，2,812 个 AOT 内核）**
 
-主机模拟只验证集成。以下数据在 Iluvatar BI-V150 真机（`ivcore11`，CoreX 4.5.0，`llama.cpp` `b13186`，`flag_gems==5.3.5`，零 `libcublas`，`-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`，`g = 1024`，`24/24` 冷启动全部通过，`37/37` 层全卸载，`graph splits = [2]`）上实测。完整 24 行表见 [`docs/iluvatar-mentor-w4a16-exp-20261215.md`](docs/iluvatar-mentor-w4a16-exp-20261215.md)。
+主机模拟只验证集成。以下数据在 Iluvatar BI-V150 真机（`ivcore11`，CoreX 4.5.0，`llama.cpp` `b13186`，`flag_gems==5.3.5`，零 `libcublas`，`-ngl 999 -fa on -ub 1024 --cache-ram 0 --no-cache-prompt --override-kv qwen3.context_length=int:40960`，`g = 1024`，`24/24` 冷启动全部通过，`37/37` 层全卸载，`graph splits = [2]`）上实测。完整 24 行表见 [`docs/iluvatar-biv150-benchmarks.md`](docs/iluvatar-biv150-benchmarks.md)。
 
 <p align="center">
   <picture>
