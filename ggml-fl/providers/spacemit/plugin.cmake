@@ -4,7 +4,7 @@
 # no device (unless FLAGOS_SPACEMIT_HOST_TEST_DEVICE is ON), and its executor falls back to a host test executor
 # (threaded by default; FLAGOS_SPACEMIT_TEST_THREADS=0 selects serial execution for compatible tests) and the
 # kernels to the references, used by tests.
-# Included from ggml-flagos/CMakeLists.txt right after the ggml-flagos target.
+# Included from ggml-fl/CMakeLists.txt right after the ggml-fl target.
 
 add_library(flagos-provider-spacemit SHARED
     "${FLAGOS_SPACEMIT_DIR}/plugin/flagos-spacemit-plugin.cpp"
@@ -56,7 +56,7 @@ if (DEFINED GGML_SRC_DIR)
 else()
     target_include_directories(flagos-provider-spacemit PRIVATE ..)
 endif()
-# no version suffix, the name the loader opens; beside libggml-flagos, as ggml_add_backend_library places a module; only
+# no version suffix, the name the loader opens; beside libggml-fl, as ggml_add_backend_library places a module; only
 # the entry symbol exported (FLAGOS_SPACEMIT_PLUGIN_EXPORT)
 if (APPLE)
     set(FLAGOS_SPACEMIT_PLUGIN_INSTALL_RPATH "@loader_path")
@@ -71,7 +71,7 @@ set_target_properties(flagos-provider-spacemit PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
 # nothing links the plugin, and --target llama-bench must still build it
-add_dependencies(ggml-flagos flagos-provider-spacemit)
+add_dependencies(ggml-fl flagos-provider-spacemit)
 # beside the core, as ggml_add_backend_library installs it
 if (GGML_BACKEND_DL)
     if (GGML_BACKEND_DIR)

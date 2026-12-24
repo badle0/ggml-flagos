@@ -6,7 +6,7 @@
 //   buffer_clear, nonzero-offset views, D2D copy, synchronize, 5-case ggml_backend_sched
 //   acceptance/rejection/split suite, GGML_FLAGOS_DISABLE_OPS, and host-only GGML_FLAGOS_STATS.
 
-#include "ggml-flagos.h"
+#include "ggml-fl.h"
 #include "flagos-registry.h"
 #include "core/flagos-core-diagnostics.h"
 #include "core/flagos-core-plan.h"

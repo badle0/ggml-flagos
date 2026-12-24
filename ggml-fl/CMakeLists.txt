@@ -14,7 +14,7 @@ set(FLAGOS_SOURCES
     flagos-registry.cpp
     flagos-target.cpp
     flagos-target.h
-    ggml-flagos.h)
+    ggml-fl.h)
 
 set(FLAGOS_PRIVATE_INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}" "${GGML_SRC_DIR}")
 set(FLAGOS_PRIVATE_LIBRARIES)
@@ -33,10 +33,10 @@ if (NOT GGML_FLAGOS_SPACEMIT AND NOT GGML_FLAGOS_ILUVATAR)
     message(STATUS "FlagOS: building provider-neutral core with no device provider")
 endif()
 
-ggml_add_backend_library(ggml-flagos ${FLAGOS_SOURCES})
-target_include_directories(ggml-flagos PRIVATE ${FLAGOS_PRIVATE_INCLUDE_DIRS})
-target_link_libraries(ggml-flagos PRIVATE ${FLAGOS_PRIVATE_LIBRARIES})
-target_compile_definitions(ggml-flagos PRIVATE ${FLAGOS_PRIVATE_DEFINITIONS})
+ggml_add_backend_library(ggml-fl ${FLAGOS_SOURCES})
+target_include_directories(ggml-fl PRIVATE ${FLAGOS_PRIVATE_INCLUDE_DIRS})
+target_link_libraries(ggml-fl PRIVATE ${FLAGOS_PRIVATE_LIBRARIES})
+target_compile_definitions(ggml-fl PRIVATE ${FLAGOS_PRIVATE_DEFINITIONS})
 if (GGML_FLAGOS_SPACEMIT)
     include(providers/spacemit/plugin.cmake)
 endif()
@@ -102,7 +102,7 @@ set_tests_properties(
 
 if (GGML_FLAGOS_SPACEMIT)
     if (GGML_BACKEND_DL)
-        # ggml-flagos and ggml-cpu are modules here: the core is compiled in, as Common's checks do, and the program
+        # ggml-fl and ggml-cpu are modules here: the core is compiled in, as Common's checks do, and the program
         # loads the CPU module by its path; the core finds the plugin beside this executable
         add_executable(flagos-check-spacemit EXCLUDE_FROM_ALL providers/spacemit/tests/check_spacemit.cpp ${FLAGOS_SOURCES})
         target_include_directories(flagos-check-spacemit PRIVATE ${FLAGOS_PRIVATE_INCLUDE_DIRS})
@@ -112,7 +112,7 @@ if (GGML_FLAGOS_SPACEMIT)
         add_dependencies(flagos-check-spacemit ggml-cpu flagos-provider-spacemit)
     else()
         add_executable(flagos-check-spacemit EXCLUDE_FROM_ALL providers/spacemit/tests/check_spacemit.cpp)
-        target_link_libraries(flagos-check-spacemit PRIVATE ggml ggml-flagos Threads::Threads)
+        target_link_libraries(flagos-check-spacemit PRIVATE ggml ggml-fl Threads::Threads)
     endif()
     target_include_directories(flagos-check-spacemit PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${GGML_SRC_DIR}")
     include(providers/spacemit/tests.cmake)
@@ -134,7 +134,7 @@ if (GGML_FLAGOS_SPACEMIT)
     add_executable(flagos-spacemit-op-bench EXCLUDE_FROM_ALL
         providers/spacemit/tools/spacemit_op_bench.cpp)
     target_link_libraries(flagos-spacemit-op-bench PRIVATE ggml Threads::Threads)
-    add_dependencies(flagos-spacemit-op-bench ggml-flagos flagos-provider-spacemit)
+    add_dependencies(flagos-spacemit-op-bench ggml-fl flagos-provider-spacemit)
     if (GGML_BACKEND_DL)
         add_dependencies(flagos-spacemit-op-bench ggml-cpu)
     endif()
@@ -154,7 +154,7 @@ if (GGML_FLAGOS_ILUVATAR)
         add_dependencies(flagos-check-iluvatar ggml-cpu flagos-provider-iluvatar)
     else()
         add_executable(flagos-check-iluvatar EXCLUDE_FROM_ALL providers/iluvatar/tests/check_iluvatar.cpp)
-        target_link_libraries(flagos-check-iluvatar PRIVATE ggml ggml-flagos Threads::Threads)
+        target_link_libraries(flagos-check-iluvatar PRIVATE ggml ggml-fl Threads::Threads)
     endif()
     target_include_directories(flagos-check-iluvatar PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${GGML_SRC_DIR}")
     include(providers/iluvatar/tests.cmake)
@@ -170,7 +170,7 @@ endif()
 add_custom_target(flagos-checks DEPENDS ${FLAGOS_CHECK_TARGETS})
 
 install(FILES
-    ggml-flagos.h
+    ggml-fl.h
     flagos-provider.h
     flagos-registry.h
     flagos-target.h

@@ -1,6 +1,6 @@
 #include "flagos-provider.h"
 #include "flagos-registry.h"
-#include "ggml-flagos.h"
+#include "ggml-fl.h"
 
 #include "ggml-backend-impl.h"
 

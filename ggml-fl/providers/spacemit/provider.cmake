@@ -1,6 +1,6 @@
 # SpacemiT K3 provider, the core's side: the ggml vtables, the contracts, the plan cache, the diagnostics and the
 # loader, built without libspert and without the IME2 toolchain. The plugin, which holds those, is its own library
-# (plugin.cmake, included right after the ggml-flagos target).
+# (plugin.cmake, included right after the ggml-fl target).
 
 set(FLAGOS_SPACEMIT_DIR "${CMAKE_CURRENT_LIST_DIR}")
 

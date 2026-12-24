@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project("ggml-flagos" C CXX ASM)
+project("ggml-fl" C CXX ASM)
 
 include(GNUInstallDirs)
 
@@ -15,7 +15,7 @@ if (NOT XCODE AND NOT MSVC AND NOT CMAKE_BUILD_TYPE)
     set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS "Debug" "Release" "MinSizeRel" "RelWithDebInfo")
 endif()
 
-# llama.cpp sets these directory-scoped without CACHE, so set them here for ggml-flagos/ as well
+# llama.cpp sets these directory-scoped without CACHE, so set them here for ggml-fl/ as well
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
@@ -49,7 +49,7 @@ if (NOT EXISTS "${FLAGOS_LLAMA_CPP_DIR}/CMakeLists.txt")
 endif()
 
 if (GGML_FLAGOS AND (NOT BUILD_SHARED_LIBS OR NOT GGML_BACKEND_DL))
-    message(FATAL_ERROR "ggml-flagos out-of-tree build requires BUILD_SHARED_LIBS=ON and GGML_BACKEND_DL=ON")
+    message(FATAL_ERROR "ggml-fl out-of-tree build requires BUILD_SHARED_LIBS=ON and GGML_BACKEND_DL=ON")
 endif()
 
 enable_testing()
@@ -146,5 +146,5 @@ if (GGML_FLAGOS)
     set(GGML_SRC_DIR     "${FLAGOS_LLAMA_CPP_DIR}/ggml/src")
     set(GGML_INCLUDE_DIR "${FLAGOS_LLAMA_CPP_DIR}/ggml/include")
 
-    add_subdirectory(ggml-flagos)
+    add_subdirectory(ggml-fl)
 endif()

@@ -3,7 +3,7 @@
 // The core-plugin interface of the SpacemiT K3 provider: a pure C11 function table with opaque handles and a version,
 // exported by the plugin through one entry symbol and loaded with dlopen.
 //
-// The core (compiled into libggml-flagos, built without libspert and without the IME2 toolchain) keeps the ggml
+// The core (compiled into libggml-fl, built without libspert and without the IME2 toolchain) keeps the ggml
 // vtables, the contract check, the op-to-steps expansion, the workspace and the capture driver, the plan cache and the
 // diagnostics. The plugin keeps the device and its facts, the buffers with the repack inside set and get, the stream,
 // the launch with the capture replay, the per-tile services and the kernels.

@@ -52,7 +52,7 @@ set_target_properties(flagos-provider-iluvatar PROPERTIES
     VISIBILITY_INLINES_HIDDEN ON)
 
 # nothing links the plugin, and --target llama-bench / test-backend-ops must still build it
-add_dependencies(ggml-flagos flagos-provider-iluvatar)
+add_dependencies(ggml-fl flagos-provider-iluvatar)
 
 if (GGML_BACKEND_DL)
     if (GGML_BACKEND_DIR)

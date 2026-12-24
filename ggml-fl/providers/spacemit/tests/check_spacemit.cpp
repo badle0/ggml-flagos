@@ -1,4 +1,4 @@
-// flagos-check-spacemit: checks of the SpacemiT provider through the built ggml-flagos library.
+// flagos-check-spacemit: checks of the SpacemiT provider through the built ggml-fl library.
 // Usage: flagos-check-spacemit [--expect-device | --expect-none] [--full]
 //                              [--bench | --bench-attn | --bench-qsa | --bench-mm | --bench-f32 | --bench-embd | --bench-repack |
 //                               --bench-x100 | --bench-mmid]
@@ -42,7 +42,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
-#include "ggml-flagos.h"
+#include "ggml-fl.h"
 #include "ggml.h"
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"  // ggml_cgraph's uid and ggml_graph_view (the plan cache's probes)
@@ -203,7 +203,7 @@ class env_override {
 
 // the CPU backend through ggml's registry, as test-backend-ops reaches it, so the program links no CPU backend. With
 // GGML_BACKEND_DL the CPU module is loaded once by its path (not ggml_backend_load_all(): it would also load a second
-// libggml-flagos); a static build has it registered. The first call comes after main's ggml_backend_flagos_reg()
+// libggml-fl); a static build has it registered. The first call comes after main's ggml_backend_flagos_reg()
 static ggml_backend_dev_t cpu_dev() {
     static ggml_backend_dev_t dev = [] {
 #ifdef FLAGOS_SPACEMIT_CPU_MODULE

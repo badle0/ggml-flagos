@@ -1,7 +1,7 @@
 # Loader negative matrix: six fake plugins, each a complete table with one fault,
 # built as small shared modules that flagos-check-spacemit dlopens through the loader. Their C11 build with
 # -Wall -Wextra -Werror is also the C check of core/flagos-spacemit-plugin.h.
-# Included from ggml-flagos/CMakeLists.txt inside the flagos-check-spacemit block.
+# Included from ggml-fl/CMakeLists.txt inside the flagos-check-spacemit block.
 
 set(FLAGOS_SPACEMIT_TEST_PLUGIN_DIR "${CMAKE_CURRENT_BINARY_DIR}/spacemit-test-plugins")
 

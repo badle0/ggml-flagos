@@ -43,7 +43,7 @@ struct flagos_core_plan_summary {
     bool   has_names      = false;
 };
 
-// Internal C++ runtime vtable connecting shared L0 core/ to a provider adapter inside libggml-flagos.
+// Internal C++ runtime vtable connecting shared L0 core/ to a provider adapter inside libggml-fl.
 // Uses opaque handles (dev, buf, stream, plan) so vendor-specific step/tile types never leak into core/.
 struct flagos_core_runtime_ops {
     // Required memory and buffer lifecycle
