@@ -9,16 +9,17 @@
 
 <p align="center"><a href="README.md">English</a> · <b>简体中文</b></p>
 
-<p align="center"><b>面向未修改原版 <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a> 的树外（out-of-tree）<a href="https://github.com/flagos-ai">FlagOS</a> ggml 后端 —— 共享 L0 运行时核心，<code>dlopen</code> 隔离各厂商插件。</b></p>
+<p align="center"><b>面向 FlagOS 生态的 llama.cpp 硬件加速后端</b></p>
 
-`ggml-fl` 基于未修改的上游 `llama.cpp`（固定在发布标签 `v1.2.0`），构建单一动态加载的 ggml 后端（`libggml-fl.so`）及按硬件厂商隔离的 provider 插件（`libflagos-provider-<vendor>.{so,dylib}`）。原版 `llama.cpp` 可执行程序（`llama-bench`、`llama-completion`、`llama-perplexity`、`llama-server`、`test-backend-ops`）只需通过 `GGML_BACKEND_PATH` 即可在运行时加载，无需对 `llama.cpp` 打任何补丁。
+通过 ggml-fl，你可以在 [FlagOS](https://github.com/flagos-ai) 生态支持的硬件上使用原版 [llama.cpp](https://github.com/ggml-org/llama.cpp) 工具运行 GGUF 模型。用 `llama-completion` 在本地生成文本，用 `llama-server` 提供推理服务，或用 `llama-bench` 测量吞吐量。
 
-核心架构契约是**插件边界**：`libggml-fl.so` 不链接任何厂商 SDK。所有硬件运行时、驱动与 AOT 算子包均严格隔离在纯 C11 `dlopen` 插件 ABI 之后，新增 FlagOS 硬件支持时无需改动 `llama.cpp`，也不会将共享核心耦合到厂商工具链。
+llama.cpp 的底层张量计算库 ggml 提供了统一的后端接口，让同一个应用能够利用不同硬件的计算能力。ggml-fl 实现这一接口，在运行时动态加载。硬件开发者可以独立适配和优化算子内核，无需修改 llama.cpp 上游源码。
 
-> **FlagOS 2.3 的真机测试仅覆盖云端 SpacemiT K3。** 本版保留面向 BI-V150 的 Iluvatar CoreX 插件，仍在开发中（WIP）。
-> 本轮仅用主机模拟驱动验证 CoreX 集成，未在 BI-V150 真机上测试。下文的 BI-V150 数据来自历史实测。
+> **当前版本**　项目固定使用 llama.cpp **v1.2.0**（`b13368`）。
+>
+> **FlagOS 2.3 验收范围**　云端 SpacemiT K3 已通过真机验收，验收时使用的是 llama.cpp `b13186`。天数智芯 BI-V150 的 CoreX 适配仍在开发中（WIP）。本轮仅使用主机模拟驱动验证 CoreX 集成，下文的 BI-V150 真机数据来自此前测试。
 
-- [为什么选择 ggml-fl](#为什么选择-ggml-fl)
+- [工作原理](#工作原理) · [后端架构](#后端架构)
 - [快速体验](#快速体验) · [SpacemiT K3](#spacemit-k3-riscv64) · [Iluvatar BI-V150](#iluvatar-bi-v150-ivcore11)
 - [当前支持范围](#当前支持范围) · [运行时配置](#运行时配置)
 - [测试指南](TESTING_cn.md) · [验收脚本](#验收脚本) · [安装](#安装)
@@ -26,15 +27,27 @@
 
 ---
 
-## 为什么选择 ggml-fl
+## 工作原理
 
-| | |
+以一次对话为例，模型先处理提示词（预填充，prefill），再逐个生成词元（解码，decode）。这两个阶段都经过以下步骤。
+
+1. **llama.cpp 构建计算图。** 它通过 ggml 描述矩阵乘法、注意力等运算，以及各运算依赖的张量。
+2. **ggml 分配任务。** 调度器根据设备配置、张量位置和算子支持情况，将计算图划分为若干子图，分配给 ggml-fl、CPU 等可用后端。
+3. **ggml-fl 执行子图。** 硬件适配层选择算子内核并生成执行计划，插件将任务提交给设备。llama.cpp 根据计算结果选出下一个词元。
+
+## 后端架构
+
+ggml-fl 是一个树外后端，可在 llama.cpp 源码树之外独立构建。将 `GGML_BACKEND_PATH` 指向 `libggml-fl.so` 后，原版 llama.cpp 工具即可加载后端。后端默认在同一目录查找硬件插件。
+
+| 组件 | 职责 |
 | --- | --- |
-| **原版 `llama.cpp` 即插即用** | 基于未修改的 `llama.cpp`（`v1.2.0`）树外构建，通过 `GGML_BACKEND_PATH` 加载进原版二进制，无需维护 fork 运行时或自定义模型加载器。 |
-| **核心零厂商 SDK 依赖** | `libggml-fl.so` 仅包含 FlagOS 注册表、共享 L0 后端/计划缓存/诊断/加载层及轻量级厂商适配层；厂商库（`libspert`、CoreX `libcuda`）只链接进同级 `dlopen` 插件。 |
-| **原生指令与 FlagGems AOT 双路线** | **SpacemiT K3** 通过 `spine-runtime` 在 A100 AI 核上执行 RVV 1.0 + IME2 算子，插件 ABI v4 默认每个图分片调度一次。**Iluvatar BI-V150** 调度 [FlagGems](https://github.com/flagos-ai/FlagGems)（`_iluvatar`）、可选的 `FlagGems-vllm` 及本地 Triton 算子，经 [FlagTree](https://github.com/flagos-ai/FlagTree) `triton.compile(ASTSource)` 离线编译与自动调优生成 `.cubin` 算子包，并结合 CoreX Graph 捕获执行。 |
-| **无硬件即可在主机侧完整测试** | 两个 provider 均内置主机测试设备 —— 多 tile K3 模拟器与插件下层 `PROT_NONE` mock CoreX 驱动（可即时捕获对设备内存的非法主机解引用），任意 Linux 或 macOS 均可运行核心、加载器与算子调度测试。 |
-| **可复现的真机验收套件** | 各 provider 自带零外部依赖（Python 标准库）的验收脚本（`spacemit_check.py`、`spacemit_ttft.py`、`iluvatar_check.py`），覆盖算子检查、相对 CPU 的困惑度与 KLD 对比、多槽位 `llama-server` 响应检查及吞吐评测。 |
+| 共享运行时核心（L0） | 注册设备、管理缓冲区、缓存执行计划并收集诊断信息。 |
+| 硬件适配层 | 向 ggml 声明设备支持的算子，将各子图转换为设备执行步骤。 |
+| 硬件插件 | 后端通过 `dlopen` 加载插件，并通过带版本号的 C11 接口调用插件。只有对应的 `libflagos-provider-<vendor>.so` 链接厂商 SDK，共享后端无需链接厂商 SDK。 |
+
+**进迭时空 SpacemiT K3** 通过 SPERT 在 A100 AI 核上执行 RVV 1.0 和 IME2 内核。默认情况下，插件（ABI v4）将每个子图的任务一次性提交给设备。
+
+**天数智芯 Iluvatar BI-V150** 通过 CoreX 执行由 [FlagTree](https://github.com/flagos-ai/FlagTree) 离线编译的内核，支持自动调优和 CoreX 图捕获。内核来自 [FlagGems](https://github.com/flagos-ai/FlagGems)、可选的 FlagGems-vllm 和项目内的 Triton 实现。
 
 <p align="center">
   <picture>
@@ -44,13 +57,13 @@
   </picture>
 </p>
 
-关于 L0 核心的工程不变量（设备内存零主机解引用、内存能力标志、张量视图寻址、同步语义与析构顺序），请参阅 [`ggml-fl/core/README.md`](ggml-fl/core/README.md)。
+有关设备内存管理、张量视图、同步和资源释放的实现细节，请参阅[核心架构说明](ggml-fl/core/README.md)。
 
 ---
 
 ## 快速体验
 
-无需加速卡硬件。可在任意 Linux 或 macOS 主机上以模拟测试设备模式编译两个 provider、运行单元测试，并通过原版 `llama.cpp` 工具验证加载：
+在 Linux 或 macOS 上，即使没有加速硬件，也可以使用 K3 模拟器和 CoreX 模拟驱动验证设备发现与算子调度。性能测试请在真机上进行。
 
 ```bash
 git clone --recurse-submodules https://github.com/flagos-ai/ggml-fl.git

@@ -9,23 +9,17 @@
 
 <p align="center"><b>English</b> · <a href="README_cn.md">简体中文</a></p>
 
-<p align="center"><b>An out-of-tree <a href="https://github.com/flagos-ai">FlagOS</a> ggml backend for unmodified <a href="https://github.com/ggml-org/llama.cpp">llama.cpp</a> — shared L0 runtime core, isolated <code>dlopen</code> vendor plugins.</b></p>
+<p align="center"><b>Hardware acceleration for llama.cpp in the FlagOS ecosystem</b></p>
 
-`ggml-fl` builds a single dynamically loaded ggml backend (`libggml-fl.so`) and
-per-vendor hardware provider plugins (`libflagos-provider-<vendor>.{so,dylib}`) against
-unmodified upstream `llama.cpp` (pinned to release tag `v1.2.0`). Stock `llama.cpp` binaries
-(`llama-bench`, `llama-completion`, `llama-perplexity`, `llama-server`, `test-backend-ops`)
-load it at runtime through `GGML_BACKEND_PATH` with zero patches to `llama.cpp`.
+ggml-fl lets you run GGUF models on hardware supported by [FlagOS](https://github.com/flagos-ai) using the standard [llama.cpp](https://github.com/ggml-org/llama.cpp) tools. Generate text locally with `llama-completion`, serve requests with `llama-server`, or measure throughput with `llama-bench`.
 
-The architectural contract is the **plugin boundary**: `libggml-fl.so` links zero vendor
-SDKs. Hardware runtimes, drivers, and AOT kernel bundles live strictly behind C11 `dlopen`
-plugin ABIs so new FlagOS hardware targets can be added without modifying `llama.cpp` or
-coupling the shared core to vendor toolchains.
+The same application can use different hardware through ggml, the tensor library behind llama.cpp. ggml-fl implements ggml’s backend interface and loads at runtime. Hardware developers can add and optimize kernels without modifying upstream llama.cpp.
 
-> **FlagOS 2.3 hardware testing covered cloud SpacemiT K3 only.** The release includes the Iluvatar CoreX provider for BI-V150 as a work in progress (WIP).
-> We checked CoreX integration with a mock driver on the host. BI-V150 hardware was outside this round. All BI-V150 measurements below come from earlier hardware tests.
+> **Current version** · This project pins llama.cpp **v1.2.0** (`b13368`).
+>
+> **FlagOS 2.3 acceptance** · Cloud SpacemiT K3 passed hardware acceptance with llama.cpp `b13186`. The Iluvatar CoreX provider for BI-V150 remains a work in progress (WIP). This round used a mock CoreX driver on the host. The BI-V150 hardware measurements below come from earlier tests.
 
-- [Why ggml-fl](#why-ggml-fl)
+- [How it works](#how-it-works) · [Backend architecture](#backend-architecture)
 - [See it work](#see-it-work) · [SpacemiT K3](#spacemit-k3-riscv64) · [Iluvatar BI-V150](#iluvatar-bi-v150-ivcore11)
 - [Supported today](#supported-today) · [Runtime configuration](#runtime-configuration)
 - [Testing guide](TESTING.md) · [Validation harnesses](#validation-harnesses) · [Install](#install)
@@ -33,15 +27,27 @@ coupling the shared core to vendor toolchains.
 
 ---
 
-## Why ggml-fl
+## How it works
 
-| | |
+When you send a chat message, the model processes the prompt (prefill) and then generates one token at a time (decode). Both stages follow the same path.
+
+1. **llama.cpp builds a computation graph.** It uses ggml to describe operations such as matrix multiplication and attention, along with the tensors each operation needs.
+2. **ggml schedules the work.** The scheduler splits the graph across available backends, including ggml-fl and the CPU, based on device configuration, tensor placement and operator support.
+3. **ggml-fl executes its part of the graph.** A hardware adapter selects kernels and prepares an execution plan. The provider plugin submits the work to the device. llama.cpp uses the results to select the next token.
+
+## Backend architecture
+
+ggml-fl is an out-of-tree backend that builds against unmodified llama.cpp. Set `GGML_BACKEND_PATH` to `libggml-fl.so` to load the backend from a stock llama.cpp executable. By default, the backend looks for provider plugins in the same directory.
+
+| Component | Responsibility |
 | --- | --- |
-| **Drop-in for stock `llama.cpp`** | Builds out-of-tree against unmodified `llama.cpp` (`v1.2.0`) and loads into stock binaries via `GGML_BACKEND_PATH`. No forked runtime or custom model loader. |
-| **Zero vendor SDKs in the core** | `libggml-fl.so` contains the FlagOS registry, shared L0 backend/plan/diagnostics/loader layer, and thin vendor adapters. Vendor libraries (`libspert`, CoreX `libcuda`) link only into sibling `dlopen` plugins. |
-| **Native & FlagGems AOT execution** | **SpacemiT K3** executes RVV 1.0 + IME2 kernels (plugin ABI v4, one launch per graph split by default) on A100 AI cores via `spine-runtime`. **Iluvatar BI-V150** dispatches [FlagGems](https://github.com/flagos-ai/FlagGems) (`_iluvatar`) plus optional `FlagGems-vllm` and local Triton kernels compiled offline via [FlagTree](https://github.com/flagos-ai/FlagTree) `triton.compile(ASTSource)` with autotuning and CoreX graph capture. |
-| **Host-testable without hardware** | Both providers ship host test devices — a multi-tile K3 simulator and a below-plugin `PROT_NONE` mock CoreX driver that catches any accidental host dereference of device memory — so core, loader, and op-dispatch tests run on any Linux or macOS machine. |
-| **Reproducible acceptance harnesses** | Provider scripts (`spacemit_check.py`, `spacemit_ttft.py`, `iluvatar_check.py`) run operator checks, compare perplexity and KLD against CPU results, check multi-slot `llama-server` responses and measure throughput. |
+| Shared runtime core (L0) | Registers devices, manages buffers, caches execution plans and collects diagnostics. |
+| Hardware adapter | Reports operator support to ggml and translates each graph split into execution steps for the device. |
+| Provider plugin | The backend loads each plugin with `dlopen` and calls it through a versioned C11 interface. Only the corresponding `libflagos-provider-<vendor>.so` links the vendor SDK, keeping the shared backend independent of vendor libraries. |
+
+**SpacemiT K3** runs RVV 1.0 and IME2 kernels on A100 AI cores through SPERT. By default, the plugin (ABI v4) submits each graph split in one launch.
+
+**Iluvatar BI-V150** uses CoreX to run kernels compiled ahead of time with [FlagTree](https://github.com/flagos-ai/FlagTree), with support for autotuning and CoreX graph capture. Kernel sources include [FlagGems](https://github.com/flagos-ai/FlagGems), optional FlagGems-vllm kernels and local Triton implementations.
 
 <p align="center">
   <picture>
@@ -51,16 +57,13 @@ coupling the shared core to vendor toolchains.
   </picture>
 </p>
 
-For L0 core invariants (zero host dereferences on device memory, memory capability flags,
-tensor-view addressing, synchronization, and teardown ordering), see
-[`ggml-fl/core/README.md`](ggml-fl/core/README.md).
+The [core architecture guide](ggml-fl/core/README.md) explains how the runtime handles device memory, tensor views, synchronization and resource cleanup.
 
 ---
 
 ## See it work
 
-No accelerator hardware required. Build both providers in host test mode on Linux or macOS,
-run the unit suites, and inspect the devices through stock `llama.cpp` tools:
+You can test both providers on Linux or macOS without accelerator hardware. The K3 simulator and mock CoreX driver let you check device discovery and operator dispatch. Use real hardware for performance measurements.
 
 ```bash
 git clone --recurse-submodules https://github.com/flagos-ai/ggml-fl.git
