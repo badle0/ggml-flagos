@@ -75,15 +75,16 @@ Every pull request is checked against these boundaries:
 
 ## Bumping the Pinned `llama.cpp` Base
 
-When advancing the `llama.cpp` release tag (currently `b13186`), update all five locations
+When advancing the `llama.cpp` release tag (currently `v1.2.0`, build `b13368`), update all five locations
 together so prebuilt UI tags, scripts, and docs stay in sync:
 
 1. Advance the `llama.cpp` submodule pointer (`git -C llama.cpp checkout <tag>`).
-2. Update `FLAGOS_LLAMA_UI_VERSION` in [`CMakeLists.txt`](CMakeLists.txt).
+2. Use the corresponding build tag for `FLAGOS_LLAMA_UI_VERSION` in [`CMakeLists.txt`](CMakeLists.txt).
 3. Update `UI_VERSION` in:
    - [`ggml-fl/providers/spacemit/tools/spacemit_check.py`](ggml-fl/providers/spacemit/tools/spacemit_check.py)
    - [`ggml-fl/providers/iluvatar/tools/iluvatar_check.py`](ggml-fl/providers/iluvatar/tools/iluvatar_check.py)
 4. Update the `llama.cpp` badge and pinned-tag references in both [`README.md`](README.md) and [`README_cn.md`](README_cn.md).
+5. Update the expected submodule SHA in [TESTING.md](TESTING.md) and [TESTING_cn.md](TESTING_cn.md).
 
 Verify with a clean host build (`-DGGML_FATAL_WARNINGS=ON`), `ctest -L flagos`, and on-board
 acceptance runs before merging.

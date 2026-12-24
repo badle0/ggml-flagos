@@ -42,7 +42,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[4]
 DEVICE = "FlagOS:Iluvatar:0"
 BUFT_NAME = "FlagOS:Iluvatar"
-UI_VERSION = "b13186"
+UI_VERSION = "b13368"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 FLAGGEMS_OPS = [

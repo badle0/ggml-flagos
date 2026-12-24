@@ -36,13 +36,17 @@ option(LLAMA_BUILD_APP      "llama: build unified app"          OFF)
 option(LLAMA_BUILD_UI       "llama: build Llama Chat UI"        OFF)
 
 # Default prebuilt web UI tag so tagless shallow submodule clones do not drift to 'latest'
-set(FLAGOS_LLAMA_UI_VERSION "b13186" CACHE STRING "Default HF_UI_VERSION for llama-server prebuilt UI")
+set(FLAGOS_LLAMA_UI_VERSION "b13368" CACHE STRING "Default HF_UI_VERSION for llama-server prebuilt UI")
 if (NOT DEFINED ENV{HF_UI_VERSION} AND NOT DEFINED ENV{HF_WEBUI_VERSION})
     set(ENV{HF_UI_VERSION} "${FLAGOS_LLAMA_UI_VERSION}")
 endif()
 
 set(FLAGOS_LLAMA_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp"
     CACHE PATH "Path to the llama.cpp source tree")
+# The bundled submodule tracks a tagged release. External checkouts use upstream defaults.
+if (FLAGOS_LLAMA_CPP_DIR STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/llama.cpp")
+    option(LLAMA_BUILD_IS_DEV "llama: report a development build" OFF)
+endif()
 if (NOT EXISTS "${FLAGOS_LLAMA_CPP_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "llama.cpp not found at ${FLAGOS_LLAMA_CPP_DIR}; "
                         "run 'git submodule update --init' or set -DFLAGOS_LLAMA_CPP_DIR=<path>")

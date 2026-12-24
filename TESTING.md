@@ -2,7 +2,9 @@
 
 ## 1. Test scope
 
-FlagOS 2.3 hardware qualification covers cloud SpacemiT K3 with SPERT 0.7.2 and stock `llama.cpp b13186`. The Iluvatar CoreX provider remains included as a work in progress (WIP). This round used a mock CoreX driver on the host. Qwen4 and BI-V150 hardware tests are outside its scope.
+This guide targets the pinned `llama.cpp v1.2.0` (`b13368`, with ggml 1.3.0). The checkout check below verifies this pin.
+
+The original FlagOS 2.3 RC (`906bf64`) was qualified on cloud SpacemiT K3 with SPERT 0.7.2 and stock `llama.cpp b13186`. The Iluvatar CoreX provider remains included as a work in progress (WIP). This round used a mock CoreX driver on the host. Qwen4 and BI-V150 hardware tests are outside its scope.
 
 Copy the [results worksheet (Chinese)](docs/spacemit-k3-test-results.csv) and choose tests for the resources you have. Complete section 2 before any K3 test. Check each exit code. A nonzero exit means failure. Save the tested revisions, commands and logs. Leave unselected cases at `NOT RUN`.
 
@@ -32,7 +34,7 @@ expected='REPLACE_WITH_FULL_COMMIT_SHA'
 git clone --branch "$tag" --recurse-submodules https://github.com/flagos-ai/ggml-fl.git ggml-fl-qa &&
 cd ggml-fl-qa && git rev-parse HEAD && git submodule status --recursive &&
 test "$(git rev-parse HEAD)" = "$expected" && test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$expected" &&
-test "$(git -C llama.cpp rev-parse HEAD)" = d3178706c44cca43ac5f4c37b60715f9aa254938 && echo 'Version OK'
+test "$(git -C llama.cpp rev-parse HEAD)" = 7b923e60af99239b876f33c192b736623ab573cf && echo 'Version OK'
 ```
 
 Run the remaining commands from the repository root in the same shell. Adjust `models` and `corpus` and use a fresh build directory. The `unset` command clears the backend path and all variables under the three prefixes so inherited loading, scheduling and diagnostic settings cannot affect the tests. Repeat setup if you switch environments. Keep `GGML_CPU_RISCV64_SPACEMIT` disabled. Once configuration and compilation succeed, run one test at a time. **Archive existing logs before rerunning a case.**

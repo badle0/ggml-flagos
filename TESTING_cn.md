@@ -2,7 +2,9 @@
 
 ## 1. 测试范围
 
-FlagOS 2.3 的真机测试面向云端 SpacemiT K3，使用 SPERT 0.7.2 和原版 `llama.cpp b13186`。Iluvatar CoreX 仍在开发中（WIP），本轮仅做主机模拟。Qwen4 和 BI-V150 真机不在本轮范围内。
+本指南使用固定版本 `llama.cpp v1.2.0`（`b13368`，内含 ggml 1.3.0）。下文的版本核验命令适用于该依赖版本。
+
+FlagOS 2.3 首个候选版本（`906bf64`）的真机验收使用云端 SpacemiT K3，使用 SPERT 0.7.2 和原版 `llama.cpp b13186`。Iluvatar CoreX 仍在开发中（WIP），本轮仅做主机模拟。Qwen4 和 BI-V150 真机不在本轮范围内。
 
 先复制一份[结果记录表](docs/spacemit-k3-test-results.csv)，按资源选测。所有 K3 用例先完成第 2 节。逐条检查退出码，非零即失败。保存实测版本、命令和日志。未选项保留 `NOT RUN`。
 
@@ -32,7 +34,7 @@ expected='REPLACE_WITH_FULL_COMMIT_SHA'
 git clone --branch "$tag" --recurse-submodules https://github.com/flagos-ai/ggml-fl.git ggml-fl-qa &&
 cd ggml-fl-qa && git rev-parse HEAD && git submodule status --recursive &&
 test "$(git rev-parse HEAD)" = "$expected" && test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$expected" &&
-test "$(git -C llama.cpp rev-parse HEAD)" = d3178706c44cca43ac5f4c37b60715f9aa254938 && echo 'Version OK'
+test "$(git -C llama.cpp rev-parse HEAD)" = 7b923e60af99239b876f33c192b736623ab573cf && echo 'Version OK'
 ```
 
 下列命令都在同一会话的仓库根目录执行。按需修改 `models` 和 `corpus`，使用全新的构建目录。`unset` 清除后端路径及三个前缀下的全部变量，防止继承的加载、调度和诊断选项影响结果。切换环境后重新设置。不要同时启用 `GGML_CPU_RISCV64_SPACEMIT`。配置和构建均成功后再串行运行各项。**复测前归档同名日志。**

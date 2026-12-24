@@ -1,6 +1,6 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
-  <a href="https://github.com/ggml-org/llama.cpp/releases/tag/b13186"><img src="https://img.shields.io/badge/llama.cpp-b13186-4B5563" alt="llama.cpp b13186"></a>
+  <a href="https://github.com/ggml-org/llama.cpp/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/llama.cpp-v1.2.0-4B5563" alt="llama.cpp v1.2.0"></a>
   <a href="#supported-today"><img src="https://img.shields.io/badge/providers-SpacemiT%20K3%20%7C%20Iluvatar%20BI--V150-0E7490" alt="Providers: SpacemiT K3 | Iluvatar BI-V150"></a>
   <a href="https://github.com/flagos-ai"><img src="https://img.shields.io/badge/ecosystem-FlagOS-1F2937" alt="FlagOS Ecosystem"></a>
 </p>
@@ -13,7 +13,7 @@
 
 `ggml-fl` builds a single dynamically loaded ggml backend (`libggml-fl.so`) and
 per-vendor hardware provider plugins (`libflagos-provider-<vendor>.{so,dylib}`) against
-unmodified upstream `llama.cpp` (pinned to release tag `b13186`). Stock `llama.cpp` binaries
+unmodified upstream `llama.cpp` (pinned to release tag `v1.2.0`). Stock `llama.cpp` binaries
 (`llama-bench`, `llama-completion`, `llama-perplexity`, `llama-server`, `test-backend-ops`)
 load it at runtime through `GGML_BACKEND_PATH` with zero patches to `llama.cpp`.
 
@@ -37,7 +37,7 @@ coupling the shared core to vendor toolchains.
 
 | | |
 | --- | --- |
-| **Drop-in for stock `llama.cpp`** | Builds out-of-tree against unmodified `llama.cpp` (`b13186`) and loads into stock binaries via `GGML_BACKEND_PATH`. No forked runtime or custom model loader. |
+| **Drop-in for stock `llama.cpp`** | Builds out-of-tree against unmodified `llama.cpp` (`v1.2.0`) and loads into stock binaries via `GGML_BACKEND_PATH`. No forked runtime or custom model loader. |
 | **Zero vendor SDKs in the core** | `libggml-fl.so` contains the FlagOS registry, shared L0 backend/plan/diagnostics/loader layer, and thin vendor adapters. Vendor libraries (`libspert`, CoreX `libcuda`) link only into sibling `dlopen` plugins. |
 | **Native & FlagGems AOT execution** | **SpacemiT K3** executes RVV 1.0 + IME2 kernels (plugin ABI v4, one launch per graph split by default) on A100 AI cores via `spine-runtime`. **Iluvatar BI-V150** dispatches [FlagGems](https://github.com/flagos-ai/FlagGems) (`_iluvatar`) plus optional `FlagGems-vllm` and local Triton kernels compiled offline via [FlagTree](https://github.com/flagos-ai/FlagTree) `triton.compile(ASTSource)` with autotuning and CoreX graph capture. |
 | **Host-testable without hardware** | Both providers ship host test devices — a multi-tile K3 simulator and a below-plugin `PROT_NONE` mock CoreX driver that catches any accidental host dereference of device memory — so core, loader, and op-dispatch tests run on any Linux or macOS machine. |
@@ -74,7 +74,7 @@ cmake --build build-host -j --target \
 ```
 
 > On macOS, add `-DGGML_METAL=OFF -DGGML_BLAS=OFF` to test the simulated FlagOS devices in
-> isolation. To reuse an existing local `llama.cpp` checkout at `b13186` instead of the
+> isolation. To reuse an existing local `llama.cpp` checkout at `v1.2.0` instead of the
 > submodule, pass `-DFLAGOS_LLAMA_CPP_DIR=/path/to/llama.cpp`.
 
 Run the core, provider and SpacemiT executor checks (host and mock SPERT) via CTest.
@@ -429,7 +429,7 @@ cmake --install build-spacemit --prefix /path/to/prefix
 | [`ggml-fl/providers/spacemit/`](ggml-fl/providers/spacemit/) | SpacemiT K3 thin adapter, `spine-runtime` + RVV/IME2 plugin (ABI v4), unit checks, and K3 acceptance/TTFT/op-bench tools |
 | [`ggml-fl/providers/iluvatar/`](ggml-fl/providers/iluvatar/) | Iluvatar BI-V150 thin adapter, CoreX Driver (`libcuda`) plugin, FlagGems AOT kernel compiler (`triton.compile` + autotune), `PROT_NONE` mock driver, and acceptance harness |
 | [`ggml-fl/tests/`](ggml-fl/tests/) | Provider-neutral tests (`flagos-check-{provider,target,registry,core}`) |
-| `llama.cpp/` | Unmodified upstream `llama.cpp` git submodule pinned to release tag `b13186` |
+| `llama.cpp/` | Unmodified upstream `llama.cpp` git submodule pinned to release tag `v1.2.0` |
 
 ---
 
