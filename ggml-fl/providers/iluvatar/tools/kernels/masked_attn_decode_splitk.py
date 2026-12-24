@@ -1,6 +1,6 @@
 # Copyright (c) 2026 BAAI / FlagOS Contributors. All rights reserved.
 #
-# Masked Split-KV decode FlashAttention pair for ggml-flagos Iluvatar BI-V150:
+# Masked Split-KV decode FlashAttention pair for ggml-fl Iluvatar BI-V150:
 #   - Stage 1: masked_attn_decode_splitk_kernel
 #       Grid: (SPLIT_K, Q_CTX * Z * q_head_num, 1)  [grid_mode = "attn_masked_decode_2d"]
 #   - Stage 2: masked_attn_decode_reduce_kernel

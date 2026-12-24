@@ -194,7 +194,7 @@ def build(bdir, logs, spert_dir):
     report("configure", rc == 0 and bool(enabled), enabled.replace("-- ", "") if enabled else f"rc={rc}: {last_line(err)}")
     if rc != 0:
         return False
-    targets = ["ggml-flagos", "flagos-check-provider", "flagos-check-target",
+    targets = ["ggml-fl", "flagos-check-provider", "flagos-check-target",
                "flagos-check-registry", "flagos-check-spacemit", "test-backend-ops", "llama-completion", "llama-bench",
                "llama-perplexity", "llama-server"]
     rc, out, err = run(["cmake", "--build", str(bdir), "--target", *targets], logs / "build", timeout=3600)
@@ -1262,7 +1262,7 @@ def main():
     cooldown_temp = max(0.0, args.cooldown_temp)
 
     bdir = Path(args.build_dir).resolve()
-    module = bdir / "bin" / "libggml-flagos.so"
+    module = bdir / "bin" / "libggml-fl.so"
     if not args.build and not module.is_file():
         sys.exit(f"not found: {module}; build --build-dir first or pass --build")
     # a log directory per model, so one model's run does not overwrite another's logs

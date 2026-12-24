@@ -40,8 +40,8 @@ jobs:
           cd "$RUNNER_TEMP"
           cloned=0
           for i in 1 2 3 4 5; do
-            rm -rf ggml-flagos-src
-            if git -c http.version=HTTP/1.1 clone "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" ggml-flagos-src; then
+            rm -rf ggml-fl-src
+            if git -c http.version=HTTP/1.1 clone "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" ggml-fl-src; then
               cloned=1
               break
             fi
@@ -49,7 +49,7 @@ jobs:
             sleep 10
           done
           [ "$cloned" -eq 1 ]
-          cd ggml-flagos-src
+          cd ggml-fl-src
           # Skip the extra fetch when the clone already contains GITHUB_SHA
           if ! git cat-file -e "${GITHUB_SHA}^{commit}" 2>/dev/null; then
             fetched=0
@@ -121,7 +121,7 @@ jobs:
       - name: Build
         run: |
           ninja -C "$RUNNER_TEMP/build-spacemit" -j 8 \
-            ggml-flagos flagos-provider-spacemit \
+            ggml-fl flagos-provider-spacemit \
             flagos-check-provider flagos-check-target \
             flagos-check-registry flagos-check-core flagos-check-spacemit \
             test-backend-ops llama-bench llama-completion llama-perplexity llama-server
@@ -142,7 +142,7 @@ jobs:
           if [ -f "$HOME/ci-cache/perf-baseline-$MODEL.json" ]; then
             EXTRA_ARGS+=(--perf-baseline "$HOME/ci-cache/perf-baseline-$MODEL.json")
           fi
-          python3 "$SRC_DIR/ggml-flagos/providers/spacemit/tools/spacemit_check.py" \
+          python3 "$SRC_DIR/ggml-fl/providers/spacemit/tools/spacemit_check.py" \
             --build-dir "$RUNNER_TEMP/build-spacemit" \
             --model-only \
             --model "$HOME/models/$MODEL.gguf" \
@@ -156,4 +156,4 @@ jobs:
         run: |
           rm -rf ~/ci-acceptance-logs
           mv "$RUNNER_TEMP/build-spacemit"/logs-* ~/ci-acceptance-logs-$MODEL 2>/dev/null || true
-          rm -rf "$RUNNER_TEMP/build-spacemit" "$RUNNER_TEMP/ggml-flagos-src"
+          rm -rf "$RUNNER_TEMP/build-spacemit" "$RUNNER_TEMP/ggml-fl-src"

@@ -1399,7 +1399,7 @@ def main():
         ap.error("--chat-max-tokens must be at least 1")
 
     bdir = Path(args.build_dir).resolve()
-    module = bdir / "bin" / "libggml-flagos.so"
+    module = bdir / "bin" / "libggml-fl.so"
     if not module.is_file():
         sys.exit(f"not found: {module}")
     os.environ["GGML_BACKEND_PATH"] = str(module)

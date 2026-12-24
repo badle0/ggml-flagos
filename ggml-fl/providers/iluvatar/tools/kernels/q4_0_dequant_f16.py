@@ -1,6 +1,6 @@
 # Copyright (c) 2026 BAAI / FlagOS Contributors. All rights reserved.
 #
-# High-bandwidth Q4_0 -> FP16 workspace dequantization kernel for ggml-flagos
+# High-bandwidth Q4_0 -> FP16 workspace dequantization kernel for ggml-fl
 # Iluvatar BI-V150 (ivcore11, CoreX 4.5.0, Triton 3.6.0).
 #
 # Dequantizes the existing K-contiguous Q4_0 layout (flagos-iluvatar-weights.cpp)

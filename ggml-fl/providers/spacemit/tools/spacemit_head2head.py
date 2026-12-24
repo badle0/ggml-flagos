@@ -126,7 +126,7 @@ def run_cmd(
 
 
 def find_flagos_module(build_dir: Path) -> Path | None:
-    for name in ("libggml-flagos.so", "libggml-flagos.dylib"):
+    for name in ("libggml-fl.so", "libggml-fl.dylib"):
         p = build_dir / "bin" / name
         if p.is_file():
             return p
@@ -1877,7 +1877,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--flagos-build",
         default=str(REPO / "build-spacemit"),
-        help="FlagOS build directory containing bin/libggml-flagos.{so,dylib} and bin/flagos-spacemit-op-bench",
+        help="FlagOS build directory containing bin/libggml-fl.{so,dylib} and bin/flagos-spacemit-op-bench",
     )
     ap.add_argument(
         "--stock-build",
@@ -2005,7 +2005,7 @@ def main() -> None:
     flagos_tool_dir = Path(args.stock_build).expanduser().resolve() if args.stock_build else flagos_build
     flagos_mod = find_flagos_module(flagos_build)
     if flagos_mod is None:
-        sys.exit(f"Error: libggml-flagos.{{so,dylib}} not found in {flagos_build / 'bin'}")
+        sys.exit(f"Error: libggml-fl.{{so,dylib}} not found in {flagos_build / 'bin'}")
     flagos_op_bench = flagos_build / "bin" / "flagos-spacemit-op-bench"
     if "ops" in suites and not flagos_op_bench.is_file():
         sys.exit(

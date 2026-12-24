@@ -1,7 +1,7 @@
 # Copyright (c) 2026 BAAI / FlagOS Contributors. All rights reserved.
 #
 # Weight-sharing direct F16/BF16 x F32 -> F32 small-batch decode GEMV kernel
-# for ggml-flagos Iluvatar BI-V150 (ivcore11, CoreX 4.5.0, warp_size=64).
+# for ggml-fl Iluvatar BI-V150 (ivcore11, CoreX 4.5.0, warp_size=64).
 #
 # Design highlights:
 #   1. 1D grid (grid_mode = "mv_1d"): (cdiv(N, BN), 1, 1) — keeps N on grid.x

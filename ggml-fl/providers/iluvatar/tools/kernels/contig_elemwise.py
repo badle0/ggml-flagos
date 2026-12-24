@@ -1,6 +1,6 @@
 # Copyright (c) 2026 BAAI / FlagOS Contributors. All rights reserved.
 #
-# Contiguous 1D / row-broadcast elementwise fast-path kernels for ggml-flagos
+# Contiguous 1D / row-broadcast elementwise fast-path kernels for ggml-fl
 # Iluvatar BI-V150 (ivcore11, CoreX 4.5.0, Triton 3.6.0).
 #
 # Design highlights:

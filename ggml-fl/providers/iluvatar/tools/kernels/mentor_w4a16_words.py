@@ -1,7 +1,7 @@
 # Copyright (c) 2026 BAAI / FlagOS Contributors. All rights reserved.
 #
 # Experimental adaptation of kevinzs2048/FlagGems (release/mr100-w4a16-r2, commit 27dc16d)
-# `src/flag_gems/fused/qwen4_w4a16_expert_word.py::_words` for ggml-flagos Iluvatar BI-V150
+# `src/flag_gems/fused/qwen4_w4a16_expert_word.py::_words` for ggml-fl Iluvatar BI-V150
 # Q4_0 (symmetric group-32 W4A16) dense & MoE small-batch decode (M = 1..4).
 #
 # The local W4A16 kernel adapts the upstream `_words` implementation in four ways.

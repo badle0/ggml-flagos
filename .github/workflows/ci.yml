@@ -39,7 +39,7 @@ jobs:
       - name: Build
         run: |
           cmake --build build-host -j --target \
-            ggml-flagos flagos-provider-spacemit flagos-provider-iluvatar \
+            ggml-fl flagos-provider-spacemit flagos-provider-iluvatar \
             flagos-check-provider flagos-check-target \
             flagos-check-registry flagos-check-core \
             flagos-check-spacemit-exec-host flagos-check-spacemit-exec-spert \
@@ -70,11 +70,11 @@ jobs:
 
       - name: Backend loads into stock llama.cpp
         run: |
-          GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
+          GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-fl.so" \
             ./build-host/bin/llama-bench --list-devices
-          GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
+          GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-fl.so" \
             ./build-host/bin/test-backend-ops test -b FlagOS:SpacemiT:0 -o ADD
-          GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-flagos.so" \
+          GGML_BACKEND_PATH="$PWD/build-host/bin/libggml-fl.so" \
             ./build-host/bin/test-backend-ops test -b FlagOS:Iluvatar:0 -o ADD
 
   spacemit-k3:
@@ -89,8 +89,8 @@ jobs:
           cd "$RUNNER_TEMP"
           cloned=0
           for i in 1 2 3 4 5; do
-            rm -rf ggml-flagos-src
-            if git -c http.version=HTTP/1.1 clone "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" ggml-flagos-src; then
+            rm -rf ggml-fl-src
+            if git -c http.version=HTTP/1.1 clone "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" ggml-fl-src; then
               cloned=1
               break
             fi
@@ -98,7 +98,7 @@ jobs:
             sleep 10
           done
           [ "$cloned" -eq 1 ]
-          cd ggml-flagos-src
+          cd ggml-fl-src
           # GITHUB_SHA is the exact commit (merge commit for PRs) this workflow run tests;
           # skip the extra fetch when the clone already contains it
           if ! git cat-file -e "${GITHUB_SHA}^{commit}" 2>/dev/null; then
@@ -171,7 +171,7 @@ jobs:
       - name: Build
         run: |
           ninja -C "$RUNNER_TEMP/build-spacemit" -j 8 \
-            ggml-flagos flagos-provider-spacemit \
+            ggml-fl flagos-provider-spacemit \
             flagos-check-provider flagos-check-target \
             flagos-check-registry flagos-check-core flagos-check-spacemit \
             test-backend-ops llama-bench llama-completion
@@ -184,7 +184,7 @@ jobs:
 
       - name: Backend loads on FlagOS:SpacemiT:0
         run: |
-          export GGML_BACKEND_PATH="$RUNNER_TEMP/build-spacemit/bin/libggml-flagos.so"
+          export GGML_BACKEND_PATH="$RUNNER_TEMP/build-spacemit/bin/libggml-fl.so"
           "$RUNNER_TEMP/build-spacemit/bin/llama-bench" --list-devices
 
       # the full hardware test suite: tool checks, the operator coverage listing, every claimed op
@@ -192,10 +192,10 @@ jobs:
       # reference kernels, and the device bench; a kernel error separates from a tiling error by the reference variant
       - name: Operator suite (spacemit_check.py --quick)
         run: |
-          python3 "$SRC_DIR/ggml-flagos/providers/spacemit/tools/spacemit_check.py" \
+          python3 "$SRC_DIR/ggml-fl/providers/spacemit/tools/spacemit_check.py" \
             --quick --build-dir "$RUNNER_TEMP/build-spacemit"
 
       - name: Cleanup
         if: always()
         run: |
-          rm -rf "$RUNNER_TEMP/build-spacemit" "$RUNNER_TEMP/ggml-flagos-src"
+          rm -rf "$RUNNER_TEMP/build-spacemit" "$RUNNER_TEMP/ggml-fl-src"

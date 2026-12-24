@@ -22,7 +22,7 @@ Autotune modes (``--autotune-mode``):
     GPU benchmarks (usable for GPU-less cross-compilation).
 
 Usage on BI-V150 host (inside the FlagTree / CoreX + FlagGems Python venv):
-    python3 ggml-flagos/providers/iluvatar/tools/compile_kernels.py \\
+    python3 ggml-fl/providers/iluvatar/tools/compile_kernels.py \\
         --flaggems-src /path/to/FlagGems/src \\
         --autotune-mode offline \\
         --out-dir build-iluvatar/bin/share/ggml/flagos \\

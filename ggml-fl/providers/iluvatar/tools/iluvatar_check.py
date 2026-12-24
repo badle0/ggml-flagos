@@ -6,7 +6,7 @@ Checks:
      -DGGML_CUDA=OFF -DGGML_FLAGOS_SPACEMIT=OFF -DGGML_FLAGOS_ILUVATAR=ON.
   2. (--compile-kernels) Run compile_kernels.py (FlagGems _iluvatar + triton.compile + autotune) --verify.
   3. Link & symbol hygiene:
-     - libggml-flagos.so links zero vendor SDKs (no libcuda/libcublas/libcudart)
+     - libggml-fl.so links zero vendor SDKs (no libcuda/libcublas/libcudart)
      - libflagos-provider-iluvatar.so links only libcuda (zero libcublas, zero libcudart)
      - plugin exports only flagos_iluvatar_plugin_v1
   4. Unit checks: flagos-check-{provider,target,registry,core,iluvatar} + FLAGOS_ILUVATAR_DISABLE=1.
@@ -19,7 +19,7 @@ Checks:
      - (unless --skip-server) llama-server 4-slot smoke check: greedy parity + follow-up + --cache-reuse
 
 Usage:
-  python3 ggml-flagos/providers/iluvatar/tools/iluvatar_check.py \\
+  python3 ggml-fl/providers/iluvatar/tools/iluvatar_check.py \\
       --build --compile-kernels --flaggems-src /path/to/FlagGems \\
       --autotune-mode offline --llama-cpp-dir /path/to/llama.cpp \\
       --model /path/to/Qwen3-0.6B-F16.gguf --ppl-text /path/to/wikitext-2.raw
@@ -242,7 +242,7 @@ def build_project(bdir, logs, llama_cpp_dir, corex_dir):
         return False
 
     targets = [
-        "ggml-flagos", "flagos-provider-iluvatar",
+        "ggml-fl", "flagos-provider-iluvatar",
         "flagos-check-provider", "flagos-check-target",
         "flagos-check-registry", "flagos-check-core", "flagos-check-iluvatar",
         "test-backend-ops", "llama-completion", "llama-bench", "llama-perplexity", "llama-server",
@@ -256,7 +256,7 @@ def build_project(bdir, logs, llama_cpp_dir, corex_dir):
 
 def compile_kernels(kernel_dir, logs, venv_python, flagtree_path, flaggems_src, flaggems_ext_src,
                     autotune_mode, autotune_top_k, no_runtime_dim_shim=False):
-    script = REPO / "ggml-flagos" / "providers" / "iluvatar" / "tools" / "compile_kernels.py"
+    script = REPO / "ggml-fl" / "providers" / "iluvatar" / "tools" / "compile_kernels.py"
     cmd = [
         venv_python, str(script),
         "--out-dir", str(kernel_dir),
@@ -346,7 +346,7 @@ def download_modelscope_models(dest_dir, selection, bdir, logs, venv_python):
 
 
 def check_link_hygiene(bdir, logs):
-    core_so = bdir / "bin" / "libggml-flagos.so"
+    core_so = bdir / "bin" / "libggml-fl.so"
     plug_so = bdir / "bin" / ("libflagos-provider-iluvatar.dylib" if sys.platform == "darwin" else "libflagos-provider-iluvatar.so")
     core_tool = ["otool", "-L"] if sys.platform == "darwin" else ["ldd"]
 
@@ -709,7 +709,7 @@ def main():
                                args.autotune_mode, args.autotune_top_k, args.no_runtime_dim_shim):
             sys.exit(1)
 
-    module = bdir / "bin" / "libggml-flagos.so"
+    module = bdir / "bin" / "libggml-fl.so"
     if not module.is_file():
         sys.exit(f"missing {module}; pass --build or build first")
 
